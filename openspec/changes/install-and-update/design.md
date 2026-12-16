@@ -54,11 +54,11 @@ Facts about Archon that shape the approach. "Source" means read in Archon's sour
   lock, update.json           lock and journal
 ```
 
-Replacing the `current` link with a rename is atomic, and it switches the factory, Archon and the provider together. A running program is never overwritten.
+Replacing the `current` link with a rename is atomic, and it switches the factory, Archon and the provider together. On macOS 15, opening a file through the link at the very moment of the switch failed once with `EINVAL` in the release build. On macOS 27 it did not happen in 1.5 million reads. The link is never missing, so a command that hits this works when it is run again. A running program is never overwritten.
 
 Archon's data stays at one fixed path, because Archon stores absolute paths in its database.
 
-The lock is an exclusive SQLite transaction on the file `lock`. The operating system drops it when the process ends, so a crash leaves nothing to judge or clean up, and a reused process id cannot matter.
+The lock is a SQLite write transaction on the file `lock`. The operating system drops it when the process ends, so a crash leaves nothing to judge or clean up, and a reused process id cannot matter.
 
 - **Alternative: a data folder per release.** Going back would be only a link change, but the stored paths would break.
 - **Alternative: overwrite the files in place and keep the old ones beside them**, as Archon's own `archon update` does. It needs several steps to switch, and an interruption can leave a mix.
@@ -155,7 +155,7 @@ Started by a `v*` tag, and by a pull request without the draft job. Third-party 
 
 - **[The first releases run unreleased Archon code]** → It is the code the spikes ran on, built here as a compiled program for the first time. Task group 1 showed that the parts this change needs work. The pin moves to 0.20 once it is released.
 - **[`checksums.txt` comes from the same release as the files]** → It catches damage, not a compromised release or GitHub account. Whoever can publish a release can run code on every user's machine at their next update. Only a person publishes, and updates are never automatic. Signed releases would close more and are not part of this change.
-- **[The factory program is not signed with an Apple developer certificate]** → Files fetched by the installer script carry no quarantine mark and run without a prompt (run). A program with the mark a browser sets is rejected by `spctl` (run). A real browser download is still to be tried.
+- **[The factory program is not signed with an Apple developer certificate]** → Files fetched by the installer script carry no quarantine mark and run without a prompt (run). A copy downloaded with Chrome on macOS 27.2 carries the mark, is rejected by `spctl` and does not start, while the same file without the mark does (run).
 - **[sbx only warns]** → A factory may run on an sbx version whose isolation was not tested with it. The check at every sandbox start that blocked hosts are unreachable (red team finding 18, piece 7) then carries more weight.
 - **[The API server and the console are missing]** → `archon serve` would look for a release that does not exist. A piece that needs them before 0.20 has to add them to the package.
 - **[A hold left behind blocks all runs]** → The journal records it, the next `wozka update` lifts it, and the error message names the command to run.
