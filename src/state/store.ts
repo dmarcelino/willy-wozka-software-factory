@@ -1,0 +1,174 @@
+import { Database } from 'bun:sqlite';
+import { closeSync, existsSync, openSync } from 'node:fs';
+import type { Layout } from '../layout.ts';
+
+/**
+ * The form of the store, as steps that build on each other. The store keeps how many it has had.
+ * Never change a step that was released: add one at the end. See docs/state.md.
+ */
+export const STEPS: readonly string[] = [
+  `CREATE TABLE ticket (
+     id INTEGER PRIMARY KEY,
+     tracker TEXT NOT NULL COLLATE NOCASE,
+     key TEXT NOT NULL COLLATE NOCASE,
+     stage TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     changed_at TEXT NOT NULL,
+     UNIQUE (tracker, key)
+   ) STRICT;
+   CREATE TABLE announced_comment (
+     id INTEGER PRIMARY KEY,
+     ticket_id INTEGER NOT NULL REFERENCES ticket (id),
+     tracker TEXT NOT NULL COLLATE NOCASE,
+     key TEXT NOT NULL COLLATE NOCASE,
+     fingerprint TEXT NOT NULL,
+     announced_at TEXT NOT NULL
+   ) STRICT;
+   CREATE TABLE own_comment (
+     tracker TEXT NOT NULL COLLATE NOCASE,
+     comment_id TEXT NOT NULL,
+     ticket_id INTEGER NOT NULL REFERENCES ticket (id),
+     PRIMARY KEY (tracker, comment_id)
+   ) STRICT;
+   CREATE TABLE approval (
+     repo TEXT NOT NULL COLLATE NOCASE,
+     content TEXT NOT NULL,
+     approved_at TEXT NOT NULL,
+     PRIMARY KEY (repo, content)
+   ) STRICT;
+   CREATE TABLE usage (
+     ticket_id INTEGER NOT NULL REFERENCES ticket (id),
+     measurement TEXT NOT NULL,
+     model TEXT NOT NULL,
+     input INTEGER NOT NULL,
+     output INTEGER NOT NULL,
+     cache_read INTEGER NOT NULL,
+     cache_write INTEGER NOT NULL,
+     recorded_at TEXT NOT NULL,
+     PRIMARY KEY (ticket_id, measurement, model)
+   ) STRICT;`,
+];
+
+export interface StoreOptions {
+  steps?: readonly string[];
+  /** How long to wait when another process uses the store. */
+  waitMs?: number;
+}
+
+export class Store {
+  constructor(
+    private readonly path: string,
+    private readonly db: Database,
+    private readonly version: number
+  ) {}
+
+  /** Does all of `work` or nothing of it, with no other process in between. The only way to read or write. */
+  transaction<T>(work: (db: Database) => T): T {
+    return explained(this.path, () =>
+      this.db
+        .transaction(() => {
+          // A process of the previous version can still be running after an update.
+          if (versionOf(this.db) !== this.version) throw newer(this.path);
+          return work(this.db);
+        })
+        .immediate()
+    );
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
+
+/**
+ * Opens the store, makes it when it is not there, and brings an older one up to date. Those last two
+ * are refused while an update has not ended, because the factory may still go back to a version that
+ * could not read the result. A process that is refused has to end, not to try again.
+ */
+export function openStore({ state, journal }: Pick<Layout, 'state' | 'journal'>, options: StoreOptions = {}): Store {
+  const { steps = STEPS, waitMs } = options;
+  const assertNoUpdate = () => {
+    if (existsSync(journal)) {
+      throw new Error(`An installation or update has not ended, so ${state} was not changed. Run \`wozka update\` to finish or undo it.`);
+    }
+  };
+  if (!existsSync(state)) {
+    assertNoUpdate();
+    // SQLite would let other accounts read it.
+    closeSync(openSync(state, 'a', 0o600));
+  }
+  return explained(state, () => {
+    const db = connect(state, waitMs);
+    try {
+      if (versionOf(db) < steps.length) {
+        assertNoUpdate();
+        db.transaction(() => {
+          // Read again: another process may have done it in the meantime.
+          for (const step of steps.slice(versionOf(db))) db.run(step);
+          if (versionOf(db) < steps.length) db.run(`PRAGMA user_version = ${steps.length}`);
+        }).immediate();
+      }
+      if (versionOf(db) > steps.length) throw newer(state);
+      return new Store(state, db, steps.length);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  });
+}
+
+/** Writes a copy of the store to the new file `to`, whatever its version. Changes that are not finished are not in it. */
+export function copyStore(from: string, to: string, waitMs?: number): void {
+  explained(from, () => {
+    const db = connect(from, waitMs);
+    try {
+      db.run('VACUUM INTO ?', [to]);
+    } finally {
+      db.close();
+    }
+  });
+}
+
+/** Refuses anything but a SHA-256, so that no text gets into the store by mistake. Does not repeat what it got. */
+export function assertSha256(value: string): void {
+  if (!/^[0-9a-f]{64}$/.test(value)) throw new Error('This is not a SHA-256 in lower case, so it was not recorded');
+}
+
+export function now(): string {
+  return new Date().toISOString();
+}
+
+function connect(path: string, waitMs = 5_000): Database {
+  const db = new Database(path, { readwrite: true, create: false, strict: true });
+  db.run(`PRAGMA busy_timeout = ${waitMs}`);
+  db.run('PRAGMA foreign_keys = ON');
+  // Without it, macOS may keep the last change in the memory of the drive.
+  db.run('PRAGMA fullfsync = ON');
+  return db;
+}
+
+function versionOf(db: Database): number {
+  return db.query<{ user_version: number }, []>('PRAGMA user_version').get()!.user_version;
+}
+
+function newer(path: string): Error {
+  return new Error(`${path} was changed by a newer version of the factory. This version cannot use it and changed nothing.`);
+}
+
+/** Runs `work` and turns what SQLite says into what the user can do. */
+function explained<T>(path: string, work: () => T): T {
+  try {
+    return work();
+  } catch (error) {
+    const code = String((error as { code?: unknown }).code);
+    if (code.startsWith('SQLITE_BUSY')) {
+      throw new Error(`Another process of the factory is using ${path}. Nothing was changed.`);
+    }
+    if (code.startsWith('SQLITE_NOTADB') || code.startsWith('SQLITE_CORRUPT')) {
+      throw new Error(
+        `${path} is damaged, and there is no backup. Move it away to start with an empty state: the factory then no longer knows its tickets, its own comments and your approvals.`
+      );
+    }
+    throw error;
+  }
+}

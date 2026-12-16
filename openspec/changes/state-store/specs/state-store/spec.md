@@ -1,0 +1,167 @@
+# Spec Delta
+
+## Purpose
+
+Defines what the factory remembers between runs and restarts, what it deliberately does not keep, and what happens when that memory is lost, damaged or written by another version.
+
+## ADDED Requirements
+
+### Requirement: The state survives a restart
+The factory SHALL keep its state in one database file in its own folder, which only the user's own account can read. What was recorded SHALL still be there after the factory stops, however it stops.
+
+#### Scenario: The factory is killed
+- **WHEN** the factory records something and is killed right after that
+- **THEN** it finds the record when it starts again
+
+#### Scenario: Killed halfway
+- **WHEN** the factory is killed while it records something that consists of several parts
+- **THEN** either all parts are there or none
+
+#### Scenario: Another account
+- **WHEN** the file is made
+- **THEN** only the user's own account can read or write it
+
+### Requirement: Several processes can use the state
+Several processes of the factory SHALL be able to use the state at the same time. A process that finds it in use SHALL wait a limited time, and SHALL then fail without having changed anything.
+
+#### Scenario: Two processes write
+- **WHEN** two processes record something at the same moment
+- **THEN** both records are there afterwards
+
+#### Scenario: It stays in use
+- **WHEN** another process does not let go of the state within the time limit
+- **THEN** the call fails, says that the state is in use, and has changed nothing
+
+### Requirement: A ticket is recorded once
+The factory SHALL keep one record for each ticket, found by its tracker and its key, with its stage and the time of its last change. Upper and lower case SHALL make no difference in either.
+
+#### Scenario: The same ticket again
+- **WHEN** a ticket that is already recorded is recorded again, written as `github.com/Acme/Webshop` in place of `github.com/acme/webshop`
+- **THEN** there is still one record, with the stage it had
+
+#### Scenario: The same number elsewhere
+- **WHEN** ticket 12 of two repos is recorded
+- **THEN** there are two records
+
+#### Scenario: Looking for open tickets
+- **WHEN** the factory starts and asks for the tickets that have not ended
+- **THEN** it gets each of them with its stage, and none that has ended
+
+### Requirement: A stage changes only from the expected one
+A ticket's stage SHALL change only when it is still the stage the caller names as the current one. The caller SHALL be told whether it changed.
+
+#### Scenario: Two processes take the same step
+- **WHEN** two processes move the same ticket from `approval` to `build` at the same moment
+- **THEN** exactly one of them is told that it moved the ticket
+
+#### Scenario: The ticket has moved on
+- **WHEN** a process moves a ticket from `triage`, and the ticket is already in another stage
+- **THEN** nothing changes and the process is told so
+
+### Requirement: The factory's own comments are recognised
+The factory SHALL be able to record the fingerprint of a comment before it is posted and its id afterwards. It SHALL recognise a comment as its own by its id, or by its fingerprint in the same thread while the id of the recorded comment is not known.
+
+#### Scenario: Posted and recorded
+- **WHEN** a comment was posted and its id recorded
+- **THEN** a comment with that id is recognised, also when its text was edited since
+
+#### Scenario: Stopped between posting and recording the id
+- **WHEN** the factory is killed after posting a comment and before recording its id
+- **THEN** the comment is recognised by its fingerprint, and from then on by its id
+
+#### Scenario: Seen before the id is recorded
+- **WHEN** one process meets a comment that another process has just posted and not yet recorded by id
+- **THEN** the comment is recognised
+- **AND** recording the id after that gives no error and no second record
+
+#### Scenario: The developer writes the same text later
+- **WHEN** the id of the factory's comment is known, and the developer posts a comment with the same text in that thread
+- **THEN** the developer's comment is not taken for the factory's
+
+#### Scenario: The same text in another thread
+- **WHEN** a comment in one thread has the fingerprint of a comment the factory is about to post in another thread
+- **THEN** it is not recognised
+
+#### Scenario: Posting failed
+- **WHEN** a comment was certainly not posted and the factory withdraws its fingerprint
+- **THEN** a later comment with that fingerprint is not recognised
+
+### Requirement: An approval is for exactly one content
+The factory SHALL keep which content of a repo the developer approved and when. Content that differs in any way from what was approved SHALL NOT count as approved.
+
+#### Scenario: Approved content
+- **WHEN** the developer approved a content of a repo
+- **THEN** that content counts as approved for that repo, and for no other repo
+
+#### Scenario: The content changes
+- **WHEN** the content of a repo differs from what was approved
+- **THEN** it does not count as approved
+
+#### Scenario: Two versions in use
+- **WHEN** the developer approves a new content while a ticket still has the previously approved one in its worktree
+- **THEN** both count as approved
+
+### Requirement: Usage is kept per ticket
+The factory SHALL keep the tokens each ticket used, per model: input, output, read from the cache and written to the cache. A measurement that is reported again SHALL replace the earlier one.
+
+#### Scenario: Several measurements
+- **WHEN** two measurements of a ticket with the same model are recorded
+- **THEN** the total of the ticket for that model is their sum
+
+#### Scenario: Reported twice
+- **WHEN** the same measurement is recorded a second time, for example after a restart
+- **THEN** the total of the ticket counts it once
+
+#### Scenario: A figure that makes no sense
+- **WHEN** a measurement holds a negative or a broken number
+- **THEN** it is refused and nothing is recorded
+
+### Requirement: No text and no secrets in the state
+The state SHALL hold no text of tickets or comments, no content of repos and no credentials. A fingerprint SHALL be accepted only in the form of a SHA-256.
+
+#### Scenario: Text in place of a fingerprint
+- **WHEN** a caller passes the text of a comment where a fingerprint belongs
+- **THEN** it is refused and nothing is recorded
+
+### Requirement: A lost or damaged state is never hidden
+The factory SHALL start with an empty state when the file is not there. When the file is there but cannot be read, the factory SHALL stop and name it, and SHALL NOT replace or repair it. The factory makes no backup of its state.
+
+#### Scenario: The file is gone
+- **WHEN** the file was deleted and the factory uses its state
+- **THEN** it starts with no tickets, no comments and no approvals
+
+#### Scenario: The file is damaged
+- **WHEN** the file does not hold a database that can be read
+- **THEN** the factory stops, names the file, and says that moving it away makes the factory start with an empty state
+- **AND** the file is unchanged
+
+### Requirement: A state is read only by a version that understands it
+The factory SHALL bring the state of an older version up to its own form in one step, keeping what it holds. It SHALL refuse a state of a newer version, and a process that was already running SHALL stop using the state once a newer version has changed it.
+
+#### Scenario: State of an older version
+- **WHEN** a newer factory opens the state for the first time
+- **THEN** everything recorded before is still there
+
+#### Scenario: Interrupted while changing the form
+- **WHEN** the factory is killed while it changes the form
+- **THEN** the state is as it was, and the next attempt completes
+
+#### Scenario: State of a newer version
+- **WHEN** a factory opens a state that a newer version has changed
+- **THEN** it refuses, says that a newer version made it, and changes nothing
+
+#### Scenario: An older process is still running
+- **WHEN** a process of the previous version is running while the new version changes the form
+- **THEN** the next call of that process fails, says why, and changes nothing
+
+### Requirement: The form changes only after an update has ended
+The factory SHALL NOT create the state or change its form while an installation or update has not ended. A failed update SHALL leave a state that the previous version can read.
+
+#### Scenario: Used during an update
+- **WHEN** the new version is active, the update has not ended, and something uses the state with the new version
+- **THEN** it is refused with a message that names `wozka update`
+- **AND** the state is as it was
+
+#### Scenario: Going back
+- **WHEN** an update returns to the previous version
+- **THEN** that version reads the state with everything it held

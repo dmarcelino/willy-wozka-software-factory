@@ -7,6 +7,11 @@ import { CheckSandbox, sbxProblem, UnblockedSandbox } from './check-sandbox.ts';
 import { exec } from './exec.ts';
 import { archonProgram, git, initRepo, replaceLink, SYSTEM_PATH } from './layout.ts';
 import type { Manifest } from './manifest.ts';
+import { approve, isApproved } from './state/approvals.ts';
+import { announceComment, confirmComment, isOwnComment } from './state/comments.ts';
+import { openStore } from './state/store.ts';
+import { findTicket, moveTicket, recordTicket } from './state/tickets.ts';
+import { recordUsage, usageOf } from './state/usage.ts';
 
 /** What a check gets to work with. All folders are scratch folders, never the factory's own. */
 export interface SmokeContext {
@@ -17,6 +22,8 @@ export interface SmokeContext {
   scratch: string;
   /** A copy of the factory's Archon data, on an update. */
   backup?: string | undefined;
+  /** A copy of the factory's state store, when it has one. A check may change it. */
+  state?: string | undefined;
   /** The user's sbx, by its full path, when there is one. */
   sbx?: string | undefined;
   /** Ends when the check is out of time. Pass it to everything that can take long. */
@@ -132,6 +139,37 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
     },
   },
   {
+    name: 'state store',
+    timeoutMs: 60_000,
+    async run({ scratch, state = join(scratch, 'state.db') }) {
+      // Opening it brings a copy of an older version up to date. There is no update of these files to wait for.
+      const open = () => openStore({ state, journal: join(scratch, 'no-update.json') });
+      const ticket = { tracker: 'smoke-test.example.invalid', key: randomBytes(8).toString('hex') };
+      const fingerprint = randomBytes(32).toString('hex');
+      const comment = { ticket, thread: ticket, fingerprint };
+      const used = { model: 'example', input: 1, output: 2, cacheRead: 3, cacheWrite: 4 };
+      const store = open();
+      recordTicket(store, ticket);
+      moveTicket(store, ticket, 'triage', 'ended');
+      announceComment(store, comment);
+      confirmComment(store, comment, ticket.key);
+      approve(store, ticket.tracker, fingerprint);
+      recordUsage(store, ticket, 'smoke test', used);
+      store.close();
+
+      const again = open();
+      const found = {
+        ticket: findTicket(again, ticket)?.stage === 'ended',
+        comment: isOwnComment(again, ticket, { id: ticket.key, fingerprint }),
+        approval: isApproved(again, ticket.tracker, fingerprint),
+        usage: Bun.deepEquals(usageOf(again, ticket), [used]),
+      };
+      again.close();
+      const lost = Object.entries(found).filter(([, ok]) => !ok).map(([name]) => name);
+      if (lost.length > 0) throw new Error(`The state store did not give back what was recorded: ${lost.join(', ')}`);
+    },
+  },
+  {
     name: 'sandbox isolation',
     timeoutMs: 60_000,
     needsSandbox: true,
@@ -233,7 +271,7 @@ async function scratchRepo(scratch: string): Promise<string> {
   return repo;
 }
 
-type Subject = Pick<SmokeContext, 'manifest' | 'release' | 'scratch' | 'backup' | 'sbx'> & {
+type Subject = Pick<SmokeContext, 'manifest' | 'release' | 'scratch' | 'backup' | 'state' | 'sbx'> & {
   /** What to call the sandbox. The caller knows it then, also when this process is killed. */
   sandboxName?: string | undefined;
 };

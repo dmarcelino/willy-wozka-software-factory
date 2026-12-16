@@ -12,7 +12,9 @@ import { Archon } from '../src/archon.ts';
 import { exec } from '../src/exec.ts';
 import { initRepo, layoutOf } from '../src/layout.ts';
 import type { Manifest } from '../src/manifest.ts';
-import { runSmokeTest, SMOKE_CHECKS } from '../src/smoke-test.ts';
+import { runSmokeTest, SMOKE_CHECKS, type SmokeReport } from '../src/smoke-test.ts';
+import { copyStore, openStore } from '../src/state/store.ts';
+import { findTicket, recordTicket } from '../src/state/tickets.ts';
 import { tempDir, writeProgram } from '../test/helpers.ts';
 import { asUser } from '../test/releases.ts';
 
@@ -128,6 +130,10 @@ describe('installing and updating on a machine where Archon is already used', ()
     const before = await runs();
     expect(before).toEqual([[expect.any(String), 'completed']]);
 
+    const store = openStore(layout);
+    const ticket = recordTicket(store, { tracker: 'github.com/acme/webshop', key: '12' });
+    store.close();
+
     const updated = await asUser(user, join(home, 'bin', 'wozka'), ['update', '--from', second], shell, folder);
     expect(updated.stderr).not.toContain('Error');
     expect(updated.code).toBe(0);
@@ -136,6 +142,13 @@ describe('installing and updating on a machine where Archon is already used', ()
     expect(version.stdout).toContain(`Archon ${PINS.archon.version} (commit ${PINS.archon.commit})`);
     expect(await runs()).toEqual(before);
     expect(await archon.installHold()).toBeUndefined();
+    expect(findTicket(openStore(layout), ticket)).toEqual(ticket);
+
+    // An update says nothing about checks that passed, so this asks the new version for its report.
+    const copy = join(tempDir(), 'state.db');
+    copyStore(layout.state, copy);
+    const tested = await asUser(user, join(home, 'bin', 'wozka'), ['smoke-test', '--scratch', tempDir(), '--state', copy], shell, folder);
+    expect((JSON.parse(tested.stdout) as SmokeReport).checks).toContainEqual({ name: 'state store', ok: true, durationMs: expect.any(Number) });
 
     // Nothing outside the factory's folder was written, read for settings, or started.
     expect(readdirSync(user).sort()).toEqual(['.archon', '.wozka', '.zshrc']);

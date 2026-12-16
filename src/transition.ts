@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { Archon, shorten } from './archon.ts';
 import { restoreBackup } from './backup.ts';
@@ -10,6 +10,7 @@ import { type Manifest, parseManifest } from './manifest.ts';
 import { CHECKSUMS_FILE, FACTORY_FILE, fetchVerified, parseChecksums, type ReleaseSource, verify } from './release.ts';
 import { findSbx } from './sbx.ts';
 import type { SmokeReport } from './smoke-test.ts';
+import { copyStore } from './state/store.ts';
 
 /** How the factory recognizes its own hold, also after a crash. Keep it stable between versions. */
 export const HOLD_REASON = 'wozka update in progress (lifted by wozka update)';
@@ -189,11 +190,17 @@ async function assertNoActiveRuns(archon: Archon): Promise<void> {
 /** Lets the release in `release` test itself, on scratch folders. */
 async function smokeTest({ layout, env, warn, onStep }: TransitionOptions, release: string, journal: Journal): Promise<void> {
   const scratch = mkdtempSync(join(layout.tmp, 'smoke-'));
+  // Next to the scratch folder, because that has to be empty.
+  const state = `${scratch}-state.db`;
   try {
     // Looked up here, because the test itself gets a PATH without the user's programs.
     const sbx = findSbx(env.PATH);
     const args = ['smoke-test', '--scratch', scratch];
     if (journal.backup !== undefined) args.push('--backup', journal.backup);
+    if (existsSync(layout.state)) {
+      copyStore(layout.state, state);
+      args.push('--state', state);
+    }
     if (sbx !== undefined) {
       journal.sandbox = checkSandboxName();
       writeJournal(layout.journal, journal);
@@ -225,6 +232,7 @@ async function smokeTest({ layout, env, warn, onStep }: TransitionOptions, relea
     }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
+    rmSync(state, { force: true });
   }
 }
 

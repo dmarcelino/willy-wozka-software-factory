@@ -1,0 +1,60 @@
+# State store
+
+What the factory remembers between runs and restarts is in one SQLite file, `state.db` in its folder (`~/.wozka` by default). The code is in `src/state/`. Nothing in the factory uses it yet, apart from the test of a new version.
+
+| File | Holds |
+|---|---|
+| `tickets.ts` | Each ticket with its stage |
+| `comments.ts` | The comments the factory posted: a fingerprint from before posting, then the id |
+| `approvals.ts` | Which content of a repo the developer approved, as a SHA-256 |
+| `usage.ts` | Tokens per ticket and model |
+| `store.ts` | Opening the file, its form, and transactions |
+
+It does not hold text of tickets or comments, content of repos, or credentials. Keep it that way: record an id or a SHA-256. `assertSha256` refuses anything else.
+
+## What to rely on
+
+- **Everything goes through `store.transaction`.** It does all of its work or nothing, with no other process in between. Put what belongs together in one transaction, such as looking at a stage and changing it.
+- **A ticket moves only from the stage you name.** `moveTicket` returns `false` when another process was first. Stop then.
+- **Announce a comment before posting it** (`announceComment`), and then confirm it with its id, or withdraw it when it was certainly not posted. `isOwnComment` recognises it at every moment in between.
+- **There is no backup.** A store that is gone becomes an empty one. A damaged one is an error that names the file, and nothing replaces it.
+
+Only the user's own account can read the file. A program that runs as the developer can change it, approvals included.
+
+## During an update
+
+The store gets a new form only when no installation or update is open, because until then the factory may go back to a version that cannot read it. `openStore` then throws an error that names `wozka update`. **End the process on that error, and do not try again in it.** A program of the new version that tries again after the factory went back would change the store after all.
+
+A process that still runs the previous version when the form changes gets an error at its next call. It has to end too.
+
+## Add something to remember
+
+1. Add a step at the end of `STEPS` in `src/state/store.ts`. Never change a step that was released: stores that have had it do not get it again.
+2. Add a file in `src/state/` with the functions for it, and tests in `test/state-store.test.ts`.
+
+For example, a priority for each ticket:
+
+```ts
+import type { Store } from '../src/state/store.ts';
+import { type Ref, ticketId } from '../src/state/tickets.ts';
+
+/** The step for STEPS. */
+export const step = `CREATE TABLE priority (
+  ticket_id INTEGER PRIMARY KEY REFERENCES ticket (id),
+  priority INTEGER NOT NULL
+) STRICT;`;
+
+export function setPriority(store: Store, ticket: Ref, priority: number): void {
+  store.transaction(db => db.run('INSERT OR REPLACE INTO priority VALUES (?, ?)', [ticketId(db, ticket), priority]));
+}
+
+export function priorityOf(store: Store, ticket: Ref): number | undefined {
+  return store.transaction(
+    db => db.query<{ priority: number }, [number]>('SELECT priority FROM priority WHERE ticket_id = ?').get(ticketId(db, ticket))?.priority
+  );
+}
+```
+
+Use `STRICT`, so that SQLite refuses a value of the wrong type. Use `COLLATE NOCASE` for names of repos and trackers, because GitHub does not tell upper and lower case apart in them.
+
+The smoke test tries every new version on a copy of the store before it becomes active: [smoke-test.md](smoke-test.md).

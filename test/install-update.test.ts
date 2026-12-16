@@ -5,7 +5,10 @@ import { writeChecksums } from '../scripts/build-release.ts';
 import { CheckSandbox } from '../src/check-sandbox.ts';
 import { exec } from '../src/exec.ts';
 import { takeLock } from '../src/lock.ts';
+import { layoutOf } from '../src/layout.ts';
 import { runSbx } from '../src/sbx.ts';
+import { openStore, STEPS } from '../src/state/store.ts';
+import { openTickets, recordTicket } from '../src/state/tickets.ts';
 import { HOLD_REASON } from '../src/transition.ts';
 import { tempDir } from './helpers.ts';
 import { asUser, type StandIn, standInRelease } from './releases.ts';
@@ -50,6 +53,23 @@ function userWithV1(data: string[] = ['run=7|example|completed']) {
   appendFileSync(join(home, 'archon-home', 'archon.db'), data.map(line => `${line}\n`).join(''));
   writeFileSync(join(home, 'archon-home', 'config.yaml'), 'written by the user\n');
   return { user, home };
+}
+
+/** Gives the factory a state store with a ticket in it. Returns its bytes. */
+function withState(home: string): Buffer {
+  const store = openStore(layoutOf(home));
+  recordTicket(store, { tracker: 'github.com/acme/webshop', key: '12' });
+  store.close();
+  return readFileSync(join(home, 'state.db'));
+}
+
+/** Expects the state store to be as `withState` left it, and no copy of it anywhere. */
+function expectStateKept(home: string, before: Buffer): void {
+  expect(readFileSync(join(home, 'state.db')).equals(before)).toBe(true);
+  const store = openStore(layoutOf(home));
+  expect(openTickets(store)).toMatchObject([{ key: '12', stage: 'triage' }]);
+  store.close();
+  expect(readdirSync(join(home, 'tmp'))).toEqual([]);
 }
 
 const wozka = (user: string, ...args: string[]) => asUser(user, join(user, '.wozka', 'bin', 'wozka'), args);
@@ -436,12 +456,53 @@ describe('wozka update', () => {
     expect((await updateTo(user, 'v2')).code).toBe(0);
   });
 
+  describe('with a state store', () => {
+    test('the new version tests a copy, the store stays as it was, and no copy is left', async () => {
+      const { user, home } = userWithV1();
+      const before = withState(home);
+      expect((await updateTo(user, 'v2')).code).toBe(0);
+      expect(await versionOf(user)).toBe('2.0.0');
+      expectStateKept(home, before);
+    });
+
+    test('a new version that cannot use the copy does not become active', async () => {
+      const { user, home } = userWithV1();
+      openStore(layoutOf(home), { steps: [...STEPS, 'CREATE TABLE extra (id INTEGER) STRICT'] }).close();
+      const before = readFileSync(join(home, 'state.db'));
+      const state = stateOf(home);
+      const result = await updateTo(user, 'v2');
+      expect(result.code).toBe(1);
+      // The copy has its own name, so this shows that the new version was given one.
+      expect(result.stderr).toMatch(/Check "state store" failed: \S+\/tmp\/smoke-\w+-state\.db was changed by a newer version/);
+      expect(stateOf(home)).toEqual(state);
+      expect(readFileSync(join(home, 'state.db')).equals(before)).toBe(true);
+    });
+
+    test('a damaged one stops the update, which names it', async () => {
+      const { user, home } = userWithV1();
+      writeFileSync(join(home, 'state.db'), 'This is not a database. '.repeat(500));
+      const state = stateOf(home);
+      const result = await updateTo(user, 'v2');
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(`${join(home, 'state.db')} is damaged`);
+      expect(await versionOf(user)).toBe('1.0.0');
+      expect(stateOf(home)).toEqual(state);
+    });
+
+    test('without one, none is made', async () => {
+      const { user, home } = userWithV1();
+      expect((await updateTo(user, 'v2')).code).toBe(0);
+      expect(existsSync(join(home, 'state.db'))).toBe(false);
+    });
+  });
+
   const steps = [
     'recorded', 'fetched', 'held', 'quiet', 'backed up', 'testing', 'tested', 'release in place', 'switching', 'switched', 'confirmed',
     'hold lifted', 'cleaned up',
   ];
   test.each(steps)('killed at "%s": the factory works, and the next update completes', async step => {
     const { user, home } = userWithV1();
+    const state = withState(home);
     await drive('update', home, release('v2'), step);
     expect(['1.0.0', '2.0.0']).toContain(await versionOf(user));
     const next = await updateTo(user, 'v2');
@@ -452,18 +513,21 @@ describe('wozka update', () => {
     expect(existsSync(join(home, 'update.json'))).toBe(false);
     expect(readdirSync(join(home, 'releases')).sort()).toEqual(['1.0.0', '2.0.0']);
     expect(readdirSync(join(home, 'backups'))).toHaveLength(1);
+    expectStateKept(home, state);
   });
 
   test.each(['switched', 'returning', 'data restored', 'switched back'])(
     'killed at "%s" with a release that cannot open the data: the next update goes back to version 1',
     async step => {
       const { user, home } = userWithV1();
+      const state = withState(home);
       const before = stateOf(home);
       await drive('update', home, release('v2, live data breaks'), step);
       const next = await updateTo(user, 'v2, live data breaks');
       expect(next.code).toBe(1);
       expect(await versionOf(user)).toBe('1.0.0');
       expect(stateOf(home)).toEqual(before);
+      expectStateKept(home, state);
       expect((await updateTo(user, 'v2')).code).toBe(0);
     }
   );

@@ -1,7 +1,10 @@
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { layoutOf } from '../src/layout.ts';
 import { runSmokeTest, type SmokeCheck, SMOKE_CHECKS } from '../src/smoke-test.ts';
+import { openStore, STEPS } from '../src/state/store.ts';
+import { openTickets, recordTicket } from '../src/state/tickets.ts';
 import { SMOKE_TEST_TIMEOUT_MS } from '../src/transition.ts';
 import { exampleManifest, tempDir, writeProgram } from './helpers.ts';
 import { fillStandIn, type StandIn } from './releases.ts';
@@ -23,7 +26,7 @@ const failed = (report: Awaited<ReturnType<typeof runSmokeTest>>) => report.chec
 test('a good release passes every check', async () => {
   const report = await runSmokeTest(releaseWith());
   expect(report).toMatchObject({ ok: true });
-  expect(report.checks.map(check => check.name)).toEqual(['versions', 'telemetry is off', 'Claude provider', 'host step', ...IN_A_SANDBOX]);
+  expect(report.checks.map(check => check.name)).toEqual(['versions', 'telemetry is off', 'Claude provider', 'host step', 'state store', ...IN_A_SANDBOX]);
 });
 
 test.each([
@@ -34,7 +37,7 @@ test.each([
   const report = await runSmokeTest(releaseWith(options));
   expect(report.ok).toBe(false);
   expect(failed(report)).toEqual([name]);
-  expect(report.checks).toHaveLength(4 + IN_A_SANDBOX.length);
+  expect(report.checks).toHaveLength(5 + IN_A_SANDBOX.length);
   expect(report.checks.find(check => !check.ok)?.output).not.toBe('');
 });
 
@@ -66,6 +69,36 @@ test('a check that takes too long fails, and what it started is ended', async ()
   expect(report.checks[0]).toMatchObject({ ok: false, output: 'No result within 0.2 seconds' });
   await Bun.sleep(1200);
   expect(existsSync(marker)).toBe(false);
+});
+
+describe('the check of the state store', () => {
+  const check = SMOKE_CHECKS.filter(({ name }) => name === 'state store');
+  const ticket = { tracker: 'github.com/acme/webshop', key: '12' };
+
+  test('passes without a store, and makes one in the scratch folder only', async () => {
+    const options = releaseWith();
+    expect(await runSmokeTest(options, check)).toMatchObject({ ok: true, checks: [{ name: 'state store', ok: true }] });
+    expect(readdirSync(options.scratch)).toEqual(['state.db']);
+  });
+
+  test('passes with a copy, and keeps what it holds', async () => {
+    const layout = layoutOf(tempDir());
+    const before = recordTicket(openStore(layout), ticket);
+    const options = releaseWith();
+    expect(await runSmokeTest({ ...options, state: layout.state }, check)).toMatchObject({ ok: true });
+    expect(readdirSync(options.scratch)).toEqual([]);
+    expect(openTickets(openStore(layout))).toEqual([before]);
+  });
+
+  test('fails when the copy is damaged or of a newer version', async () => {
+    const layout = layoutOf(tempDir());
+    openStore(layout, { steps: [...STEPS, 'CREATE TABLE extra (id INTEGER) STRICT'] }).close();
+    const newer = await runSmokeTest({ ...releaseWith(), state: layout.state }, check);
+    expect(newer.checks).toMatchObject([{ ok: false, output: expect.stringContaining('newer version of the factory') }]);
+    writeFileSync(layout.state, 'This is not a database. '.repeat(500));
+    const damaged = await runSmokeTest({ ...releaseWith(), state: layout.state }, check);
+    expect(damaged.checks).toMatchObject([{ ok: false, output: expect.stringContaining('is damaged') }]);
+  });
 });
 
 describe('checks in a sandbox', () => {

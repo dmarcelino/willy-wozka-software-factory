@@ -1,0 +1,60 @@
+import type { Database } from 'bun:sqlite';
+import { now, type Store } from './store.ts';
+
+/** What a ticket is doing or waiting for. A new stage needs no new step in the store. */
+export const STAGES = ['triage', 'questions', 'spec', 'approval', 'build', 'review', 'ended'] as const;
+export type Stage = (typeof STAGES)[number];
+
+/** A ticket or a pull request: `github.com/acme/webshop` and `12`, or `acme.atlassian.net` and `PLAT-7`. */
+export interface Ref {
+  tracker: string;
+  key: string;
+}
+
+export interface Ticket extends Ref {
+  stage: Stage;
+  createdAt: string;
+  /** When its stage last changed. */
+  changedAt: string;
+}
+
+/** Records a ticket in the stage `triage`. One that is already there stays as it is. */
+export function recordTicket(store: Store, { tracker, key }: Ref): Ticket {
+  return store.transaction(db => {
+    const at = now();
+    db.run("INSERT INTO ticket (tracker, key, stage, created_at, changed_at) VALUES (?, ?, 'triage', ?, ?) ON CONFLICT DO NOTHING", [tracker, key, at, at]);
+    return select(db, 'WHERE tracker = ? AND key = ?', [tracker, key])[0]!;
+  });
+}
+
+export function findTicket(store: Store, { tracker, key }: Ref): Ticket | undefined {
+  return store.transaction(db => select(db, 'WHERE tracker = ? AND key = ?', [tracker, key])[0]);
+}
+
+/** The tickets that have not ended, oldest first. */
+export function openTickets(store: Store): Ticket[] {
+  return store.transaction(db => select(db, "WHERE stage <> 'ended' ORDER BY id", []));
+}
+
+/** Moves a ticket when it is still in the stage `from`. Returns whether it was. */
+export function moveTicket(store: Store, ticket: Ref, from: Stage, to: Stage): boolean {
+  return store.transaction(db => {
+    const id = ticketId(db, ticket);
+    return db.run('UPDATE ticket SET stage = ?, changed_at = ? WHERE id = ? AND stage = ?', [to, now(), id, from]).changes === 1;
+  });
+}
+
+/** For records that belong to a ticket. Throws when the ticket is not recorded. */
+export function ticketId(db: Database, { tracker, key }: Ref): number {
+  const row = db.query<{ id: number }, [string, string]>('SELECT id FROM ticket WHERE tracker = ? AND key = ?').get(tracker, key);
+  if (row === null) throw new Error(`Ticket ${key} of ${tracker} is not recorded`);
+  return row.id;
+}
+
+function select(db: Database, where: string, values: string[]): Ticket[] {
+  const rows = db.query<Ticket, string[]>(`SELECT tracker, key, stage, created_at AS createdAt, changed_at AS changedAt FROM ticket ${where}`).all(...values);
+  for (const { tracker, key, stage } of rows) {
+    if (!STAGES.includes(stage)) throw new Error(`Ticket ${key} of ${tracker} is in a stage this version does not know: ${stage}`);
+  }
+  return rows;
+}

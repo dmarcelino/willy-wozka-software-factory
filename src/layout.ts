@@ -18,6 +18,8 @@ export interface Layout {
   tmp: string;
   lock: string;
   journal: string;
+  /** What the factory remembers: docs/state.md. */
+  state: string;
 }
 
 export function layoutOf(home: string): Layout {
@@ -32,6 +34,7 @@ export function layoutOf(home: string): Layout {
     tmp: join(home, 'tmp'),
     lock: join(home, 'lock'),
     journal: join(home, 'update.json'),
+    state: join(home, 'state.db'),
   };
 }
 
