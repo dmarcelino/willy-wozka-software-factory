@@ -532,6 +532,31 @@ describe('wozka update', () => {
     }
   );
 
+  test.each([
+    ['held', 'v2', '1.0.0'],
+    ['switched', 'v2', '2.0.0'],
+    ['confirmed', 'v2', '2.0.0'],
+    ['returning', 'v2, live data breaks', '2.0.0'],
+  ])('killed at "%s", and then a settings file overrides the factory: nothing changes until it is gone', async (step, name, active) => {
+    const { user, home } = userWithV1();
+    await drive('update', home, release(name), step);
+    const settings = join(home, 'archon-home', '.env');
+    writeFileSync(settings, 'HOST=0.0.0.0\n');
+    // What the killed process left of its lock goes when the next one takes the lock.
+    const files = () => readdirSync(home).filter(file => file !== 'lock-journal').sort();
+    const state = () => ({ ...stateOf(home), home: files(), journal: readFileSync(join(home, 'update.json'), 'utf8') });
+    const before = state();
+    const refused = await updateTo(user, 'v2');
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain(`${settings} sets HOST`);
+    expect(refused.stderr).not.toContain('could not be undone');
+    expect(state()).toEqual(before);
+    expect(await versionOf(user)).toBe(active);
+    rmSync(settings);
+    expect((await updateTo(user, 'v2')).code).toBe(0);
+    expect(await versionOf(user)).toBe('2.0.0');
+  });
+
   test('work done after going back is not undone by a later recovery', async () => {
     const { user, home } = userWithV1();
     await drive('update', home, release('v2, live data breaks'), 'switched back');

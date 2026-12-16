@@ -114,6 +114,8 @@ export async function recover(options: TransitionOptions): Promise<void> {
   const { layout, log } = options;
   const journal = readJournal(layout.journal);
   if (journal === undefined) return;
+  // Otherwise Archon's refusal to start would count as a new version that cannot open the data.
+  liveArchon(layout).checkSettings();
   const what = journal.from === null ? `installation of ${journal.to}` : `update from ${journal.from} to ${journal.to}`;
   const active = activeVersion(layout) ?? null;
 
