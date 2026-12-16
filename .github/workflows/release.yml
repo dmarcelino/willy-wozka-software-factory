@@ -43,7 +43,9 @@ jobs:
           WOZKA_E2E_PACKAGE: ${{ runner.temp }}/archon-package.tar.gz
       - name: Build the release
         run: bun run build:release --archon-package "$RUNNER_TEMP/archon-package.tar.gz" --out dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # Only for a tag: anyone with a GitHub account can download the artifacts of a public repo.
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
           path: dist/

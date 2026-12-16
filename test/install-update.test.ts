@@ -3,6 +3,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSyn
 import { join } from 'node:path';
 import { writeChecksums } from '../scripts/build-release.ts';
 import { exec } from '../src/exec.ts';
+import { takeLock } from '../src/lock.ts';
 import { HOLD_REASON } from '../src/transition.ts';
 import { tempDir } from './helpers.ts';
 import { asUser, type StandIn, standInRelease } from './releases.ts';
@@ -306,12 +307,17 @@ describe('wozka update', () => {
 
   test('only one at a time', async () => {
     const { user, home } = userWithV1();
-    const [first, second] = await Promise.all([updateTo(user, 'v2'), updateTo(user, 'v2')]);
-    const codes = [first.code, second.code].sort();
-    const output = first.stderr + second.stderr + first.stdout + second.stdout;
-    expect(codes).toEqual([0, 1]);
-    expect(output).toContain('Another installation or update is running');
-    expect(dataOf(home)).not.toContain('hold=');
+    const unlock = takeLock(join(home, 'lock'));
+    try {
+      const before = stateOf(home);
+      const second = await updateTo(user, 'v2');
+      expect(second.code).toBe(1);
+      expect(second.stderr).toContain('Another installation or update is running');
+      expect(stateOf(home)).toEqual(before);
+    } finally {
+      unlock();
+    }
+    expect((await updateTo(user, 'v2')).code).toBe(0);
   });
 
   const steps = [

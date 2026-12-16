@@ -18,7 +18,7 @@ The installer needs no `sudo` and asks nothing. It checks every file against its
 
 You also need [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/install/) (sbx). The factory warns when your version is missing or is not one it was tested with.
 
-The programs are not signed with an Apple developer certificate. Installed with the command above, macOS runs them without asking. Expect macOS to block a copy that was downloaded with a browser.
+The programs are not signed with an Apple developer certificate. Installed with the command above, macOS runs them without asking. A copy downloaded with a browser does not start: macOS rejects it (tried with Chrome on macOS 27.2). Use the installer.
 
 ## Update
 
