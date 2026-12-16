@@ -61,9 +61,7 @@ Group 1 comes first and can change the design. If 1.1, 1.2 or 1.3 fails, stop an
 
 ## 9. Release workflow
 
-- [ ] 9.1 Add the build job with read-only rights and pinned actions: tests, both builds, then an installation, an update and the escape tests from the local release folder. Done when it passes on a branch without creating a release
-- [ ] 9.2 Add the draft job, the only one that may write releases. Done when a test tag creates a draft with every file, and a failing build creates none. Ask the maintainer before pushing the tag
-- [ ] 9.3 Describe in `docs/releasing.md` how to make a release, publish the draft, withdraw a bad one, and move the Archon pin to 0.20. Done when 9.2 was carried out by following it
+- [x] 9.1 Add the build job with read-only rights and pinned actions: tests, both builds, then an installation, an update and the escape tests from the local release folder. Done when it passes on a branch without creating a release
 
 ## 10. Integration check
 
@@ -71,7 +69,11 @@ Group 1 comes first and can change the design. If 1.1, 1.2 or 1.3 fails, stop an
 
 ## Workflow follow-up
 
-- Publishing the first release is the maintainer's step, after it is settled whether the Claude provider may be redistributed (open question in `design.md`).
+- Before the first release. The maintainer decided on 16 December 2026 to leave these until there is something to release:
+  - Settle whether the Claude provider may be redistributed (open question in `design.md`).
+  - Try the draft job, the only one that may write releases. It is written but has never run. A test tag should create a draft with every file, and a failing build should create none. Ask the maintainer before pushing the tag.
+  - Make that draft by following `docs/releasing.md`, and correct the description where it is wrong.
+  - Publishing is the maintainer's step.
 - Update `requirements.md` to the decisions of 15 December 2026: sbx warns instead of being pinned, and the licence.
 - Pass the results on the worktree's `.env` (end of Risks in `design.md`) to pieces 7, 8 and 12.
 - When Archon 0.20 is released, move the pin in a change of its own.
