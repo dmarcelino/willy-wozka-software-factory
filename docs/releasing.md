@@ -22,7 +22,15 @@ No release has been made yet, so these steps have not been tried. Before the fir
    WOZKA_HOME="$HOME/wozka-trial" WOZKA_RELEASE_URL="$HOME/Downloads/draft" bash "$HOME/Downloads/draft/install.sh"
    ```
 
-6. Publish the draft, as the latest release. From then on the installer and `wozka update` offer it.
+6. Run the sandbox suite on the same folder, on a Mac where sbx is ready ([testing.md](testing.md)). CI cannot do this, and nothing checks that you did. Do not publish a draft for which it fails.
+
+   ```bash
+   git checkout v0.2.0
+   bun install --frozen-lockfile
+   WOZKA_SANDBOX_RELEASE="$HOME/Downloads/draft" bun run test:sandbox
+   ```
+
+7. Publish the draft, as the latest release. From then on the installer and `wozka update` offer it.
 
 ## Withdraw a bad release
 

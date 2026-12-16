@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { runCli } from '../src/cli.ts';
 import type { Manifest } from '../src/manifest.ts';
-import { exampleManifest, tempDir, writeProgram } from './helpers.ts';
+import { exampleManifest, tempDir } from './helpers.ts';
+import { standInSbx } from './stand-ins.ts';
 
 async function wozka(args: string[], path: string, manifest: Manifest | undefined = exampleManifest()) {
   const out: string[] = [];
@@ -15,12 +16,8 @@ async function wozka(args: string[], path: string, manifest: Manifest | undefine
   return { code, out: out.join('\n'), err: err.join('\n') };
 }
 
-/** A folder for PATH with a stand-in for sbx that prints `output`. */
-function sbxPrinting(output: string, exit = 0): string {
-  const dir = tempDir();
-  writeProgram(`${dir}/sbx`, `#!/bin/sh\n[ "$*" = "version --json" ] || exit 9\n/bin/cat <<'END'\n${output}\nEND\nexit ${exit}\n`);
-  return dir;
-}
+/** A folder for PATH with a stand-in for sbx that answers with `answer` when asked for its version. */
+const sbxPrinting = (answer: string, exit = 0) => standInSbx({ version: { answer, exit } }).dir;
 
 const client = (version: string) => JSON.stringify({ client: { version }, server: { state: 'running' } });
 

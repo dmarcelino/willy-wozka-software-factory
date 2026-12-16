@@ -12,6 +12,7 @@
   "scripts": {
     "test": "bun --no-env-file test --preload ./test/cleanup.ts ./test",
     "test:e2e": "bun --no-env-file test --preload ./test/cleanup.ts ./e2e",
+    "test:sandbox": "bun --no-env-file test --preload ./test/cleanup.ts ./sandbox",
     "typecheck": "tsc --noEmit",
     "build:archon": "bun --no-env-file scripts/build-archon.ts",
     "build:release": "bun --no-env-file scripts/build-release.ts"

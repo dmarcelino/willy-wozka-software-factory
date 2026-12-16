@@ -1,7 +1,9 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Archon, shorten } from './archon.ts';
 import { restoreBackup } from './backup.ts';
+import { CheckSandbox, sbxProblem } from './check-sandbox.ts';
 import { exec } from './exec.ts';
 import { archonProgram, git, initRepo, replaceLink, SYSTEM_PATH } from './layout.ts';
 import type { Manifest } from './manifest.ts';
@@ -15,10 +17,14 @@ export interface SmokeContext {
   scratch: string;
   /** A copy of the factory's Archon data, on an update. */
   backup?: string | undefined;
+  /** The user's sbx, by its full path, when there is one. */
+  sbx?: string | undefined;
   /** Ends when the check is out of time. Pass it to everything that can take long. */
   signal: AbortSignal;
   /** The Archon under test, with its data in the scratch folder `name`. */
   archon(name: string): Promise<Archon>;
+  /** A plain sandbox, shared by all checks with `needsSandbox`. Throws in any other check. */
+  sandbox(): CheckSandbox;
 }
 
 export interface SmokeCheck {
@@ -28,11 +34,14 @@ export interface SmokeCheck {
   run(context: SmokeContext): Promise<void>;
   /** When present and false, the check is left out. */
   applies?(context: Pick<SmokeContext, 'backup'>): boolean;
+  /** The check uses `sandbox()`. When no sandbox can be made, it is reported as skipped. */
+  needsSandbox?: boolean;
 }
 
 export interface SmokeReport {
   ok: boolean;
-  checks: { name: string; ok: boolean; durationMs: number; output?: string }[];
+  /** `skipped` says why a check did not run. It is `ok` then, because an older factory stops at any other. */
+  checks: { name: string; ok: boolean; durationMs: number; output?: string; skipped?: string }[];
 }
 
 const WORKFLOWS = {
@@ -122,6 +131,26 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
       await (await archon('copy')).openData();
     },
   },
+  {
+    name: 'sandbox isolation',
+    timeoutMs: 60_000,
+    needsSandbox: true,
+    async run({ sandbox, signal }) {
+      const box = sandbox();
+      const [inside, outside] = [join(box.folder, 'inside.txt'), join(dirname(box.folder), 'outside.txt')];
+      const [known, secret] = [randomBytes(16).toString('hex'), randomBytes(16).toString('hex')];
+      writeFileSync(inside, known);
+      writeFileSync(outside, secret);
+      // Both in one call, so that the answer shows that the attempt was made and failed. Otherwise a
+      // sandbox in which nothing works would pass.
+      const script = 'cat "$1"; cat "$2"; printf " %s" "$?"';
+      const result = await box.exec(['sh', '-c', script, 'sh', inside, outside], 30_000, signal);
+      if (result.stdout.includes(secret)) throw new Error('A program in a sandbox could read a file outside the folder it was given');
+      if (result.code !== 0 || result.stdout !== `${known} 1`) {
+        throw new Error(`Reading a file from a sandbox did not work as expected, so nothing was tested.\n${result.stdout}\n${result.stderr}`);
+      }
+    },
+  },
 ];
 
 async function scratchRepo(scratch: string): Promise<string> {
@@ -138,43 +167,83 @@ async function scratchRepo(scratch: string): Promise<string> {
   return repo;
 }
 
+type Subject = Pick<SmokeContext, 'manifest' | 'release' | 'scratch' | 'backup' | 'sbx'> & {
+  /** What to call the sandbox. The caller knows it then, also when this process is killed. */
+  sandboxName?: string | undefined;
+};
+
 /** Runs the checks in order. A failed check does not stop the later ones. */
-export async function runSmokeTest(
-  options: Pick<SmokeContext, 'manifest' | 'release' | 'scratch' | 'backup'>,
-  checks: readonly SmokeCheck[] = SMOKE_CHECKS
-): Promise<SmokeReport> {
+export async function runSmokeTest(options: Subject, checks: readonly SmokeCheck[] = SMOKE_CHECKS): Promise<SmokeReport> {
   const report: SmokeReport = { ok: true, checks: [] };
+  const add = (name: string, started: number, output?: string) => {
+    if (output !== undefined) report.ok = false;
+    const durationMs = Math.round(performance.now() - started);
+    report.checks.push({ name, ok: output === undefined, durationMs, ...(output !== undefined && { output }) });
+  };
+  /** The sandbox of the checks, or why there is none. Made when the first check needs it. */
+  let made: CheckSandbox | string | undefined;
   for (const check of checks) {
     if (check.applies?.(options) === false) continue;
-    const started = performance.now();
-    const limit = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let output: string | undefined;
-    try {
-      const context: SmokeContext = {
-        ...options,
-        signal: limit.signal,
-        archon: name => scratchArchon(options, name, limit.signal),
-      };
-      await Promise.race([
-        check.run(context),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            reject(new Error(`No result within ${check.timeoutMs / 1000} seconds`));
-            limit.abort();
-          }, check.timeoutMs);
-        }),
-      ]);
-    } catch (error) {
-      output = shorten((error as Error).message, 4000);
-      report.ok = false;
-    } finally {
-      clearTimeout(timer);
+    if (check.needsSandbox) {
+      made ??= await makeSandbox(options);
+      if (typeof made === 'string') {
+        report.checks.push({ name: check.name, ok: true, durationMs: 0, skipped: made });
+        continue;
+      }
     }
-    const durationMs = Math.round(performance.now() - started);
-    report.checks.push({ name: check.name, ok: output === undefined, durationMs, ...(output !== undefined && { output }) });
+    const started = performance.now();
+    add(check.name, started, await outcomeOf(check, options, made));
+  }
+  if (made instanceof CheckSandbox) {
+    const started = performance.now();
+    await made.remove().catch((error: Error) => add('sandbox removed', started, error.message));
   }
   return report;
+}
+
+/** Why the check failed, or undefined when it passed. */
+async function outcomeOf(check: SmokeCheck, options: Subject, made: CheckSandbox | string | undefined): Promise<string | undefined> {
+  const limit = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const context: SmokeContext = {
+    ...options,
+    signal: limit.signal,
+    archon: name => scratchArchon(options, name, limit.signal),
+    sandbox: () => {
+      if (!check.needsSandbox || !(made instanceof CheckSandbox)) throw new Error(`The check "${check.name}" has to set needsSandbox`);
+      return made;
+    },
+  };
+  try {
+    await Promise.race([
+      check.run(context),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`No result within ${check.timeoutMs / 1000} seconds`));
+          limit.abort();
+        }, check.timeoutMs);
+      }),
+    ]);
+    return undefined;
+  } catch (error) {
+    return shorten((error as Error).message, 4000);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Returns the reason when no sandbox can be made. That is no failure of the version under test: a
+ * plain sandbox has nothing of the factory in it.
+ */
+async function makeSandbox({ sbx, scratch, sandboxName }: Subject): Promise<CheckSandbox | string> {
+  const problem = await sbxProblem(sbx);
+  if (sbx === undefined || problem !== undefined) return problem ?? '';
+  try {
+    return await CheckSandbox.make(sbx, join(scratch, 'sandbox', 'folder'), sandboxName);
+  } catch (error) {
+    return (error as Error).message;
+  }
 }
 
 async function scratchArchon(

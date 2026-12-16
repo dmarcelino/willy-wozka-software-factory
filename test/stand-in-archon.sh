@@ -1,6 +1,6 @@
 #!/bin/bash
 # Stands in for Archon in the tests. Understands only what the factory uses. The @...@ parts are
-# filled in by test/releases.ts. The "database" is a text file with the lines
+# filled in by test/stand-ins.ts. The "database" is a text file with the lines
 #   schema=<number>   hold=<reason>   run=<id>|<workflow>|<status>
 set -u
 VERSION="@VERSION@"; COMMIT="@COMMIT@"; SCHEMA="@SCHEMA@"; TELEMETRY="@TELEMETRY@"; BREAK="@BREAK@"

@@ -1,3 +1,4 @@
+import { delimiter, isAbsolute } from 'node:path';
 import { exec } from './exec.ts';
 
 export type SbxCheck =
@@ -7,11 +8,17 @@ export type SbxCheck =
 
 const INSTALL_DOCS = 'https://docs.docker.com/ai/sandboxes/install/';
 
+/** The full path of the sbx on the user's PATH. A relative entry could name a folder an agent writes to, so it does not count. */
+export function findSbx(path = ''): string | undefined {
+  const absolute = path.split(delimiter).filter(isAbsolute).join(delimiter);
+  return Bun.which('sbx', { PATH: absolute }) ?? undefined;
+}
+
 /** Reads the version of the sbx on the user's PATH. Its service does not have to run. */
 export async function checkSbx(tested: readonly string[], env: Record<string, string | undefined>): Promise<SbxCheck> {
   const PATH = env.PATH ?? '';
-  const program = Bun.which('sbx', { PATH });
-  if (program === null) return { status: 'missing' };
+  const program = findSbx(PATH);
+  if (program === undefined) return { status: 'missing' };
   try {
     const result = await exec(program, ['version', '--json'], {
       cwd: '/',

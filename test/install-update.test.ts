@@ -2,11 +2,13 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeChecksums } from '../scripts/build-release.ts';
+import { CheckSandbox, runSbx } from '../src/check-sandbox.ts';
 import { exec } from '../src/exec.ts';
 import { takeLock } from '../src/lock.ts';
 import { HOLD_REASON } from '../src/transition.ts';
 import { tempDir } from './helpers.ts';
 import { asUser, type StandIn, standInRelease } from './releases.ts';
+import { type SbxStandIn, standInSbx } from './stand-ins.ts';
 
 setDefaultTimeout(60_000);
 
@@ -306,6 +308,81 @@ describe('wozka update', () => {
     expect((await updateTo(user, 'v2')).code).toBe(0);
   });
 
+  describe('with checks in a sandbox', () => {
+    const updateWith = (user: string, sbx: { dir: string }) =>
+      asUser(user, join(user, '.wozka', 'bin', 'wozka'), ['update', '--from', release('v2')], { PATH: `/usr/bin:/bin:${sbx.dir}` });
+
+    test('they run with the sbx on the PATH of the user, and no warning is shown', async () => {
+      const { user } = userWithV1();
+      const sbx = standInSbx();
+      const result = await updateWith(user, sbx);
+      expect(result).toMatchObject({ code: 0, stderr: '' });
+      expect(await sbx.sandboxes()).toEqual([]);
+    });
+
+    test('a file that can be read from the sandbox stops the update', async () => {
+      const { user, home } = userWithV1();
+      const before = stateOf(home);
+      const result = await updateWith(user, standInSbx({ leaks: true }));
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain('Check "sandbox isolation" failed');
+      expect(stateOf(home)).toEqual(before);
+    });
+
+    test.each([
+      ['its service is stopped', { service: 'unavailable' }, 'sbx is not ready. Daemon: not reachable.'],
+      ['no sandbox can be made', { break: 'create' }, 'the image could not be downloaded'],
+    ] as [string, SbxStandIn, string][])('when %s, the update goes on and names what did not run', async (_, options, reason) => {
+      const { user } = userWithV1();
+      const result = await updateWith(user, standInSbx(options));
+      expect(result.code).toBe(0);
+      expect(result.stderr).toContain('Warning: the check "sandbox isolation" did not run. ');
+      expect(result.stderr).toContain(reason);
+      expect(await versionOf(user)).toBe('2.0.0');
+    });
+
+    test('without sbx too', async () => {
+      const { user } = userWithV1();
+      const result = await updateTo(user, 'v2');
+      expect(result.code).toBe(0);
+      expect(result.stderr).toContain('Warning: the check "sandbox isolation" did not run. sbx was not found.');
+    });
+
+    describe('when the update is killed while its sandbox exists', () => {
+      /** Kills an update during its smoke test, and makes the sandbox that the test would have had by then. */
+      async function killedWith(sbx: { dir: string; program: string }) {
+        const { user, home } = userWithV1();
+        await drive('update', home, release('v2'), 'testing', `/usr/bin:/bin:${sbx.dir}`);
+        const { sandbox } = JSON.parse(readFileSync(join(home, 'update.json'), 'utf8')) as { sandbox: string };
+        await CheckSandbox.make(sbx.program, join(tempDir(), 'folder'), sandbox);
+        await runSbx(sbx.program, ['create', 'shell', tempDir(), '--name', 'of-the-developer']);
+        return { user, sandbox };
+      }
+
+      test('the next update removes it, and no other', async () => {
+        const sbx = standInSbx();
+        const { user } = await killedWith(sbx);
+        expect(await updateWith(user, sbx)).toMatchObject({ code: 0, stderr: '' });
+        expect(await sbx.sandboxes()).toEqual(['of-the-developer']);
+      });
+
+      test('the next update names it when sbx is not ready, and goes on', async () => {
+        const { user, sandbox } = await killedWith(standInSbx());
+        const next = await updateWith(user, standInSbx({ service: 'unavailable' }));
+        expect(next.code).toBe(0);
+        expect(next.stderr).toContain(`Remove it with: sbx rm --force ${sandbox}`);
+        expect(await versionOf(user)).toBe('2.0.0');
+      });
+    });
+
+    test('a smoke test started by an older factory, which names no sbx, can pass', async () => {
+      const { user } = userWithV1();
+      const result = await wozka(user, 'smoke-test', '--scratch', tempDir());
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).checks.at(-1)).toMatchObject({ name: 'sandbox isolation', skipped: 'sbx was not found.' });
+    });
+  });
+
   test('only one at a time', async () => {
     const { user, home } = userWithV1();
     const unlock = takeLock(join(home, 'lock'));
@@ -322,7 +399,7 @@ describe('wozka update', () => {
   });
 
   const steps = [
-    'recorded', 'fetched', 'held', 'quiet', 'backed up', 'tested', 'release in place', 'switching', 'switched', 'confirmed',
+    'recorded', 'fetched', 'held', 'quiet', 'backed up', 'testing', 'tested', 'release in place', 'switching', 'switched', 'confirmed',
     'hold lifted', 'cleaned up',
   ];
   test.each(steps)('killed at "%s": the factory works, and the next update completes', async step => {
@@ -377,8 +454,8 @@ describe('wozka update', () => {
 });
 
 /** Runs the command and expects it to be killed at `step`. */
-async function drive(command: 'install' | 'update', home: string, from: string, step: string): Promise<void> {
+async function drive(command: 'install' | 'update', home: string, from: string, step: string, PATH = '/usr/bin:/bin'): Promise<void> {
   const args = ['--no-env-file', join(import.meta.dir, 'driver.ts'), command, home, from, step];
-  const result = await exec(process.execPath, args, { cwd: '/', env: { HOME: join(home, '..'), PATH: '/usr/bin:/bin' }, timeoutMs: 60_000 });
+  const result = await exec(process.execPath, args, { cwd: '/', env: { HOME: join(home, '..'), PATH }, timeoutMs: 60_000 });
   if (result.code !== null) throw new Error(`Not killed at "${step}":\n${result.stdout}${result.stderr}`);
 }

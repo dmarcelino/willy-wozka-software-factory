@@ -1,8 +1,9 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildRelease } from '../scripts/build-release.ts';
 import { exec, type ExecResult } from '../src/exec.ts';
-import { tempDir, writeProgram } from './helpers.ts';
+import { tempDir } from './helpers.ts';
+import { writeStandIn } from './stand-ins.ts';
 
 export interface StandIn {
   /** A higher number changes the data when it is first opened, as a newer Archon does. */
@@ -18,15 +19,13 @@ export interface StandIn {
 export function fillStandIn(release: string, version: string, commit: string, options: StandIn = {}): void {
   mkdirSync(join(release, 'archon', 'plugins'), { recursive: true });
   mkdirSync(join(release, 'licenses'), { recursive: true });
-  const values: Record<string, string> = {
+  writeStandIn('stand-in-archon.sh', join(release, 'archon', 'archon'), {
     VERSION: version,
     COMMIT: commit,
     SCHEMA: String(options.schema ?? 1),
     TELEMETRY: options.telemetry ?? 'disabled',
     BREAK: options.break ?? '',
-  };
-  const source = readFileSync(join(import.meta.dir, 'stand-in-archon.sh'), 'utf8');
-  writeProgram(join(release, 'archon', 'archon'), source.replace(/@([A-Z]+)@/g, (_, key: string) => values[key] ?? ''));
+  });
   writeFileSync(join(release, 'archon', 'plugins', 'provider-version'), options.provider ?? version);
   writeFileSync(join(release, 'licenses', 'archon-LICENSE.txt'), 'example\n');
 }

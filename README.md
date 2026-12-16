@@ -34,8 +34,9 @@ This moves the factory and its Archon together to the latest release. The factor
 
 - An update does not start while a run is active, and no run starts during an update.
 - The new version is tested on a copy of your data first. When a check fails, your version stays and nothing has changed.
+- When sbx is running and signed in, the test makes a small sandbox and removes it again. Otherwise a warning names the checks that did not run.
 - When the new version cannot open your data after all, the previous version and its data are put back.
-- When an update is interrupted, run `wozka update` again. It finishes or undoes what was left.
+- When an update is interrupted, run `wozka update` again. It finishes or undoes what was left. If it cannot remove the sandbox of an interrupted test, a warning shows the command that does.
 - The previous version and the copy of its data are kept until the next update. An older version cannot be installed over a newer one.
 
 ### When no run starts after an interrupted update
@@ -60,7 +61,7 @@ bun run typecheck
 bun run test
 ```
 
-To build a release and run the tests with the real Archon, see [docs/releasing.md](docs/releasing.md).
+To build a release and run the tests with the real Archon, see [docs/releasing.md](docs/releasing.md). [docs/testing.md](docs/testing.md) describes all tests, also the ones that need a sandbox.
 
 Run the program from source:
 

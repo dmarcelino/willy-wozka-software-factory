@@ -8,10 +8,7 @@ import { checkSbx, sbxWarning } from './sbx.ts';
 import { recover, transition, type TransitionOptions } from './transition.ts';
 import { compareVersions } from './version-number.ts';
 
-export interface CommandOptions extends TransitionOptions {
-  env: Record<string, string | undefined>;
-  warn: (line: string) => void;
-}
+export type CommandOptions = TransitionOptions;
 
 /** Installs the running program together with its Archon. */
 export async function install(options: CommandOptions, self: { program: string; manifest: Manifest }): Promise<void> {

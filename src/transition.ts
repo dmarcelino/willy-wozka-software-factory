@@ -2,28 +2,34 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, renameSyn
 import { join } from 'node:path';
 import { Archon, shorten } from './archon.ts';
 import { restoreBackup } from './backup.ts';
+import { checkSandboxName, removeLeftSandbox } from './check-sandbox.ts';
 import { exec } from './exec.ts';
 import { clearJournal, type Journal, readJournal, writeJournal } from './journal.ts';
 import { activate, activeVersion, archonProgram, type Layout, releaseDir, stagingDir, SYSTEM_PATH } from './layout.ts';
 import { type Manifest, parseManifest } from './manifest.ts';
 import { CHECKSUMS_FILE, FACTORY_FILE, fetchVerified, parseChecksums, type ReleaseSource, verify } from './release.ts';
+import { findSbx } from './sbx.ts';
 import type { SmokeReport } from './smoke-test.ts';
 
 /** How the factory recognizes its own hold, also after a crash. Keep it stable between versions. */
 export const HOLD_REASON = 'wozka update in progress (lifted by wozka update)';
 
-const SMOKE_TEST_TIMEOUT_MS = 15 * 60_000;
+/** More than the limits of all checks together, and of making and removing a sandbox. */
+const SMOKE_TEST_TIMEOUT_MS = 20 * 60_000;
 
 /** The points at which a test can interrupt the sequence. */
 export type Step =
-  | 'recorded' | 'fetched' | 'held' | 'quiet' | 'backed up' | 'tested' | 'release in place' | 'switching'
+  | 'recorded' | 'fetched' | 'held' | 'quiet' | 'backed up' | 'testing' | 'tested' | 'release in place' | 'switching'
   | 'switched' | 'confirmed' | 'hold lifted' | 'cleaned up' | 'returning' | 'data restored' | 'switched back';
 
 export interface TransitionOptions {
   layout: Layout;
   source: ReleaseSource;
+  /** The user's environment. */
+  env: Record<string, string | undefined>;
   /** Progress, one line at a time. */
   log: (line: string) => void;
+  warn: (line: string) => void;
   /** Aborted when the user asks to stop. Honoured until the switch, ignored after it. */
   stop?: AbortSignal | undefined;
   onStep?: ((step: Step) => void) | undefined;
@@ -78,7 +84,7 @@ export async function transition(
     }
 
     log(`Testing version ${to}`);
-    await smokeTest(layout, stagingDir(layout, to), journal.backup);
+    await smokeTest(options, stagingDir(layout, to), journal);
     checkpoint('tested');
 
     removeRelease(layout, to);
@@ -87,7 +93,7 @@ export async function transition(
     await exec('/bin/sync', [], { cwd: layout.home, env: {}, timeoutMs: 120_000 });
     checkpoint('release in place');
   } catch (error) {
-    await undoAfter(error as Error, () => undoPreparation(layout, journal));
+    await undoAfter(error as Error, () => undoPreparation(options, journal));
     throw error;
   }
 
@@ -110,7 +116,7 @@ export async function recover(options: TransitionOptions): Promise<void> {
 
   if (journal.step === 'preparing' || (journal.step === 'switching' && active === journal.from)) {
     log(`Undoing the interrupted ${what}`);
-    await undoPreparation(layout, journal);
+    await undoPreparation(options, journal);
   } else if (journal.step === 'switching') {
     log(`Finishing the interrupted ${what}`);
     await confirmOrReturn(options, journal);
@@ -179,10 +185,19 @@ async function assertNoActiveRuns(archon: Archon): Promise<void> {
 }
 
 /** Lets the release in `release` test itself, on scratch folders. */
-async function smokeTest(layout: Layout, release: string, backup: string | undefined): Promise<void> {
+async function smokeTest({ layout, env, warn, onStep }: TransitionOptions, release: string, journal: Journal): Promise<void> {
   const scratch = mkdtempSync(join(layout.tmp, 'smoke-'));
   try {
-    const args = ['smoke-test', '--scratch', scratch, ...(backup === undefined ? [] : ['--backup', backup])];
+    // Looked up here, because the test itself gets a PATH without the user's programs.
+    const sbx = findSbx(env.PATH);
+    const args = ['smoke-test', '--scratch', scratch];
+    if (journal.backup !== undefined) args.push('--backup', journal.backup);
+    if (sbx !== undefined) {
+      journal.sandbox = checkSandboxName();
+      writeJournal(layout.journal, journal);
+      args.push('--sbx', sbx, '--sandbox-name', journal.sandbox);
+    }
+    onStep?.('testing');
     const result = await exec(join(release, 'wozka'), args, {
       cwd: scratch,
       env: { PATH: SYSTEM_PATH, HOME: process.env.HOME ?? scratch },
@@ -196,10 +211,15 @@ async function smokeTest(layout: Layout, release: string, backup: string | undef
     } catch {
       throw new Error(`The smoke test gave an answer that cannot be read: ${shorten(result.stdout || result.stderr)}`);
     }
+    // The test ended by itself, so it removed its sandbox or says that it could not.
+    delete journal.sandbox;
     if (result.code !== 0 || !report.ok) {
       const failed = report.checks.filter(check => !check.ok);
       const details = failed.map(check => `Check "${check.name}" failed: ${check.output ?? 'no output'}`);
       throw new Error(`The new version did not pass its smoke test.\n${details.join('\n') || shorten(result.stderr)}`);
+    }
+    for (const { name, skipped } of report.checks) {
+      if (skipped !== undefined) warn(`Warning: the check "${name}" did not run. ${skipped}`);
     }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -207,7 +227,11 @@ async function smokeTest(layout: Layout, release: string, backup: string | undef
 }
 
 /** Before the switch: nothing in use has changed, apart from the hold. */
-async function undoPreparation(layout: Layout, { from, to, backup }: Journal): Promise<void> {
+async function undoPreparation({ layout, env, warn }: TransitionOptions, { from, to, backup, sandbox }: Journal): Promise<void> {
+  if (sandbox !== undefined) {
+    const left = await removeLeftSandbox(findSbx(env.PATH), sandbox);
+    if (left !== undefined) warn(`Warning: ${left}`);
+  }
   if (from !== null) await liftOwnHold(layout);
   rmSync(stagingDir(layout, to), { recursive: true, force: true });
   removeRelease(layout, to);
@@ -230,7 +254,8 @@ async function confirmOrReturn(options: TransitionOptions, journal: Journal): Pr
   options.onStep?.('confirmed');
 }
 
-async function returnToPrevious({ layout, onStep }: TransitionOptions, journal: Journal): Promise<void> {
+async function returnToPrevious(options: TransitionOptions, journal: Journal): Promise<void> {
+  const { layout, onStep } = options;
   writeJournal(layout.journal, { ...journal, step: 'returning' });
   onStep?.('returning');
   if (journal.backup !== undefined) restoreBackup(journal.backup, layout.archonHome);
@@ -239,7 +264,7 @@ async function returnToPrevious({ layout, onStep }: TransitionOptions, journal: 
   // From here on the data may change again, so it must not be restored a second time.
   writeJournal(layout.journal, { ...journal, step: 'preparing' });
   onStep?.('switched back');
-  await undoPreparation(layout, journal);
+  await undoPreparation(options, journal);
 }
 
 /** Undoes after `error`. When that fails too, the user gets to see both. */

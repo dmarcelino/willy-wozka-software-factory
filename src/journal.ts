@@ -1,4 +1,5 @@
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { isCheckSandboxName } from './check-sandbox.ts';
 import { isVersion } from './version-number.ts';
 
 /**
@@ -18,6 +19,8 @@ export interface Journal {
   to: string;
   /** The copy of Archon's data, once it was made. */
   backup?: string;
+  /** The sandbox of the smoke test, from before it is made until the test has ended by itself. */
+  sandbox?: string;
 }
 
 const STEPS = ['preparing', 'switching', 'returning', 'finishing'];
@@ -36,7 +39,8 @@ export function readJournal(path: string): Journal | undefined {
     !STEPS.includes(String(value.step)) ||
     !(value.from === null || versionOk(value.from)) ||
     !versionOk(value.to) ||
-    !(value.backup === undefined || typeof value.backup === 'string')
+    !(value.backup === undefined || typeof value.backup === 'string') ||
+    !(value.sandbox === undefined || isCheckSandboxName(value.sandbox))
   ) {
     throw new Error(`${path} cannot be read. Nothing was changed.`);
   }

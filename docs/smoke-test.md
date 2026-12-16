@@ -2,7 +2,9 @@
 
 Before a new version of the factory becomes active, it tests itself. The installed version downloads the new one, checks its hashes and then lets it run its own smoke test. Only when every check passes does the installed version switch.
 
-The test uses scratch folders only. It calls no model, needs no sandbox, and passes on a machine where nobody is signed in.
+The test uses scratch folders only. It calls no model, and can pass on a machine where nobody is signed in.
+
+Some checks run in a sandbox. When sbx is installed, its service is running and someone is signed in, the test makes one plain sandbox for them and removes it afterwards. Otherwise these checks are skipped, the installation or update goes on, and a warning names each of them with the reason. A check that ran and failed stops it.
 
 ## Add a check
 
@@ -36,6 +38,7 @@ What a check gets:
 | `backup` | On an update, a copy of the factory's Archon data. Use `applies` to leave a check out when there is none |
 | `signal` | Aborted when the time is up. Pass it to programs you start with `exec` |
 | `archon(name)` | The Archon under test, with its data in the scratch folder `name` |
+| `sandbox()` | The sandbox of the checks. Only for a check with `needsSandbox: true`. `folder` is the one folder it shares with the host, and `exec([...])` runs a program in it |
 
 Add a test to `test/smoke-test.test.ts` that shows the check can fail.
 
@@ -46,5 +49,5 @@ An update is done by the old version and tested by the new one. They have to und
 - The names of the release files and the form of `checksums.txt` (`src/release.ts`).
 - The folders inside the Archon package: `archon/archon`, `archon/plugins/` and `licenses/`.
 - `wozka version --json`, with the manifest under `manifest`.
-- `wozka smoke-test --scratch <folder> [--backup <folder>]`. It exits with 0 when every check passed and prints `{"ok": true, "checks": [{"name": "...", "ok": true, "output": "..."}]}`.
+- `wozka smoke-test --scratch <folder> [--backup <folder>] [--sbx <program> [--sandbox-name <name>]]`. It exits with 0 when no check failed and prints `{"ok": true, "checks": [{"name": "...", "ok": true, "output": "..."}]}`. A check that did not run has `"ok": true` and the reason in `"skipped"`.
 - `update.json` in the factory's folder (`src/journal.ts`) and the reason of the factory's hold (`HOLD_REASON` in `src/transition.ts`), because the new version may have to finish what the old one began.
