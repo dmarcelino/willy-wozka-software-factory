@@ -42,10 +42,10 @@ Out of scope, with the piece that adds it to the store:
 
 No security decision of requirements section 10 is completed here, so there is no new escape test. That a sandbox cannot read the store follows from the existing check `sandbox isolation`, which tries a file outside the sandbox's folder.
 
-### Assumptions to confirm
+### Decided by the maintainer on 16 December 2026
 
-- **Approvals live in the store.** The build plan says so. `configuration.md`, section 3, lists them under the machine configuration, and normally wins over the build plan. This change follows the build plan, because it names the store explicitly and because approvals are given by a command and not typed in a file.
-- **The names of the stages** are a proposal, derived from section 3 of the requirements. See decision 4 in `design.md`.
+- **Approvals live in the store.** `configuration.md`, section 3, listed them under the machine configuration and was corrected.
+- **The names of the stages** are `triage`, `questions`, `spec`, `spec-approval`, `build`, `review` and `ended`. See decision 4 in `design.md`.
 
 Left open, because section 13 of the requirements lists it as undecided: how long records of ended tickets are kept (point 5). This change deletes none. Failure and stopping a ticket (points 1 and 2) get no stage yet.
 

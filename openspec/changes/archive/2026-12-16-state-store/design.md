@@ -92,14 +92,14 @@ A process that is refused has to end and not try again later. A process of the n
 
 An existing pull request or a spec PR that is handed over is a ticket too: GitHub numbers issues and pull requests together.
 
-The stages follow section 3 of the requirements:
+The stages follow section 3 of the requirements. Their names were decided by the maintainer on 16 December 2026:
 
 | Stage | The ticket |
 |---|---|
 | `triage` | is recorded and being triaged, or waits for that |
 | `questions` | waits for answers |
 | `spec` | has its spec written |
-| `approval` | waits for the approval of its spec |
+| `spec-approval` | waits for the approval of its spec. Not to be confused with approving the files of a repo (decision 6) |
 | `build` | is being worked on |
 | `review` | has an open pull request |
 | `ended` | was merged or closed |

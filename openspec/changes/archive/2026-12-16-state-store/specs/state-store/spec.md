@@ -51,7 +51,7 @@ The factory SHALL keep one record for each ticket, found by its tracker and its 
 A ticket's stage SHALL change only when it is still the stage the caller names as the current one. The caller SHALL be told whether it changed.
 
 #### Scenario: Two processes take the same step
-- **WHEN** two processes move the same ticket from `approval` to `build` at the same moment
+- **WHEN** two processes move the same ticket from `spec-approval` to `build` at the same moment
 - **THEN** exactly one of them is told that it moved the ticket
 
 #### Scenario: The ticket has moved on
