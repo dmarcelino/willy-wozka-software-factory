@@ -1,0 +1,8 @@
+{
+  "archon": {
+    "repository": "https://github.com/coleam00/Archon",
+    "commit": "3ff489a92c783f4fe9858537c7610b59b6e953b9",
+    "version": "0.20.0-wozka.3ff489a92"
+  },
+  "sbxTested": ["0.56.0"]
+}

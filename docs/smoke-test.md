@@ -1,0 +1,50 @@
+# Smoke test
+
+Before a new version of the factory becomes active, it tests itself. The installed version downloads the new one, checks its hashes and then lets it run its own smoke test. Only when every check passes does the installed version switch.
+
+The test uses scratch folders only. It calls no model, needs no sandbox, and passes on a machine where nobody is signed in.
+
+## Add a check
+
+The checks are the list `SMOKE_CHECKS` in `src/smoke-test.ts`. Add one when a part of the factory depends on something a new version could break. A check has a name, a time limit, and a function that throws when it fails. The message of the error is what the user sees, so include the output that explains it.
+
+This check fails when Archon does not answer with a list of runs:
+
+```ts
+import type { SmokeCheck } from '../src/smoke-test.ts';
+
+export const example: SmokeCheck = {
+  name: 'run list',
+  timeoutMs: 60_000,
+  async run({ archon }) {
+    const engine = await archon('home');
+    const answer = await engine.json(['workflow', 'runs', '--all']);
+    if (!Array.isArray(answer.runs)) {
+      throw new Error(`Archon gave no list of runs: ${JSON.stringify(answer)}`);
+    }
+  },
+};
+```
+
+What a check gets:
+
+| Name | What it is |
+|---|---|
+| `manifest` | The versions this release should have |
+| `release` | The folder of the release under test |
+| `scratch` | A folder for this test only, removed afterwards |
+| `backup` | On an update, a copy of the factory's Archon data. Use `applies` to leave a check out when there is none |
+| `signal` | Aborted when the time is up. Pass it to programs you start with `exec` |
+| `archon(name)` | The Archon under test, with its data in the scratch folder `name` |
+
+Add a test to `test/smoke-test.test.ts` that shows the check can fail.
+
+## What two versions agree on
+
+An update is done by the old version and tested by the new one. They have to understand each other, also when several versions lie between them. Do not change these in a way an older factory cannot read:
+
+- The names of the release files and the form of `checksums.txt` (`src/release.ts`).
+- The folders inside the Archon package: `archon/archon`, `archon/plugins/` and `licenses/`.
+- `wozka version --json`, with the manifest under `manifest`.
+- `wozka smoke-test --scratch <folder> [--backup <folder>]`. It exits with 0 when every check passed and prints `{"ok": true, "checks": [{"name": "...", "ok": true, "output": "..."}]}`.
+- `update.json` in the factory's folder (`src/journal.ts`) and the reason of the factory's hold (`HOLD_REASON` in `src/transition.ts`), because the new version may have to finish what the old one began.

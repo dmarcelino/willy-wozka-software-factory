@@ -1,0 +1,171 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { Archon } from '../src/archon.ts';
+import { readJournal, writeJournal } from '../src/journal.ts';
+import { activate, activeVersion, claimHome, layoutOf, prepareHome, resolveHome } from '../src/layout.ts';
+import { takeLock } from '../src/lock.ts';
+import { tempDir, writeProgram } from './helpers.ts';
+
+describe('folder', () => {
+  async function factory() {
+    const layout = layoutOf(join(tempDir(), 'factory'));
+    claimHome(layout);
+    await prepareHome(layout);
+    for (const version of ['1.0.0', '2.0.0']) {
+      mkdirSync(join(layout.releases, version));
+      writeFileSync(join(layout.releases, version, 'wozka'), version);
+    }
+    return layout;
+  }
+
+  test('is ~/.wozka, the one WOZKA_HOME names, or the one the program is installed in', async () => {
+    const layout = await factory();
+    expect(resolveHome({ HOME: '/users/ana' }, '/elsewhere/wozka')).toBe('/users/ana/.wozka');
+    expect(resolveHome({ HOME: '/users/ana', WOZKA_HOME: '/data/factory' }, '/elsewhere/wozka')).toBe('/data/factory');
+    expect(resolveHome({ HOME: '/users/ana', WOZKA_HOME: '' }, '/elsewhere/wozka')).toBe('/users/ana/.wozka');
+    activate(layout, '1.0.0');
+    expect(resolveHome({ HOME: '/users/ana' }, join(layout.bin, 'wozka'))).toBe(layout.home);
+    expect(() => resolveHome({ HOME: '/users/ana', WOZKA_HOME: './factory' })).toThrow('absolute path');
+    expect(() => resolveHome({}, '/elsewhere/wozka')).toThrow('WOZKA_HOME');
+  });
+
+  test('is readable by the user only, and preparing it again changes nothing', async () => {
+    const layout = await factory();
+    for (const dir of [layout.home, layout.archonHome, layout.backups]) expect(lstatSync(dir).mode & 0o777).toBe(0o700);
+    await prepareHome(layout);
+    expect(readlinkSync(join(layout.archonHome, 'plugins'))).toBe('../current/archon/plugins');
+  });
+
+  test('a switch never leaves `current` missing or pointing elsewhere', async () => {
+    const layout = await factory();
+    activate(layout, '1.0.0');
+    const script = `
+      import { activate, layoutOf } from ${JSON.stringify(join(import.meta.dir, '../src/layout.ts'))};
+      const layout = layoutOf(${JSON.stringify(layout.home)});
+      for (let i = 0; i < 3000; i++) activate(layout, i % 2 ? '1.0.0' : '2.0.0');`;
+    const child = Bun.spawn([process.execPath, '--no-env-file', '-e', script], { stdout: 'inherit', stderr: 'inherit' });
+    const seen = new Set<string>();
+    let ended = false;
+    void child.exited.then(() => (ended = true));
+    while (!ended) {
+      for (let i = 0; i < 200; i++) seen.add(readFileSync(join(layout.current, 'wozka'), 'utf8'));
+      await Bun.sleep(0);
+    }
+    expect(await child.exited).toBe(0);
+    expect([...seen].sort()).toEqual(['1.0.0', '2.0.0']);
+  });
+
+  test('a `current` that names no installed release is an error, not "nothing installed"', async () => {
+    const layout = await factory();
+    expect(activeVersion(layout)).toBeUndefined();
+    symlinkSync('releases/9.9.9', layout.current);
+    expect(() => activeVersion(layout)).toThrow('not an installed release');
+    expect(() => activate(layout, '../../elsewhere')).toThrow('not a version');
+  });
+});
+
+describe('lock', () => {
+  const holders: Bun.Subprocess[] = [];
+  afterEach(() => {
+    for (const child of holders.splice(0)) child.kill('SIGKILL');
+  });
+
+  async function holder(path: string) {
+    const child = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, 'lock-holder.ts'), path], { stdout: 'pipe', stderr: 'ignore' });
+    holders.push(child);
+    const { value } = await child.stdout.getReader().read();
+    expect(new TextDecoder().decode(value)).toContain('locked');
+    return child;
+  }
+
+  test('a second process is refused, and gets the lock when the first has crashed', async () => {
+    const path = join(tempDir(), 'lock');
+    const first = await holder(path);
+    expect(() => takeLock(path)).toThrow('Another installation or update is running');
+    first.kill('SIGKILL');
+    await first.exited;
+    takeLock(path)();
+  });
+
+  test('the lock belongs to a process, not to a process id in a file', async () => {
+    const path = join(tempDir(), 'lock');
+    const first = await holder(path);
+    first.kill('SIGKILL');
+    await first.exited;
+    // Nothing in the file names the process that held it, so a reused id cannot matter.
+    expect(readFileSync(path, 'latin1')).not.toContain(String(first.pid));
+    const release = takeLock(path);
+    expect(() => takeLock(path)).toThrow('Another installation or update is running');
+    release();
+    takeLock(path)();
+  });
+});
+
+describe('journal', () => {
+  test('is read back as written, and refused when it is damaged', () => {
+    const path = join(tempDir(), 'update.json');
+    expect(readJournal(path)).toBeUndefined();
+    const journal = { step: 'switching', from: '1.0.0', to: '2.0.0', backup: '/somewhere' } as const;
+    writeJournal(path, journal);
+    expect(readJournal(path)).toEqual(journal);
+    for (const text of ['', 'null', '{"step": "switching"}', '{"step": "other", "from": null, "to": "1.0.0"}', '{"step": "preparing", "from": null, "to": "../x"}']) {
+      writeFileSync(path, text);
+      expect(() => readJournal(path)).toThrow('cannot be read');
+    }
+  });
+});
+
+describe('launcher', () => {
+  function standIn() {
+    const dir = tempDir();
+    const place = { program: join(dir, 'archon'), home: join(dir, 'home'), launch: join(dir, 'launch'), tmp: join(dir, 'tmp') };
+    for (const path of [place.home, place.launch, place.tmp]) mkdirSync(path);
+    writeProgram(place.program, '#!/bin/sh\necho "program=$0"; echo "folder=$(/bin/pwd -P)"; echo "arguments=$*"; /usr/bin/env\n');
+    return place;
+  }
+
+  test('starts Archon by its full path, in its own folder, with exactly these variables', async () => {
+    const place = standIn();
+    const planted = { DATABASE_URL: 'postgres://elsewhere', ARCHON_HOME: '/elsewhere', CLAUDE_BIN_PATH: '/elsewhere/claude', GH_TOKEN: 'example', ANTHROPIC_API_KEY: 'example' };
+    const before = { ...process.env };
+    Object.assign(process.env, planted);
+    try {
+      const { stdout } = await new Archon(place).run(['version']);
+      const lines = stdout.trim().split('\n');
+      expect(lines.slice(0, 3)).toEqual([`program=${place.program}`, `folder=${place.launch}`, 'arguments=version']);
+      const env = Object.fromEntries(lines.slice(3).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+      // The shell that runs the stand-in adds these itself.
+      for (const name of ['PWD', 'SHLVL', '_', 'OLDPWD']) delete env[name];
+      expect(Object.keys(env).sort()).toEqual([
+        'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'DO_NOT_TRACK', 'HOME', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER',
+      ]);
+      expect(env).toMatchObject({
+        ARCHON_HOME: place.home, TMPDIR: place.tmp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', DO_NOT_TRACK: '1', ARCHON_TELEMETRY_DISABLED: '1',
+      });
+    } finally {
+      for (const name of Object.keys(planted)) delete process.env[name];
+      Object.assign(process.env, before);
+    }
+  });
+
+  test.each(['.env', '.archon', 'bunfig.toml'])('does not start Archon when its folder holds %s', async name => {
+    const place = standIn();
+    writeFileSync(join(place.launch, name), '');
+    expect(new Archon(place).run(['version'])).rejects.toThrow('must stay empty');
+  });
+
+  test('an answer that is not JSON, says it failed, or takes too long is an error', async () => {
+    const place = standIn();
+    const answer = (script: string) => writeProgram(place.program, `#!/bin/sh\n${script}\n`);
+    answer('echo hello');
+    expect(new Archon(place).json(['hold', 'list'])).rejects.toThrow('cannot be read: hello');
+    answer(`echo '{"ok": false, "error": "no such thing"}'`);
+    await expect(new Archon(place).json(['hold', 'list'])).rejects.toThrow('archon hold list failed: no such thing');
+    answer(`echo '{}'; exit 3`);
+    await expect(new Archon(place).json(['hold', 'list'])).rejects.toThrow('failed');
+    answer('sleep 30');
+    await expect(new Archon(place).json(['hold', 'list'], 200)).rejects.toThrow('did not answer in time');
+    expect(existsSync(place.home)).toBe(true);
+  });
+});
