@@ -54,11 +54,11 @@ Facts about Archon that shape the approach. "Source" means read in Archon's sour
   lock, update.json           lock and journal
 ```
 
-Replacing the `current` link with a rename is atomic, and it switches the factory, Archon and the provider together. A running program is never overwritten.
+Replacing the `current` link with a rename is atomic, and it switches the factory, Archon and the provider together. On macOS 15, opening a file through the link at the very moment of the switch failed once with `EINVAL` in the release build. On macOS 27 it did not happen in 1.5 million reads. The link is never missing, so a command that hits this works when it is run again. A running program is never overwritten.
 
 Archon's data stays at one fixed path, because Archon stores absolute paths in its database.
 
-The lock is an exclusive SQLite transaction on the file `lock`. The operating system drops it when the process ends, so a crash leaves nothing to judge or clean up, and a reused process id cannot matter.
+The lock is a SQLite write transaction on the file `lock`. The operating system drops it when the process ends, so a crash leaves nothing to judge or clean up, and a reused process id cannot matter.
 
 - **Alternative: a data folder per release.** Going back would be only a link change, but the stored paths would break.
 - **Alternative: overwrite the files in place and keep the old ones beside them**, as Archon's own `archon update` does. It needs several steps to switch, and an interruption can leave a mix.

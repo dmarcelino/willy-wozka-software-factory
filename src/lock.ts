@@ -11,9 +11,10 @@ const held = new Set<Database>();
 export function takeLock(path: string): () => void {
   const db = new Database(path, { create: true });
   try {
-    // Long enough to let one of two that ask at the same moment win, instead of refusing both.
-    db.run('PRAGMA busy_timeout = 1000');
-    db.run('BEGIN EXCLUSIVE');
+    // No waiting: a second update has to be refused, not run after the first. IMMEDIATE, because of
+    // several that ask for EXCLUSIVE at the same moment, all can be refused.
+    db.run('PRAGMA busy_timeout = 0');
+    db.run('BEGIN IMMEDIATE');
   } catch (error) {
     db.close();
     if (String((error as { code?: unknown }).code).startsWith('SQLITE_BUSY')) {

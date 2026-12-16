@@ -45,11 +45,20 @@ describe('folder', () => {
       const layout = layoutOf(${JSON.stringify(layout.home)});
       for (let i = 0; i < 3000; i++) activate(layout, i % 2 ? '1.0.0' : '2.0.0');`;
     const child = Bun.spawn([process.execPath, '--no-env-file', '-e', script], { stdout: 'inherit', stderr: 'inherit' });
+    const readCurrent = (attempts = 5): string => {
+      try {
+        return readFileSync(join(layout.current, 'wozka'), 'utf8');
+      } catch (error) {
+        // macOS 15 can answer EINVAL at the moment of the switch. A missing link would be ENOENT.
+        if ((error as { code?: string }).code !== 'EINVAL' || attempts === 1) throw error;
+        return readCurrent(attempts - 1);
+      }
+    };
     const seen = new Set<string>();
     let ended = false;
     void child.exited.then(() => (ended = true));
     while (!ended) {
-      for (let i = 0; i < 200; i++) seen.add(readFileSync(join(layout.current, 'wozka'), 'utf8'));
+      for (let i = 0; i < 200; i++) seen.add(readCurrent());
       await Bun.sleep(0);
     }
     expect(await child.exited).toBe(0);
@@ -71,13 +80,29 @@ describe('lock', () => {
     for (const child of holders.splice(0)) child.kill('SIGKILL');
   });
 
-  async function holder(path: string) {
-    const child = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, 'lock-holder.ts'), path], { stdout: 'pipe', stderr: 'ignore' });
+  function ask(path: string, at = 0) {
+    const args = [join(import.meta.dir, 'lock-holder.ts'), path, String(at)];
+    const child = Bun.spawn([process.execPath, '--no-env-file', ...args], { stdout: 'pipe', stderr: 'ignore' });
     holders.push(child);
-    const { value } = await child.stdout.getReader().read();
-    expect(new TextDecoder().decode(value)).toContain('locked');
+    // Ends without a value when the lock was refused.
+    const locked = child.stdout.getReader().read().then(({ value }) => new TextDecoder().decode(value).includes('locked'));
+    return { child, locked };
+  }
+
+  async function holder(path: string) {
+    const { child, locked } = ask(path);
+    expect(await locked).toBe(true);
     return child;
   }
+
+  test('of several that ask at the same moment, exactly one gets it', async () => {
+    for (let round = 0; round < 5; round++) {
+      const path = join(tempDir(), 'lock');
+      const at = Date.now() + 1000;
+      const answers = await Promise.all(Array.from({ length: 5 }, () => ask(path, at).locked));
+      expect(answers.filter(Boolean)).toHaveLength(1);
+    }
+  }, 30_000);
 
   test('a second process is refused, and gets the lock when the first has crashed', async () => {
     const path = join(tempDir(), 'lock');
