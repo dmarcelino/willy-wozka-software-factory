@@ -250,9 +250,9 @@ describe('tickets', () => {
     for (let round = 0; round < 5; round++) {
       const ticket = { tracker: 'a', key: String(round) };
       recordTicket(store, ticket);
-      moveTicket(store, ticket, 'triage', 'approval');
+      moveTicket(store, ticket, 'triage', 'spec-approval');
       const moment = Date.now() + 700;
-      const code = `const store = openStore(layout); at(${moment}); console.log(moveTicket(store, ${JSON.stringify(ticket)}, 'approval', 'build'));`;
+      const code = `const store = openStore(layout); at(${moment}); console.log(moveTicket(store, ${JSON.stringify(ticket)}, 'spec-approval', 'build'));`;
       const answers = await Promise.all([run(layout.home, code), run(layout.home, code)]);
       expect(answers.map(({ stdout }) => stdout.trim()).sort()).toEqual(['false', 'true']);
       expect(findTicket(store, ticket)?.stage).toBe('build');

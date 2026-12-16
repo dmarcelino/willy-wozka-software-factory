@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { now, type Store } from './store.ts';
 
 /** What a ticket is doing or waiting for. A new stage needs no new step in the store. */
-export const STAGES = ['triage', 'questions', 'spec', 'approval', 'build', 'review', 'ended'] as const;
+export const STAGES = ['triage', 'questions', 'spec', 'spec-approval', 'build', 'review', 'ended'] as const;
 export type Stage = (typeof STAGES)[number];
 
 /** A ticket or a pull request: `github.com/acme/webshop` and `12`, or `acme.atlassian.net` and `PLAT-7`. */
