@@ -2,6 +2,8 @@
 
 A release is built by GitHub Actions from a version tag and left as a draft. Nobody gets it until a person publishes it. Whoever can publish a release can run code on every user's machine at their next update, so keep that group small.
 
+No release has been made yet, so these steps have not been tried. Before the first one, work through "Before the first release" in the tasks of the OpenSpec change `install-and-update`.
+
 ## Make a release
 
 1. Set the new `version` in `package.json` and merge that to `main`.
