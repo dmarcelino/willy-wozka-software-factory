@@ -6,6 +6,16 @@ The test uses scratch folders only. It calls no model, and can pass on a machine
 
 Some checks run in a sandbox. When sbx is installed, its service is running and someone is signed in, the test makes one plain sandbox for them and removes it afterwards. Otherwise these checks are skipped, the installation or update goes on, and a warning names each of them with the reason. A check that ran and failed stops it.
 
+| Check in a sandbox | Passes when |
+|---|---|
+| `sandbox isolation` | A file outside the folder of the sandbox cannot be read |
+| `sandbox network` | `example.com` and the address `1.1.1.1` cannot be reached, through sbx's proxy or directly |
+| `sandbox host access` | A server the check starts on this machine gets no request, through five names and addresses that lead there |
+| `sandbox connectors` | `mcp-proxy.anthropic.com`, through which the claude.ai connectors work, cannot be reached |
+| `sandbox SSH agent` | No SSH agent answers |
+
+The sandbox is made with the defaults of every sandbox of the factory (`src/sandbox-defaults.ts`). When sbx makes it without the block for the network, it is not used, and `sandbox defaults` is reported as failed. A setting or rule of the machine that stands in the way of a default gives a warning and fails no check.
+
 ## Add a check
 
 The checks are the list `SMOKE_CHECKS` in `src/smoke-test.ts`. Add one when a part of the factory depends on something a new version could break. A check has a name, a time limit, and a function that throws when it fails. The message of the error is what the user sees, so include the output that explains it.

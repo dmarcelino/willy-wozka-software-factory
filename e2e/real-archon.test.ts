@@ -2,6 +2,7 @@
 //   WOZKA_E2E_WORK=<folder> WOZKA_E2E_PACKAGE=<file.tar.gz> bun run test:e2e
 import { beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { packArchon } from '../scripts/build-archon.ts';
 import { buildFactory } from '../scripts/build-factory.ts';
@@ -160,6 +161,38 @@ describe('installing and updating on a machine where Archon is already used', ()
     expect(readdirSync(given)).not.toContain('archon.db');
     expect(readdirSync(user)).toContain('.archon');
   });
+});
+
+// The package leaves the server out, so this takes it from the build. Nothing of the factory starts it yet.
+test('Archon\'s server, with the environment of the factory, answers on this machine only', async () => {
+  const others = Object.values(networkInterfaces()).flat().filter(address => address?.family === 'IPv4' && !address.internal).map(address => address!.address);
+  if (others.length === 0) throw new Error('This test needs a machine that is connected to a network');
+  const [home, launch, tmp] = [tempDir(), tempDir(), tempDir()];
+  await initRepo(launch);
+  const env = new Archon({ program: '', home, launch, tmp }).environment();
+  const unused = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
+  const { port } = unused;
+  await unused.stop(true);
+  const server = Bun.spawn([join(work, 'programs', 'archon-server-darwin-arm64'), '--cli-version', PINS.archon.version, '--port', String(port), '--no-wake'], {
+    cwd: launch,
+    env: { ...env, ARCHON_CLI_COMMAND: JSON.stringify([join(unpacked, 'archon', 'archon')]) },
+    stdout: Bun.file(join(tmp, 'output')),
+    stderr: Bun.file(join(tmp, 'errors')),
+  });
+  const answers = (host: string) => fetch(`http://${host}:${port}/api/health`, { signal: AbortSignal.timeout(2_000) }).then(({ status }) => status, (error: { code?: string }) => error.code);
+  try {
+    const deadline = Date.now() + 60_000;
+    while ((await answers('127.0.0.1')) !== 200) {
+      if (server.exitCode !== null || Date.now() > deadline) {
+        throw new Error(`The server did not start.\n${readFileSync(join(tmp, 'output'), 'utf8')}${readFileSync(join(tmp, 'errors'), 'utf8')}`);
+      }
+      await Bun.sleep(100);
+    }
+    for (const address of others) expect({ address, answer: await answers(address) }).toEqual({ address, answer: 'ECONNREFUSED' });
+  } finally {
+    server.kill('SIGKILL');
+    await server.exited;
+  }
 });
 
 describe('a provider that does not match', () => {

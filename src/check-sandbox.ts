@@ -1,13 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { shorten } from './archon.ts';
-import { exec, type ExecResult } from './exec.ts';
-import { SYSTEM_PATH } from './layout.ts';
-
-/** Runs the user's sbx with their settings and sign-in. `program` is its full path. */
-export function runSbx(program: string, args: readonly string[], timeoutMs = 30_000, signal?: AbortSignal): Promise<ExecResult> {
-  return exec(program, args, { cwd: '/', env: { PATH: SYSTEM_PATH, HOME: process.env.HOME ?? '/' }, timeoutMs, signal });
-}
+import type { ExecResult } from './exec.ts';
+import { confirmBlock, SANDBOX_DEFAULTS } from './sandbox-defaults.ts';
+import { runSbx } from './sbx.ts';
 
 /** Why no sandbox can be made right now, or undefined when sbx is ready. Starts and changes nothing. */
 export async function sbxProblem(program: string | undefined): Promise<string | undefined> {
@@ -67,9 +63,12 @@ async function isGone(program: string, name: string): Promise<boolean> {
   }
 }
 
+/** sbx made a sandbox without the block every sandbox of the factory has. It is not used. */
+export class UnblockedSandbox extends Error {}
+
 /**
- * A plain sandbox for checks and tests, made in the user's own sbx. It is not how sandboxes for
- * tickets are made. Whoever makes one has to remove it.
+ * A plain sandbox for checks and tests, made in the user's own sbx with the defaults of every sandbox
+ * of the factory. Whoever makes one has to remove it.
  */
 export class CheckSandbox {
   private constructor(
@@ -79,13 +78,21 @@ export class CheckSandbox {
     readonly folder: string
   ) {}
 
-  /** Throws when sbx cannot make it. The error names the sandbox when it could still exist. */
+  /**
+   * Throws when sbx cannot make it, and an UnblockedSandbox when it made one without the block. The
+   * error names the sandbox when it could still exist.
+   */
   static async make(program: string, folder: string, name = checkSandboxName(), timeoutMs = 120_000): Promise<CheckSandbox> {
     mkdirSync(folder, { recursive: true });
     const sandbox = new CheckSandbox(program, name, realpathSync(folder));
-    const options = ['--name', sandbox.name, '--skills', 'off', '--no-input', '--no-progress'];
+    const options = ['--name', sandbox.name, ...SANDBOX_DEFAULTS, '--no-input', '--no-progress'];
     const result = await runSbx(program, ['create', 'shell', sandbox.folder, ...options], timeoutMs);
-    if (result.code === 0) return sandbox;
+    if (result.code === 0) {
+      const missing = await confirmBlock(program, sandbox.name).then(() => undefined, (error: Error) => error.message);
+      if (missing === undefined) return sandbox;
+      const left = await sandbox.remove().then(() => '', (error: Error) => ` ${error.message}`);
+      throw new UnblockedSandbox(`A sandbox was made, but not shown to be closed. ${missing}${left}`);
+    }
     // Only the client was stopped. Whether the service can still finish is not known.
     const reason = result.timedOut
       ? `It took longer than ${timeoutMs / 1000} seconds. If ${name} shows up in \`sbx ls\` later, remove it with: sbx rm --force ${name}`
@@ -96,6 +103,18 @@ export class CheckSandbox {
 
   exec(command: readonly string[], timeoutMs = 30_000, signal?: AbortSignal): Promise<ExecResult> {
     return runSbx(this.program, ['exec', this.name, ...command], timeoutMs, signal);
+  }
+
+  /** The hosts, with their ports, that programs in the sandbox tried to reach, as sbx logged them. */
+  async networkLog(signal?: AbortSignal): Promise<{ allowed: string[]; blocked: string[] }> {
+    const { stdout, stderr } = await runSbx(this.program, ['policy', 'log', this.name, '--json', '--limit', '0'], 30_000, signal);
+    try {
+      const log = JSON.parse(stdout) as Record<'allowed' | 'blocked', { host: string }[]>;
+      const hosts = (entries: { host: string }[]) => entries.map(({ host }) => String(host));
+      return { allowed: hosts(log.allowed), blocked: hosts(log.blocked) };
+    } catch {
+      throw new Error(`The network log of sbx cannot be read: ${shorten(stdout || stderr, 500)}`);
+    }
   }
 
   /** Removes it, whatever runs in it. Not being there any more is fine. */

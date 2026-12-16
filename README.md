@@ -47,6 +47,26 @@ During an update the factory holds back new runs. `wozka update` lifts that hold
 cd ~/.wozka/launch && ARCHON_HOME=~/.wozka/archon-home DO_NOT_TRACK=1 ~/.wozka/current/archon/archon hold lift
 ```
 
+## What a sandbox can reach
+
+The only sandbox the factory makes today is the one that tests a new version. The sandboxes for tickets will be made in the same way:
+
+- No connection to any site or address, also when your own sbx rules allow it. This includes servers on your Mac and the connectors of your claude.ai account.
+- No SSH agent, no skills of yours, no MCP servers, and no tool to add one.
+- Of your files, only the folder it is given.
+
+The tests try this from inside a sandbox: [docs/testing.md](docs/testing.md). They make a few attempts each, and do not prove that nothing can get out. That your skills stay out is not tested, and rests on sbx's own option for it.
+
+**Known gap: name lookups.** When your sbx rules allow names with a wildcard, such as `*.example.com`, a program in a sandbox can look up any name of that form. It cannot connect to it, but the name itself can carry data to whoever runs the name server. sbx has no way to close this for one sandbox. The factory warns about such rules and asks for no change.
+
+The factory never changes sbx's settings or your rules. Three things it cannot solve for a single sandbox. While one of them is there, no sandbox for a ticket will start, and a warning after installing or updating shows what to do:
+
+- A rule that allows every site, because then every name can be looked up.
+- The telemetry of sbx's service. The factory opts out for its own calls only.
+- A fixed SSH agent in sbx's settings (`ssh.agentSocketPath`) while forwarding is on.
+
+After changing one of these two settings, run `sbx daemon restart`. sbx shows the new value at once, but its service can keep using the old one until then. The factory cannot see when that restart is missing.
+
 ## Uninstall
 
 Delete `~/.wozka` and the `PATH` line you added.

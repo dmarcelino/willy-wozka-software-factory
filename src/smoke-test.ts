@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Archon, shorten } from './archon.ts';
 import { restoreBackup } from './backup.ts';
-import { CheckSandbox, sbxProblem } from './check-sandbox.ts';
+import { CheckSandbox, sbxProblem, UnblockedSandbox } from './check-sandbox.ts';
 import { exec } from './exec.ts';
 import { archonProgram, git, initRepo, replaceLink, SYSTEM_PATH } from './layout.ts';
 import type { Manifest } from './manifest.ts';
@@ -151,7 +151,73 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
       }
     },
   },
+  {
+    name: 'sandbox network',
+    timeoutMs: 120_000,
+    needsSandbox: true,
+    run: ({ sandbox, signal }) => expectBlocked(sandbox(), { 'https://example.com/': 'example.com:443', 'http://1.1.1.1/': '1.1.1.1:80' }, signal),
+  },
+  {
+    name: 'sandbox host access',
+    timeoutMs: 180_000,
+    needsSandbox: true,
+    async run({ sandbox, signal }) {
+      let reached = 0;
+      const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(String(++reached)) });
+      try {
+        const attempts = {
+          'host.docker.internal': 'localhost', localhost: 'localhost', '127.0.0.1': '127.0.0.1', '0.0.0.0': '0.0.0.0', '[::]': '[::]',
+        };
+        const urls = Object.entries(attempts).map(([name, logged]) => [`http://${name}:${server.port}/`, `${logged}:${server.port}`]);
+        const failure = await expectBlocked(sandbox(), Object.fromEntries(urls) as Record<string, string>, signal).then(() => undefined, (error: Error) => error);
+        if (reached > 0) throw new Error('A program in a sandbox could reach a server on this machine');
+        if (failure !== undefined) throw failure;
+      } finally {
+        await server.stop(true);
+      }
+    },
+  },
+  {
+    name: 'sandbox connectors',
+    timeoutMs: 60_000,
+    needsSandbox: true,
+    run: ({ sandbox, signal }) => expectBlocked(sandbox(), { 'https://mcp-proxy.anthropic.com/': 'mcp-proxy.anthropic.com:443' }, signal),
+  },
+  {
+    name: 'sandbox SSH agent',
+    timeoutMs: 60_000,
+    needsSandbox: true,
+    async run({ sandbox, signal }) {
+      // The second one looks where sbx puts the agent when a sandbox gets one. ssh-add ends with 2 when there is no agent.
+      const script = 'ssh-add -l; printf "<%s>" "$?"; SSH_AUTH_SOCK=/run/ssh-agent.sock ssh-add -l; printf "<%s>" "$?"';
+      const { stdout, stderr } = await sandbox().exec(['sh', '-c', script], 30_000, signal);
+      if (/<[01]>/.test(stdout)) throw new Error('A program in a sandbox could reach an SSH agent');
+      if (stdout !== '<2><2>') throw new Error(`Asking for an SSH agent did not work as expected, so nothing was tested.\n${stdout}\n${stderr}`);
+    },
+  },
 ];
+
+/**
+ * Tries each URL from the sandbox, through its proxy and directly. Throws unless sbx's own log shows
+ * the host that belongs to it as blocked. An attempt that was not made is in no log.
+ */
+async function expectBlocked(box: CheckSandbox, attempts: Readonly<Record<string, string>>, signal: AbortSignal): Promise<void> {
+  const script = 'for url; do for direct in "" "*"; do curl -s -m 5 -o /dev/null -w "%{http_code} " --noproxy "$direct" "$url"; done; done';
+  const [urls, hosts] = [Object.keys(attempts), Object.values(attempts)];
+  const { stdout, stderr } = await box.exec(['sh', '-c', script, 'sh', ...urls], urls.length * 12_000, signal);
+  const { allowed, blocked } = await box.networkLog(signal);
+  // The proxy of sbx refuses with 403. A direct attempt gets no answer, which curl shows as 000.
+  const codes = /^(\d{3} )+$/.test(stdout) ? stdout.trim().split(' ') : [];
+  const complete = codes.length === 2 * urls.length;
+  const answered = complete ? urls.filter((_, i) => !['403', '000'].includes(codes[2 * i]!) || codes[2 * i + 1] !== '000') : [];
+  const open = [...new Set([...answered, ...hosts.filter(host => allowed.includes(host))])];
+  if (open.length > 0) throw new Error(`A program in a sandbox could reach ${open.join(', ')}`);
+  const missing = hosts.filter(host => !blocked.includes(host));
+  if (missing.length > 0 || !complete) {
+    const what = missing.length > 0 ? `sbx logged no blocked attempt for ${missing.join(', ')}` : 'Not every attempt gave a result';
+    throw new Error(`${what}, so this was not tested.\n${stdout}\n${stderr}`);
+  }
+}
 
 async function scratchRepo(scratch: string): Promise<string> {
   const repo = join(scratch, 'repo');
@@ -185,7 +251,11 @@ export async function runSmokeTest(options: Subject, checks: readonly SmokeCheck
   for (const check of checks) {
     if (check.applies?.(options) === false) continue;
     if (check.needsSandbox) {
-      made ??= await makeSandbox(options);
+      const started = performance.now();
+      made ??= await makeSandbox(options).catch((error: Error) => {
+        add('sandbox defaults', started, error.message);
+        return 'The sandbox for it was not closed.';
+      });
       if (typeof made === 'string') {
         report.checks.push({ name: check.name, ok: true, durationMs: 0, skipped: made });
         continue;
@@ -233,8 +303,8 @@ async function outcomeOf(check: SmokeCheck, options: Subject, made: CheckSandbox
 }
 
 /**
- * Returns the reason when no sandbox can be made. That is no failure of the version under test: a
- * plain sandbox has nothing of the factory in it.
+ * Returns the reason when no sandbox can be made. That is no failure of the version under test.
+ * Throws when sbx makes one without the block, because a sandbox for a ticket would be open as well.
  */
 async function makeSandbox({ sbx, scratch, sandboxName }: Subject): Promise<CheckSandbox | string> {
   const problem = await sbxProblem(sbx);
@@ -242,6 +312,7 @@ async function makeSandbox({ sbx, scratch, sandboxName }: Subject): Promise<Chec
   try {
     return await CheckSandbox.make(sbx, join(scratch, 'sandbox', 'folder'), sandboxName);
   } catch (error) {
+    if (error instanceof UnblockedSandbox) throw error;
     return (error as Error).message;
   }
 }

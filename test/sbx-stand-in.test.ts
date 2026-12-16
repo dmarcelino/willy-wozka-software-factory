@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { CheckSandbox, checkSandboxName, runSbx, sbxProblem } from '../src/check-sandbox.ts';
+import { CheckSandbox, checkSandboxName, sbxProblem } from '../src/check-sandbox.ts';
 import { exec } from '../src/exec.ts';
-import { findSbx } from '../src/sbx.ts';
+import { findSbx, runSbx } from '../src/sbx.ts';
 import { tempDir, writeProgram } from './helpers.ts';
 import { sbxContract } from './sbx-contract.ts';
 import { standInSbx } from './stand-ins.ts';

@@ -152,7 +152,7 @@ describe('launcher', () => {
 
   test('starts Archon by its full path, in its own folder, with exactly these variables', async () => {
     const place = standIn();
-    const planted = { DATABASE_URL: 'postgres://elsewhere', ARCHON_HOME: '/elsewhere', CLAUDE_BIN_PATH: '/elsewhere/claude', GH_TOKEN: 'example', ANTHROPIC_API_KEY: 'example' };
+    const planted = { DATABASE_URL: 'postgres://elsewhere', ARCHON_HOME: '/elsewhere', CLAUDE_BIN_PATH: '/elsewhere/claude', GH_TOKEN: 'example', ANTHROPIC_API_KEY: 'example', HOST: '0.0.0.0' };
     const before = { ...process.env };
     Object.assign(process.env, planted);
     try {
@@ -163,10 +163,11 @@ describe('launcher', () => {
       // The shell that runs the stand-in adds these itself.
       for (const name of ['PWD', 'SHLVL', '_', 'OLDPWD']) delete env[name];
       expect(Object.keys(env).sort()).toEqual([
-        'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'DO_NOT_TRACK', 'HOME', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER',
+        'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'DO_NOT_TRACK', 'HOME', 'HOST', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER',
       ]);
       expect(env).toMatchObject({
         ARCHON_HOME: place.home, TMPDIR: place.tmp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', DO_NOT_TRACK: '1', ARCHON_TELEMETRY_DISABLED: '1',
+        HOST: '127.0.0.1',
       });
     } finally {
       for (const name of Object.keys(planted)) delete process.env[name];
@@ -178,6 +179,35 @@ describe('launcher', () => {
     const place = standIn();
     writeFileSync(join(place.launch, name), '');
     expect(new Archon(place).run(['version'])).rejects.toThrow('must stay empty');
+  });
+
+  test.each([
+    ['HOST', 'HOST=0.0.0.0-secret'],
+    ['HOST', 'LOG_LEVEL=debug\r\n  export   HOST = "0.0.0.0-secret"'],
+    ['HOST', 'HOST: 0.0.0.0-secret'],
+    ['HOST', 'HOST\n=0.0.0.0-secret'],
+    ['HOST', 'export\nHOST=0.0.0.0-secret'],
+    ['HOST', '\uFEFFHOST=0.0.0.0-secret'],
+    ['HOST', 'NOTE="several\nlines"\nHOST=0.0.0.0-secret'],
+    ['ARCHON_TELEMETRY_DISABLED, PATH', 'ARCHON_TELEMETRY_DISABLED=secret\nPATH=/secret\nPATH=/secret'],
+  ])('does not start Archon when its settings file sets %s: %j', async (names, text) => {
+    const place = standIn();
+    writeFileSync(join(place.home, '.env'), text);
+    const error = await new Archon(place).run(['version']).then(() => undefined, (error: Error) => error);
+    expect(error?.message).toContain(`${join(place.home, '.env')} sets ${names}, which`);
+    expect(error?.message).not.toContain('secret');
+  });
+
+  test('starts Archon when its settings file sets nothing of the factory', async () => {
+    const place = standIn();
+    writeFileSync(join(place.home, '.env'), '# HOST=0.0.0.0\nLOG_LEVEL=debug\nMY_HOST=0.0.0.0\nHOSTNAME=x\nURL=http://x/?HOST=1\n');
+    expect((await new Archon(place).run(['version'])).code).toBe(0);
+  });
+
+  test('does not start Archon when its settings file cannot be read', async () => {
+    const place = standIn();
+    mkdirSync(join(place.home, '.env'));
+    await expect(new Archon(place).run(['version'])).rejects.toThrow('cannot be read');
   });
 
   test('an answer that is not JSON, says it failed, or takes too long is an error', async () => {

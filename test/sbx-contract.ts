@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CheckSandbox, runSbx, sbxProblem } from '../src/check-sandbox.ts';
+import { CheckSandbox, sbxProblem } from '../src/check-sandbox.ts';
+import { confirmBlock, readMachineDefaults, SANDBOX_DEFAULTS } from '../src/sandbox-defaults.ts';
+import { runSbx } from '../src/sbx.ts';
 import { tempDir } from './helpers.ts';
 
 /**
@@ -33,7 +35,7 @@ export function sbxContract(program: string): void {
     });
 
     test('create: a name can be used once', async () => {
-      const options = ['--name', sandbox.name, '--skills', 'off', '--no-input', '--no-progress'];
+      const options = ['--name', sandbox.name, ...SANDBOX_DEFAULTS, '--no-input', '--no-progress'];
       const { code, stderr } = await runSbx(program, ['create', 'shell', sandbox.folder, ...options], 120_000);
       expect(code).toBe(1);
       expect(stderr).toContain('already exists');
@@ -54,6 +56,22 @@ export function sbxContract(program: string): void {
       expect((await sandbox.exec(['sh', '-c', 'exit 7'])).code).toBe(7);
       expect((await sandbox.exec(['no-such-command'])).code).toBe(127);
       expect((await runSbx(program, ['exec', missing, 'true'])).code).toBe(125);
+    });
+
+    test('policy ls: shows the block the sandbox was made with, and no block for an unknown sandbox', async () => {
+      await confirmBlock(program, sandbox.name);
+      await expect(confirmBlock(program, missing)).rejects.toThrow(missing);
+    });
+
+    test('policy ls and settings ls: the rules and settings of the machine have a known form', async () => {
+      const { problems } = await readMachineDefaults(program);
+      expect(problems.filter(({ reason }) => reason.includes('known form'))).toEqual([]);
+    });
+
+    test('policy log: shows what was tried and blocked, at once', async () => {
+      expect(await sandbox.networkLog()).toEqual({ allowed: [], blocked: [] });
+      await sandbox.exec(['curl', '-s', '-m', '5', '--noproxy', '', 'http://host.docker.internal:9/']);
+      expect(await sandbox.networkLog()).toEqual({ allowed: [], blocked: ['localhost:9'] });
     });
 
     test('stop: keeps the files, and exec starts it again', async () => {

@@ -3,7 +3,7 @@ import { expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { exec } from '../src/exec.ts';
-import type { SmokeReport } from '../src/smoke-test.ts';
+import { SMOKE_CHECKS, type SmokeReport } from '../src/smoke-test.ts';
 import { tempDir } from '../test/helpers.ts';
 import { sandboxNames } from '../test/stand-ins.ts';
 import { readySbx } from './ready.ts';
@@ -31,6 +31,6 @@ test('the release installs, and every check runs, also the ones in a sandbox', a
   const { stdout } = await exec(join(home, 'bin', 'wozka'), args, { cwd: tempDir(), env, timeoutMs: 9 * 60_000 });
   const report = JSON.parse(stdout) as SmokeReport;
   expect(report.checks.filter(check => !check.ok || check.skipped !== undefined)).toEqual([]);
-  expect(report.checks.map(({ name }) => name)).toContain('sandbox isolation');
+  expect(report.checks.map(({ name }) => name)).toEqual(expect.arrayContaining(SMOKE_CHECKS.filter(check => check.needsSandbox).map(check => check.name)));
   expect(await sandboxNames(sbx)).toEqual(before);
 });

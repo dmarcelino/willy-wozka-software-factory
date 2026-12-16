@@ -1,5 +1,6 @@
 import { delimiter, isAbsolute } from 'node:path';
-import { exec } from './exec.ts';
+import { exec, type ExecResult } from './exec.ts';
+import { SYSTEM_PATH } from './layout.ts';
 
 export type SbxCheck =
   | { status: 'tested' | 'untested'; installed: string }
@@ -7,6 +8,18 @@ export type SbxCheck =
   | { status: 'unreadable'; reason: string };
 
 const INSTALL_DOCS = 'https://docs.docker.com/ai/sandboxes/install/';
+
+/** Each call opts out of sbx's telemetry. Its service has a setting of its own. */
+const OPT_OUT = { SBX_NO_TELEMETRY: '1' };
+
+/**
+ * Runs the user's sbx with their settings and sign-in. `program` is its full path. Passes no
+ * SSH_AUTH_SOCK on: sbx would give the sandbox it makes the agent behind it.
+ */
+export function runSbx(program: string, args: readonly string[], timeoutMs = 30_000, signal?: AbortSignal): Promise<ExecResult> {
+  const env = { PATH: SYSTEM_PATH, HOME: process.env.HOME ?? '/', ...OPT_OUT };
+  return exec(program, args, { cwd: '/', env, timeoutMs, signal });
+}
 
 /** The full path of the sbx on the user's PATH. A relative entry could name a folder an agent writes to, so it does not count. */
 export function findSbx(path = ''): string | undefined {
@@ -22,7 +35,7 @@ export async function checkSbx(tested: readonly string[], env: Record<string, st
   try {
     const result = await exec(program, ['version', '--json'], {
       cwd: '/',
-      env: { PATH, HOME: env.HOME ?? '/' },
+      env: { PATH, HOME: env.HOME ?? '/', ...OPT_OUT },
       timeoutMs: 10_000,
     });
     if (result.timedOut) return { status: 'unreadable', reason: 'sbx did not answer within 10 seconds' };

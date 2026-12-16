@@ -1,5 +1,6 @@
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
+import { join } from 'node:path';
 import { exec, type ExecResult } from './exec.ts';
 import { SYSTEM_PATH } from './layout.ts';
 
@@ -44,9 +45,21 @@ export class Archon {
       PATH: SYSTEM_PATH,
       TMPDIR: this.place.tmp,
       ARCHON_HOME: this.place.home,
+      // Its server would otherwise listen on every network of the machine, without a sign-in.
+      HOST: '127.0.0.1',
       DO_NOT_TRACK: '1',
       ARCHON_TELEMETRY_DISABLED: '1',
     };
+  }
+
+  /** Throws when the settings file in Archon's data sets something of the factory, because Archon would follow that file. */
+  checkSettings(): void {
+    const settings = join(this.place.home, '.env');
+    const env = this.environment();
+    const overridden = namesIn(settings).filter(name => name in env);
+    if (overridden.length > 0) {
+      throw new Error(`${settings} sets ${overridden.join(', ')}, which the factory sets itself. Archon was not started. Remove it from that file.`);
+    }
   }
 
   async run(args: readonly string[], timeoutMs = 60_000): Promise<ExecResult> {
@@ -54,6 +67,7 @@ export class Archon {
     if (unexpected.length > 0) {
       throw new Error(`${this.place.launch} must stay empty but holds ${unexpected.join(', ')}. Archon was not started.`);
     }
+    this.checkSettings();
     return await exec(this.place.program, args, {
       cwd: this.place.launch,
       env: this.environment(),
@@ -133,6 +147,23 @@ export class Archon {
     if (typeof answer.path !== 'string' || check !== 'ok') throw new Error('archon home backup did not confirm the copy');
     return answer.path;
   }
+}
+
+/**
+ * The variables Archon may read from a settings file, which win over its environment. Looks for
+ * everything its reader (dotenv 17) takes for a name, also inside a value of several lines, so it can
+ * name one too many but misses none.
+ */
+function namesIn(file: string): string[] {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new Error(`${file} cannot be read, so Archon was not started: ${(error as Error).message}`);
+  }
+  const names = text.replace(/\r\n?/g, '\n').matchAll(/^\s*(?:export\s+)?([\w.-]+)(?=\s*=|:\s)/gm);
+  return [...new Set([...names].map(match => match[1]!))];
 }
 
 export function shorten(text: string, limit = 2000): string {

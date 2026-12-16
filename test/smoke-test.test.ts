@@ -2,9 +2,10 @@ import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runSmokeTest, type SmokeCheck, SMOKE_CHECKS } from '../src/smoke-test.ts';
+import { SMOKE_TEST_TIMEOUT_MS } from '../src/transition.ts';
 import { exampleManifest, tempDir, writeProgram } from './helpers.ts';
 import { fillStandIn, type StandIn } from './releases.ts';
-import { type SbxStandIn, standInSbx } from './stand-ins.ts';
+import { machineRule, type SbxStandIn, standInSbx } from './stand-ins.ts';
 
 setDefaultTimeout(30_000);
 
@@ -16,12 +17,13 @@ function releaseWith(options: StandIn = {}, factory = '1.0.0') {
   return { manifest, release, scratch: tempDir() };
 }
 
+const IN_A_SANDBOX = ['sandbox isolation', 'sandbox network', 'sandbox host access', 'sandbox connectors', 'sandbox SSH agent'];
 const failed = (report: Awaited<ReturnType<typeof runSmokeTest>>) => report.checks.filter(check => !check.ok).map(check => check.name);
 
 test('a good release passes every check', async () => {
   const report = await runSmokeTest(releaseWith());
   expect(report).toMatchObject({ ok: true });
-  expect(report.checks.map(check => check.name)).toEqual(['versions', 'telemetry is off', 'Claude provider', 'host step', 'sandbox isolation']);
+  expect(report.checks.map(check => check.name)).toEqual(['versions', 'telemetry is off', 'Claude provider', 'host step', ...IN_A_SANDBOX]);
 });
 
 test.each([
@@ -32,7 +34,7 @@ test.each([
   const report = await runSmokeTest(releaseWith(options));
   expect(report.ok).toBe(false);
   expect(failed(report)).toEqual([name]);
-  expect(report.checks).toHaveLength(5);
+  expect(report.checks).toHaveLength(4 + IN_A_SANDBOX.length);
   expect(report.checks.find(check => !check.ok)?.output).not.toBe('');
 });
 
@@ -68,28 +70,84 @@ test('a check that takes too long fails, and what it started is ended', async ()
 
 describe('checks in a sandbox', () => {
   // The stand-in isolates nothing. These tests show what the check makes of an answer, not what a sandbox does.
-  const isolation = SMOKE_CHECKS.filter(check => check.needsSandbox);
-  async function runWith(options: SbxStandIn, checks: readonly SmokeCheck[] = isolation) {
-    const { program, sandboxes } = standInSbx(options);
+  const all = SMOKE_CHECKS.filter(check => check.needsSandbox);
+  const isolation = all.filter(check => check.name === 'sandbox isolation');
+  async function runWith(options: SbxStandIn, checks: readonly SmokeCheck[] = all) {
+    const { program, sandboxes, calls } = standInSbx(options);
     const report = await runSmokeTest({ ...releaseWith(), sbx: program }, checks);
-    return { report, left: await sandboxes() };
+    return { report, calls: calls(), left: await sandboxes() };
   }
 
-  test('pass when only the file in the folder can be read', async () => {
+  test('pass when nothing gets out', async () => {
     const { report, left } = await runWith({});
-    expect(report).toMatchObject({ ok: true, checks: [{ name: 'sandbox isolation', ok: true }] });
-    expect(report.checks[0]).not.toHaveProperty('skipped');
+    expect(report).toMatchObject({ ok: true, checks: IN_A_SANDBOX.map(name => ({ name, ok: true })) });
+    for (const check of report.checks) expect(check).not.toHaveProperty('skipped');
     expect(left).toEqual([]);
   });
 
   test.each([
-    ['the file outside can be read', { leaks: true }, 'could read a file outside the folder'],
-    ['the file inside cannot be read either', { break: 'exec' }, 'nothing was tested'],
-    ['only the first command does not run', { break: 'first exec' }, 'nothing was tested'],
-  ] as [string, SbxStandIn, string][])('fail when %s', async (_, options, message) => {
+    ['sandbox isolation', 'the file outside can be read', { leaks: 'files' }, 'could read a file outside the folder'],
+    ['sandbox isolation', 'only the first command does not run', { break: 'first exec' }, 'nothing was tested'],
+    ['sandbox network', 'the site answers', { leaks: 'network' }, 'could reach https://example.com/, example.com:443'],
+    ['sandbox network', 'the site answers only without the proxy', { leaks: 'direct' }, 'could reach https://example.com/'],
+    ['sandbox network', 'the address answers', { leaks: 'address' }, 'could reach http://1.1.1.1/, 1.1.1.1:80'],
+    ['sandbox host access', 'a server on the host answers', { leaks: 'host' }, 'could reach a server on this machine'],
+    ['sandbox connectors', 'their address answers', { leaks: 'connectors' }, 'could reach https://mcp-proxy.anthropic.com/'],
+    ['sandbox SSH agent', 'an agent shows a key', { leaks: 'agent' }, 'could reach an SSH agent'],
+    ['sandbox SSH agent', 'an agent without keys answers', { leaks: 'empty agent' }, 'could reach an SSH agent'],
+    ['sandbox SSH agent', 'the program that asks does not run', { break: 'ssh-add' }, 'nothing was tested'],
+  ] as [string, string, SbxStandIn, string][])('"%s" alone fails when %s', async (name, _, options, message) => {
     const { report, left } = await runWith(options);
-    expect(report).toMatchObject({ ok: false, checks: [{ name: 'sandbox isolation', ok: false, output: expect.stringContaining(message) }] });
+    expect(failed(report)).toEqual([name]);
+    expect(report.checks.find(check => !check.ok)?.output).toContain(message);
     expect(left).toEqual([]);
+  });
+
+  test.each([
+    ['nothing runs in the sandbox', { break: 'exec' }, IN_A_SANDBOX],
+    ['the program that connects does not run', { break: 'curl' }, ['sandbox network', 'sandbox host access', 'sandbox connectors']],
+  ] as [string, SbxStandIn, string[]][])('fail when %s', async (_, options, names) => {
+    const { report } = await runWith(options);
+    expect(failed(report)).toEqual(names);
+    for (const { ok, output } of report.checks) if (!ok) expect(output).toMatch(/nothing was tested|was not tested/);
+  });
+
+  test('do not use a sandbox without the block, and fail', async () => {
+    const { report, calls, left } = await runWith({ break: 'block' });
+    expect(failed(report)).toEqual(['sandbox defaults']);
+    expect(report.checks[0]?.output).toContain('does not list the block');
+    expect(report.checks.slice(1).map(({ name, skipped }) => [name, skipped])).toEqual(IN_A_SANDBOX.map(name => [name, 'The sandbox for it was not closed.']));
+    expect(calls.filter(call => call.startsWith('exec'))).toEqual([]);
+    expect(left).toEqual([]);
+  });
+
+  test('use a sandbox with the block also when sbx lists a rule the factory does not know', async () => {
+    const { report } = await runWith({ rules: [machineRule(['example.com'], { decision: 'ask' })] });
+    expect(report.checks.filter(check => !check.ok || check.skipped !== undefined)).toEqual([]);
+  });
+
+  test('run as well on a machine where a default does not hold, and only read its rules and settings', async () => {
+    const { report, calls } = await runWith({ rules: [machineRule(['**'])], settings: { 'telemetry.disabled': false } });
+    expect(report.checks.filter(check => !check.ok || check.skipped !== undefined)).toEqual([]);
+    const others = calls.filter(call => !/^(create|exec|rm|diagnose|ls) /.test(call)).map(call => call.replace(/wozka-check-\w+/, '<name>'));
+    expect(new Set(others)).toEqual(new Set(['policy ls <name> --json', 'policy log <name> --json --limit 0']));
+  });
+
+  test('leave no server behind on the host', async () => {
+    const serve = Bun.serve;
+    const ports: number[] = [];
+    Bun.serve = ((options: Parameters<typeof serve>[0]) => {
+      const server = serve(options);
+      ports.push(server.port!);
+      return server;
+    }) as typeof serve;
+    try {
+      await runWith({ leaks: 'host' });
+    } finally {
+      Bun.serve = serve;
+    }
+    expect(ports).toHaveLength(1);
+    await expect(fetch(`http://127.0.0.1:${ports[0]}/`)).rejects.toThrow();
   });
 
   test.each([
@@ -98,7 +156,7 @@ describe('checks in a sandbox', () => {
     ['no sandbox can be made', { break: 'create' }, 'the image could not be downloaded'],
   ] as [string, SbxStandIn, string][])('are skipped, with the reason, when %s', async (_, options, reason) => {
     const { report, left } = await runWith(options);
-    expect(report).toMatchObject({ ok: true, checks: [{ name: 'sandbox isolation', ok: true, skipped: expect.stringContaining(reason) }] });
+    expect(report).toMatchObject({ ok: true, checks: IN_A_SANDBOX.map(name => ({ name, ok: true, skipped: expect.stringContaining(reason) })) });
     expect(left).toEqual([]);
   });
 
@@ -141,6 +199,12 @@ describe('checks in a sandbox', () => {
 test('every check has a name of its own and a time limit', () => {
   expect(new Set(SMOKE_CHECKS.map(check => check.name)).size).toBe(SMOKE_CHECKS.length);
   for (const check of SMOKE_CHECKS) expect(check.timeoutMs).toBeGreaterThan(0);
+});
+
+test('the limit for the whole test is above those of all checks, and of making, checking and removing a sandbox', () => {
+  const checks = SMOKE_CHECKS.reduce((sum, check) => sum + check.timeoutMs, 0);
+  const sandbox = 120_000 + 4 * 30_000;
+  expect(SMOKE_TEST_TIMEOUT_MS).toBeGreaterThan(checks + sandbox);
 });
 
 test('the example in docs/smoke-test.md works as written', async () => {

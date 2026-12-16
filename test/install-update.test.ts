@@ -2,13 +2,14 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeChecksums } from '../scripts/build-release.ts';
-import { CheckSandbox, runSbx } from '../src/check-sandbox.ts';
+import { CheckSandbox } from '../src/check-sandbox.ts';
 import { exec } from '../src/exec.ts';
 import { takeLock } from '../src/lock.ts';
+import { runSbx } from '../src/sbx.ts';
 import { HOLD_REASON } from '../src/transition.ts';
 import { tempDir } from './helpers.ts';
 import { asUser, type StandIn, standInRelease } from './releases.ts';
-import { type SbxStandIn, standInSbx } from './stand-ins.ts';
+import { machineRule, type SbxStandIn, standInSbx } from './stand-ins.ts';
 
 setDefaultTimeout(60_000);
 
@@ -308,6 +309,21 @@ describe('wozka update', () => {
     expect((await updateTo(user, 'v2')).code).toBe(0);
   });
 
+  test("a settings file in Archon's data that overrides the factory: nothing is begun, and the message names it", async () => {
+    const { user, home } = userWithV1();
+    const settings = join(home, 'archon-home', '.env');
+    writeFileSync(settings, 'HOST=0.0.0.0\n');
+    const before = stateOf(home);
+    const result = await updateTo(user, 'v2');
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(`${settings} sets HOST`);
+    expect(result.stderr).not.toMatch(/hold|undone/);
+    expect(result.stdout).not.toContain('Getting version');
+    expect(stateOf(home)).toEqual(before);
+    rmSync(settings);
+    expect((await updateTo(user, 'v2')).code).toBe(0);
+  });
+
   describe('with checks in a sandbox', () => {
     const updateWith = (user: string, sbx: { dir: string }) =>
       asUser(user, join(user, '.wozka', 'bin', 'wozka'), ['update', '--from', release('v2')], { PATH: `/usr/bin:/bin:${sbx.dir}` });
@@ -323,10 +339,32 @@ describe('wozka update', () => {
     test('a file that can be read from the sandbox stops the update', async () => {
       const { user, home } = userWithV1();
       const before = stateOf(home);
-      const result = await updateWith(user, standInSbx({ leaks: true }));
+      const result = await updateWith(user, standInSbx({ leaks: 'files' }));
       expect(result.code).toBe(1);
       expect(result.stderr).toContain('Check "sandbox isolation" failed');
       expect(stateOf(home)).toEqual(before);
+    });
+
+    test.each([
+      ['the telemetry of the service is on', { settings: { 'telemetry.disabled': false } }, ['will not start on this machine', 'sbx settings set telemetry.disabled true']],
+      ['every site is allowed', { rules: [machineRule(['**'])] }, ['will not start on this machine', 'sbx policy rm network --id 0000-example']],
+      ['names with a wildcard are allowed', { rules: [machineRule(['*.example.com'])] }, ['*.example.com', 'Nothing has to be changed']],
+    ] as [string, SbxStandIn, string[]][])('when %s, the update goes on with one warning', async (_, options, shown) => {
+      const { user } = userWithV1();
+      const result = await updateWith(user, standInSbx(options));
+      expect(result.code).toBe(0);
+      for (const text of shown) expect(result.stderr).toContain(text);
+      expect(result.stderr.match(/^Warning: /gm)).toHaveLength(1);
+      expect(await versionOf(user)).toBe('2.0.0');
+    });
+
+    test('when sbx is not ready, nothing is said about its settings', async () => {
+      const { user } = userWithV1();
+      const sbx = standInSbx({ service: 'unavailable', settings: { 'telemetry.disabled': false } });
+      const result = await updateWith(user, sbx);
+      expect(result.code).toBe(0);
+      expect(result.stderr).not.toContain('will not start');
+      expect(sbx.calls().filter(call => /^(policy|settings)/.test(call))).toEqual([]);
     });
 
     test.each([
@@ -379,7 +417,7 @@ describe('wozka update', () => {
       const { user } = userWithV1();
       const result = await wozka(user, 'smoke-test', '--scratch', tempDir());
       expect(result.code).toBe(0);
-      expect(JSON.parse(result.stdout).checks.at(-1)).toMatchObject({ name: 'sandbox isolation', skipped: 'sbx was not found.' });
+      expect(JSON.parse(result.stdout).checks.at(-1)).toMatchObject({ name: 'sandbox SSH agent', skipped: 'sbx was not found.' });
     });
   });
 

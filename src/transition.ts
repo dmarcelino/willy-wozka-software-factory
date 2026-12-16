@@ -14,8 +14,8 @@ import type { SmokeReport } from './smoke-test.ts';
 /** How the factory recognizes its own hold, also after a crash. Keep it stable between versions. */
 export const HOLD_REASON = 'wozka update in progress (lifted by wozka update)';
 
-/** More than the limits of all checks together, and of making and removing a sandbox. */
-const SMOKE_TEST_TIMEOUT_MS = 20 * 60_000;
+/** More than the limits of all checks together, and of making and removing a sandbox. A newer version, with more checks, is held to it too. */
+export const SMOKE_TEST_TIMEOUT_MS = 30 * 60_000;
 
 /** The points at which a test can interrupt the sequence. */
 export type Step =
@@ -64,6 +64,8 @@ export async function transition(
     if (stop?.aborted) throw new Error('Stopped on request');
   };
   let manifest: Manifest;
+  // Before anything is begun: undoing would need the Archon that cannot be started.
+  liveArchon(layout).checkSettings();
   try {
     writeJournal(layout.journal, journal);
     checkpoint('recorded');

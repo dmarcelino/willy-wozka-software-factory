@@ -1,10 +1,12 @@
 import { realpathSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
+import { sbxProblem } from './check-sandbox.ts';
 import { activeVersion, claimHome, type Layout, prepareHome, releaseDir, SYSTEM_PATH } from './layout.ts';
 import { exec } from './exec.ts';
 import { takeLock } from './lock.ts';
 import { type Manifest, parseManifest } from './manifest.ts';
-import { checkSbx, sbxWarning } from './sbx.ts';
+import { defaultsWarnings, readMachineDefaults } from './sandbox-defaults.ts';
+import { checkSbx, findSbx, sbxWarning } from './sbx.ts';
 import { recover, transition, type TransitionOptions } from './transition.ts';
 import { compareVersions } from './version-number.ts';
 
@@ -80,6 +82,10 @@ async function installedManifest(layout: Layout, version: string): Promise<Manif
 async function warnAboutSbx({ env, warn }: CommandOptions, { sbxTested }: Manifest): Promise<void> {
   const warning = sbxWarning(await checkSbx(sbxTested, env), sbxTested);
   if (warning !== undefined) warn(warning);
+  // Reading its rules and settings would start a service that is stopped.
+  const program = findSbx(env.PATH);
+  if (program === undefined || (await sbxProblem(program)) !== undefined) return;
+  for (const line of defaultsWarnings(await readMachineDefaults(program))) warn(line);
 }
 
 /** The line that puts the factory on the PATH, or undefined when it is there. */
