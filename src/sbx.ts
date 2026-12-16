@@ -1,0 +1,60 @@
+import { exec } from './exec.ts';
+
+export type SbxCheck =
+  | { status: 'tested' | 'untested'; installed: string }
+  | { status: 'missing' }
+  | { status: 'unreadable'; reason: string };
+
+const INSTALL_DOCS = 'https://docs.docker.com/ai/sandboxes/install/';
+
+/** Reads the version of the sbx on the user's PATH. Its service does not have to run. */
+export async function checkSbx(tested: readonly string[], env: Record<string, string | undefined>): Promise<SbxCheck> {
+  const PATH = env.PATH ?? '';
+  const program = Bun.which('sbx', { PATH });
+  if (program === null) return { status: 'missing' };
+  try {
+    const result = await exec(program, ['version', '--json'], {
+      cwd: '/',
+      env: { PATH, HOME: env.HOME ?? '/' },
+      timeoutMs: 10_000,
+    });
+    if (result.timedOut) return { status: 'unreadable', reason: 'sbx did not answer within 10 seconds' };
+    const installed = clientVersion(result.stdout);
+    if (installed === undefined) return { status: 'unreadable', reason: 'sbx answered in an unexpected form' };
+    return { status: tested.includes(installed) ? 'tested' : 'untested', installed };
+  } catch (error) {
+    return { status: 'unreadable', reason: (error as Error).message };
+  }
+}
+
+function clientVersion(output: string): string | undefined {
+  try {
+    const answer = JSON.parse(output) as { client?: { version?: unknown } } | null;
+    const version = answer?.client?.version;
+    return typeof version === 'string' ? /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(version)?.[1] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** One line for `wozka version`. */
+export function describeSbx(check: SbxCheck, tested: readonly string[]): string {
+  const list = tested.join(', ');
+  switch (check.status) {
+    case 'tested':
+      return `sbx ${check.installed} (tested with this release)`;
+    case 'untested':
+      return `sbx ${check.installed} (not tested with this release, tested: ${list})`;
+    case 'missing':
+      return `sbx not installed (tested: ${list})`;
+    case 'unreadable':
+      return `sbx version could not be read: ${check.reason} (tested: ${list})`;
+  }
+}
+
+/** The warning an installation or update shows, or undefined when there is nothing to warn about. */
+export function sbxWarning(check: SbxCheck, tested: readonly string[]): string | undefined {
+  if (check.status === 'tested') return undefined;
+  const advice = check.status === 'missing' ? ` Sandboxes will not work until it is installed: ${INSTALL_DOCS}` : '';
+  return `Warning: ${describeSbx(check, tested)}.${advice}`;
+}

@@ -1,0 +1,47 @@
+# Spec Delta
+
+## Purpose
+
+Defines the environment in which the factory starts Archon, so that neither the developer's own settings nor files an agent can write decide how Archon behaves.
+
+## ADDED Requirements
+
+### Requirement: The factory's own Archon
+The factory SHALL start only the Archon of its active release, by its full path, with its data in the factory's folder.
+
+#### Scenario: Another Archon on the PATH
+- **WHEN** another `archon` comes first on the user's `PATH`
+- **THEN** the factory still starts its own
+
+#### Scenario: Archon data
+- **WHEN** the factory starts Archon for the first time
+- **THEN** Archon's data is created in the factory's folder and nothing is created in `~/.archon`
+
+### Requirement: A clean environment
+The factory SHALL start Archon with an environment it builds itself, holding only the variables it names. Variables from the user's shell are not passed on unless the factory names them.
+
+#### Scenario: Shell settings that would redirect Archon
+- **WHEN** the user's shell sets `DATABASE_URL`, `ARCHON_HOME` or `CLAUDE_BIN_PATH`
+- **THEN** the Archon started by the factory does not see those values
+
+#### Scenario: Credentials in the shell
+- **WHEN** the user's shell holds an API key or a GitHub token
+- **THEN** the Archon started by the factory does not receive it
+
+### Requirement: Telemetry off
+Every Archon process the factory starts SHALL have Archon's telemetry switched off.
+
+#### Scenario: Checking telemetry
+- **WHEN** the factory's Archon is asked for its telemetry status
+- **THEN** it reports that telemetry is off
+
+### Requirement: Start from a folder the factory owns
+The factory SHALL start Archon with a working folder that belongs to the factory and that no sandbox can write to. It SHALL NOT use the folder the user is in or a ticket's worktree as Archon's working folder.
+
+#### Scenario: Planted .env names Archon's settings
+- **WHEN** the user runs a factory command from a folder whose `.env` names `ARCHON_HOME` and `CLAUDE_BIN_PATH`
+- **THEN** Archon still uses the factory's data folder and the values the factory set
+
+#### Scenario: Planted .archon folder
+- **WHEN** the user runs `wozka install` or `wozka update` from a folder that holds an `.archon/` folder with its own configuration
+- **THEN** Archon does not read it

@@ -1,0 +1,141 @@
+import { readdirSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import { exec, type ExecResult } from './exec.ts';
+import { SYSTEM_PATH } from './layout.ts';
+
+export interface ArchonPlace {
+  /** The full path of the Archon program. */
+  program: string;
+  /** Archon's data folder. */
+  home: string;
+  /** The empty git repo Archon is started in. Never a folder an agent can write to. */
+  launch: string;
+  tmp: string;
+}
+
+export interface ActiveRun {
+  id: string;
+  workflow: string;
+  status: string;
+}
+
+export interface Hold {
+  reason: string | null;
+}
+
+/**
+ * The only way the factory starts Archon. Archon gets an environment built from nothing and a
+ * working folder the factory owns: Archon drops every variable that a `.env` in its working folder
+ * names, its own settings included, so that folder must not be one somebody else can write to.
+ */
+export class Archon {
+  constructor(
+    private readonly place: ArchonPlace,
+    private readonly signal?: AbortSignal
+  ) {}
+
+  environment(): Record<string, string> {
+    const { username, homedir } = userInfo();
+    return {
+      HOME: process.env.HOME ?? homedir,
+      USER: username,
+      LOGNAME: username,
+      LANG: 'en_US.UTF-8',
+      PATH: SYSTEM_PATH,
+      TMPDIR: this.place.tmp,
+      ARCHON_HOME: this.place.home,
+      DO_NOT_TRACK: '1',
+      ARCHON_TELEMETRY_DISABLED: '1',
+    };
+  }
+
+  async run(args: readonly string[], timeoutMs = 60_000): Promise<ExecResult> {
+    const unexpected = readdirSync(this.place.launch).filter(name => name !== '.git' && name !== '.DS_Store');
+    if (unexpected.length > 0) {
+      throw new Error(`${this.place.launch} must stay empty but holds ${unexpected.join(', ')}. Archon was not started.`);
+    }
+    return await exec(this.place.program, args, {
+      cwd: this.place.launch,
+      env: this.environment(),
+      timeoutMs,
+      signal: this.signal,
+    });
+  }
+
+  /** Runs a command that answers in JSON, and throws unless it succeeds with a JSON object. */
+  async json(args: readonly string[], timeoutMs?: number): Promise<Record<string, unknown>> {
+    const command = `archon ${args.slice(0, 2).join(' ')}`;
+    const result = await this.run([...args, '--json'], timeoutMs);
+    if (result.timedOut) throw new Error(`${command} did not answer in time`);
+    let answer: unknown;
+    try {
+      answer = JSON.parse(result.stdout);
+    } catch {
+      throw new Error(`${command} gave an answer that cannot be read: ${shorten(result.stdout || result.stderr)}`);
+    }
+    if (typeof answer !== 'object' || answer === null || Array.isArray(answer)) {
+      throw new Error(`${command} gave an answer that cannot be read: ${shorten(result.stdout)}`);
+    }
+    const object = answer as Record<string, unknown>;
+    if (result.code !== 0 || object.ok === false) {
+      const refusal = object.refusal as { message?: unknown } | undefined;
+      throw new Error(`${command} failed: ${shorten(String(object.error ?? refusal?.message ?? result.stderr))}`);
+    }
+    return object;
+  }
+
+  /** The runs that are running or about to start, in every project. */
+  async activeRuns(): Promise<ActiveRun[]> {
+    const active: ActiveRun[] = [];
+    for (const status of ['running', 'pending']) {
+      const answer = await this.json(['workflow', 'runs', '--all', '--status', status]);
+      const count = (answer.counts as Record<string, unknown> | undefined)?.[status];
+      if (!Array.isArray(answer.runs) || typeof count !== 'number') {
+        throw new Error('archon workflow runs gave an answer without runs or counts');
+      }
+      const runs = (answer.runs as Record<string, unknown>[]).map(run => ({
+        id: String(run.id),
+        workflow: String(run.workflow_name),
+        status,
+      }));
+      if (count > 0 && runs.length === 0) runs.push({ id: 'unknown', workflow: `${count} run(s)`, status });
+      active.push(...runs);
+    }
+    return active;
+  }
+
+  /** The hold on the whole install, if there is one. */
+  async installHold(): Promise<Hold | undefined> {
+    const { holds } = await this.json(['hold', 'list']);
+    if (!Array.isArray(holds)) throw new Error('archon hold list gave an answer without holds');
+    const hold = (holds as Record<string, unknown>[]).find(entry => entry.id === 'install');
+    return hold && { reason: typeof hold.reason === 'string' ? hold.reason : null };
+  }
+
+  /** Opens the data, which brings it up to this Archon's version. Throws when that fails. */
+  async openData(): Promise<void> {
+    await this.json(['workflow', 'runs', '--all']);
+  }
+
+  /** Stops new runs on the whole install. A hold that is already there stays as it is. */
+  async setHold(reason: string): Promise<void> {
+    await this.json(['hold', 'set', '--reason', reason]);
+  }
+
+  async liftHold(): Promise<void> {
+    await this.json(['hold', 'lift']);
+  }
+
+  /** Copies Archon's data into a new folder under `to` and returns that folder. */
+  async backup(to: string): Promise<string> {
+    const answer = await this.json(['home', 'backup', '--to', to], 10 * 60_000);
+    const check = (answer.database as Record<string, unknown> | undefined)?.quickCheck;
+    if (typeof answer.path !== 'string' || check !== 'ok') throw new Error('archon home backup did not confirm the copy');
+    return answer.path;
+  }
+}
+
+export function shorten(text: string, limit = 2000): string {
+  const trimmed = text.trim();
+  return trimmed.length > limit ? `${trimmed.slice(0, limit)} [...]` : trimmed;
+}

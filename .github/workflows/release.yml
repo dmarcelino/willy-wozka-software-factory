@@ -1,0 +1,72 @@
+# A version tag builds a release and leaves it as a draft. A person publishes it: docs/releasing.md.
+# A pull request runs the same build without the draft.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Runs code from this repo and the install scripts of Archon's dependencies. No secrets, read only.
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - name: Check that the tag is the version in package.json
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(bun --print 'require("./package.json").version')"
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run test
+      - name: Build the Archon package
+        run: bun run build:archon --work "$RUNNER_TEMP/archon" --out "$RUNNER_TEMP/archon-package.tar.gz"
+      - name: Install, update and escape tests with the real Archon
+        run: bun run test:e2e
+        env:
+          WOZKA_E2E_WORK: ${{ runner.temp }}/archon
+          WOZKA_E2E_PACKAGE: ${{ runner.temp }}/archon-package.tar.gz
+      - name: Build the release
+        run: bun run build:release --archon-package "$RUNNER_TEMP/archon-package.tar.gz" --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that may write releases. It runs nothing from this repo and does not check it out.
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - run: sha256sum --check --strict checksums.txt
+        working-directory: dist
+      - name: Create the draft
+        run: gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

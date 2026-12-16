@@ -1,0 +1,377 @@
+import { beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { writeChecksums } from '../scripts/build-release.ts';
+import { exec } from '../src/exec.ts';
+import { HOLD_REASON } from '../src/transition.ts';
+import { tempDir } from './helpers.ts';
+import { asUser, type StandIn, standInRelease } from './releases.ts';
+
+setDefaultTimeout(60_000);
+
+const releases = new Map<string, string>();
+/** Release folders by a short name. Built once, never changed by a test. */
+const RELEASES: Record<string, [version: string, options: StandIn]> = {
+  v1: ['1.0.0', {}],
+  v2: ['2.0.0', { schema: 2 }],
+  v3: ['3.0.0', { schema: 3 }],
+  'v2, live data breaks': ['2.0.0', { schema: 2, break: 'live' }],
+  'v2, copy breaks': ['2.0.0', { schema: 2, break: 'copy' }],
+  'v2, step breaks': ['2.0.0', { schema: 2, break: 'step' }],
+  'v2, telemetry on': ['2.0.0', { schema: 2, telemetry: 'enabled' }],
+  'v2, other provider': ['2.0.0', { schema: 2, provider: '0.0.1' }],
+  'v1, step breaks': ['1.0.0', { break: 'step' }],
+  'v1, live data breaks': ['1.0.0', { break: 'live' }],
+};
+let installedTemplate: string;
+
+beforeAll(async () => {
+  for (const [name, [version, options]] of Object.entries(RELEASES)) releases.set(name, await standInRelease(version, options));
+  installedTemplate = tempDir();
+  const result = await installer(installedTemplate, release('v1'));
+  if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+});
+
+const release = (name: string): string => releases.get(name)!;
+
+function installer(user: string, from: string, env: Record<string, string> = {}) {
+  return asUser(user, '/bin/bash', [join(import.meta.dir, '..', 'install.sh')], { WOZKA_RELEASE_URL: from, ...env });
+}
+
+/** A user folder with version 1 installed and some data in it. */
+function userWithV1(data: string[] = ['run=7|example|completed']) {
+  const user = join(tempDir(), 'user');
+  cpSync(installedTemplate, user, { recursive: true, verbatimSymlinks: true });
+  const home = join(user, '.wozka');
+  appendFileSync(join(home, 'archon-home', 'archon.db'), data.map(line => `${line}\n`).join(''));
+  writeFileSync(join(home, 'archon-home', 'config.yaml'), 'written by the user\n');
+  return { user, home };
+}
+
+const wozka = (user: string, ...args: string[]) => asUser(user, join(user, '.wozka', 'bin', 'wozka'), args);
+const updateTo = (user: string, name: string) => wozka(user, 'update', '--from', release(name));
+const dataOf = (home: string) => readFileSync(join(home, 'archon-home', 'archon.db'), 'utf8');
+
+/** Both versions, as reported by the programs themselves. They always have to be of one release. */
+async function versionOf(user: string): Promise<string> {
+  const home = join(user, '.wozka');
+  const { stdout } = await wozka(user, 'version', '--json');
+  const factory = JSON.parse(stdout).manifest.factory as string;
+  const archon = await asUser(user, join(home, 'current', 'archon', 'archon'), ['version'], { ARCHON_HOME: join(user, 'unused') });
+  expect(archon.stdout).toContain(`Archon CLI v0.20.0-wozka.${factory}\n`);
+  expect(readFileSync(join(home, 'archon-home', 'plugins', 'provider-version'), 'utf8')).toBe(`0.20.0-wozka.${factory}`);
+  return factory;
+}
+
+/** What has to be the same after an update that did not go through. */
+function stateOf(home: string) {
+  return {
+    data: dataOf(home),
+    config: readFileSync(join(home, 'archon-home', 'config.yaml'), 'utf8'),
+    home: readdirSync(home).sort(),
+    archonHome: readdirSync(join(home, 'archon-home')).sort(),
+    releases: readdirSync(join(home, 'releases')),
+    backups: readdirSync(join(home, 'backups')),
+    tmp: readdirSync(join(home, 'tmp')),
+  };
+}
+
+describe('wozka install', () => {
+  test('sets up everything in the factory folder, for the user only', async () => {
+    const user = tempDir();
+    const result = await installer(user, release('v1'));
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('Installed wozka 1.0.0 with Archon 0.20.0-wozka.1.0.0');
+    expect(result.stdout).toContain(`export PATH="${user}/.wozka/bin:$PATH"`);
+    expect(result.stderr).toContain('sbx not installed');
+    expect(readdirSync(user)).toEqual(['.wozka']);
+    const home = join(user, '.wozka');
+    expect(statSync(home).mode & 0o777).toBe(0o700);
+    expect(await versionOf(user)).toBe('1.0.0');
+    expect(dataOf(home)).toBe('schema=1\n');
+    expect(readdirSync(join(home, 'tmp'))).toEqual([]);
+    expect(existsSync(join(home, 'update.json'))).toBe(false);
+  });
+
+  test('uses WOZKA_HOME, and finds it again without the variable', async () => {
+    const user = tempDir();
+    const place = join(user, 'another place', 'factory');
+    expect((await installer(user, release('v1'), { WOZKA_HOME: place })).code).toBe(0);
+    expect(readdirSync(user)).toEqual(['another place']);
+    const result = await asUser(user, join(place, 'bin', 'wozka'), ['update', '--from', release('v2')]);
+    expect(result.code).toBe(0);
+    expect(readdirSync(user)).toEqual(['another place']);
+  });
+
+  test('refuses a folder that holds something else, and a relative one', async () => {
+    const user = tempDir();
+    writeFileSync(join(user, 'notes.txt'), 'mine');
+    const taken = await installer(user, release('v1'), { WOZKA_HOME: user });
+    expect(taken.code).toBe(1);
+    expect(taken.stderr).toContain('is not a factory folder');
+    expect(readdirSync(user)).toEqual(['notes.txt']);
+    expect((await installer(user, release('v1'), { WOZKA_HOME: 'factory' })).stderr).toContain('absolute path');
+    expect(readdirSync(user)).toEqual(['notes.txt']);
+  });
+
+  test('does not print the PATH line when it is not needed', async () => {
+    const user = tempDir();
+    mkdirSync(join(user, '.wozka', 'bin'), { recursive: true });
+    mkdirSync(join(user, '.wozka', 'releases'));
+    const result = await installer(user, release('v1'), { PATH: `/usr/bin:/bin:/usr/sbin:/sbin:${user}/.wozka/bin` });
+    expect(result.code).toBe(0);
+    expect(result.stdout).not.toContain('export PATH');
+  });
+
+  test('leaves a working installation as it is', async () => {
+    const { user, home } = userWithV1();
+    const before = stateOf(home);
+    const result = await installer(user, release('v2'));
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('wozka 1.0.0 is already installed');
+    expect(result.stdout).toContain('wozka update');
+    expect(stateOf(home)).toEqual(before);
+    expect(await versionOf(user)).toBe('1.0.0');
+  });
+
+  test.each([
+    ['v1, step breaks', 'Check "host step" failed'],
+    ['v1, live data breaks', "could not open the factory's data"],
+  ])('%s: leaves no active version, and a good release installs afterwards', async (name, message) => {
+    const user = tempDir();
+    const result = await installer(user, release(name));
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(message);
+    expect(existsSync(join(user, '.wozka', 'bin', 'wozka'))).toBe(false);
+    expect(readdirSync(join(user, '.wozka', 'releases'))).toEqual([]);
+    expect((await installer(user, release('v1'))).code).toBe(0);
+    expect(await versionOf(user)).toBe('1.0.0');
+  });
+
+  const steps = ['recorded', 'fetched', 'tested', 'release in place', 'switching', 'switched', 'confirmed', 'hold lifted', 'cleaned up'];
+  test.each(steps)('killed at "%s": installing again completes it', async step => {
+    const user = tempDir();
+    await drive('install', join(user, '.wozka'), release('v1'), step);
+    const again = await installer(user, release('v1'));
+    expect(again.stderr).not.toContain('Error');
+    expect(again.code).toBe(0);
+    expect(await versionOf(user)).toBe('1.0.0');
+    expect(readdirSync(join(user, '.wozka', 'releases'))).toEqual(['1.0.0']);
+    expect(existsSync(join(user, '.wozka', 'update.json'))).toBe(false);
+  });
+});
+
+describe('release files are checked before use', () => {
+  /** A copy of release 1 with one thing changed. */
+  async function changed(change: (folder: string) => void | Promise<void>): Promise<string> {
+    const folder = join(tempDir(), 'release');
+    cpSync(release('v1'), folder, { recursive: true });
+    await change(folder);
+    return folder;
+  }
+  const PACKAGE = 'archon-package-darwin-arm64.tar.gz';
+  const dropLine = (file: string) => (folder: string) => {
+    const path = join(folder, 'checksums.txt');
+    writeFileSync(path, readFileSync(path, 'utf8').split('\n').filter(line => !line.endsWith(file)).join('\n'));
+  };
+
+  test.each([
+    ['a damaged factory', (f: string) => appendFileSync(join(f, 'wozka-darwin-arm64'), 'x'), 'wozka-darwin-arm64 is damaged'],
+    ['a damaged package', (f: string) => appendFileSync(join(f, PACKAGE), 'x'), `${PACKAGE} is damaged`],
+    ['no checksum for the factory', dropLine('wozka-darwin-arm64'), 'no checksum for wozka-darwin-arm64'],
+    ['no checksum for the package', dropLine(PACKAGE), `no checksum for ${PACKAGE}`],
+    ['a package with a checksum, but not the one in the factory', async (f: string) => {
+      appendFileSync(join(f, PACKAGE), 'x');
+      await writeChecksums(f);
+    }, `${PACKAGE} is damaged or not the expected file`],
+    ['a missing package', (f: string) => rmSync(join(f, PACKAGE)), 'does not exist'],
+  ] as [string, (f: string) => void, string][])('%s: installs nothing', async (_name, change, message) => {
+    const user = tempDir();
+    const result = await installer(user, await changed(change));
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(message);
+    expect(existsSync(join(user, '.wozka', 'bin', 'wozka'))).toBe(false);
+    if (existsSync(join(user, '.wozka'))) expect(readdirSync(join(user, '.wozka', 'releases'))).toEqual([]);
+  });
+
+  test('a download that breaks off installs nothing, and a complete one installs', async () => {
+    let breakOff = true;
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(request) {
+        const path = join(release('v1'), new URL(request.url).pathname);
+        if (!breakOff || !path.endsWith(PACKAGE)) return new Response(Bun.file(path));
+        const part = readFileSync(path).subarray(0, 500);
+        return new Response(part);
+      },
+    });
+    try {
+      const from = `http://127.0.0.1:${server.port}`;
+      const user = tempDir();
+      const result = await installer(user, from);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(PACKAGE);
+      expect(existsSync(join(user, '.wozka', 'bin', 'wozka'))).toBe(false);
+      breakOff = false;
+      expect((await installer(user, from)).code).toBe(0);
+      expect(await versionOf(user)).toBe('1.0.0');
+    } finally {
+      await server.stop(true);
+    }
+  });
+});
+
+describe('wozka update', () => {
+  test('moves the factory and Archon together and keeps the data', async () => {
+    const { user, home } = userWithV1();
+    const result = await updateTo(user, 'v2');
+    expect(result.stderr).not.toContain('Error');
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('Updated wozka 1.0.0 to 2.0.0');
+    expect(result.stdout).toContain('Updated Archon 0.20.0-wozka.1.0.0 to 0.20.0-wozka.2.0.0');
+    expect(await versionOf(user)).toBe('2.0.0');
+    expect(dataOf(home)).toBe('schema=2\nrun=7|example|completed\n');
+  });
+
+  test('does nothing when it is up to date, refuses an older release, and says when it cannot look', async () => {
+    const { user, home } = userWithV1();
+    expect((await updateTo(user, 'v2')).code).toBe(0);
+    const before = stateOf(home);
+    const same = await updateTo(user, 'v2');
+    expect(same).toMatchObject({ code: 0 });
+    expect(same.stdout).toContain('2.0.0 is the latest version');
+    const older = await updateTo(user, 'v1');
+    expect(older.code).toBe(1);
+    expect(older.stderr).toContain('Version 1.0.0 is older than the installed 2.0.0');
+    const unreachable = await wozka(user, 'update', '--from', 'http://127.0.0.1:9');
+    expect(unreachable.code).toBe(1);
+    expect(unreachable.stderr).toContain('could not be reached');
+    expect((await wozka(user, 'update', '--from', 'http://releases.example')).stderr).toContain('not an https address');
+    expect(stateOf(home)).toEqual(before);
+  });
+
+  test('two in a row leave the last two releases and one copy of the data', async () => {
+    const { user, home } = userWithV1();
+    expect((await updateTo(user, 'v2')).code).toBe(0);
+    expect((await updateTo(user, 'v3')).code).toBe(0);
+    expect(readdirSync(join(home, 'releases')).sort()).toEqual(['2.0.0', '3.0.0']);
+    const backups = readdirSync(join(home, 'backups'));
+    expect(backups).toHaveLength(1);
+    expect(readFileSync(join(home, 'backups', backups[0]!, 'archon.db'), 'utf8')).toContain('schema=2');
+  });
+
+  test.each(['running', 'pending'])('refuses while a run is %s, and names it', async status => {
+    const { user, home } = userWithV1([`run=42|example|${status}`]);
+    const before = stateOf(home);
+    const result = await updateTo(user, 'v2');
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(`42  example  ${status}`);
+    expect(stateOf(home)).toEqual(before);
+  });
+
+  test('refuses when it cannot find out whether a run is active', async () => {
+    const { user, home } = userWithV1();
+    writeFileSync(join(home, 'archon-home', 'unreadable-runs'), '');
+    const before = stateOf(home);
+    const result = await updateTo(user, 'v2');
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('Cannot find out whether a run is active');
+    expect(stateOf(home)).toEqual(before);
+  });
+
+  test.each(['v2', 'v2, live data breaks', 'v2, step breaks'])('a hold that was already there stays (%s)', async name => {
+    const { user, home } = userWithV1(['hold=set by a person']);
+    await updateTo(user, name);
+    expect(dataOf(home)).toContain('hold=set by a person\n');
+    expect(dataOf(home)).not.toContain(HOLD_REASON);
+  });
+
+  test.each([
+    ['v2, copy breaks', 'Check "existing data" failed'],
+    ['v2, step breaks', 'Check "host step" failed'],
+    ['v2, telemetry on', 'Check "telemetry is off" failed'],
+    ['v2, other provider', 'Check "Claude provider" failed'],
+    ['v2, live data breaks', 'Version 1.0.0 is active again with its data as it was before the update'],
+  ])('%s: version 1 stays with its data, and no hold is left', async (name, message) => {
+    const { user, home } = userWithV1();
+    const before = stateOf(home);
+    const result = await updateTo(user, name);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(message);
+    expect(stateOf(home)).toEqual(before);
+    expect(await versionOf(user)).toBe('1.0.0');
+    expect((await updateTo(user, 'v2')).code).toBe(0);
+  });
+
+  test('only one at a time', async () => {
+    const { user, home } = userWithV1();
+    const [first, second] = await Promise.all([updateTo(user, 'v2'), updateTo(user, 'v2')]);
+    const codes = [first.code, second.code].sort();
+    const output = first.stderr + second.stderr + first.stdout + second.stdout;
+    expect(codes).toEqual([0, 1]);
+    expect(output).toContain('Another installation or update is running');
+    expect(dataOf(home)).not.toContain('hold=');
+  });
+
+  const steps = [
+    'recorded', 'fetched', 'held', 'quiet', 'backed up', 'tested', 'release in place', 'switching', 'switched', 'confirmed',
+    'hold lifted', 'cleaned up',
+  ];
+  test.each(steps)('killed at "%s": the factory works, and the next update completes', async step => {
+    const { user, home } = userWithV1();
+    await drive('update', home, release('v2'), step);
+    expect(['1.0.0', '2.0.0']).toContain(await versionOf(user));
+    const next = await updateTo(user, 'v2');
+    expect(next.stderr).not.toContain('Error');
+    expect(next.code).toBe(0);
+    expect(await versionOf(user)).toBe('2.0.0');
+    expect(dataOf(home)).toBe('schema=2\nrun=7|example|completed\n');
+    expect(existsSync(join(home, 'update.json'))).toBe(false);
+    expect(readdirSync(join(home, 'releases')).sort()).toEqual(['1.0.0', '2.0.0']);
+    expect(readdirSync(join(home, 'backups'))).toHaveLength(1);
+  });
+
+  test.each(['switched', 'returning', 'data restored', 'switched back'])(
+    'killed at "%s" with a release that cannot open the data: the next update goes back to version 1',
+    async step => {
+      const { user, home } = userWithV1();
+      const before = stateOf(home);
+      await drive('update', home, release('v2, live data breaks'), step);
+      const next = await updateTo(user, 'v2, live data breaks');
+      expect(next.code).toBe(1);
+      expect(await versionOf(user)).toBe('1.0.0');
+      expect(stateOf(home)).toEqual(before);
+      expect((await updateTo(user, 'v2')).code).toBe(0);
+    }
+  );
+
+  test('work done after going back is not undone by a later recovery', async () => {
+    const { user, home } = userWithV1();
+    await drive('update', home, release('v2, live data breaks'), 'switched back');
+    appendFileSync(join(home, 'archon-home', 'archon.db'), 'run=8|later|completed\n');
+    expect((await updateTo(user, 'v2')).code).toBe(0);
+    expect(dataOf(home)).toContain('run=8|later|completed');
+  });
+
+  test('stopped by the user before the switch: nothing has changed', async () => {
+    const { user, home } = userWithV1();
+    const before = stateOf(home);
+    const program = join(home, 'bin', 'wozka');
+    const child = Bun.spawn([program, 'update', '--from', release('v2')], { env: { HOME: user, PATH: '/usr/bin:/bin' }, stdout: 'pipe', stderr: 'pipe' });
+    for await (const chunk of child.stdout) {
+      if (new TextDecoder().decode(chunk).includes('Getting version')) break;
+    }
+    child.kill('SIGINT');
+    expect(await child.exited).toBe(1);
+    expect(await new Response(child.stderr).text()).toContain('Stopped on request');
+    expect(stateOf(home)).toEqual(before);
+  });
+});
+
+/** Runs the command and expects it to be killed at `step`. */
+async function drive(command: 'install' | 'update', home: string, from: string, step: string): Promise<void> {
+  const args = ['--no-env-file', join(import.meta.dir, 'driver.ts'), command, home, from, step];
+  const result = await exec(process.execPath, args, { cwd: '/', env: { HOME: join(home, '..'), PATH: '/usr/bin:/bin' }, timeoutMs: 60_000 });
+  if (result.code !== null) throw new Error(`Not killed at "${step}":\n${result.stdout}${result.stderr}`);
+}
