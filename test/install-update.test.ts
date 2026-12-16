@@ -85,6 +85,7 @@ describe('wozka install', () => {
     expect(result.stdout).toContain('Installed wozka 1.0.0 with Archon 0.20.0-wozka.1.0.0');
     expect(result.stdout).toContain(`export PATH="${user}/.wozka/bin:$PATH"`);
     expect(result.stderr).toContain('sbx not installed');
+    expect(result.stdout).not.toContain('sbx');
     expect(readdirSync(user)).toEqual(['.wozka']);
     const home = join(user, '.wozka');
     expect(statSync(home).mode & 0o777).toBe(0o700);

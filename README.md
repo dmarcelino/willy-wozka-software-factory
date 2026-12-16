@@ -20,6 +20,10 @@ You also need [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/install/) 
 
 The programs are not signed with an Apple developer certificate. Installed with the command above, macOS runs them without asking. A copy downloaded with a browser does not start: macOS rejects it (tried with Chrome on macOS 27.2). Use the installer.
 
+## Commands
+
+`wozka help` lists the commands. `wozka help <command>` shows what one of them does and accepts.
+
 ## Update
 
 ```bash
@@ -61,7 +65,7 @@ To build a release and run the tests with the real Archon, see [docs/releasing.m
 Run the program from source:
 
 ```bash
-bun --no-env-file src/main.ts version
+bun --no-env-file src/main.ts help
 ```
 
 ## Licence

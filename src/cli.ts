@@ -1,56 +1,36 @@
-import { realpathSync } from 'node:fs';
-import { dirname, isAbsolute } from 'node:path';
-import { parseArgs } from 'node:util';
-import { type CommandOptions, install, update } from './commands.ts';
-import { layoutOf, resolveHome } from './layout.ts';
-import type { Manifest } from './manifest.ts';
-import { releaseSource } from './release.ts';
-import { checkSbx, describeSbx } from './sbx.ts';
-import { runSmokeTest } from './smoke-test.ts';
+import { install, update } from './cli/change.ts';
+import { asksForHelp, type CliContext, type Command, type Description, helpOf, listOf, UsageError } from './cli/command.ts';
+import { smokeTest } from './cli/smoke-test.ts';
+import { version } from './cli/version.ts';
 
-export interface CliContext {
-  /** The manifest of this program, or undefined when it runs from source. */
-  manifest: Manifest | undefined;
-  env: Record<string, string | undefined>;
-  out: (line: string) => void;
-  err: (line: string) => void;
-}
+/** Every command except `help`. A new command gets a file in `src/cli/` and a place here. */
+export const COMMANDS: readonly Command[] = [version, install, update, smokeTest];
 
-const USAGE = `Usage: wozka <command>
-
-Commands:
-  version [--json]   Show the versions of the factory, Archon and sbx
-  install            Install this version, normally started by the installer script
-  update             Update the factory and its Archon to the latest release
-  help               Show this text
-
-Options of install and update:
-  --from <place>     Take the release from a folder or URL instead of GitHub`;
+/** Help is answered before anything is parsed, so `help` is described like a command but never run as one. */
+const HELP: Description = {
+  name: 'help',
+  summary: 'Show the commands, or what one command does',
+  arguments: [{ name: 'command', optional: true, help: 'The command to explain' }],
+};
 
 /** Runs one command and returns the exit code: 0 for success, 1 for a failure, 2 for wrong usage. */
-export async function runCli(argv: readonly string[], context: CliContext): Promise<number> {
-  const [command, ...args] = argv;
+export async function runCli(argv: readonly string[], context: CliContext, commands = COMMANDS): Promise<number> {
+  const all = [...commands, HELP];
+  const [first, ...args] = argv;
+  if (first === undefined) {
+    context.err(listOf(all));
+    return 2;
+  }
   try {
-    switch (command) {
-      case 'version':
-        return await version(args, context);
-      case 'install':
-      case 'update':
-        return await change(command, args, context);
-      case 'smoke-test':
-        return await smokeTest(args, context);
-      case 'help':
-      case '--help':
-      case '-h':
-        context.out(USAGE);
-        return 0;
-      default:
-        context.err(command === undefined ? USAGE : `Unknown command "${command}".\n\n${USAGE}`);
-        return 2;
+    if (first === 'help' || asksForHelp(argv)) {
+      const topic = helpTopic(first, args);
+      context.out(topic === undefined ? listOf(all) : helpOf(find(all, topic)));
+      return 0;
     }
+    return await find(commands, commandName(first)).run(args, context);
   } catch (error) {
-    if (isUsageError(error)) {
-      context.err(`${(error as Error).message}\n\n${USAGE}`);
+    if (error instanceof UsageError) {
+      context.err(`${error.message}\nSee: wozka help${error.command === undefined ? '' : ` ${error.command}`}`);
       return 2;
     }
     context.err(`Error: ${(error as Error).message}`);
@@ -58,63 +38,20 @@ export async function runCli(argv: readonly string[], context: CliContext): Prom
   }
 }
 
-function isUsageError(error: unknown): boolean {
-  return error instanceof Error && 'code' in error && String(error.code).startsWith('ERR_PARSE_ARGS');
+/** The command to explain, or undefined for the list. Options next to it do not matter. */
+function helpTopic(first: string, args: readonly string[]): string | undefined {
+  const isHelp = first === 'help' || asksForHelp([first]);
+  if (first === 'help' && args[0] !== undefined && asksForHelp([args[0]])) return 'help';
+  const word = isHelp ? args[0] : commandName(first);
+  return word?.startsWith('-') ? undefined : word;
 }
 
-async function version(args: string[], { manifest, env, out }: CliContext): Promise<number> {
-  const { values } = parseArgs({ args, options: { json: { type: 'boolean' } }, strict: true });
-  if (manifest === undefined) {
-    out(values.json ? JSON.stringify({ manifest: null }) : 'wozka, running from source (not a release build)');
-    return 0;
-  }
-  const sbx = await checkSbx(manifest.sbxTested, env);
-  if (values.json) {
-    out(JSON.stringify({ manifest, sbx }, null, 2));
-  } else {
-    out(`wozka ${manifest.factory}`);
-    out(`Archon ${manifest.archon.version} (commit ${manifest.archon.commit})`);
-    out(describeSbx(sbx, manifest.sbxTested));
-  }
-  return 0;
+function commandName(first: string): string {
+  return first === '--version' ? 'version' : first;
 }
 
-async function change(command: 'install' | 'update', args: string[], { manifest, env, out, err }: CliContext): Promise<number> {
-  const { values } = parseArgs({ args, options: { from: { type: 'string' } }, strict: true });
-  const stop = new AbortController();
-  const onSignal = () => {
-    err('Stopping. Please wait while this ends in a working state.');
-    stop.abort();
-  };
-  const options: CommandOptions = {
-    layout: layoutOf(resolveHome(env)),
-    source: releaseSource(values.from),
-    env,
-    log: out,
-    warn: err,
-    stop: stop.signal,
-  };
-  process.on('SIGINT', onSignal).on('SIGTERM', onSignal);
-  try {
-    if (command === 'update') {
-      await update(options);
-    } else {
-      if (manifest === undefined) throw new Error('Only a release build can be installed, not the source');
-      await install(options, { program: process.execPath, manifest });
-    }
-  } finally {
-    process.off('SIGINT', onSignal).off('SIGTERM', onSignal);
-  }
-  return 0;
-}
-
-/** Internal. An older factory calls this on the version it is about to install: see docs/smoke-test.md. */
-async function smokeTest(args: string[], { manifest, out }: CliContext): Promise<number> {
-  const { values } = parseArgs({ args, options: { scratch: { type: 'string' }, backup: { type: 'string' } }, strict: true });
-  if (manifest === undefined) throw new Error('Only a release build can be tested, not the source');
-  if (!values.scratch || !isAbsolute(values.scratch)) throw new Error('--scratch must name an empty folder by its full path');
-  const release = dirname(realpathSync(process.execPath));
-  const report = await runSmokeTest({ manifest, release, scratch: values.scratch, backup: values.backup });
-  out(JSON.stringify(report, null, 2));
-  return report.ok ? 0 : 1;
+function find<T extends Description>(commands: readonly T[], name: string): T {
+  const found = commands.find(command => command.name === name);
+  if (found === undefined) throw new UsageError(`Unknown command "${name}"`);
+  return found;
 }
