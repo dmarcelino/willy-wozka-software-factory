@@ -47,7 +47,7 @@ Group 1 comes first and can change the design. If 1.1, 1.2 or 1.3 fails, stop an
 - [x] 7.1 Add downloading from GitHub releases or `--from`, with the hash checks. Done when tests cover a damaged file, a missing checksum, an interrupted download and a package that differs from the manifest, each leaving nothing installed
 - [x] 7.2 Add `wozka install`. Done when tests cover a first installation, a failing smoke test, an existing installation, and continuing after an interruption
 - [x] 7.3 Write the installer script: platform check, download, verification, then `wozka install`. Done when it passes against a local release folder, and stops before downloading the factory on another platform
-- [ ] 7.4 Check on a Mac whether macOS runs the programs without a prompt after the installer script, and after a download with a browser. Done when both results are in the README's installation section
+- [x] 7.4 Check on a Mac whether macOS runs the programs without a prompt after the installer script, and after a download with a browser. Done when both results are in the README's installation section
 
 ## 8. Update
 
