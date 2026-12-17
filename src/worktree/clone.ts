@@ -2,16 +2,18 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Git, initRepo, type Lfs, NETWORK_LIMIT_MS } from '../git.ts';
-import { visibleName } from '../guard/visible.ts';
+import { keychainTokens, notValid, type Tokens } from '../github/token.ts';
 import type { Layout } from '../layout.ts';
 import { waitForLock } from '../lock.ts';
+import { visibleName } from '../visible.ts';
 import { checkedRepo, cloneFolder, ticketBranch } from './names.ts';
 
 /** Where a repo and its LFS files come from. */
 export interface Remote {
   url: string;
   lfsUrl: string;
-  protocol?: 'file';
+  /** Only tests use another than HTTPS. */
+  protocol?: 'file' | 'http';
 }
 
 export function onGitHub(repo: string): Remote {
@@ -26,6 +28,8 @@ export interface RemoteBranches {
   /** The default branch, unless the repo is empty. */
   main: string | undefined;
   names: string[];
+  /** The latest commit of each. */
+  commits: ReadonlyMap<string, string>;
 }
 
 export type FileKind = 'file' | 'link' | 'submodule';
@@ -41,6 +45,8 @@ export interface CloneOptions {
   remote?: ((repo: string) => Remote) | undefined;
   /** The user's git-lfs, by its full path. */
   gitLfs?: string | undefined;
+  /** Where the GitHub token of a repo comes from. By default the keychain of the developer. */
+  tokens?: Tokens | undefined;
   signal?: AbortSignal | undefined;
   /** How long to wait for another that uses the clone. */
   waitMs?: number | undefined;
@@ -58,11 +64,14 @@ export class Clone {
   private constructor(
     readonly repo: string,
     readonly dir: string,
-    { remote = onGitHub, gitLfs, signal }: CloneOptions
+    { remote = onGitHub, gitLfs, tokens, signal }: CloneOptions
   ) {
     this.remote = remote(repo);
     const lfs: Lfs | undefined = gitLfs === undefined ? undefined : { program: gitLfs, url: this.remote.lfsUrl };
-    this.git = new Git(dir, { lfs, signal, protocol: this.remote.protocol });
+    const { url, protocol } = this.remote;
+    // A token from the keychain is only for GitHub, also when a test uses another server.
+    const from = tokens ?? (url === onGitHub(repo).url ? keychainTokens() : undefined);
+    this.git = new Git(dir, { lfs, signal, protocol, signIn: from && { url, token: () => from(repo), refused: notValid(repo) } });
   }
 
   /** Does `work` while nothing else of the factory uses the clone. Makes the clone when there is none. */
@@ -120,6 +129,27 @@ export class Clone {
     });
   }
 
+  /** Those of the names that the rules of a commit keep in LFS. */
+  async inLfs(commit: string, names: readonly string[]): Promise<string[]> {
+    if (names.length === 0) return [];
+    // The rules are read from an index, because git before 2.41 cannot take them from a commit, and does not say so.
+    const index = join(this.dir, 'wozka-rules-index');
+    const remove = () => [index, `${index}.lock`].forEach(file => rmSync(file, { force: true }));
+    const found: string[] = [];
+    remove();
+    try {
+      await this.git.text(['read-tree', commit], { index });
+      for (let i = 0; i < names.length; i += 100) {
+        // `<name>`, `filter` and the value, for each.
+        const rules = (await this.git.text(['check-attr', '--cached', '-z', 'filter', '--', ...names.slice(i, i + 100)], { index, exactNames: true })).split('\0');
+        for (let j = 0; j + 2 < rules.length; j += 3) if (rules[j + 2] === 'lfs') found.push(rules[j]!);
+      }
+    } finally {
+      remove();
+    }
+    return found;
+  }
+
   /**
    * Writes some files of a commit into the new folder `folder`, exactly as a worktree would have them: with its
    * rules for line endings, and real files for those in Git LFS.
@@ -143,10 +173,11 @@ export class Clone {
     const patterns = [...wanted.map(name => `refs/heads/${name}`), 'refs/heads/wozka/*'];
     const answer = await this.git.text(['ls-remote', '--symref', this.remote.url, 'HEAD', ...patterns], { network: true });
     const lines = answer.split('\n');
-    return {
-      main: lines.map(line => /^ref: refs\/heads\/(\S+)\tHEAD$/.exec(line)?.[1]).find(name => name !== undefined),
-      names: lines.map(line => /^[0-9a-f]+\trefs\/heads\/(\S+)$/.exec(line)?.[1]).filter(name => name !== undefined),
-    };
+    const commits = new Map(lines.flatMap(line => {
+      const [, commit, name] = /^([0-9a-f]+)\trefs\/heads\/(\S+)$/.exec(line) ?? [];
+      return name === undefined ? [] : [[name, commit!] as const];
+    }));
+    return { main: lines.map(line => /^ref: refs\/heads\/(\S+)\tHEAD$/.exec(line)?.[1]).find(name => name !== undefined), names: [...commits.keys()], commits };
   }
 
   /** Fetches the latest commit of each branch. */
@@ -158,6 +189,34 @@ export class Clone {
   /** The commit a branch had on the server when it was last fetched. */
   fetched(branch: string): Promise<string> {
     return this.commitOf(tracking(branch));
+  }
+
+  /**
+   * Pushes a commit to a branch, and nothing else. Never by force: `moved` means that the branch has commits there that
+   * this one does not have. Upload its LFS files first.
+   */
+  async push(commit: string, branch: string): Promise<'pushed' | 'moved'> {
+    const { code, stdout, stderr } = await this.git.run(['push', '--porcelain', this.remote.url, `${commit}:refs/heads/${branch}`], { network: true, accept: [0, 1, 128] });
+    if (code === 0) {
+      await this.git.text(['update-ref', tracking(branch), commit]);
+      return 'pushed';
+    }
+    const refusal = stdout.split('\n').find(line => line.startsWith('!'));
+    if (refusal !== undefined && /\t\[rejected\] \((?:fetch first|non-fast-forward)\)$/.test(refusal)) return 'moved';
+    const right = /\b403\b/.test(stderr) ? ' The GitHub token may lack the right "Contents: write".' : '';
+    throw new Error(`git push failed: ${[refusal?.split('\t').slice(2).join(' '), stderr.trim()].filter(Boolean).join('\n')}${right}`);
+  }
+
+  /** Sends LFS files to GitHub, by their SHA-256. Each has to be in the clone. */
+  async uploadLfs(files: readonly string[]): Promise<void> {
+    // By their ids and not by the commit. For that, git-lfs wants every older file too, and the clone holds only the latest.
+    for (let i = 0; i < files.length; i += 100) await this.git.lfs(['push', '--object-id', this.remote.lfsUrl, ...files.slice(i, i + 100)], { network: true });
+  }
+
+  /** Where the content of an LFS file is when the clone has it. */
+  lfsFile(sha256: string): string | undefined {
+    const file = join(this.dir, 'lfs', 'objects', sha256.slice(0, 2), sha256.slice(2, 4), sha256);
+    return existsSync(file) ? file : undefined;
   }
 
   async commitOf(ref: string): Promise<string> {
@@ -202,16 +261,22 @@ export class Clone {
    * Throws when the commit uses LFS and a file cannot be had. With `folder`, only those in that folder of the root.
    */
   async fetchLfs(commit: string, folder?: string): Promise<void> {
+    if (!(await this.usesLfs(commit))) return;
+    await this.git.lfs(['fetch', ...(folder === undefined ? [] : [`--include=${folder}/**`]), this.remote.lfsUrl, commit], { network: true });
+  }
+
+  /** Whether a commit keeps files in LFS. Throws when it does and there is no git-lfs. */
+  async usesLfs(commit: string): Promise<boolean> {
     const rule = '^[[:space:]]*[^#[:space:]].*[[:space:]]filter=lfs([[:space:]]|$)';
     const found = await this.git.run(
       ['grep', '--quiet', '--extended-regexp', '-e', rule, commit, '--', ':(top,glob)**/.gitattributes'],
       { accept: [0, 1] }
     );
-    if (found.code === 1) return;
+    if (found.code === 1) return false;
     if (!this.git.hasLfs) {
       throw new Error(`${this.repo} keeps files in Git LFS, and git-lfs was not found on your PATH. Install it and try again: ${INSTALL_LFS}`);
     }
-    await this.git.lfs(['fetch', ...(folder === undefined ? [] : [`--include=${folder}/**`]), this.remote.lfsUrl, commit], { network: true });
+    return true;
   }
 
   /**

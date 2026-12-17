@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, rmSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { exec, SYSTEM_PATH } from '../exec.ts';
 import type { Author, Git } from '../git.ts';
@@ -259,7 +259,7 @@ async function checkBranchName(clone: Clone, name: string): Promise<void> {
   if (answer.code !== 0 || answer.stdout.trimEnd() !== name) throw new Error(`"${name}" is not the name of a branch`);
 }
 
-function existingFolder({ layout }: WorktreeOptions, { tracker, key }: Ref, known: WorktreeRecord): string {
+export function existingFolder({ layout }: Pick<WorktreeOptions, 'layout'>, { tracker, key }: Ref, known: WorktreeRecord): string {
   const folder = join(layout.worktrees, known.folder);
   if (lstatSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) {
     throw new Error(`The worktree of ticket ${key} of ${tracker} should be in ${folder}, but that folder is not there. No new one was made in its place.`);
@@ -275,7 +275,7 @@ function assertSame({ tracker, key }: Ref, known: WorktreeRecord | undefined, { 
   }
 }
 
-function recorded(ticket: Ref, known: WorktreeRecord | undefined): WorktreeRecord {
+export function recorded(ticket: Ref, known: WorktreeRecord | undefined): WorktreeRecord {
   if (known === undefined) throw noWorktree(ticket);
   return known;
 }
@@ -286,18 +286,27 @@ function clash(one: string, other: string): boolean {
   return a.startsWith(b) || b.startsWith(a);
 }
 
+/** In whatever spelling, because the disk of a Mac takes them for one. */
+const FOR_HOST_STEPS = /^\.wozka\/out(?:\/|$)/i;
+
 /**
  * What was changed in a worktree and not committed, in the form of git's short status. Git also shows files that
  * nobody touched, when the repo holds them in another form than its own rules ask for: without LFS, or with
- * the line endings of Windows. Those have exactly the content and the mode that was committed, and are left out.
+ * the line endings of Windows. Those have exactly the content and the mode that was committed, and are left out. So are
+ * submodules, and the texts that agents write for the steps of the factory.
  */
-async function changesIn(worktree: Git, folder: string): Promise<string[]> {
+export async function changesIn(worktree: Git, folder: string): Promise<string[]> {
   // Not into submodules: git would follow the configuration an agent can write there.
   const ignore = '--ignore-submodules=all';
-  const shown = (await worktree.text(['status', '--porcelain', '-z', '--no-renames', ignore])).split('\0').filter(line => line !== '');
+  // With the names as they are on disk. Otherwise git on a Mac takes an accent in another form for a new file.
+  const found = (await worktree.text(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', ignore], { exactNames: true })).split('\0');
+  const respelled = respelledIn(folder, (await worktree.text(['ls-files', '-z'])).split('\0'));
+  const seen = new Set(respelled.flat());
+  const shown = [...found.filter(line => !seen.has(line.slice(3))), ...respelled.flatMap(([before, now]) => [` D ${before}`, `?? ${now}`])]
+    .filter(line => line !== '' && !FOR_HOST_STEPS.test(line.slice(3)));
   if (!shown.some(line => line.startsWith(' M '))) return shown;
   // `:<mode before> <mode now> <id before> <zeros> M`, and then the name.
-  const parts = (await worktree.text(['diff-files', '--raw', '--no-abbrev', '-z', ignore])).split('\0');
+  const parts = (await worktree.text(['diff-files', '--raw', '--no-abbrev', '-z', ignore], { exactNames: true })).split('\0');
   const before = new Map<string, string[]>();
   for (let i = 0; i + 1 < parts.length; i += 2) before.set(parts[i + 1]!, parts[i]!.slice(1).split(' '));
   return shown.filter(line => {
@@ -310,15 +319,49 @@ async function changesIn(worktree: Git, folder: string): Promise<string[]> {
   });
 }
 
+/**
+ * The tracked names that are on disk in another spelling, such as `cart.ts` that became `Cart.ts`, each with that one.
+ * Git does not see this where the disk takes both for one name.
+ */
+function respelledIn(folder: string, tracked: readonly string[]): [before: string, now: string][] {
+  const fold = (name: string) => name.normalize('NFC').toLowerCase();
+  const listed = new Map<string, Map<string, string>>();
+  /** What is in a folder, by its names and by those without a spelling. Nothing behind a link. */
+  const list = (path: string) => {
+    let names = listed.get(path);
+    if (names === undefined) {
+      const there = lstatSync(join(folder, path), { throwIfNoEntry: false })?.isDirectory() ? readdirSync(join(folder, path)) : [];
+      listed.set(path, (names = new Map([...there.map(name => [fold(name), name] as const), ...there.map(name => [name, name] as const)])));
+    }
+    return names;
+  };
+  const known = new Map<string, string | undefined>([['', '']]);
+  const onDisk = (name: string): string | undefined => {
+    if (known.has(name)) return known.get(name);
+    const cut = name.lastIndexOf('/');
+    const parent = onDisk(name.slice(0, Math.max(0, cut)));
+    const own = name.slice(cut + 1);
+    const names = parent === undefined ? undefined : list(parent);
+    const now = names?.get(own) ?? names?.get(fold(own));
+    const path = now === undefined ? undefined : parent === '' ? now : `${parent}/${now}`;
+    known.set(name, path);
+    return path;
+  };
+  return tracked.flatMap(name => {
+    const now = onDisk(name);
+    return now === undefined || now === name ? [] : [[name, now] as [string, string]];
+  });
+}
+
 /** A hard reset moves the branch the worktree is on, whichever that is. */
-async function assertOnBranch(worktree: Git, folder: string, branch: string): Promise<void> {
+export async function assertOnBranch(worktree: Git, folder: string, branch: string): Promise<void> {
   const ref = (await worktree.run(['symbolic-ref', '--quiet', 'HEAD'], { accept: [0, 1] })).stdout.trim();
   if (ref === `refs/heads/${branch}`) return;
-  throw new Error(`${folder} is on ${ref || 'no branch'} and not on the branch of its ticket, ${branch}, so it was not updated`);
+  throw new Error(`${folder} is on ${ref || 'no branch'} and not on the branch of its ticket, ${branch}, so nothing was changed`);
 }
 
 /** While a call waited for the clone, another can have replaced the worktree with one of another repo. */
-function assertIn(clone: Clone, { tracker, key }: Ref, { repo }: WorktreeRecord): void {
+export function assertIn(clone: Clone, { tracker, key }: Ref, { repo }: WorktreeRecord): void {
   if (repo.toLowerCase() === clone.repo.toLowerCase()) return;
   throw new Error(`Ticket ${key} of ${tracker} now has a worktree of ${repo}, and not of ${clone.repo} any more. Nothing was changed.`);
 }

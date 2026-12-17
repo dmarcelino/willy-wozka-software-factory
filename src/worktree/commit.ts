@@ -1,0 +1,167 @@
+import { randomBytes } from 'node:crypto';
+import { copyFileSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, type Stats, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Author, Git } from '../git.ts';
+import type { Layout } from '../layout.ts';
+import { type KnownSecrets, type Pointer, searchCommits } from '../outgoing/secrets.ts';
+import type { Outgoing } from '../outgoing/text.ts';
+import type { Ref } from '../state/tickets.ts';
+import { findWorktree, type WorktreeRecord } from '../state/worktrees.ts';
+import { visibleName } from '../visible.ts';
+import { Clone } from './clone.ts';
+import { assertIn, assertOnBranch, changesIn, existingFolder, recorded, type WorktreeOptions } from './worktrees.ts';
+
+/** The points at which a test can interrupt a commit. */
+export type CommitStep = 'files staged' | 'commit made' | 'index replaced' | 'branch moved';
+
+export interface CommitOptions extends Omit<WorktreeOptions, 'layout' | 'onStep'> {
+  layout: Pick<Layout, 'repos' | 'worktrees' | 'tmp'>;
+  onStep?: ((step: CommitStep) => void) | undefined;
+}
+
+export interface Commit {
+  author: Author;
+  message: Outgoing<'message'>;
+  /** No commit may hold one of these. */
+  secrets: KnownSecrets;
+}
+
+export type CommitResult = { result: 'committed'; commit: string } | { result: 'nothing' };
+
+/**
+ * Commits what changed in the worktree of a ticket to its branch. Throws, and changes nothing, when that holds something the
+ * factory never commits. No program may be running in the ticket's sandbox.
+ */
+export async function commitWorktree(options: CommitOptions, ticket: Ref, { author, message, secrets }: Commit): Promise<CommitResult> {
+  const { layout, store, onStep } = options;
+  const { repo } = recorded(ticket, findWorktree(store, ticket));
+  if (author.name.trim() === '' || author.email.trim() === '') throw new Error('A commit needs a name and an email address for its author. Nothing was committed.');
+  if (message.text === '') throw new Error('The message of the commit is empty. Nothing was committed.');
+  return await Clone.use(layout, repo, options, async clone => {
+    const { folder, worktree, branch, changes } = await toCommit(options, clone, ticket);
+    await assertAllowed(worktree, folder, changes.map(({ name }) => name));
+    if (changes.length === 0) return { result: 'nothing' };
+
+    const index = join(worktree.dir, 'index');
+    const next = join(worktree.dir, 'wozka-index');
+    const text = join(layout.tmp, `commit-${randomBytes(6).toString('hex')}`);
+    // Hands names to git as its input, because there can be more than fit into its arguments.
+    const give = async (files: readonly string[], args: string[]) => {
+      if (files.length > 0) await worktree.feed(args, files.map(name => `${name}\0`).join(''), undefined, { index: next, exactNames: true });
+    };
+    try {
+      // In a copy, so that a commit that is refused leaves no trace in the worktree.
+      // What a crash of the machine can leave. Nobody else uses it while the clone is locked.
+      rmSync(`${next}.lock`, { force: true });
+      copyFileSync(index, next);
+      // By what git says too: where only the spelling changed, the disk still finds the old name.
+      const there = changes.filter(({ gone, name }) => !gone && isThere(folder, name)).map(({ name }) => name);
+      const kept = new Set(there);
+      // First, or a folder could not take the place of a file, or a name that of another spelling.
+      await give(changes.filter(({ gone, name }) => gone || !kept.has(name)).map(({ name }) => name), ['update-index', '-z', '--force-remove', '--stdin']);
+      // By their names, because git looks for itself into a repo that an agent made in a folder, and follows its settings.
+      // With --force for files that are in the repo although it ignores them.
+      await give(there, ['--literal-pathspecs', 'add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul']);
+      const tree = (await worktree.text(['write-tree'], { index: next })).trim();
+      onStep?.('files staged');
+      const before = await clone.commitOf(branch);
+      if (tree === (await clone.git.text(['rev-parse', '--verify', `${before}^{tree}`])).trim()) {
+        renameSync(next, index);
+        return { result: 'nothing' };
+      }
+      mkdirSync(layout.tmp, { recursive: true, mode: 0o700 });
+      writeFileSync(text, `${message.text}\n`, { mode: 0o600 });
+      const commit = (await clone.git.text(['commit-tree', tree, '-p', before, '-F', text], { author })).trim();
+      // Without git-lfs, the content itself would be in the commit.
+      await clone.usesLfs(commit);
+      const missing = await missingInLfs(clone, commit, [before], await searchCommits(clone, commit, [before], secrets));
+      // Once it is in a commit, no push would go through any more.
+      if (missing.length > 0) throw new Error(`The repo keeps these files in Git LFS, but they hold only a pointer to content that is not there, so nothing was committed:\n${missing.map(name => `  ${visibleName(name)}`).join('\n')}`);
+      onStep?.('commit made');
+      renameSync(next, index);
+      onStep?.('index replaced');
+      await clone.git.text(['update-ref', branch, commit, before]);
+      onStep?.('branch moved');
+      return { result: 'committed', commit };
+    } finally {
+      for (const file of [next, text]) rmSync(file, { force: true });
+    }
+  });
+}
+
+/** Whether there is something to commit. Throws for a changed submodule, which the changes do not show. */
+export async function hasChanges(options: CommitOptions, ticket: Ref): Promise<boolean> {
+  const { repo } = recorded(ticket, findWorktree(options.store, ticket));
+  return await Clone.use(options.layout, repo, options, async clone => {
+    const { folder, worktree, changes } = await toCommit(options, clone, ticket);
+    if (changes.length === 0) await assertAllowed(worktree, folder, []);
+    return changes.length > 0;
+  });
+}
+
+async function toCommit(options: CommitOptions, clone: Clone, ticket: Ref) {
+  const known = readyWorktree(clone, ticket, findWorktree(options.store, ticket));
+  const folder = existingFolder(options, ticket, known);
+  const worktree = clone.worktree(folder);
+  await assertOnBranch(worktree, folder, known.branch);
+  const changes = (await changesIn(worktree, folder)).map(line => ({ name: line.slice(3), gone: line.slice(0, 2).includes('D') }));
+  return { folder, worktree, branch: `refs/heads/${known.branch}`, changes };
+}
+
+/**
+ * The files that the new commits keep in LFS and whose content the clone does not have. What the rules of its commit do
+ * not keep there only looks like a pointer, such as an example in a test, and is complete as it is.
+ */
+export async function missingInLfs(clone: Clone, commit: string, known: readonly string[], pointers: readonly Pointer[]): Promise<string[]> {
+  const blobs = new Set(pointers.filter(({ sha256 }) => clone.lfsFile(sha256) === undefined).map(({ blob }) => blob));
+  if (blobs.size === 0) return [];
+  const missing = new Set<string>();
+  for (const one of (await clone.git.text(['rev-list', commit, '--not', ...known])).split('\n').filter(line => line !== '')) {
+    // All names of each, because the search gives only one.
+    const names = (await clone.git.text(['ls-tree', '-r', '-z', one])).split('\0')
+      .map(line => /^\d+ blob ([0-9a-f]+)\t([\s\S]+)$/.exec(line)).filter(found => found !== null && blobs.has(found[1]!)).map(found => found![2]!);
+    for (const name of await clone.inLfs(one, names)) missing.add(name);
+  }
+  return [...missing];
+}
+
+/** The record of a worktree that is complete and of this clone. */
+export function readyWorktree(clone: Clone, ticket: Ref, found: WorktreeRecord | undefined): WorktreeRecord {
+  const known = recorded(ticket, found);
+  assertIn(clone, ticket, known);
+  if (known.state !== 'ready') throw new Error(`The worktree of ticket ${ticket.key} of ${ticket.tracker} is not complete (${known.state}). The next run finishes that.`);
+  return known;
+}
+
+/** Whether git would find a file or a link under this name. Not behind a link in the place of a folder. */
+function isThere(folder: string, name: string): boolean {
+  const found = lookAt(folder, name);
+  return found !== undefined && !found.isDirectory();
+}
+
+function lookAt(folder: string, name: string): Stats | undefined {
+  const parts = name.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    if (lstatSync(join(folder, ...parts.slice(0, i)), { throwIfNoEntry: false })?.isDirectory() !== true) return undefined;
+  }
+  return lstatSync(join(folder, name), { throwIfNoEntry: false });
+}
+
+async function assertAllowed(worktree: Git, folder: string, names: readonly string[]): Promise<void> {
+  const refused: string[] = [];
+  const refuse = (found: readonly string[], why: string) => {
+    if (found.length > 0) refused.push(`${why}:\n${found.map(name => `  ${visibleName(name)}`).join('\n')}`);
+  };
+  // `.github` itself is among the names only when it is no folder any more.
+  refuse(names.filter(name => /^\.github(?:\/workflows(?:\/|$)|$)/i.test(name)), 'Files that decide what CI runs. A person has to change these');
+  refuse(names.filter(name => name.endsWith('/')), 'Git repos in a folder of the worktree');
+  const submodules = (await worktree.text(['ls-files', '--stage', '-z'])).split('\0').filter(line => line.startsWith('160000 ')).map(line => line.slice(line.indexOf('\t') + 1));
+  const changed = new Set(names);
+  refuse(submodules.filter(name => changed.has(name) || !isEmptyFolder(folder, name)), 'Submodules, whose folders have to stay there and empty');
+  if (submodules.length > 0) refuse(names.filter(name => name.toLowerCase() === '.gitmodules'), 'The file that says where the submodules come from');
+  if (refused.length > 0) throw new Error(`The worktree has changes that the factory does not commit, so nothing was committed.\n${refused.join('\n')}`);
+}
+
+function isEmptyFolder(folder: string, name: string): boolean {
+  return lookAt(folder, name)?.isDirectory() === true && readdirSync(join(folder, name)).length === 0;
+}

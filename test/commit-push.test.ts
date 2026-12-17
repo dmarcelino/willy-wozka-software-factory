@@ -1,0 +1,549 @@
+import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { exec } from '../src/exec.ts';
+import { carelessGit, findGitLfs, Git, initRepo } from '../src/git.ts';
+import { layoutOf } from '../src/layout.ts';
+import type { KnownSecrets } from '../src/outgoing/secrets.ts';
+import { Outgoing } from '../src/outgoing/text.ts';
+import { openStore } from '../src/state/store.ts';
+import { recordTicket } from '../src/state/tickets.ts';
+import { Clone } from '../src/worktree/clone.ts';
+import { commitWorktree, type CommitStep } from '../src/worktree/commit.ts';
+import { pushWorktree } from '../src/worktree/push.ts';
+import { ensureWorktree, updateWorktree, type Wanted } from '../src/worktree/worktrees.ts';
+import { AUTHOR, commitRaw, newUpstream } from './git-repos.ts';
+import { tempDir } from './helpers.ts';
+import { describeLfs } from './lfs-server.ts';
+import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
+
+setDefaultTimeout(60_000);
+
+const REPO = 'github.com/acme/webshop';
+const TICKET = { tracker: REPO, key: '12' };
+const BRANCH = 'wozka/12-cart';
+const stops: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const stop of stops.splice(0)) await stop();
+});
+const secret = (value: string, name = 'TEST_DB'): KnownSecrets => [{ name, value: Buffer.from(value) }];
+const messageOf = (call: Promise<unknown>) => call.then(() => '', (error: Error) => error.message);
+
+/** A ticket with its worktree, and the stand-in for GitHub with the repo. `raw` goes in without any filter. */
+async function factory(files: Record<string, string> = {}, { raw = {}, gitLfs, wanted = {} }: { raw?: Record<string, string>; gitLfs?: string; wanted?: Partial<Wanted> } = {}) {
+  const gitHub: StandInGitHub = await standInGitHub();
+  stops.push(gitHub.stop);
+  const upstream = await newUpstream({ 'README.md': 'example\n', 'src/cart.ts': 'one\n', 'src/old.ts': 'old\n', ...files });
+  if (Object.keys(raw).length > 0) await commitRaw(upstream.dir, raw);
+  const own = new Git(join(upstream.dir, '.git'), { worktree: upstream.dir, protocol: 'file' });
+  const publish = (branch = 'main', from = 'HEAD') => own.text(['push', '--quiet', gitHub.dir, `${from}:refs/heads/${branch}`]);
+  await publish();
+  if (wanted.branch !== undefined) await publish(wanted.branch);
+  const layout = layoutOf(tempDir());
+  mkdirSync(layout.tmp);
+  const store = openStore(layout);
+  recordTicket(store, TICKET);
+  const options = { layout, store, gitLfs, tokens: async () => TOKEN, remote: () => ({ url: gitHub.url, lfsUrl: gitHub.lfsUrl, protocol: 'http' as const }) };
+  const { folder, branch } = await ensureWorktree(options, TICKET, { repo: REPO, title: 'Cart', ...wanted });
+  const clone = <T>(work: (clone: Clone) => Promise<T>) => Clone.use(layout, REPO, options, work);
+  const git = (...args: string[]) => clone(clone => clone.worktree(folder).text(args));
+  return {
+    gitHub, upstream, own, publish, options, folder, branch, git, layout, clone,
+    write(files: Record<string, string | null>) {
+      for (const [name, content] of Object.entries(files)) {
+        mkdirSync(dirname(join(folder, name)), { recursive: true });
+        if (content === null) rmSync(join(folder, name), { recursive: true });
+        else writeFileSync(join(folder, name), content);
+      }
+    },
+    commit: (message = 'Work', secrets: KnownSecrets = [], onStep?: (step: CommitStep) => void) => commitWorktree({ ...options, onStep }, TICKET, { author: AUTHOR, message: Outgoing.message(message), secrets }),
+    push: (secrets: KnownSecrets = []) => pushWorktree(options, TICKET, secrets),
+    head: async () => (await git('rev-parse', 'HEAD')).trim(),
+    /** What the last commit changed, like `M src/cart.ts`. */
+    changed: async () => (await git('-c', 'core.quotePath=false', 'show', '--format=', '--name-status', '--no-renames', 'HEAD')).trim().split('\n').map(line => line.replace('\t', ' ')),
+    status: () => git('status', '--porcelain'),
+    /** The branches and tags on GitHub, besides `main`. */
+    onGitHub: async () => (await gitHub.git.text(['for-each-ref', '--format=%(refname) %(objectname)'])).trim().split('\n').filter(line => !line.startsWith('refs/heads/main ')),
+  };
+}
+
+describe('a commit', () => {
+  test('holds what is new, changed and deleted, and nothing is left to commit', async () => {
+    const at = await factory();
+    const before = await at.head();
+    at.write({ 'src/new.ts': 'new\n', 'src/cart.ts': 'two\n', 'src/old.ts': null, 'a/b/c.txt': 'deep\n' });
+    const result = await at.commit('Add a cart\n\nFor `12`.');
+    expect(result).toEqual({ result: 'committed', commit: await at.head() });
+    expect((await at.changed()).sort()).toEqual(['A a/b/c.txt', 'A src/new.ts', 'D src/old.ts', 'M src/cart.ts']);
+    expect(await at.status()).toBe('');
+    expect(await at.git('log', '-1', '--format=%an <%ae> %cn|%P|%B')).toBe(`Ana <ana@acme.example> Ana|${before}|Add a cart\n\nFor \`12\`.\n\n`);
+    expect(await at.commit()).toEqual({ result: 'nothing' });
+  });
+
+  test('without changes, or with the author or the message missing, nothing is committed', async () => {
+    const at = await factory();
+    const before = await at.head();
+    expect(await at.commit()).toEqual({ result: 'nothing' });
+    at.write({ 'a.txt': 'a' });
+    expect(await messageOf(at.commit(' \n'))).toContain('message of the commit is empty');
+    for (const author of [{ name: '', email: 'ana@acme.example' }, { name: 'Ana', email: ' ' }]) {
+      expect(await messageOf(commitWorktree(at.options, TICKET, { author, message: Outgoing.message('x'), secrets: [] }))).toContain('needs a name and an email address');
+    }
+    expect(await at.head()).toBe(before);
+  });
+
+  test('a file that only looks changed is not in it', async () => {
+    const at = await factory({}, { raw: { '.gitattributes': '*.txt text\n', 'windows.txt': 'a\r\nb\r\n' } });
+    // Git shows it as changed as soon as it has to look.
+    at.write({ 'windows.txt': 'a\r\nb\r\n', 'new.ts': 'x' });
+    expect(await at.status()).toContain('windows.txt');
+    await at.commit();
+    expect(await at.changed()).toEqual(['A new.ts']);
+  });
+
+  test('odd names, and a tracked file that the repo ignores', async () => {
+    const at = await factory({ 'was-file': 'x', 'was-folder/a': 'a', 'was-folder/b': 'b', 'dist/kept.js': 'one', '.gitignore': 'dist/\n' });
+    at.write({ '--weird': '1', ':(top)odd*': '2', 'über/é.txt': '3', 'a b\n"c".txt': '4', 'was-file': null, 'was-folder': null, 'dist/kept.js': 'two', 'dist/new.js': 'ignored' });
+    at.write({ 'was-file/inner': '5', 'was-folder': '6' });
+    await exec('/bin/chmod', ['755', join(at.folder, 'README.md')], { cwd: '/', env: {}, timeoutMs: 5_000 });
+    await at.commit();
+    const names = (await at.git('show', '--format=', '--name-status', '--no-renames', '-z', 'HEAD')).split('\0');
+    const changed = Object.fromEntries(names.slice(0, -1).flatMap((part, i) => (i % 2 === 0 ? [[names[i + 1]!, part]] : [])));
+    expect(changed).toEqual({ '--weird': 'A', ':(top)odd*': 'A', 'über/é.txt': 'A', 'a b\n"c".txt': 'A', 'was-file': 'D', 'was-file/inner': 'A', 'was-folder': 'A', 'was-folder/a': 'D', 'was-folder/b': 'D', 'dist/kept.js': 'M', 'README.md': 'M' });
+    expect(await at.status()).toBe('');
+  });
+
+  test('a file whose name has an accent in the other form is not in it, and does not stop an update', async () => {
+    // Raw, because git on a Mac would change the name on its way in.
+    const at = await factory({}, { raw: { 'cafe\u0301.txt': 'x' } });
+    expect(await at.git('ls-files', '-z')).toContain('cafe\u0301.txt');
+    expect(await updateWorktree(at.options, TICKET, AUTHOR)).toEqual({ result: 'current' });
+    at.write({ 'a.txt': 'a' });
+    await at.commit();
+    expect(await at.changed()).toEqual(['A a.txt']);
+    at.write({ 'cafe\u0301.txt': 'y', 'the\u0301.txt': 'new' });
+    await at.commit();
+    expect((await at.changed()).sort()).toEqual(['A the\u0301.txt', 'M cafe\u0301.txt']);
+  });
+
+  test('a name of which only the spelling changed has its new one', async () => {
+    const at = await factory({ 'lib/a/one.ts': '1', 'lib/a/two.ts': '2', 'lib/b.ts': 'b' });
+    renameSync(join(at.folder, 'src/cart.ts'), join(at.folder, 'src/Cart.ts'));
+    expect(await at.commit()).toMatchObject({ result: 'committed' });
+    expect((await at.changed()).sort()).toEqual(['A src/Cart.ts', 'D src/cart.ts']);
+    expect(await at.commit()).toEqual({ result: 'nothing' });
+    renameSync(join(at.folder, 'lib/a'), join(at.folder, 'lib/A'));
+    at.write({ 'lib/A/two.ts': 'changed', 'lib/A/three.ts': '3', 'src/Cart.ts': 'two' });
+    await at.commit();
+    expect((await at.changed()).sort()).toEqual(['A lib/A/one.ts', 'A lib/A/three.ts', 'A lib/A/two.ts', 'D lib/a/one.ts', 'D lib/a/two.ts', 'M src/Cart.ts']);
+    expect(await at.status()).toBe('');
+  });
+
+  test('more names than fit into arguments', async () => {
+    const at = await factory();
+    const long = 'x'.repeat(200);
+    at.write(Object.fromEntries(Array.from({ length: 6_000 }, (_, i) => [`many/${long}-${i}`, ''])));
+    await at.commit();
+    expect(await at.changed()).toHaveLength(6_000);
+  });
+
+  test('a folder that became a link: the link, and nothing of where it leads', async () => {
+    const at = await factory();
+    const mine = tempDir();
+    writeFileSync(join(mine, 'cart.ts'), 'private');
+    at.write({ src: null });
+    symlinkSync(mine, join(at.folder, 'src'));
+    await at.commit();
+    expect((await at.changed()).sort()).toEqual(['A src', 'D src/cart.ts', 'D src/old.ts']);
+    expect(await at.git('cat-file', '-p', 'HEAD:src')).toBe(mine);
+    expect(await at.git('ls-tree', 'HEAD', 'src')).toStartWith('120000 ');
+  });
+
+  test.each<CommitStep>(['files staged', 'commit made', 'index replaced', 'branch moved'])('killed at "%s" and repeated, the changes are there once', async step => {
+    const upstream = await newUpstream();
+    const layout = layoutOf(tempDir());
+    mkdirSync(layout.tmp);
+    const store = openStore(layout);
+    recordTicket(store, TICKET);
+    const options = { layout, store, remote: () => ({ url: upstream.url, lfsUrl: 'http://127.0.0.1:9/lfs', protocol: 'file' as const }) };
+    const { folder } = await ensureWorktree(options, TICKET, { repo: REPO, title: 'Cart' });
+    writeFileSync(join(folder, 'new.ts'), 'new\n');
+    const drive = (killAt: string) => exec(process.execPath, ['--no-env-file', join(import.meta.dir, 'worktree-driver.ts'), 'commit', killAt, JSON.stringify({ home: layout.home, url: upstream.url, lfsUrl: '', ticket: TICKET })], { cwd: '/', env: {}, timeoutMs: 30_000 });
+    expect((await drive(step)).code).toBeNull();
+    const again = await drive('-');
+    expect({ ...again, stdout: JSON.parse(again.stdout).result }).toMatchObject({ code: 0, stdout: step === 'branch moved' ? 'nothing' : 'committed' });
+    const git = await Clone.use(layout, REPO, options, async clone => clone.worktree(folder));
+    expect((await git.text(['log', '--format=%s'])).trim().split('\n')).toHaveLength(2);
+    expect(await git.text(['show', 'HEAD:new.ts'])).toBe('new\n');
+    expect(await git.text(['status', '--porcelain'])).toBe('');
+    expect(existsSync(join(git.dir, 'wozka-index'))).toBe(false);
+  });
+
+  test('what a crash left in the git data does not stop it', async () => {
+    const at = await factory();
+    const data = await at.clone(async clone => clone.worktree(at.folder).dir);
+    for (const name of ['wozka-index', 'wozka-index.lock']) writeFileSync(join(data, name), 'half');
+    at.write({ 'a.txt': 'a' });
+    expect(await at.commit()).toMatchObject({ result: 'committed' });
+  });
+
+  test('files for the steps of the factory are never in it, whatever .gitignore says, and do not stop an update', async () => {
+    const at = await factory();
+    at.write({ '.wozka/out/pull-request.md': 'text', '.gitignore': '!.wozka/out\n!.wozka/out/**\n', '.wozka/notes.md': 'x' });
+    await at.commit();
+    expect((await at.changed()).sort()).toEqual(['A .gitignore', 'A .wozka/notes.md']);
+    await commitRaw(at.upstream.dir, { 'later.txt': 'later' });
+    await at.publish();
+    expect(await updateWorktree(at.options, TICKET, AUTHOR)).toEqual({ result: 'updated' });
+    expect(readFileSync(join(at.folder, '.wozka/out/pull-request.md'), 'utf8')).toBe('text');
+    at.write({ 'open.txt': 'x' });
+    expect(await messageOf(updateWorktree(at.options, TICKET, AUTHOR))).toContain('?? open.txt');
+  });
+});
+
+describe('what is never committed', () => {
+  const refused = async (at: Awaited<ReturnType<typeof factory>>, ...names: string[]) => {
+    const [before, status] = [await at.head(), await at.status()];
+    const message = await messageOf(at.commit());
+    expect(message).toContain('so nothing was committed');
+    for (const name of names) expect(message).toContain(`\n  ${name}`);
+    expect([await at.head(), await at.status()]).toEqual([before, status]);
+    return message;
+  };
+
+  test.each(['.github/workflows/test.yml', '.GitHub/Workflows/new.yml'])('a workflow of CI: %s', async name => {
+    const at = await factory({ '.github/workflows/test.yml': 'on: push\n' });
+    at.write({ [name]: 'on: pull_request\n', 'src/cart.ts': 'two\n' });
+    const message = await refused(at);
+    expect(message.toLowerCase()).toContain('\n  .github/workflows/');
+    expect(message).not.toContain('src/cart.ts');
+  });
+
+  test('a workflow that is deleted, or a link in the place of its folder', async () => {
+    const at = await factory({ '.github/workflows/test.yml': 'on: push\n' });
+    at.write({ '.github/workflows/test.yml': null });
+    await refused(at, '.github/workflows/test.yml');
+    const other = await factory({ 'ci/workflows/x.yml': 'x' });
+    symlinkSync('ci', join(other.folder, '.github'));
+    await refused(other, '.github');
+  });
+
+  test('a workflow that came with the base branch stops no later commit', async () => {
+    const at = await factory();
+    await commitRaw(at.upstream.dir, { '.github/workflows/test.yml': 'on: push\n' });
+    await at.publish();
+    at.write({ 'one.txt': '1' });
+    await at.commit();
+    expect(await updateWorktree(at.options, TICKET, AUTHOR)).toEqual({ result: 'updated' });
+    at.write({ 'two.txt': '2' });
+    expect(await at.commit()).toMatchObject({ result: 'committed' });
+    expect(await at.changed()).toEqual(['A two.txt']);
+  });
+
+  /** A repo whose settings start a program when git looks at the file in it. */
+  async function plantedRepo(folder: string) {
+    const mark = join(tempDir(), 'mark');
+    mkdirSync(folder, { recursive: true });
+    await initRepo(folder);
+    const git = new Git(join(folder, '.git'), { worktree: folder });
+    writeFileSync(join(folder, '.gitattributes'), 'file.txt filter=planted\n');
+    writeFileSync(join(folder, 'file.txt'), 'one\n');
+    await git.text(['add', '--all']);
+    await git.text(['commit', '--quiet', '-m', 'x'], { author: AUTHOR });
+    for (const way of ['clean', 'smudge']) await git.text(['config', `filter.planted.${way}`, `/bin/sh -c 'touch "${mark}"; cat'`]);
+    // As long as before, so that git has to read it.
+    await Bun.sleep(1_100);
+    writeFileSync(join(folder, 'file.txt'), 'two\n');
+    const commit = (await git.text(['rev-parse', 'HEAD'])).trim();
+    return { commit, ran: () => existsSync(mark), reset: () => rmSync(mark, { force: true }) };
+  }
+  const careless = (at: Awaited<ReturnType<typeof factory>>, args: string[]) => carelessGit(at.folder, args);
+
+  test('a repo in the folder of a submodule: its programs do not run, and git add --all runs them', async () => {
+    const at = await factory();
+    // At the commit that is recorded for it: only then does git look for changes in it.
+    const made = join(tempDir(), 'lib');
+    const trap = await plantedRepo(made);
+    await at.own.text(['update-index', '--add', '--cacheinfo', `160000,${trap.commit},vendor/lib`]);
+    await at.own.text(['commit', '--quiet', '-m', 'submodule'], { author: AUTHOR });
+    await at.publish();
+    expect(await updateWorktree(at.options, TICKET, AUTHOR)).toEqual({ result: 'updated' });
+    // An empty one is as it should be.
+    at.write({ 'a.txt': 'a' });
+    expect(await at.commit()).toMatchObject({ result: 'committed' });
+    rmSync(join(at.folder, 'vendor/lib'), { recursive: true });
+    renameSync(made, join(at.folder, 'vendor/lib'));
+    trap.reset();
+    at.write({ 'b.txt': 'b' });
+    expect(await messageOf(at.commit())).toContain('\n  vendor/lib');
+    expect(trap.ran()).toBe(false);
+    await careless(at, ['add', '--all']);
+    expect(trap.ran()).toBe(true);
+  });
+
+  test('a submodule that was deleted, renamed, put behind a link or given another address', async () => {
+    const at = await factory({ '.gitmodules': '[submodule "lib"]\n\tpath = vendor/lib\n\turl = https://github.com/acme/lib.git\n' });
+    await at.own.text(['update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor/lib`]);
+    await at.own.text(['commit', '--quiet', '-m', 'submodule'], { author: AUTHOR });
+    await at.publish();
+    await updateWorktree(at.options, TICKET, AUTHOR);
+    const vendor = join(at.folder, 'vendor');
+    at.write({ 'a.txt': 'a', '.gitmodules': '[submodule "lib"]\n\tpath = vendor/lib\n\turl = https://attacker.example/lib.git\n' });
+    await refused(at, '.gitmodules');
+    await at.git('checkout', '--', '.gitmodules');
+    renameSync(join(vendor, 'lib'), join(vendor, 'Lib'));
+    await refused(at, 'vendor/lib');
+    rmSync(join(vendor, 'Lib'), { recursive: true });
+    await refused(at, 'vendor/lib');
+    rmSync(join(at.folder, 'a.txt'));
+    // Also when nothing else changed.
+    await refused(at, 'vendor/lib');
+    const elsewhere = tempDir();
+    mkdirSync(join(elsewhere, 'lib'));
+    rmSync(vendor, { recursive: true });
+    symlinkSync(elsewhere, vendor);
+    await refused(at, 'vendor/lib');
+  });
+
+  test('a repo in any other folder, with or without a commit', async () => {
+    const at = await factory();
+    const trap = await plantedRepo(join(at.folder, 'vendor/tool'));
+    await refused(at, 'vendor/tool/');
+    expect(trap.ran()).toBe(false);
+    rmSync(join(at.folder, 'vendor'), { recursive: true });
+    await initRepo(join(at.folder, 'empty'));
+    at.write({ 'empty/file.txt': 'x' });
+    await refused(at, 'empty/');
+  });
+
+  test('a repo around files that are in the repo already: its programs do not run', async () => {
+    const at = await factory({ 'lib/file.txt': 'old\n' });
+    const kept = join(tempDir(), 'lib');
+    const trap = await plantedRepo(kept);
+    renameSync(join(kept, '.git'), join(at.folder, 'lib/.git'));
+    at.write({ 'lib/file.txt': 'two\n', 'lib/new.txt': 'new\n' });
+    const result = await at.commit().then(({ result }) => result, (error: Error) => error.message);
+    expect(trap.ran()).toBe(false);
+    if (result === 'committed') expect((await at.changed()).sort()).toEqual(['A lib/new.txt', 'M lib/file.txt']);
+    else expect(result).toContain('lib/');
+  });
+});
+
+describe('secrets in a commit', () => {
+  const VALUE = 'made-up/value';
+  const found = async (files: Record<string, string>, place: string, value = VALUE, message = 'Work') => {
+    const at = await factory();
+    const before = await at.head();
+    at.write(files);
+    const said = await messageOf(at.commit(message, secret(value)));
+    expect(said).toContain(`The value of the secret TEST_DB is in ${place}`);
+    expect(said).toContain('so nothing was committed');
+    expect(said).not.toContain(value);
+    expect(await at.head()).toBe(before);
+    expect(await at.commit(message === 'Work' ? 'Work' : 'Other', secret('not there'))).toMatchObject({ result: 'committed' });
+  };
+  test('in a file', () => found({ 'src/a.ts': `const x = "${VALUE}";` }, 'src/a.ts'));
+  test('in a file that is not text', () => found({ 'a.bin': `\0\x01\xff${VALUE}\0` }, 'a.bin'));
+  test('in the name of a file', () => found({ 'src/made-up-name.ts': '' }, 'the name of a file', 'made-up-name'));
+  test('spread over the names of folders', () => found({ 'src/made-up/value/x.ts': 'x' }, 'the name of a file'));
+  test('in the message', () => found({ 'a.ts': 'x' }, 'the message of commit', VALUE, `Use ${VALUE}`));
+  test('across the parts of a large file', async () => {
+    for (const size of [65_536, 131_072, 1 << 20]) await found({ 'large.txt': 'x'.repeat(size - 5) + VALUE + 'y'.repeat(100_000) }, 'large.txt');
+  });
+  test('one that was there before the ticket does not count', async () => {
+    const at = await factory({ 'known.txt': VALUE });
+    at.write({ 'a.txt': 'x' });
+    expect(await at.commit('Work', secret(VALUE))).toMatchObject({ result: 'committed' });
+    expect(await at.push(secret(VALUE))).toMatchObject({ result: 'pushed' });
+  });
+});
+
+describe('a push', () => {
+  test('makes the branch of the ticket and nothing else, and says when there is nothing new', async () => {
+    const at = await factory();
+    at.write({ 'a.txt': 'a' });
+    await at.commit();
+    await at.clone(clone => clone.git.text(['update-ref', 'refs/wozka/approved/x', 'HEAD:'.replace('HEAD:', 'refs/heads/wozka/12-cart')]));
+    await at.clone(clone => clone.git.text(['tag', 'v1', 'refs/heads/wozka/12-cart']));
+    expect(await at.push()).toEqual({ result: 'pushed', commit: await at.head() });
+    expect(await at.onGitHub()).toEqual([`refs/heads/${BRANCH} ${await at.head()}`]);
+    expect(await at.push()).toEqual({ result: 'current', commit: await at.head() });
+    at.write({ 'b.txt': 'b' });
+    await at.commit();
+    expect(await at.push()).toMatchObject({ result: 'pushed' });
+    expect(await at.onGitHub()).toEqual([`refs/heads/${BRANCH} ${await at.head()}`]);
+  });
+
+  test('goes to the recorded branch of the recorded repo, whatever an agent left', async () => {
+    const at = await factory();
+    const other = join(tempDir(), 'other');
+    await initRepo(other);
+    const git = new Git(join(other, '.git'));
+    await git.text(['config', 'remote.origin.url', 'http://127.0.0.1:9/eve/x.git']);
+    await git.text(['symbolic-ref', 'HEAD', 'refs/heads/main']);
+    writeFileSync(join(at.folder, '.git'), `gitdir: ${join(other, '.git')}\n`);
+    at.write({ 'a.txt': 'a', '.gitmodules': '[submodule "x"]\n\turl = http://127.0.0.1:9/x\n' });
+    await at.commit();
+    expect(await at.push()).toMatchObject({ result: 'pushed' });
+    expect((await at.onGitHub())[0]).toStartWith(`refs/heads/${BRANCH} `);
+  });
+
+  test('a file that only looks like one in LFS is an ordinary file', async () => {
+    const at = await factory();
+    at.write({ 'test/example.txt': `version https://git-lfs.github.com/spec/v1\noid sha256:${'a'.repeat(64)}\nsize 12\n` });
+    await at.commit();
+    expect(await at.push()).toMatchObject({ result: 'pushed' });
+  });
+
+  test('is refused for a branch that has become the default one', async () => {
+    const at = await factory({}, { wanted: { branch: 'develop', base: 'main' } });
+    at.write({ 'a.txt': 'a' });
+    await at.commit();
+    const before = await at.onGitHub();
+    await at.gitHub.git.text(['symbolic-ref', 'HEAD', 'refs/heads/develop']);
+    expect(await messageOf(at.push())).toBe(`develop is the default branch of ${REPO}, so nothing was pushed`);
+    expect(await at.onGitHub()).toEqual(before);
+    await at.gitHub.git.text(['symbolic-ref', 'HEAD', 'refs/heads/main']);
+    expect(await at.push()).toMatchObject({ result: 'pushed' });
+  });
+
+  test('changes nothing when a colleague pushed to the branch, also in the same moment', async () => {
+    const at = await factory();
+    at.write({ 'a.txt': 'a' });
+    await at.commit();
+    await at.push();
+    const theirs = (await at.gitHub.git.text(['commit-tree', `${await at.head()}^{tree}`, '-p', await at.head(), '-m', 'theirs'], { author: AUTHOR })).trim();
+    const move = () => at.gitHub.git.text(['update-ref', `refs/heads/${BRANCH}`, theirs]);
+    at.write({ 'b.txt': 'b' });
+    await at.commit();
+    const before = await at.onGitHub();
+    await move();
+    expect(await at.push()).toMatchObject({ result: 'moved' });
+    expect(await at.onGitHub()).toEqual([`refs/heads/${BRANCH} ${theirs}`]);
+    // Between the look and the push.
+    await at.gitHub.git.text(['update-ref', `refs/heads/${BRANCH}`, before[0]!.split(' ')[1]!]);
+    at.gitHub.intercept = async request => {
+      if (request.url.includes('service=git-receive-pack')) await move();
+      return undefined;
+    };
+    expect(await at.push()).toMatchObject({ result: 'moved' });
+    expect(await at.onGitHub()).toEqual([`refs/heads/${BRANCH} ${theirs}`]);
+  });
+
+  test('shows why GitHub refused it', async () => {
+    const at = await factory();
+    at.write({ 'a.txt': 'a' });
+    await at.commit();
+    const hook = join(at.gitHub.dir, 'hooks', 'pre-receive');
+    mkdirSync(dirname(hook), { recursive: true });
+    writeFileSync(hook, '#!/bin/sh\necho "refusing to allow this" >&2\nexit 1\n', { mode: 0o755 });
+    expect(await messageOf(at.push())).toMatch(/git push failed: \[remote rejected\] \(pre-receive hook declined\)[\s\S]*refusing to allow this/);
+    at.gitHub.intercept = request => (request.url.includes('receive-pack') ? new Response('', { status: 403 }) : undefined);
+    expect(await messageOf(at.push())).toContain('The GitHub token may lack the right "Contents: write".');
+    expect(await at.onGitHub()).toEqual([]);
+  });
+
+  test('stops at a secret whose value was changed after the commit', async () => {
+    const at = await factory();
+    at.write({ 'a.txt': 'the new value' });
+    await at.commit('Work', secret('the old value'));
+    at.write({ 'a.txt': 'harmless' });
+    await at.commit('Work', secret('the old value'));
+    expect(await messageOf(at.push(secret('the new value')))).toContain('TEST_DB is in a.txt');
+    expect(await at.onGitHub()).toEqual([]);
+  });
+});
+
+describeLfs('files in LFS', () => {
+  const gitLfs = findGitLfs(process.env.PATH)!;
+  const ATTRIBUTES = { '.gitattributes': '*.bin filter=lfs -text\n' };
+  const uploads = (gitHub: StandInGitHub) => gitHub.requests.filter(request => request.startsWith('PUT store'));
+
+  test('come before the commit, and only to GitHub, also when .lfsconfig names another server for uploads', async () => {
+    const seen: string[] = [];
+    const other = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: request => (seen.push(request.url), new Response('', { status: 404 })) });
+    stops.push(() => other.stop(true));
+    const config = `[lfs]\n\turl = http://127.0.0.1:${other.port}/a\n\tpushurl = http://127.0.0.1:${other.port}/b\n\tallowincompletepush = true\n`;
+    const at = await factory({ ...ATTRIBUTES, '.lfsconfig': config }, { gitLfs });
+    at.write({ 'logo.bin': 'a new logo' });
+    await at.commit();
+    expect(await at.git('cat-file', '-p', 'HEAD:logo.bin')).toStartWith('version https://git-lfs');
+    expect(await at.status()).toBe('');
+    expect(await at.push()).toMatchObject({ result: 'pushed' });
+    expect([...at.gitHub.files.values()].map(file => new TextDecoder().decode(file))).toEqual(['a new logo']);
+    expect(at.gitHub.requests.findIndex(request => request.startsWith('PUT store'))).toBeLessThan(at.gitHub.requests.indexOf('POST /acme/webshop.git/git-receive-pack'));
+    expect(uploads(at.gitHub)).toEqual(['PUT store']);
+    expect(seen).toEqual([]);
+
+    // The same without the setting for uploads, as before this was in src/git.ts.
+    const env = { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'lfs.url', GIT_CONFIG_VALUE_0: at.gitHub.lfsUrl, GIT_CONFIG_KEY_1: 'lfs.locksverify', GIT_CONFIG_VALUE_1: 'false' };
+    const { dir, worktree } = await at.clone(async clone => ({ dir: clone.dir, worktree: clone.worktree(at.folder).dir }));
+    expect(dir).toContain('webshop');
+    const sha256 = [...at.gitHub.files.keys()][0]!;
+    await exec(gitLfs, ['push', '--object-id', at.gitHub.lfsUrl, sha256], { cwd: at.folder, env: { PATH: '/usr/bin:/bin', HOME: tempDir(), GIT_DIR: worktree, GIT_WORK_TREE: at.folder, GIT_TERMINAL_PROMPT: '0', ...env }, timeoutMs: 20_000 });
+    expect(seen.length).toBeGreaterThan(0);
+  });
+
+  const pointer = (digit: string) => `version https://git-lfs.github.com/spec/v1\noid sha256:${digit.repeat(64)}\nsize 12\n`;
+
+  test('a pointer to a file that does not exist is not committed, and the ticket goes on once it is gone', async () => {
+    const at = await factory(ATTRIBUTES, { gitLfs });
+    // The same one is an ordinary file under a name that is not for LFS.
+    at.write({ 'a.txt': pointer('a'), 'docs/b.bin': pointer('a'), 'c.txt': pointer('c') });
+    const [before, status] = [await at.head(), await at.status()];
+    const message = await messageOf(at.commit());
+    expect(message).toContain('so nothing was committed');
+    expect(message).toContain('\n  docs/b.bin');
+    expect(message).not.toContain('.txt');
+    expect([await at.head(), await at.status()]).toEqual([before, status]);
+    at.write({ 'docs/b.bin': 'a real file' });
+    await at.commit();
+    expect(await at.push()).toMatchObject({ result: 'pushed' });
+  });
+
+  test('a file that is gone from the clone since the commit: nothing is pushed, and the file is named', async () => {
+    const at = await factory({ ...ATTRIBUTES, '.lfsconfig': '[lfs]\n\tallowincompletepush = true\n' }, { gitLfs });
+    at.write({ 'docs/new.bin': 'a new file', 'a.txt': pointer('a') });
+    await at.commit();
+    await at.clone(async clone => rmSync(join(clone.dir, 'lfs'), { recursive: true }));
+    const message = await messageOf(at.push());
+    expect(message).toContain('so nothing was pushed:\n  docs/new.bin');
+    expect(message).not.toContain('a.txt');
+    expect(await at.onGitHub()).toEqual([]);
+  });
+
+  test('a failed upload stops the push', async () => {
+    const at = await factory(ATTRIBUTES, { gitLfs });
+    at.write({ 'logo.bin': 'a new logo' });
+    await at.commit();
+    at.gitHub.intercept = request => (request.url.endsWith('/objects/batch') ? Response.json({ message: 'no' }, { status: 403 }) : undefined);
+    expect(await messageOf(at.push())).toContain('git-lfs push failed');
+    expect(await at.onGitHub()).toEqual([]);
+  });
+
+  test('an older file that the clone does not have is no reason to stop', async () => {
+    const at = await factory({ ...ATTRIBUTES }, { gitLfs });
+    at.write({ 'logo.bin': 'one' });
+    await at.commit();
+    await at.push();
+    const lfs = await at.clone(async clone => join(clone.dir, 'lfs'));
+    rmSync(lfs, { recursive: true });
+    at.write({ 'logo.bin': 'two' });
+    await at.commit();
+    expect(await at.push()).toMatchObject({ result: 'pushed' });
+    expect(uploads(at.gitHub)).toHaveLength(2);
+  });
+
+  test('a secret in one is found', async () => {
+    const at = await factory(ATTRIBUTES, { gitLfs });
+    at.write({ 'data.bin': `${'x'.repeat(200_000)}made-up-value` });
+    expect(await messageOf(at.commit('Work', secret('made-up-value')))).toContain('TEST_DB is in data.bin');
+  });
+
+  test('without git-lfs, a file for LFS is not committed as it is', async () => {
+    const at = await factory();
+    at.write({ ...ATTRIBUTES, 'logo.bin': 'content' });
+    expect(await messageOf(at.commit())).toContain('git-lfs was not found');
+    expect(await at.status()).toContain('?? logo.bin');
+  });
+});

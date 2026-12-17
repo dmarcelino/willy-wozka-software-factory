@@ -12,7 +12,7 @@ Your own checkouts are not used or touched.
 
 **An agent writes in the worktree, so nothing in it can be trusted.** The factory's git therefore gets the place of the git data from the factory's own records. It ignores the `.git` file in the worktree and your own git settings, and runs no hooks. This is all in `src/git.ts`. Start git through `Git` there and nowhere else. A test fails when another file starts it.
 
-## The three calls
+## Make, update and remove
 
 | Call | Does | The caller then |
 |---|---|---|
@@ -57,6 +57,30 @@ What a caller has to do:
 
 A call waits up to 30 minutes for another ticket that uses the same clone, and then fails without having changed anything.
 
+## Commit and push
+
+Both are in `src/worktree/`, and no other code of the factory calls them than the steps in [github.md](github.md). Those stop the sandbox first and look for secrets.
+
+`commitWorktree` commits every new, changed and deleted file that git does not ignore, with the author and the message the caller gives. The result is `committed` or `nothing`. A link is committed as a link. Files in `.wozka/out/` are never in a commit.
+
+It refuses, names the files and changes nothing when the worktree has
+
+- a change in `.github/workflows/`. Those files decide what CI runs with the secrets of the repo, so a person has to change them. What came along with a merge of the base branch is no change
+- a git repo in one of its folders, or anything in the folder of a submodule. Git would start programs that its settings name
+- a submodule whose folder is gone or has another name, or a change to `.gitmodules` in a repo with submodules
+- a pointer of Git LFS to a file that is not there, under a name that the repo keeps in LFS
+- one of the secrets that were passed into the ticket's sandbox
+
+`pushWorktree` pushes the commits to the branch that is recorded for the ticket, and nothing else: no tag, no other branch, never by force. The files in Git LFS are uploaded first. When one is missing, nothing is pushed. A file that only looks like a pointer to one, and that the repo does not keep in LFS, is an ordinary file.
+
+| `result` | Means | The caller then |
+|---|---|---|
+| `pushed` | GitHub has the commits now | Goes on |
+| `current` | GitHub had them already | Goes on |
+| `moved` | The branch on GitHub has commits that the worktree does not have. Nothing was pushed | Has to decide. What happens then is still open |
+
+It refuses the base branch of the ticket, and the branch that is the default on GitHub at that moment.
+
 ## Branches
 
 A new worktree starts from the latest commit of the base branch: the repo's default branch, or the one the caller names as `base`. Its branch is the key and the title of the ticket, such as `wozka/12-worktree-manager`. It keeps that name when the title changes. Everyone who can read the repo can read the title there, also that of an internal Jira ticket.
@@ -69,11 +93,13 @@ The factory leaves alone what it has no record of. When there is already a folde
 
 When a repo keeps files in Git LFS, the worktree holds the real files. The factory uses the `git-lfs` on your `PATH`, and takes the files from GitHub only, whatever the repo's `.lfsconfig` says. Without `git-lfs`, only repos that use it fail, with a message that says how to install it.
 
+Private repos need a token: [github.md](github.md). A public one can be read without.
+
 ## The clone has no remote address
 
 `git remote` shows nothing in a clone, and `git fetch` there does not work. Do not add an address. With one, Archon takes all worktrees of the repo for one project, in the folder of the first ticket. Once that worktree is removed, it refuses every later run. `e2e/real-archon.test.ts` shows this.
 
-The factory passes the address along with each fetch.
+The factory passes the address along with each fetch and each push.
 
 ## Look at a worktree safely
 
@@ -92,7 +118,6 @@ git --git-dir="$HOME/.wozka/repos/github.com/acme/webshop.git" log wozka/12-work
 
 - Repos with two names that differ only in upper and lower case, such as `README.md` and `readme.md`, on a disk that cannot keep them apart. That is the usual kind on a Mac. No worktree is made, and an update that would bring in such a name is refused.
 - The repo's own merge rules (`merge=` in `.gitattributes`) with a git older than 2.41. An update can then report a conflict where there is none. `/usr/bin/git --version` shows yours.
-- Private repos: the factory has no GitHub token yet.
-- Submodules: their folders are empty.
+- Submodules: their folders are empty, and have to stay so. A commit is refused when there is something in one, or when one is gone.
 - LFS files on another server than GitHub.
 - Clones are never removed, and neither are LFS files in them.

@@ -28,6 +28,9 @@ test('nothing else in the factory calls the functions for worktrees', () => {
   const callers = files.filter(file => /\b(ensure|update|remove)Worktree\(/.test(readFileSync(join(src, file), 'utf8').replace(/export async function \w+\(/g, '')));
   // The second one tests the git of this machine, without a sandbox.
   expect(callers.sort()).toEqual(['sandbox/ticket-sandbox.ts', 'worktree/smoke-checks.ts']);
+  // These two only inside `withWork`.
+  const writers = files.filter(file => /\b(commit|push)Worktree\(/.test(readFileSync(join(src, file), 'utf8').replace(/export async function \w+\(/g, '')));
+  expect(writers.sort()).toEqual(['host-steps/host-steps.ts', 'worktree/smoke-checks.ts']);
 });
 
 describe('opening a ticket', () => {

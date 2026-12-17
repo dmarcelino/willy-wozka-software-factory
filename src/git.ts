@@ -1,5 +1,6 @@
 import { dirname, join } from 'node:path';
-import { exec, type ExecResult, findProgram, SYSTEM_PATH } from './exec.ts';
+import { exec, type ExecResult, findProgram, flow, SYSTEM_PATH } from './exec.ts';
+import { basicHeader, withoutToken } from './github/token.ts';
 
 // The only file that starts git or git-lfs. A test checks that. What these settings are for, and what
 // they do not cover: decisions 1 and 2 in the design of the OpenSpec change worktree-manager.
@@ -52,6 +53,16 @@ export interface GitOptions {
   protocol?: 'https' | 'http' | 'file' | undefined;
   /** Ends the running call. */
   signal?: AbortSignal | undefined;
+  signIn?: SignIn | undefined;
+}
+
+/** How to sign in at one address and those below it. */
+export interface SignIn {
+  url: string;
+  /** Read again for each call that connects. Without one, the call is made without signing in. */
+  token: () => Promise<string | undefined>;
+  /** What to do when the server does not take the token. */
+  refused?: string | undefined;
 }
 
 export interface CallOptions {
@@ -90,9 +101,12 @@ export class Git {
   }
 
   async run(args: readonly string[], options: CallOptions = {}): Promise<ExecResult> {
+    return await this.start(PROGRAM, [...this.place(), ...args], nameOf(args), options);
+  }
+
+  private place(): string[] {
     const { worktree } = this.options;
-    const place = [`--git-dir=${this.dir}`, ...(worktree === undefined ? [] : [`--work-tree=${worktree}`])];
-    return await this.start(PROGRAM, [...place, ...args], `git ${args.find(arg => !arg.startsWith('-'))}`, options);
+    return [`--git-dir=${this.dir}`, ...(worktree === undefined ? [] : [`--work-tree=${worktree}`])];
   }
 
   /** Runs the user's git-lfs on the repo. */
@@ -102,30 +116,65 @@ export class Git {
     return (await this.start(lfs.program, args, `git-lfs ${args[0]}`, options, { GIT_DIR: this.dir })).stdout;
   }
 
+  /** Runs a git that works through `input`, and hands over what it prints as it comes. For what is too large to keep. */
+  async feed(args: readonly string[], input: string, onOutput: (chunk: Buffer) => void | Promise<void> = () => {}, options: Pick<CallOptions, 'index' | 'exactNames'> = {}): Promise<void> {
+    const { signal } = this.options;
+    const name = nameOf(args);
+    let said = '';
+    const git = flow(PROGRAM, [...this.place(), ...args], { cwd: this.dir, env: this.environment(options, undefined), onOutput, onError: chunk => void (said += chunk) });
+    const limit = AbortSignal.timeout(LOCAL_LIMIT_MS);
+    const end = signal === undefined ? limit : AbortSignal.any([signal, limit]);
+    const stop = () => git.signal('SIGKILL');
+    end.addEventListener('abort', stop, { once: true });
+    if (end.aborted) stop();
+    try {
+      void git.write(input).then(() => git.end());
+      const code = await git.ended;
+      if (end.aborted) throw new Error(`${name} was stopped in ${this.dir}`);
+      if (code !== 0) throw new Error(`${name} failed in ${this.dir}: ${said.trim() || `exit code ${code}`}`);
+    } catch (error) {
+      stop();
+      throw error;
+    } finally {
+      end.removeEventListener('abort', stop);
+    }
+  }
+
+  private environment({ author, exactNames = false, attributesFrom, index }: CallOptions, token: string | undefined): Record<string, string> {
+    const { lfs, protocol = 'https', signIn } = this.options;
+    return {
+      PATH: SYSTEM_PATH,
+      // Not the user's: it can hold credentials in a .netrc.
+      HOME: this.dir,
+      LC_ALL: 'C',
+      GIT_ALLOW_PROTOCOL: protocol,
+      ...gitEnvironment({
+        ...(lfs && lfsSettings(lfs)),
+        ...(exactNames && { 'core.precomposeunicode': 'false' }),
+        // Not in the arguments, which every program on the machine can read.
+        ...(token !== undefined && { [`http.${signIn!.url}.extraHeader`]: basicHeader(token), 'http.followRedirects': 'false' }),
+      }),
+      ...(author && authorVariables(author)),
+      // Not the option --attr-source: an older git refuses that one, and ignores this.
+      ...(attributesFrom !== undefined && { GIT_ATTR_SOURCE: attributesFrom }),
+      ...(index !== undefined && { GIT_INDEX_FILE: index }),
+    };
+  }
+
   private async start(
     program: string,
     args: readonly string[],
     name: string,
-    { accept = [0], author, network = false, exactNames = false, attributesFrom, index }: CallOptions,
+    options: CallOptions,
     more: Record<string, string> = {}
   ): Promise<ExecResult> {
-    const { lfs, protocol = 'https', signal } = this.options;
+    const { accept = [0], network = false } = options;
+    const { signal, signIn } = this.options;
     const timeoutMs = network ? NETWORK_LIMIT_MS : LOCAL_LIMIT_MS;
+    const token = network ? await signIn?.token() : undefined;
     const result = await exec(program, args, {
       cwd: this.dir,
-      env: {
-        PATH: SYSTEM_PATH,
-        // Not the user's: it can hold credentials in a .netrc.
-        HOME: this.dir,
-        LC_ALL: 'C',
-        GIT_ALLOW_PROTOCOL: protocol,
-        ...gitEnvironment({ ...(lfs && lfsSettings(lfs)), ...(exactNames && { 'core.precomposeunicode': 'false' }) }),
-        ...(author && authorVariables(author)),
-        // Not the option --attr-source: an older git refuses that one, and ignores this.
-        ...(attributesFrom !== undefined && { GIT_ATTR_SOURCE: attributesFrom }),
-        ...(index !== undefined && { GIT_INDEX_FILE: index }),
-        ...more,
-      },
+      env: { ...this.environment(options, token), ...more },
       timeoutMs,
       signal,
       // Git removes its lock files when it is asked to end, but not when it is killed.
@@ -136,11 +185,15 @@ export class Git {
       throw new Error(`${name} ${why} in ${this.dir}`);
     }
     if (result.code === null || !accept.includes(result.code)) {
-      throw new Error(`${name} failed in ${this.dir}: ${result.stderr.trim() || `exit code ${result.code}`}`);
+      // After a refusal, git asks for a name, and only says that it cannot.
+      const refused = token !== undefined && signIn?.refused !== undefined && /could not read Username|Authentication (?:failed|required)/i.test(result.stderr);
+      throw new Error(withoutToken(`${name} failed in ${this.dir}: ${result.stderr.trim() || `exit code ${result.code}`}${refused ? `\n${signIn.refused}` : ''}`, token));
     }
-    return result;
+    return { ...result, stdout: withoutToken(result.stdout, token), stderr: withoutToken(result.stderr, token) };
   }
 }
+
+const nameOf = (args: readonly string[]): string => `git ${args.find(arg => !arg.startsWith('-'))}`;
 
 /**
  * On every call, also in a repo without LFS: without the filter, git takes a real file for a change of
@@ -152,6 +205,10 @@ function lfsSettings({ program, url }: Lfs): Record<string, string> {
     'filter.lfs.process': `'${program.replaceAll("'", `'\\''`)}' filter-process`,
     'filter.lfs.required': 'true',
     'lfs.url': url,
+    // Otherwise a repo's .lfsconfig can send uploads to its own address, and let one pass that is not complete.
+    'lfs.pushurl': url,
+    'lfs.allowincompletepush': 'false',
+    'lfs.locksverify': 'false',
     'lfs.fetchexclude': '',
     'lfs.fetchinclude': '',
   };

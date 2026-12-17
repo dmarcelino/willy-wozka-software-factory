@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Archon } from '../src/archon.ts';
 import { gitEnvironment } from '../src/git.ts';
 import { readJournal, writeJournal } from '../src/journal.ts';
@@ -166,10 +166,10 @@ describe('launcher', () => {
       for (const name of ['PWD', 'SHLVL', '_', 'OLDPWD']) delete env[name];
       expect(Object.keys(env).sort()).toEqual([
         'ARCHON_CLAUDE_FIRST_EVENT_TIMEOUT_MS', 'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'CLAUDE_BIN_PATH', 'DO_NOT_TRACK', ...Object.keys(gitEnvironment()).sort(),
-        'HOME', 'HOST', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER', 'WOZKA_SBX',
+        'HOME', 'HOST', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER', 'WOZKA_AUTHOR_EMAIL', 'WOZKA_AUTHOR_NAME', 'WOZKA_BIN', 'WOZKA_GIT_LFS', 'WOZKA_SBX',
       ]);
       expect(env).toMatchObject({
-        CLAUDE_BIN_PATH: place.claude, WOZKA_SBX: '/made/up/sbx', ARCHON_HOME: place.home, TMPDIR: place.tmp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', DO_NOT_TRACK: '1', ARCHON_TELEMETRY_DISABLED: '1',
+        CLAUDE_BIN_PATH: place.claude, WOZKA_SBX: '/made/up/sbx', WOZKA_BIN: dirname(place.claude), WOZKA_AUTHOR_NAME: '', WOZKA_AUTHOR_EMAIL: '', ARCHON_HOME: place.home, TMPDIR: place.tmp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', DO_NOT_TRACK: '1', ARCHON_TELEMETRY_DISABLED: '1',
         HOST: '127.0.0.1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
         GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', GIT_CONFIG_KEY_1: 'core.fsmonitor', GIT_CONFIG_VALUE_1: 'false',
       });
@@ -177,6 +177,11 @@ describe('launcher', () => {
       for (const name of Object.keys(planted)) delete process.env[name];
       Object.assign(process.env, before);
     }
+  });
+
+  test('gives it the author of the commits, when there is one', () => {
+    const env = new Archon({ ...standIn(), bin: '/made/up/bin', gitLfs: '/made/up/git-lfs', author: { name: 'Ana', email: 'ana@acme.example' } }).environment();
+    expect(env).toMatchObject({ WOZKA_BIN: '/made/up/bin', WOZKA_GIT_LFS: '/made/up/git-lfs', WOZKA_AUTHOR_NAME: 'Ana', WOZKA_AUTHOR_EMAIL: 'ana@acme.example' });
   });
 
   test.each(['.env', '.archon', 'bunfig.toml'])('does not start Archon when its folder holds %s', async name => {
@@ -189,6 +194,9 @@ describe('launcher', () => {
     ['HOST', 'HOST=0.0.0.0-secret'],
     ['CLAUDE_BIN_PATH', 'CLAUDE_BIN_PATH=/secret/claude'],
     ['WOZKA_SBX', 'WOZKA_SBX=/secret/sbx'],
+    ['WOZKA_BIN', 'WOZKA_BIN=/secret'],
+    ['WOZKA_AUTHOR_NAME', 'WOZKA_AUTHOR_NAME=secret'],
+    ['WOZKA_GIT_LFS, WOZKA_AUTHOR_EMAIL', 'WOZKA_GIT_LFS=/secret\nWOZKA_AUTHOR_EMAIL=secret'],
     ['HOST', 'LOG_LEVEL=debug\r\n  export   HOST = "0.0.0.0-secret"'],
     ['HOST', 'HOST: 0.0.0.0-secret'],
     ['HOST', 'HOST\n=0.0.0.0-secret'],

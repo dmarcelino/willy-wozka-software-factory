@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, wr
 import { join } from 'node:path';
 import { readCommit, readContent } from '../src/guard/content.ts';
 import { commandFor, NotApproved } from '../src/guard/guard.ts';
-import { visible, visibleName } from '../src/guard/visible.ts';
+import { visible, visibleName } from '../src/visible.ts';
 import { EXTRAS_FILE } from '../src/sandbox/extras.ts';
 import { duringRun, findPlace, openTriage, type TicketWish, useSandbox, whileIdle } from '../src/sandbox/ticket-sandbox.ts';
 import { approve, revoke } from '../src/state/approvals.ts';

@@ -1,16 +1,17 @@
 # Testing
 
-There are three suites. They differ in what they need.
+There are four suites. They differ in what they need.
 
 | Command | Folder | Needs | Runs in CI |
 |---|---|---|---|
 | `bun run test` | `test/` | Bun and the git of macOS. `git-lfs` for some tests | Yes |
 | `bun run test:e2e` | `e2e/` | The Archon package: [releasing.md](releasing.md), "Build one locally" | Yes |
 | `bun run test:sandbox` | `sandbox/` | sbx ready, and the files of a release | No |
+| `bun run test:github` | `github/` | A repo on GitHub made for tests, and a token for it. Skipped unless you name the repo | No |
 
 A suite that cannot run fails and says what is missing. Some tests can be skipped, and are then reported:
 
-- The tests of Git LFS, when there is no `git-lfs` on your `PATH`: those in `test/git.test.ts`, `test/clone.test.ts`, `test/worktree.test.ts` and `test/smoke-test.test.ts` under a name with "LFS". In CI they fail instead.
+- The tests of Git LFS, when there is no `git-lfs` on your `PATH`: those in `test/git.test.ts`, `test/clone.test.ts`, `test/worktree.test.ts`, `test/github-token.test.ts`, `test/commit-push.test.ts` and `test/smoke-test.test.ts` under a name with "LFS". In CI they fail instead.
 - Whether a sandbox gets the SSH agent of the developer can only be shown on a machine where sbx forwards it (`ssh.agentForwardingEnabled`, on by default).
 
 ## The sandbox suite
@@ -47,9 +48,23 @@ WOZKA_TEST_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./sandbox/
 
 Two short conversations with the smallest model, of at most four turns each. They show that an agent can run a command without the mode that skips permission checks, gets no connectors of your account, and continues a conversation.
 
+## The tests with GitHub
+
+They write to GitHub, so they only run when you name a repo, and are reported as skipped otherwise. Make a repo for this alone, with at least one commit, and [a token](github.md#the-token) for it.
+
+```bash
+WOZKA_TEST_GITHUB=github.com/acme/factory-tests bun run test:github
+```
+
+They push branches named `wozka/contract-...`, open pull requests and comment on them. Afterwards they delete the branches, which closes the pull requests. When that fails, the error names what is left.
+
+`github/contract.test.ts` runs the same tests as `test/github-api.test.ts` does with the stand-in. A test that fails with GitHub alone means that the stand-in is wrong, and perhaps the factory too.
+
 ## Stand-ins
 
-The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `test/stand-in-sbx.ts`, which also takes the place of `curl` and `ssh-add` inside its sandboxes, and `test/stand-in-claude.py`. `test/stand-ins.ts` sets them up. A stand-in imitates only the calls the factory makes, and fails with the name of any other. There is none for git: the tests use the real one, with repos on this machine in the place of GitHub (`test/git-repos.ts`) and a small LFS server (`test/lfs-server.ts`). There is none for GitHub's API yet, because nothing calls it.
+The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `test/stand-in-sbx.ts`, which also takes the place of `curl` and `ssh-add` inside its sandboxes, and `test/stand-in-claude.py`. `test/stand-ins.ts` sets them up. A stand-in imitates only the calls the factory makes, and fails with the name of any other. There is none for git: the tests use the real one, with repos on this machine in the place of GitHub (`test/git-repos.ts`) and a small LFS server (`test/lfs-server.ts`).
+
+`test/stand-in-github.ts` is a server in the place of GitHub, for git, Git LFS and the API. It asks for a token as GitHub does. It shows no page, so it cannot tell whether GitHub loads an image, notifies somebody or closes an issue. When the factory starts to use another call, add it to `test/github-contract.ts` first, and run the tests with GitHub.
 
 When the factory starts to use something new of sbx:
 

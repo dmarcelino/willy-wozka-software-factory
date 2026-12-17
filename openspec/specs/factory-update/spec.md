@@ -209,7 +209,7 @@ The smoke test SHALL check that the new version can create a state store, record
 - **THEN** the copy holds either all of a change or nothing of it
 
 ### Requirement: Git on this machine is tested
-The smoke test SHALL check, with the git of the machine, that creating, updating and removing a worktree runs none of the programs an agent planted in it. The check SHALL fail when it cannot show that the planted programs would have run without the factory's protection.
+The smoke test SHALL check, with the git of the machine, that creating, updating, committing in and removing a worktree runs none of the programs an agent planted in it. The check SHALL fail when it cannot show that the planted programs would have run without the factory's protection.
 
 #### Scenario: Git follows something new
 - **WHEN** a planted program runs during the check, for example after a change in git
@@ -224,7 +224,7 @@ The smoke test SHALL check, with the git of the machine, that creating, updating
 - **THEN** this check can pass
 
 ### Requirement: Git LFS on this machine is tested
-When the machine has `git-lfs`, the smoke test SHALL check that a worktree gets the real content of an LFS file and that a program or address planted in the repo is not used. Without `git-lfs` the check SHALL be left out without a warning.
+When the machine has `git-lfs`, the smoke test SHALL check that a worktree gets the real content of an LFS file, that a new one is uploaded, and that a program or address planted in the repo is used for neither. Without `git-lfs` the check SHALL be left out without a warning.
 
 #### Scenario: git-lfs is installed
 - **WHEN** an update runs on a machine with `git-lfs`

@@ -1,5 +1,5 @@
 // A factory folder with the compiled factory and the real Archon, for tests of agent steps. Which sbx it uses is up to the test.
-import { mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildFactory } from '../scripts/build-factory.ts';
 import { Archon } from '../src/archon.ts';
@@ -24,7 +24,9 @@ async function build(): Promise<string> {
 export async function installAgents(layout: Layout, sbx: string): Promise<{ archon: Archon; status: (workflow: string) => Promise<string[]>; runId: (workflow: string) => Promise<string | undefined> }> {
   const from = await (release ??= build());
   mkdirSync(layout.releases, { recursive: true });
-  symlinkSync(from, releaseDir(layout, '1.0.0'));
+  // No link: the program finds its factory by the folder it is in. `-c` shares the space on the disk.
+  const copied = await exec('/bin/cp', ['-Rc', from, releaseDir(layout, '1.0.0')], { cwd: from, env: {}, timeoutMs: 60_000 });
+  if (copied.code !== 0) throw new Error(copied.stderr);
   activate(layout, '1.0.0');
   await prepareHome(layout);
   const archon = new Archon({ program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout), sbx });

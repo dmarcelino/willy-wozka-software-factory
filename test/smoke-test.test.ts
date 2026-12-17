@@ -135,7 +135,9 @@ async function checkWith(name: string, changes: Record<string, [search: string, 
   if (stdout === '') throw new Error(stderr);
   return (JSON.parse(stdout) as Awaited<ReturnType<typeof runSmokeTest>>).checks;
 }
-const FOLLOW_THE_WORKTREE: [string, string] = ['[...place, ...args], `git', "[...(worktree === undefined ? place : ['-C', worktree]), ...args], `git"];
+const FOLLOW_THE_WORKTREE: [string, string] = ['return [`--git-dir=${this.dir}`, ...(worktree', "if (worktree !== undefined) return ['-C', worktree];\n    return [`--git-dir=${this.dir}`, ...(worktree"];
+const ADD = "['--literal-pathspecs', 'add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul']";
+const REFUSE = 'await assertAllowed(worktree, folder, names);';
 
 describe('the check of git', () => {
   test('passes, also in a folder with a space and a quote in its name', async () => {
@@ -146,9 +148,17 @@ describe('the check of git', () => {
     ['the place of the git data', { 'git.ts': FOLLOW_THE_WORKTREE }, /the git of the factory ran what was planted: .*filter/],
     ['the setting for hooks', { 'git.ts': ["  'core.hooksPath': '/dev/null',\n", ''] }, /Archon's own git ran what was planted: hook$/],
     ['the setting for the monitor', { 'git.ts': ["  'core.fsmonitor': 'false',\n", ''] }, /Archon's own git ran what was planted: monitor$/],
+    ['the refusal of a repo in the folder of a submodule', { 'worktree/commit.ts': [REFUSE, ''] }, /a repo in the folder of a submodule was not refused/],
   ] as [string, Record<string, [string, string]>, RegExp][])('fails when %s is left out', async (_, changes, message) => {
     const [check] = await checkWith('host git', changes);
     expect(check).toMatchObject({ ok: false, output: expect.stringMatching(message) });
+  });
+
+  test('fails when a commit takes everything, also without the refusal before it', async () => {
+    const all = "['add', '--all']";
+    expect((await checkWith('host git', { 'worktree/commit.ts': [ADD, all] }))[0]).toMatchObject({ ok: false, output: expect.stringContaining('A commit should hold new.txt. It holds:\n.wozka/out/text.md') });
+    const [check] = await checkWith('host git', { 'worktree/commit.ts': [REFUSE, `if (names.length === 0) await worktree.text(${all});`] });
+    expect(check).toMatchObject({ ok: false, output: expect.stringContaining('the git of the factory ran what was planted: submodule filter') });
   });
 
   test('fails when plain git runs nothing that was planted', async () => {
@@ -170,6 +180,7 @@ describeLfs('the check of Git LFS', () => {
 
   test.each([
     ['the address', ["    'lfs.url': url,\n", ''], /address named in the repo/],
+    ['the address for uploads', ["    'lfs.pushurl': url,\n", ''], /address named in the repo/],
     ['the filter', ["'filter.lfs.process'", "'filter.lfs.unused'"], /./],
     ['what undoes the exclusions of a repo', ["    'lfs.fetchexclude': '',\n", ''], /should hold "real one"/],
     ['the place of the git data', FOLLOW_THE_WORKTREE, /not committed/],

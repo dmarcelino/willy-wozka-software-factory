@@ -2,7 +2,7 @@
 
 Each ticket gets its own sandbox next to its [worktree](worktrees.md). Agents, builds and tests of a ticket run in it, and Archon stays on your Mac. The code is in `src/sandbox/`. sbx is the only thing that can isolate them today, and only `src/sandbox/sbx-driver.ts` knows about it.
 
-Of the commands, `wozka shell` and `wozka approve` use them. No command starts a run yet: that is for the parts of the factory that come later.
+Of the commands, `wozka shell` and `wozka approve` use them. No command starts a run yet: that is for the parts of the factory that come later. What leaves your Mac for GitHub is described in [github.md](github.md).
 
 ## The life of a sandbox
 
@@ -13,6 +13,7 @@ Of the commands, `wozka shell` and `wozka approve` use them. No command starts a
 | `updateTicket` | Stops the sandbox and merges the base branch into the ticket's branch |
 | `endTicket` | Removes the sandbox, and then the worktree with everything that was not pushed |
 | `openTriage`, `endTriage` | The same for a triage: a light sandbox with a copy of the base branch that it can only read. No tools and no secrets |
+| `withWork` | Lets a step on your Mac use the worktree while nothing runs in the sandbox. For the steps in [github.md](github.md) |
 | `sweep` | Removes what belongs to no open ticket, and stops what nobody uses. For the start of the factory, and from time to time |
 
 Between two steps the sandbox is stopped. A step starts it, tests it, runs, and stops it again. What was installed and the conversations of Claude Code stay. The sandbox is made again when the repo asks for other tools, when a secret for a site is dropped, and when an agent changed the `.git` file.
@@ -39,7 +40,7 @@ export async function runOn(options: SandboxOptions, archon: Archon, ticket: Ref
 
 What a caller has to do:
 
-- **No host step beside an agent step.** A host step after an agent step finds the sandbox stopped and the `.git` file checked. One that runs at the same time does not.
+- **No host step beside an agent step.** A host step after an agent step finds the sandbox stopped and the `.git` file checked. One that runs at the same time does not. The factory's own [steps for GitHub](#steps-for-github) wait for an agent step, but a workflow should not count on that.
 - **Run Archon inside `duringRun`, with** `--cwd <folder> --no-worktree`, with the folder it gives you. In any other folder an agent step fails. A triage needs no `duringRun`: use the folder of `openTriage`, which an agent can only read.
 - **Always name the workflows with `--workflow-source`.** Otherwise Archon takes them from the worktree, also from places that nobody approved. Never use `--detach`: Archon then reads `.env` files in the worktree.
 - **No child workflow beside an agent step, and none that runs whatever came before it** (`trigger_rule: all_done`). It would read what an agent wrote in `.archon/` before the check, or in spite of it.
@@ -178,7 +179,47 @@ Builds and tests of a ticket get a secret only when the caller of `openTicket` n
 
 Anything an agent can use, it can misuse. Give it a token that can do little, and never one of your own that opens more than this repo.
 
+Before a commit, a push or a comment, the factory looks for the values of the second kind, and refuses when it finds one: [github.md](github.md#secrets-in-what-is-sent).
+
 A secret for a site needs a name in upper case and at least 8 characters. It works in the headers that sbx fills in, such as `Authorization` and `X-Api-Key`, and not in an address or a body. The other kind stays in the sandbox for as long as a program or file there keeps it.
+
+## Steps for GitHub
+
+A workflow commits, pushes, opens the pull request and comments with the factory's own program. It finds the ticket by the folder it runs in. An agent writes the texts, and never the command:
+
+```yaml
+name: example
+description: One change, from an agent to a pull request.
+nodes:
+  - id: build
+    provider: claude
+    prompt: |
+      Do what the ticket asks. Then write two texts, in Markdown:
+      - .wozka/out/commit.md: the message for the commit. Its first line is the subject.
+      - .wozka/out/pull-request.md: its first line is the title of the pull request, and the rest is its description.
+  - id: commit
+    depends_on: [build]
+    bash: '"$WOZKA_BIN/wozka" host-step commit --text .wozka/out/commit.md'
+  - id: push
+    depends_on: [commit]
+    bash: '"$WOZKA_BIN/wozka" host-step push'
+  - id: pull-request
+    depends_on: [push]
+    bash: '"$WOZKA_BIN/wozka" host-step pull-request --draft --text .wozka/out/pull-request.md'
+```
+
+| Step | Prints as JSON |
+|---|---|
+| `commit --text <file>` | `result`: `committed` or `nothing`. With the first also `commit` |
+| `push` | `result`: `pushed`, `current` or `moved`, and `commit` |
+| `pull-request --text <file> [--draft]` | `number`, `url`, and `created`: false when there was an open one already. That one is not changed |
+| `comment --text <file> [--pull-request]` | `id`. On the issue of the ticket, or on its pull request |
+
+- A step that is refused ends with exit code 1 and says why, and so does a push with `moved`. Archon then does not run the steps that depend on it.
+- A text has to be directly in `.wozka/out/`, as a plain file in UTF-8 of at most 10 MB. A link is refused. The file is removed once its step has succeeded, so that no later step posts it again.
+- **Put nothing an agent wrote into a command**, also not between quotes. Name the file.
+- The ticket, its branch and its repo come from the factory's records. No option names another one.
+- Whoever starts Archon names the author of the commits, as `author` of `ArchonPlace` in `src/archon.ts`. Without one, `commit` is refused. `gitLfs` there is the path of `git-lfs`, which repos with Git LFS need: Archon does not have your `PATH`.
 
 ## `wozka shell`
 

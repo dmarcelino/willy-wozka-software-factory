@@ -5,9 +5,9 @@ import { type ApprovalKind, approvalsOf, isApproved } from '../state/approvals.t
 import type { Store } from '../state/store.ts';
 import type { Ref } from '../state/tickets.ts';
 import type { Clone } from '../worktree/clone.ts';
+import { visibleName } from '../visible.ts';
 import { type Content, type Found, isProblem, readCommit, readContent } from './content.ts';
 import { changedNames, keptTree, writeTree } from './kept.ts';
-import { visibleName } from './visible.ts';
 
 /** Something of a repo that the developer has not approved. */
 export interface Missing {

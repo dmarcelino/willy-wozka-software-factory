@@ -1,0 +1,207 @@
+# Spec Delta
+
+## Purpose
+
+Defines the fixed steps with which the factory commits, pushes, opens a pull request and comments for a ticket, so that the work of an agent leaves the machine only in the ways listed here.
+
+## ADDED Requirements
+
+### Requirement: No host step beside an agent
+A host step SHALL use a ticket's worktree only while nothing runs in the ticket's sandbox and no other step uses it. Before that, the worktree SHALL pass the same checks as after an agent step.
+
+#### Scenario: An agent step is still running
+- **WHEN** a host step starts while an agent works on the same ticket
+- **THEN** it waits until that step has ended and its sandbox is stopped
+
+#### Scenario: Between two agent steps of a run
+- **WHEN** a workflow has a host step between two agent steps
+- **THEN** it works, although the run of the ticket is active
+
+#### Scenario: Files that nobody approved
+- **WHEN** the worktree has content in `.archon/` that the developer did not approve
+- **THEN** the step is refused as an agent step is, and nothing is committed or pushed
+
+#### Scenario: An unknown folder
+- **WHEN** a host step is started in a folder that is not the worktree of an open ticket
+- **THEN** it fails and changes nothing
+
+### Requirement: A commit holds what changed
+On request the factory SHALL commit every new, changed and deleted file of the worktree that git does not ignore, as one commit on the ticket's branch. The caller names the author. When nothing changed, no commit SHALL be made and the caller SHALL be told so.
+
+#### Scenario: New, changed and deleted
+- **WHEN** an agent added one file, changed a second and deleted a third
+- **THEN** the commit holds exactly these three changes
+- **AND** git then reports no changes in the worktree
+
+#### Scenario: Nothing changed
+- **WHEN** a commit is asked for in a worktree without changes
+- **THEN** the branch is unchanged, and the caller is told that there was nothing to commit
+
+#### Scenario: A file that only looks changed
+- **WHEN** the repo holds a file with Windows line endings that its own rules would change, and nobody touched it
+- **THEN** the commit does not hold that file
+
+#### Scenario: No author
+- **WHEN** a commit is asked for without a name and an email address for the author
+- **THEN** it is refused, and nothing of the developer's git settings is used instead
+
+#### Scenario: Killed halfway
+- **WHEN** the factory is killed during a commit, and the commit is asked for again
+- **THEN** the branch holds the changes exactly once
+
+### Requirement: A commit does not reach outside the worktree
+A commit SHALL hold a link as a link, and SHALL NOT hold content from outside the worktree.
+
+#### Scenario: A folder replaced by a link
+- **WHEN** an agent replaced a folder of the repo by a link to a folder of the developer
+- **THEN** the commit holds the link and the deletion of the files, and nothing from the developer's folder
+
+### Requirement: Some changes are never committed
+The factory SHALL refuse a commit, change nothing and name the files when the worktree has a change in `.github/workflows/`, a changed or deleted submodule, a changed `.gitmodules` file in a repo with submodules, a git repo in one of its folders, or a Git LFS pointer to a file that is not there.
+
+#### Scenario: A workflow of CI
+- **WHEN** an agent changed `.github/workflows/test.yml` and other files
+- **THEN** nothing is committed, and the refusal names that file
+
+#### Scenario: A repo inside the worktree
+- **WHEN** an agent left a cloned repo in the folder `vendor/tool`
+- **THEN** nothing is committed, and the refusal names that folder
+
+#### Scenario: Another address for a submodule
+- **WHEN** a repo has a submodule and an agent changed its address in `.gitmodules`
+- **THEN** nothing is committed, and the refusal names `.gitmodules`
+
+#### Scenario: A pointer written by hand
+- **WHEN** an agent wrote a pointer to a file that does not exist, under a name that the repo keeps in LFS
+- **THEN** nothing is committed, and the refusal names that file
+
+#### Scenario: A file that only looks like a pointer
+- **WHEN** an agent wrote the same text under a name that the repo does not keep in LFS
+- **THEN** it is committed as an ordinary file
+
+#### Scenario: The base branch changed a workflow
+- **WHEN** the base branch was merged into the ticket's branch and brought a changed workflow file along
+- **THEN** later commits of the ticket are not refused for that file
+
+### Requirement: Only the ticket's branch is pushed
+The factory SHALL push the commits of a ticket only to the branch recorded for it. It SHALL push no other branch, tag or internal reference, and SHALL NOT use force. It SHALL refuse the ticket's base branch and the branch that is the default on GitHub at that moment.
+
+#### Scenario: First push
+- **WHEN** the branch of a ticket is pushed for the first time
+- **THEN** GitHub has that branch with the ticket's commits, and nothing else is new there
+
+#### Scenario: An agent left another branch name
+- **WHEN** files in the worktree name another branch or another repo
+- **THEN** the push goes to the recorded branch of the recorded repo
+
+#### Scenario: The default branch
+- **WHEN** a ticket works on an existing branch that has become the default branch on GitHub
+- **THEN** the push is refused
+
+#### Scenario: Nothing new
+- **WHEN** GitHub already has the last commit of the ticket
+- **THEN** nothing is pushed, and the caller is told so
+
+### Requirement: Work of others is not overwritten
+When the ticket's branch on GitHub has commits that the worktree does not have, the push SHALL change nothing, and the caller SHALL be told that the branch has moved.
+
+#### Scenario: A colleague pushed to the branch
+- **WHEN** somebody else pushed a commit to the ticket's branch and the factory pushes
+- **THEN** GitHub keeps that commit, and the caller is told that the branch has moved
+
+### Requirement: LFS files come before the commits
+Before a push, the factory SHALL upload the Git LFS files of the commits. When a file cannot be uploaded or is missing, nothing SHALL be pushed.
+
+#### Scenario: A new file in LFS
+- **WHEN** an agent added a file that the repo keeps in LFS
+- **THEN** the content is uploaded, and then the commit with the pointer is pushed
+
+#### Scenario: A pointer without its file
+- **WHEN** the content of a committed LFS file is not there any more
+- **THEN** the push fails and names the file, also when the repo's `.lfsconfig` allows incomplete uploads
+
+### Requirement: One pull request per ticket branch
+On request the factory SHALL open a pull request from the ticket's branch to its base branch, as a draft when asked. When an open one exists for that branch and base, it SHALL return that one and open no other.
+
+#### Scenario: Asked for twice
+- **WHEN** the factory was killed after it opened a pull request, and the step is repeated
+- **THEN** the same pull request is returned, and there is only one
+
+#### Scenario: The branch is not on GitHub
+- **WHEN** a pull request is asked for before the branch was pushed
+- **THEN** the step fails with what GitHub says, and no pull request is opened
+
+### Requirement: The factory marks its pull requests
+The factory SHALL add to each pull request it opens that it was made by the factory, and a link to its ticket. For a GitHub issue, the link SHALL close the issue when the pull request is merged into the default branch. Text of an agent SHALL NOT be able to leave this out.
+
+#### Scenario: A GitHub issue
+- **WHEN** a pull request is opened for issue 12 of the same repo
+- **THEN** it says that the factory made it, and holds `Closes #12`
+
+#### Scenario: A Jira ticket
+- **WHEN** a pull request is opened for `PLAT-7`
+- **THEN** it names `PLAT-7`, and closes no issue on GitHub
+
+#### Scenario: A very long text
+- **WHEN** the text of the agent is longer than the factory allows
+- **THEN** it is cut and says so, and the mark and the link are still there
+
+### Requirement: Comments are recorded before they are posted
+On request the factory SHALL post a comment on the ticket's issue or pull request. It SHALL record the comment's fingerprint before and its id after posting, and SHALL withdraw the record only when GitHub clearly refused the comment.
+
+#### Scenario: Posted
+- **WHEN** a comment was posted
+- **THEN** the factory recognises it as its own by its id
+
+#### Scenario: No answer
+- **WHEN** the connection ends before GitHub has answered
+- **THEN** the step fails, and the comment is still recognised by its fingerprint if it did arrive
+
+#### Scenario: Refused
+- **WHEN** GitHub answers that the comment is not allowed
+- **THEN** the step fails with that reason, and a later comment with that text is not taken for the factory's
+
+#### Scenario: A thread of something else
+- **WHEN** a comment is asked for on another issue than the ticket or its pull request
+- **THEN** it is refused
+
+### Requirement: Output of an agent is data
+A host step SHALL take text of an agent only from files in the folder `.wozka/out/` of the worktree that the workflow names. No part of it SHALL become an argument of a program, a branch, an address or the name of a repo.
+
+#### Scenario: Text that looks like a command
+- **WHEN** the file for a commit message holds `$(touch /tmp/planted)`, backticks, quotes and a line that starts with `--amend`
+- **THEN** no program is started by it, and the message holds it as text
+
+#### Scenario: A link in the place of the file
+- **WHEN** the file, or a folder on the way to it, is a link to a file of the developer
+- **THEN** the step is refused, and nothing of that file is read or posted
+
+#### Scenario: A file that blocks its reader
+- **WHEN** an agent made a named pipe in the place of the file
+- **THEN** the step is refused and does not wait
+
+#### Scenario: The file is missing
+- **WHEN** the agent did not write the file
+- **THEN** the step fails and names it
+
+### Requirement: Files for host steps are not part of the work
+Files in `.wozka/out/` SHALL NOT be committed. A file SHALL be deleted once its step has succeeded.
+
+#### Scenario: A text for the pull request
+- **WHEN** an agent wrote `.wozka/out/pull-request.md`, and a commit is made
+- **THEN** the commit does not hold it, also when a `.gitignore` in the worktree asks for it
+
+#### Scenario: The text of an earlier run
+- **WHEN** a comment was posted, and a later run asks for a comment without the agent having written one
+- **THEN** the step fails and does not post the old text
+
+### Requirement: Workflows can call the host steps
+A step of a workflow that runs on the host SHALL be able to call each host step with the factory's own program. It SHALL fail when the host step fails, and SHALL get the result in a form for programs.
+
+#### Scenario: From a workflow
+- **WHEN** a workflow has an agent step, then a commit and then a push
+- **THEN** the branch on GitHub has what the agent wrote
+
+#### Scenario: A refused commit
+- **WHEN** the commit is refused
+- **THEN** the step of the workflow fails and shows why, and the push after it does not run

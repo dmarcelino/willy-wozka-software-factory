@@ -135,6 +135,10 @@ On request the factory SHALL merge the latest commit of the base branch into the
 - **WHEN** the worktree holds changed or new files that are not committed and not ignored
 - **THEN** the update is refused and nothing changes
 
+#### Scenario: Text for a host step
+- **WHEN** the only files that are not committed are in `.wozka/out/`
+- **THEN** the update is made, and those files are unchanged
+
 ### Requirement: A conflict changes nothing
 When the base branch conflicts with the ticket's branch, the factory SHALL leave the worktree and its branch exactly as they were and SHALL return the names of the conflicting files.
 

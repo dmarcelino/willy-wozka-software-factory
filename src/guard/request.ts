@@ -1,9 +1,9 @@
 import { describeExtras, EXTRAS_FILE, readExtras } from '../sandbox/extras.ts';
 import { type ApprovalKind, approvalsOf, approve, isApproved } from '../state/approvals.ts';
+import { visible, visibleName } from '../visible.ts';
 import { ARCHON_FOLDER, type ContentFile, type Found, isProblem, readCommit } from './content.ts';
 import { type GuardOptions, lastKept } from './guard.ts';
 import { type Change, compare, keep, writeTree } from './kept.ts';
-import { visible, visibleName } from './visible.ts';
 
 /** One content that the developer is asked about. What is shown and what is approved both come from here, and not from the disk again. */
 export interface Request {

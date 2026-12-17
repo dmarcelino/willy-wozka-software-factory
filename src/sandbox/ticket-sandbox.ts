@@ -271,6 +271,31 @@ export async function whileIdle<T>(
   }
 }
 
+/** A ticket's worktree while nobody else uses it. */
+export interface Work {
+  folder: string;
+  repo: string;
+  base: string;
+  branch: string;
+  /** What was passed into its sandbox. */
+  secrets: readonly SecretName[];
+}
+
+/**
+ * Lets a step on this machine use the worktree of a ticket while nothing runs in its sandbox. Waits for another step, or
+ * throws a `BusyError` after `waitMs`, and closes an open shell. Does not look for an active run, because the step can be
+ * part of one. Throws a `NotApproved` when the worktree has files that the developer has to approve.
+ */
+export async function withWork<T>(options: SandboxOptions, ticket: Ref, work: (place: Work) => Promise<T>, { waitMs }: { waitMs?: number | undefined } = {}): Promise<T> {
+  return await exclusively(options, ticket, 'work', async () => {
+    if ((findTicket(options.store, ticket)?.stage ?? 'ended') === 'ended') throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has ended`);
+    const { folder, work: place } = placeOf(options, ticket);
+    if (await settle(options, ticket, 'work')) throw new Error(gitFileChanged(ticket));
+    await assertWorktree(options, ticket, 'Nothing was committed, pushed or posted.');
+    return await work({ folder, ...place!, secrets: findSandbox(options.store, ticket, 'work')?.secrets ?? [] });
+  }, waitMs);
+}
+
 /** What the sweeper did, and what it could not do, in words for the developer. */
 export interface Swept {
   done: string[];

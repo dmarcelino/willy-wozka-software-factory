@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { exec, type ExecResult, SYSTEM_PATH } from './exec.ts';
-import { gitEnvironment } from './git.ts';
+import { type Author, gitEnvironment } from './git.ts';
 
 export interface ArchonPlace {
   /** The full path of the Archon program. */
@@ -16,6 +16,12 @@ export interface ArchonPlace {
   claude: string;
   /** The developer's sbx, for that program. */
   sbx?: string | undefined;
+  /** The developer's git-lfs, for the steps that commit and push. Archon has another PATH. */
+  gitLfs?: string | undefined;
+  /** The folder with the factory's program, for workflows. By default the one of `claude`. */
+  bin?: string | undefined;
+  /** Whose name the commits of a run get. Without one, no step can commit. */
+  author?: Author | undefined;
 }
 
 /** The program in the place of Claude Code can wait for another step of its ticket, and starts a sandbox before it says anything. */
@@ -56,8 +62,12 @@ export class Archon {
       HOST: '127.0.0.1',
       CLAUDE_BIN_PATH: this.place.claude,
       ARCHON_CLAUDE_FIRST_EVENT_TIMEOUT_MS: String(FIRST_EVENT_MS),
-      // Archon itself does not know this one.
+      // Archon itself does not know these. Always set, so that no settings file can be the one that does.
       WOZKA_SBX: this.place.sbx ?? '',
+      WOZKA_GIT_LFS: this.place.gitLfs ?? '',
+      WOZKA_BIN: this.place.bin ?? dirname(this.place.claude),
+      WOZKA_AUTHOR_NAME: this.place.author?.name ?? '',
+      WOZKA_AUTHOR_EMAIL: this.place.author?.email ?? '',
       DO_NOT_TRACK: '1',
       ARCHON_TELEMETRY_DISABLED: '1',
       // For the git it starts. This does not cover a `.git` file an agent has changed: docs/worktrees.md.

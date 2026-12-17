@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { carelessGit, Git, gitEnvironment, initRepo } from '../git.ts';
 import { layoutOf } from '../layout.ts';
+import { Outgoing } from '../outgoing/text.ts';
 import type { SmokeCheck } from '../smoke-test.ts';
 import { openStore } from '../state/store.ts';
 import { recordTicket } from '../state/tickets.ts';
 import { Clone, type Remote } from './clone.ts';
+import { commitWorktree, type CommitOptions, type CommitResult } from './commit.ts';
 import { newBranch } from './names.ts';
+import { pushWorktree } from './push.ts';
 import { ensureWorktree, removeWorktree, updateWorktree, type WorktreeOptions } from './worktrees.ts';
 
 // Both do what an agent could do in its worktree, and then use the worktree as the factory does. They
@@ -37,6 +40,9 @@ export const hostGit: SmokeCheck = {
       // As long as the file in the worktree, or git sees the change without reading it through the filter.
       { 'file.txt': 'old\n' }
     );
+    // Git looks into a repo in the folder of a submodule, when it is at the commit that is recorded for it.
+    const inside = await traps.repo({ 'filter.planted.clean': traps.program('submodule filter') }, { '.gitattributes': '*.txt filter=planted\n', 'file.txt': 'one\n' }, 'submodule');
+    await upstream.addSubmodule('lib', inside);
 
     const { options, close } = factoryIn(place, { url: upstream.url, lfsUrl: `${upstream.url}/lfs`, protocol: 'file' }, signal);
     try {
@@ -45,7 +51,7 @@ export const hostGit: SmokeCheck = {
 
       const commit = ['-c', 'user.name=wozka', '-c', 'user.email=wozka@example.invalid', 'commit', '--quiet', '--allow-empty', '-m', 'example'];
       for (const args of [['status'], ['diff'], commit, ['ls-remote', 'ssh://git.example.invalid/x']]) await carelessGit(folder, args);
-      traps.assertAllRan();
+      traps.assertAllRan(['hook', 'monitor', 'SSH command', 'diff program', 'filter']);
 
       // The way Archon's own git runs. It follows the .git file, so only these two are stopped.
       traps.reset();
@@ -56,12 +62,26 @@ export const hostGit: SmokeCheck = {
       await upstream.commit({ 'file.txt': 'two\n' });
       const use = async () => {
         await update(options, folder, 'file.txt', 'two\n');
+        writeFileSync(join(folder, 'new.txt'), 'new\n');
+        mkdirSync(join(folder, '.wozka', 'out'), { recursive: true });
+        writeFileSync(join(folder, '.wozka', 'out', 'text.md'), 'For a step of the factory\n');
+        await commitOf(options, ['new.txt']);
+        cpSync(dirname(inside), join(folder, 'lib'), { recursive: true });
+        writeFileSync(join(folder, 'lib', 'file.txt'), 'two\n');
+        const refusal = await commitAll(options).then(({ result }) => result, (error: Error) => error.message);
+        if (!refusal.includes('Submodules')) throw new Error(`A commit with a repo in the folder of a submodule was not refused: ${refusal}`);
         await remove(options, folder);
       };
       const failure = await use().then(() => undefined, (error: Error) => error);
       // First, because a program that ran is also what can make the rest fail.
       traps.assertNoneRan('the git of the factory');
       if (failure !== undefined) throw failure;
+
+      // Last, because it changes the repo: this is what a commit of everything would have run.
+      cpSync(dirname(inside), join(place, 'upstream', 'lib'), { recursive: true });
+      writeFileSync(join(place, 'upstream', 'lib', 'file.txt'), 'two\n');
+      await carelessGit(join(place, 'upstream'), ['add', '--all']);
+      traps.assertAllRan(['submodule filter']);
     } finally {
       close();
     }
@@ -81,7 +101,7 @@ export const gitLfs: SmokeCheck = {
       const upstream = await Upstream.make(join(place, 'upstream'), {
         // Not `filter=lfs` here: the pointers are committed as they are.
         ...files('real one'),
-        '.lfsconfig': `[lfs]\n\turl = ${server.planted}\n\tfetchexclude = *\n\tstandalonetransferagent = planted\n[lfs "customtransfer.planted"]\n\tpath = ${traps.file('transfer program')}\n`,
+        '.lfsconfig': `[lfs]\n\turl = ${server.planted}\n\tpushurl = ${server.planted}\n\tfetchexclude = *\n\tstandalonetransferagent = planted\n[lfs "customtransfer.planted"]\n\tpath = ${traps.file('transfer program')}\n`,
       });
       await upstream.commit({ '.gitattributes': '*.bin filter=lfs -text\n' });
       const planted = await traps.repo({
@@ -108,6 +128,15 @@ export const gitLfs: SmokeCheck = {
           await clone.worktree(folder).text(['checkout', '--', 'file.bin'], { network: true });
         });
         assertContent(folder, 'file.bin', 'real two');
+
+        writeFileSync(join(folder, 'new.bin'), 'made here');
+        await commitOf(options, ['new.bin']);
+        const { result } = await pushWorktree(options, TICKET, []);
+        if (result !== 'pushed') throw new Error(`A push ended as ${result}`);
+        if (!server.has('made here')) throw new Error('The file of a commit was not uploaded before the push');
+        // Once more with the .lfsconfig file in sight, which a push from the clone does not see.
+        const sha256 = createHash('sha256').update('made here').digest('hex');
+        await Clone.use(options.layout, REPO, options, clone => clone.worktree(folder).lfs(['push', '--object-id', server.own, sha256], { network: true }));
         await remove(options, folder);
         traps.assertNoneRan('the git of the factory');
       } finally {
@@ -119,6 +148,16 @@ export const gitLfs: SmokeCheck = {
     }
   },
 };
+
+const commitAll = (options: CommitOptions): Promise<CommitResult> => commitWorktree(options, TICKET, { author: AUTHOR, message: Outgoing.message('Example'), secrets: [] });
+
+/** Commits, and compares what is in the commit. */
+async function commitOf(options: CommitOptions, expected: readonly string[]): Promise<void> {
+  const made = await commitAll(options);
+  if (made.result !== 'committed') throw new Error(`A commit ended as ${made.result}`);
+  const names = await Clone.reader(options.layout, REPO, options).git.text(['diff-tree', '-r', '--no-commit-id', '--name-only', '--ignore-submodules=all', made.commit]);
+  if (names.trim() !== expected.join('\n')) throw new Error(`A commit should hold ${expected.join(', ')}. It holds:\n${names}`);
+}
 
 async function update(options: WorktreeOptions, folder: string, name: string, content: string): Promise<void> {
   const { result } = await updateWorktree(options, TICKET, AUTHOR);
@@ -142,7 +181,7 @@ function factoryIn(place: string, remote: Remote, signal: AbortSignal, gitLfs?: 
   mkdirSync(layout.home, { recursive: true });
   const store = openStore(layout);
   recordTicket(store, TICKET);
-  const options: WorktreeOptions = { layout, store, signal, gitLfs, remote: () => remote };
+  const options: CommitOptions & WorktreeOptions = { layout, store, signal, gitLfs, remote: () => remote, onStep: undefined };
   return { options, close: () => store.close() };
 }
 
@@ -173,6 +212,14 @@ export class Upstream {
     }
     await git.text(['commit', '--quiet', '-m', 'example'], { author: AUTHOR });
   }
+
+  /** A submodule in this folder, at the latest commit of a repo. */
+  async addSubmodule(name: string, repo: string): Promise<void> {
+    const git = new Git(join(this.dir, '.git'), { worktree: this.dir });
+    const id = (await new Git(repo).text(['rev-parse', 'HEAD'])).trim();
+    await git.text(['update-index', '--add', '--cacheinfo', `160000,${id},${name}`]);
+    await git.text(['commit', '--quiet', '-m', 'example'], { author: AUTHOR });
+  }
 }
 
 /** Programs that leave a mark when something runs them. */
@@ -189,7 +236,7 @@ class Traps {
     this.names.add(name);
     const file = join(this.dir, name.replaceAll(' ', '-'));
     // A filter has to hand the file on. Another program that waits for input would wait for ever.
-    writeFileSync(file, `#!/bin/sh\n: > ${quoted(join(this.marks, name))}\n${name === 'filter' ? 'cat' : ''}\n`, { mode: 0o755 });
+    writeFileSync(file, `#!/bin/sh\n: > ${quoted(join(this.marks, name))}\n${name.endsWith('filter') ? 'cat' : ''}\n`, { mode: 0o755 });
     return file;
   }
 
@@ -206,8 +253,8 @@ class Traps {
   }
 
   /** A repo with these settings. Returns its git folder. */
-  async repo(settings: Record<string, string>, files: Record<string, string> = {}): Promise<string> {
-    const dir = join(this.dir, 'repo');
+  async repo(settings: Record<string, string>, files: Record<string, string> = {}, name = 'repo'): Promise<string> {
+    const dir = join(this.dir, name);
     await Upstream.make(dir, { 'other.txt': 'other\n', ...files });
     const git = new Git(join(dir, '.git'));
     // On the branch the factory expects, or it stops before anything planted can run.
@@ -242,9 +289,13 @@ function lfsServer() {
     async fetch(request) {
       const { origin, pathname } = new URL(request.url);
       if (pathname.startsWith('/planted')) planted++;
+      if (request.method === 'PUT') {
+        files.set(pathname.slice('/file/'.length), await request.text());
+        return new Response();
+      }
       if (pathname.startsWith('/file/')) return new Response(files.get(pathname.slice('/file/'.length)));
-      const { objects } = (await request.json()) as { objects: { oid: string; size: number }[] };
-      const answer = objects.map(({ oid, size }) => ({ oid, size, authenticated: true, actions: { download: { href: `${origin}/file/${oid}` } } }));
+      const { operation, objects } = (await request.json()) as { operation: string; objects: { oid: string; size: number }[] };
+      const answer = objects.map(({ oid, size }) => ({ oid, size, authenticated: true, actions: { [operation]: { href: `${origin}/file/${oid}` } } }));
       return Response.json({ transfer: 'basic', objects: answer }, { headers: { 'content-type': 'application/vnd.git-lfs+json' } });
     },
   });
@@ -253,6 +304,7 @@ function lfsServer() {
     own: `${origin}/own`,
     planted: `${origin}/planted`,
     plantedRequests: () => planted,
+    has: (content: string) => [...files.values()].includes(content),
     /** Adds a file, and returns what git keeps in its place. */
     pointerTo(content: string): string {
       const oid = createHash('sha256').update(content).digest('hex');
