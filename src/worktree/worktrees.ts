@@ -240,8 +240,8 @@ async function deleteAll({ layout, store, onStep }: WorktreeOptions, clone: Clon
   forgetWorktree(store, ticket);
 }
 
-/** Does not follow links. */
-async function deleteFolder(folder: string): Promise<void> {
+/** Deletes a folder, a file or a link, and follows no link. Does nothing when it is not there. */
+export async function deleteFolder(folder: string): Promise<void> {
   try {
     rmSync(folder, { recursive: true, force: true });
   } catch {

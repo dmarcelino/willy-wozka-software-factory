@@ -1,0 +1,53 @@
+// Runs one call for the sandbox of a ticket from source, and kills itself at the given step, as a crash would.
+// The sandbox suite compiles it, as a release is.
+// Usage: ticket-driver.ts <open|update|end|triage|endTriage|sweep|use|script> <step or -> <JSON with home, url, sbx, ticket, wanted>
+import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { layoutOf } from '../src/layout.ts';
+import { SbxDriver } from '../src/sandbox/sbx-driver.ts';
+import { endTicket, endTriage, findPlace, openTicket, openTriage, type SandboxOptions, sweep, updateTicket, useSandbox } from '../src/sandbox/ticket-sandbox.ts';
+import { approve } from '../src/state/approvals.ts';
+import { openStore } from '../src/state/store.ts';
+import { recordTicket } from '../src/state/tickets.ts';
+import { AUTHOR } from './git-repos.ts';
+
+const [call, killAt, json] = process.argv.slice(2) as [string, string, string];
+const { home, url, sbx, ticket, wanted, mise, folder, mark, holdMs = 0, script, realNames = false, secrets, approved = [] } = JSON.parse(json);
+const layout = layoutOf(home);
+const store = openStore(layout);
+recordTicket(store, ticket);
+for (const { repo, sha256 } of approved) approve(store, repo, sha256);
+const options: SandboxOptions = {
+  layout,
+  store,
+  driver: new SbxDriver({ program: sbx, ...(!realNames && { resolve: async () => ['203.0.113.1'] }) }),
+  remote: () => ({ url, lfsUrl: 'http://127.0.0.1:9/lfs', protocol: 'file' }),
+  mise,
+  keychain: async name => secrets[name],
+  onStep: step => {
+    if (step === killAt) process.kill(process.pid, 'SIGKILL');
+  },
+};
+if (call === 'open') await openTicket(options, ticket, wanted);
+else if (call === 'update') console.log(JSON.stringify(await updateTicket(options, ticket, AUTHOR)));
+else if (call === 'end') await endTicket(options, ticket);
+else if (call === 'triage') console.log((await openTriage(options, ticket, wanted)).folder);
+else if (call === 'script') {
+  // What a step would do: the script runs in the sandbox with the variables of a step.
+  const result = await useSandbox(options, findPlace(options, realpathSync(folder))!, ({ name, env, folder }) =>
+    options.driver.exec(name, ['bash', '-c', script], { env, folder, timeoutMs: 10 * 60_000 })
+  );
+  console.log(JSON.stringify(result));
+}
+else if (call === 'endTriage') await endTriage(options, ticket);
+else if (call === 'sweep') console.log(JSON.stringify(await sweep(options)));
+else {
+  // Says when it has the sandbox and when it gives it back.
+  await useSandbox(options, findPlace(options, realpathSync(folder))!, async () => {
+    console.log(`start ${Date.now()}`);
+    if (mark !== undefined) writeFileSync(mark, '');
+    if (killAt === 'use') process.kill(process.pid, 'SIGKILL');
+    const until = Date.now() + holdMs;
+    while (Date.now() < until && (mark === undefined || existsSync(mark))) await Bun.sleep(50);
+    console.log(`end ${Date.now()}`);
+  });
+}

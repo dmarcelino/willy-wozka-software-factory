@@ -60,6 +60,8 @@ export interface CallOptions {
   author?: Author;
   /** The call connects to a server, so it can take long. */
   network?: boolean;
+  /** Another index than the one of the worktree. */
+  index?: string;
   /** The commit whose .gitattributes files count, where there is no worktree. Only git 2.41 and later look at it. */
   attributesFrom?: string;
 }
@@ -102,7 +104,7 @@ export class Git {
     program: string,
     args: readonly string[],
     name: string,
-    { accept = [0], author, network = false, attributesFrom }: CallOptions,
+    { accept = [0], author, network = false, attributesFrom, index }: CallOptions,
     more: Record<string, string> = {}
   ): Promise<ExecResult> {
     const { lfs, protocol = 'https', signal } = this.options;
@@ -119,6 +121,7 @@ export class Git {
         ...(author && authorVariables(author)),
         // Not the option --attr-source: an older git refuses that one, and ignores this.
         ...(attributesFrom !== undefined && { GIT_ATTR_SOURCE: attributesFrom }),
+        ...(index !== undefined && { GIT_INDEX_FILE: index }),
         ...more,
       },
       timeoutMs,

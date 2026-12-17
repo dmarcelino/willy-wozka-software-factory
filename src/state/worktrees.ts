@@ -54,6 +54,13 @@ export function findWorktree(store: Store, ticket: Ref): WorktreeRecord | undefi
   });
 }
 
+/** Which ticket works in the folder, named relative to the folder with all worktrees. */
+export function ticketIn(store: Store, folder: string): Ref | undefined {
+  return store.transaction(
+    db => db.query<Ref, [string]>('SELECT tracker, key FROM worktree JOIN ticket ON ticket.id = ticket_id WHERE folder = ?').get(folder) ?? undefined
+  );
+}
+
 export function setWorktreeState(store: Store, ticket: Ref, state: WorktreeState): void {
   store.transaction(db => db.run('UPDATE worktree SET state = ? WHERE ticket_id = ?', [state, ticketId(db, ticket)]));
 }

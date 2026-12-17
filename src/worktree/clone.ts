@@ -27,6 +27,15 @@ export interface RemoteBranches {
   names: string[];
 }
 
+export type FileKind = 'file' | 'link' | 'submodule';
+
+/** The files of one commit, read from the git data and not from a worktree. */
+export interface RepoFiles {
+  names: ReadonlyMap<string, FileKind>;
+  /** The content of a file of at most `limit` bytes. Throws for a link, a larger file, and what is no UTF-8. */
+  read(name: string, limit: number): Promise<string>;
+}
+
 export interface CloneOptions {
   remote?: ((repo: string) => Remote) | undefined;
   /** The user's git-lfs, by its full path. */
@@ -67,6 +76,35 @@ export class Clone {
     } finally {
       unlock();
     }
+  }
+
+  /** The clone for reading what was fetched, also while another call uses it. Throws when there is none. */
+  static reader(layout: Pick<Layout, 'repos'>, repo: string, options: CloneOptions = {}): Clone {
+    const dir = cloneFolder(layout, repo);
+    if (!existsSync(dir)) throw new Error(`The factory has no clone of ${repo}`);
+    return new Clone(repo, dir, options);
+  }
+
+  /** The files of a commit. */
+  async files(commit: string): Promise<RepoFiles> {
+    const names = new Map<string, FileKind>();
+    for (const line of (await this.git.text(['ls-tree', '-r', '-z', commit])).split('\0')) {
+      const [, mode, name] = /^(\d+) \w+ [0-9a-f]+\t([\s\S]+)$/.exec(line) ?? [];
+      if (mode !== undefined) names.set(name!, mode === '120000' ? 'link' : mode === '160000' ? 'submodule' : 'file');
+    }
+    return {
+      names,
+      read: async (name, limit) => {
+        const object = `${commit}:${name}`;
+        if (names.get(name) !== 'file') throw new Error(`${name} in ${this.repo} is not a file`);
+        const size = Number(await this.git.text(['cat-file', '-s', object]));
+        if (size > limit) throw new Error(`${name} in ${this.repo} is larger than ${limit / 1000} kB`);
+        const text = await this.git.text(['cat-file', 'blob', object]);
+        // Otherwise two contents could look the same.
+        if (text.includes('\uFFFD') || Buffer.byteLength(text) !== size) throw new Error(`${name} in ${this.repo} is not text in UTF-8`);
+        return text;
+      },
+    };
   }
 
   async remoteBranches(...wanted: string[]): Promise<RemoteBranches> {
@@ -160,6 +198,11 @@ export class Clone {
         const file = join(data, 'gitdir');
         return existsSync(file) && pointers.includes(readFileSync(file, 'utf8').trim());
       });
+  }
+
+  /** Git for writing files into a folder that is no worktree. Files in LFS stay pointers. */
+  withoutLfs(folder: string): Git {
+    return new Git(this.dir, { worktree: folder });
   }
 
   /** Git on the worktree in `folder`. */

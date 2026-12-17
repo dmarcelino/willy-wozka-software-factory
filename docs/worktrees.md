@@ -1,6 +1,6 @@
 # Worktrees
 
-Each ticket gets its own copy of the code: one git worktree, made from the factory's own clone of the repo. The code is in `src/worktree/`. No command uses it yet, apart from the test of a new version.
+Each ticket gets its own copy of the code: one git worktree, made from the factory's own clone of the repo. The code is in `src/worktree/`. Work on a ticket goes through the calls in [sandboxes.md](sandboxes.md), which use these and take care of the sandbox.
 
 | In the factory's folder (`~/.wozka` by default) | Holds |
 |---|---|
@@ -49,11 +49,11 @@ export async function bringUpToDate(options: WorktreeOptions, ticket: Ref, title
 
 What a caller has to do:
 
-- **Stop the ticket's sandbox before `updateWorktree`, and remove it before `removeWorktree`.** Otherwise a program in it could swap a folder for a link at the wrong moment, and git would write or delete somewhere else. The calls do not check this.
+- **Stop the ticket's sandbox before `updateWorktree`, and remove it before `removeWorktree`.** Otherwise a program in it could swap a folder for a link at the wrong moment, and git would write or delete somewhere else. The calls do not check this. `updateTicket` and `endTicket` do it for you.
 - **Commit before updating.** `updateWorktree` refuses when there are changes that are not committed. Git can also show a file as changed that nobody touched, for example one with the line endings of Windows. Such a file does not count, as long as it is exactly what was committed.
 - **Leave the worktree on its branch.** `updateWorktree` refuses when it is on another one, because it would move that one.
 - **Name the author** of the merge commit. There is no default.
-- **Start Archon with** `--cwd <folder> --no-worktree`. Until the sandbox hides the `.git` file, start no run after a step in which an agent could write to the worktree: Archon's own git does follow that file. The factory's settings keep it from running hooks and a file-system monitor, but not other programs the file can lead to.
+- **Start Archon with** `--cwd <folder> --no-worktree`. Archon's own git follows the `.git` file in the worktree. The sandbox therefore hides that file from agents, and the factory checks it after each step: [sandboxes.md](sandboxes.md). Let nothing else run an agent in a worktree.
 
 A call waits up to 30 minutes for another ticket that uses the same clone, and then fails without having changed anything.
 
@@ -79,6 +79,7 @@ The factory passes the address along with each fetch.
 
 Git in a worktree can start programs an agent has planted, and so can an editor or a shell prompt that runs git for you.
 
+- The safe way is [`wozka shell`](sandboxes.md#wozka-shell), which opens the folder in the ticket's sandbox.
 - Open the folder in an editor that trusts nothing in it, such as VS Code in Restricted Mode. Do not choose to trust it.
 - Do not run git, a build or tests there, and do not `cd` into it when your prompt shows the git branch.
 - To see the commits, ask the clone. An agent cannot write to it:

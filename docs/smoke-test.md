@@ -25,7 +25,16 @@ Some checks run in a sandbox. When sbx is installed, its service is running and 
 | `sandbox connectors` | `mcp-proxy.anthropic.com`, through which the claude.ai connectors work, cannot be reached |
 | `sandbox SSH agent` | No SSH agent answers |
 
-The sandbox is made with the defaults of every sandbox of the factory (`src/sandbox-defaults.ts`). When sbx makes it without the block for the network, it is not used, and `sandbox defaults` is reported as failed. A setting or rule of the machine that stands in the way of a default gives a warning and fails no check.
+The sandbox is made with the defaults of every sandbox of the factory (`src/sandbox-defaults.ts`). When sbx makes it without the block for the network, it is not used, and `sandbox defaults` is reported as failed. A setting or rule of the machine that stands in the way of a default gives a warning and fails no check in this sandbox.
+
+Two more checks use a sandbox made as for a ticket, from a small repo in the scratch folder. The plain sandbox is removed first, and this one has the same name, so an interrupted update leaves at most one. Claude Code is in its image, which the first check downloads when it is not there yet. They use no model.
+
+| Check in the sandbox of a ticket | Passes when |
+|---|---|
+| `agent step` | What Archon starts in the place of Claude Code answers from that sandbox, with the version in `pins.json` |
+| `ticket sandbox` | Claude's address and a package registry cannot be reached past sbx's proxy, and the registry accepts no `POST` and no `PUT`. A program with root changes the `.git` file of the worktree on your Mac: the step fails, and the file is restored |
+
+They are skipped with a warning too when the image cannot be downloaded, when nobody is signed in to Claude in sbx, or when a setting or rule of the machine keeps every sandbox for a ticket from starting. How these sandboxes work: [sandboxes.md](sandboxes.md).
 
 ## Add a check
 
@@ -62,6 +71,7 @@ What a check gets:
 | `signal` | Aborted when the time is up. Pass it to programs you start with `exec` |
 | `archon(name)` | The Archon under test, with its data in the scratch folder `name` |
 | `sandbox()` | The sandbox of the checks. Only for a check with `needsSandbox: true`. `folder` is the one folder it shares with the host, and `exec([...])` runs a program in it |
+| `ticket()` | A ticket with its worktree and sandbox. Only for a check with `needsSandbox: 'ticket'`, which has to come after those with `true` |
 
 Add a test to `test/smoke-test.test.ts` that shows the check can fail.
 

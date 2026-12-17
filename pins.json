@@ -4,5 +4,28 @@
     "commit": "3ff489a92c783f4fe9858537c7610b59b6e953b9",
     "version": "0.20.0-wozka.3ff489a92"
   },
-  "sbxTested": ["0.56.0"]
+  "sbxTested": ["0.56.0"],
+  "claude": {
+    "image": "docker.io/sbx/claude@sha256:6991b895f412f5cdbbf061f996a85739d264b02dcc2dab6715fa3819d0810e2f",
+    "version": "2.1.351"
+  },
+  "mise": {
+    "version": "2026.12.1",
+    "sha256": {
+      "arm64": "59cdec694a1d3f51106732c914740b79e8505c9f003e340f2e3af09757cc70b5",
+      "x64": "30df70ba1573f1a904d34ca07f2004a48f7ceb134b4d4fc2b716d33bca6ccaa6"
+    }
+  },
+  "tools": {
+    "node": "24.24.0",
+    "pnpm": "10.34.10",
+    "yarn": "1.22.22",
+    "yarnBerry": "4.19.0",
+    "bun": "1.4.5",
+    "python": "3.14",
+    "uv": "0.13.17",
+    "java": "zulu-21",
+    "maven": "3.9.16",
+    "gradle": "9.9.4"
+  }
 }

@@ -15,8 +15,12 @@ const OPT_OUT = { SBX_NO_TELEMETRY: '1' };
  * SSH_AUTH_SOCK on: sbx would give the sandbox it makes the agent behind it.
  */
 export function runSbx(program: string, args: readonly string[], timeoutMs = 30_000, signal?: AbortSignal): Promise<ExecResult> {
-  const env = { PATH: SYSTEM_PATH, HOME: process.env.HOME ?? '/', ...OPT_OUT };
-  return exec(program, args, { cwd: '/', env, timeoutMs, signal });
+  return exec(program, args, { ...sbxPlace(), timeoutMs, signal });
+}
+
+/** Where and with which environment the factory starts sbx, in whatever way. `more` is for values that sbx passes into a sandbox. */
+export function sbxPlace(more: Readonly<Record<string, string>> = {}): { cwd: string; env: Record<string, string> } {
+  return { cwd: '/', env: { ...more, PATH: SYSTEM_PATH, HOME: process.env.HOME ?? '/', ...OPT_OUT } };
 }
 
 /** The full path of the sbx on the user's PATH. */

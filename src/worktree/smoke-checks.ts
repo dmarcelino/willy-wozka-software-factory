@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { carelessGit, Git, gitEnvironment, initRepo } from '../git.ts';
 import { layoutOf } from '../layout.ts';
 import type { SmokeCheck } from '../smoke-test.ts';
@@ -147,7 +147,7 @@ function factoryIn(place: string, remote: Remote, signal: AbortSignal, gitLfs?: 
 }
 
 /** A repo in the place of one on GitHub. */
-class Upstream {
+export class Upstream {
   readonly url: string;
 
   private constructor(private readonly dir: string) {
@@ -166,6 +166,7 @@ class Upstream {
   async commit(files: Record<string, string>): Promise<void> {
     const git = new Git(join(this.dir, '.git'), { worktree: this.dir });
     for (const [name, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(this.dir, name)), { recursive: true });
       writeFileSync(join(this.dir, name), content);
       const id = (await git.text(['hash-object', '-w', '--no-filters', join(this.dir, name)])).trim();
       await git.text(['update-index', '--add', '--cacheinfo', `100644,${id},${name}`]);

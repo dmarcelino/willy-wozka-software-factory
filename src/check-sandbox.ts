@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { shorten } from './archon.ts';
 import type { ExecResult } from './exec.ts';
+import { networkLog, type LogEntry } from './expect-blocked.ts';
 import { confirmBlock, SANDBOX_DEFAULTS } from './sandbox-defaults.ts';
 import { runSbx } from './sbx.ts';
 
@@ -47,7 +48,7 @@ export async function removeLeftSandbox(program: string | undefined, name: strin
 }
 
 /** Not being there any more is fine. */
-async function removeSandbox(program: string, name: string): Promise<void> {
+export async function removeSandbox(program: string, name: string): Promise<void> {
   const result = await runSbx(program, ['rm', '--force', name]);
   if (result.code === 0 || (await isGone(program, name))) return;
   const said = shorten(result.stderr, 500);
@@ -105,16 +106,9 @@ export class CheckSandbox {
     return runSbx(this.program, ['exec', this.name, ...command], timeoutMs, signal);
   }
 
-  /** The hosts, with their ports, that programs in the sandbox tried to reach, as sbx logged them. */
-  async networkLog(signal?: AbortSignal): Promise<{ allowed: string[]; blocked: string[] }> {
-    const { stdout, stderr } = await runSbx(this.program, ['policy', 'log', this.name, '--json', '--limit', '0'], 30_000, signal);
-    try {
-      const log = JSON.parse(stdout) as Record<'allowed' | 'blocked', { host: string }[]>;
-      const hosts = (entries: { host: string }[]) => entries.map(({ host }) => String(host));
-      return { allowed: hosts(log.allowed), blocked: hosts(log.blocked) };
-    } catch {
-      throw new Error(`The network log of sbx cannot be read: ${shorten(stdout || stderr, 500)}`);
-    }
+  /** What programs in the sandbox tried to reach, as sbx logged it. */
+  log(signal?: AbortSignal): Promise<LogEntry[]> {
+    return networkLog(this.program, this.name, signal);
   }
 
   /** Removes it, whatever runs in it. Not being there any more is fine. */

@@ -12,7 +12,14 @@ export interface ArchonPlace {
   /** The empty git repo Archon is started in. Never a folder an agent can write to. */
   launch: string;
   tmp: string;
+  /** What Archon starts as Claude Code. It runs that in a sandbox. */
+  claude: string;
+  /** The developer's sbx, for that program. */
+  sbx?: string | undefined;
 }
+
+/** The program in the place of Claude Code can wait for another step of its ticket, and starts a sandbox before it says anything. */
+const FIRST_EVENT_MS = 24 * 60 * 60_000;
 
 export interface ActiveRun {
   id: string;
@@ -47,6 +54,10 @@ export class Archon {
       ARCHON_HOME: this.place.home,
       // Its server would otherwise listen on every network of the machine, without a sign-in.
       HOST: '127.0.0.1',
+      CLAUDE_BIN_PATH: this.place.claude,
+      ARCHON_CLAUDE_FIRST_EVENT_TIMEOUT_MS: String(FIRST_EVENT_MS),
+      // Archon itself does not know this one.
+      WOZKA_SBX: this.place.sbx ?? '',
       DO_NOT_TRACK: '1',
       ARCHON_TELEMETRY_DISABLED: '1',
       // For the git it starts. This does not cover a `.git` file an agent has changed: docs/worktrees.md.

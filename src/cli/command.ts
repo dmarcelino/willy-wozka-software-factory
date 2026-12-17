@@ -18,10 +18,11 @@ export interface Argument {
 }
 
 /** `value` names what a string option takes, as shown in the help. */
-export type Option = { type: 'boolean'; help: string } | { type: 'string'; value: string; help: string };
+export type Option = { type: 'boolean'; help: string } | { type: 'string'; value: string; help: string; /** It can be given more than once. */ multiple?: true };
 
 type Options = Record<string, Option>;
-type Values<T extends Options> = { [K in keyof T]?: T[K]['type'] extends 'boolean' ? boolean : string };
+type Value<T extends Option> = T['type'] extends 'boolean' ? boolean : T extends { multiple: true } ? string[] : string;
+type Values<T extends Options> = { [K in keyof T]?: Value<T[K]> };
 
 export interface Description {
   name: string;

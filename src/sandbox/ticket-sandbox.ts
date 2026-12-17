@@ -1,0 +1,509 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { shorten } from '../archon.ts';
+import type { Author } from '../git.ts';
+import { type Keychain, macKeychain } from '../keychain.ts';
+import type { Layout } from '../layout.ts';
+import { isApproved } from '../state/approvals.ts';
+import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox, type SandboxKind, type SandboxRecord, type SecretName } from '../state/sandboxes.ts';
+import { findTicket, type Ref } from '../state/tickets.ts';
+import { findWorktree, ticketIn } from '../state/worktrees.ts';
+import { Clone } from '../worktree/clone.ts';
+import { copyCommit } from '../worktree/copy.ts';
+import { checkedRepo } from '../worktree/names.ts';
+import {
+  deleteFolder, ensureWorktree, removeWorktree, type Step as WorktreeStep, type UpdateResult, updateWorktree, type Wanted, type Worktree, type WorktreeOptions,
+} from '../worktree/worktrees.ts';
+import type { SandboxDriver } from './driver.ts';
+import { describeExtras, EXTRAS_FILE, type Extras, readExtras } from './extras.ts';
+import { gitFileFor, restoreGitFile } from './git-file.ts';
+import type { Download } from './gradle.ts';
+import { SandboxLocks } from './locks.ts';
+import ownGit from './own-git.sh' with { type: 'text' };
+import { fingerprintOf, type Needs, needsOf, registriesOf } from './presets.ts';
+import { assertSecrets, sitesOf, valuesOf } from './secrets.ts';
+import { CLAUDE_SITES, type Site } from './sites.ts';
+import { BOX_HOME, installSites, installTools, RECIPE, type ToolchainOptions, toolVariables } from './toolchain.ts';
+
+// The only file that calls the functions for worktrees. A test checks that, because the sandbox has to be stopped
+// before git touches a worktree, and gone before a worktree is removed.
+
+/** The points at which a test can interrupt a call, besides those of a worktree. */
+export type BoxStep =
+  | 'sandbox recorded' | 'sandbox made' | 'tools installed' | 'sites set' | 'sandbox ready' | 'sandbox tested' | 'sandbox stopped' | '.git file checked'
+  | 'sandbox removed' | 'sandbox forgotten' | 'copy made';
+
+export interface SandboxOptions extends Omit<WorktreeOptions, 'layout' | 'onStep'> {
+  layout: Layout;
+  driver: SandboxDriver;
+  keychain?: Keychain | undefined;
+  onStep?: ((step: BoxStep | WorktreeStep) => void) | undefined;
+  /** Only tests take another download of Gradle or another mise. */
+  download?: Download | undefined;
+  mise?: ToolchainOptions['mise'];
+  /** What to call the sandbox. Only the smoke test says it, so that an update can clean up after it. */
+  sandboxName?: string | undefined;
+}
+
+export interface TicketWish extends Wanted {
+  /** What builds and tests in the sandbox can use. None unless the caller names it. Holds no values. */
+  secrets?: readonly SecretName[] | undefined;
+}
+
+/** A sandbox that has started and was tested. */
+export interface OpenSandbox {
+  name: string;
+  folder: string;
+  record: SandboxRecord;
+  /** The variables for every program that is to work with the repo. Secret values among them. */
+  env: Record<string, string>;
+}
+
+/** Where a ticket is worked on, or where it is triaged. */
+export interface Place {
+  ticket: Ref;
+  kind: SandboxKind;
+  folder: string;
+  /** For work. A triage has no tools and no repo of its own. */
+  work?: { repo: string; base: string; branch: string };
+}
+
+/**
+ * Returns the worktree of a ticket with its sandbox, and makes what is missing. Afterwards the sandbox is stopped, and
+ * nothing in it runs. Every run begins with this call, because it also finishes or undoes what was interrupted.
+ */
+export async function openTicket(options: SandboxOptions, ticket: Ref, wanted: TicketWish): Promise<Worktree> {
+  const { driver, store, layout } = options;
+  const secrets = [...(wanted.secrets ?? [])];
+  assertSecrets(secrets);
+  return await exclusively(options, ticket, 'work', async () => {
+    await driver.assertReady();
+    await settle(options, ticket, 'work');
+    const known = findWorktree(store, ticket);
+    const worktree = await ensureWorktree(options, ticket, wanted);
+    // A new one was just fetched. For another one, the base branch can ask for other tools and sites by now.
+    if (known?.state === 'ready') await Clone.use(layout, known.repo, options, clone => clone.fetch(known.base));
+    await inSandbox(options, placeOf(options, ticket), async () => {}, { secrets, checked: true });
+    const { repo, base } = findWorktree(store, ticket)!;
+    return { ...worktree, baseCommit: await Clone.reader(layout, repo, options).fetched(base) };
+  });
+}
+
+/** Stops the sandbox of the ticket, and merges the latest commit of the base branch into its branch. */
+export async function updateTicket(options: SandboxOptions, ticket: Ref, author: Author): Promise<UpdateResult> {
+  return await exclusively(options, ticket, 'work', async () => {
+    await settle(options, ticket, 'work');
+    return await updateWorktree(options, ticket, author);
+  });
+}
+
+/**
+ * Removes the sandbox of a ticket, and then its worktree with whatever was not pushed. Does nothing when
+ * there is neither. Repeating it finishes what was interrupted.
+ */
+export async function endTicket(options: SandboxOptions, ticket: Ref): Promise<void> {
+  await exclusively(options, ticket, 'work', async () => {
+    await removeSandbox(options, ticket, 'work');
+    await removeWorktree(options, ticket);
+  });
+}
+
+export interface Triage {
+  /** A copy of the base branch that nobody in the sandbox can write to. */
+  folder: string;
+  commit: string;
+}
+
+/**
+ * Makes a light sandbox for a triage, with a copy of the latest base branch. It has no tools, no secrets, and
+ * reaches only Claude. One that is there for the same commit stays.
+ */
+export async function openTriage(options: SandboxOptions, ticket: Ref, wanted: { repo: string; base?: string | undefined }): Promise<Triage> {
+  const { driver, store, layout, onStep } = options;
+  if ('secrets' in wanted) throw new Error('A triage gets no secrets. Nothing was started.');
+  const repo = checkedRepo(wanted.repo);
+  return await exclusively(options, ticket, 'triage', async () => {
+    await driver.assertReady();
+    await settle(options, ticket, 'triage');
+    const commit = await Clone.use(layout, repo, options, async clone => {
+      const base = wanted.base ?? (await clone.remoteBranches()).main;
+      if (base === undefined) throw new Error(`${repo} has no default branch. It may be empty.`);
+      await clone.fetch(base);
+      return await clone.fetched(base);
+    });
+    const known = findSandbox(store, ticket, 'triage');
+    if (known === undefined || known.commit !== commit || known.state !== 'ready' || !existsSync(copyFolder(layout, known.name))) {
+      await removeSandbox(options, ticket, 'triage');
+      const name = newName(layout);
+      recordSandbox(store, ticket, { kind: 'triage', name, tools: '', secrets: [] });
+      onStep?.('sandbox recorded');
+      await Clone.use(layout, repo, options, clone => copyCommit(clone, commit, copyFolder(layout, name)));
+      changeSandbox(store, ticket, 'triage', { commit });
+      onStep?.('copy made');
+    }
+    const place = placeOfTriage(options, ticket)!;
+    await inSandbox(options, place, async () => {}, { checked: true });
+    return { folder: place.folder, commit };
+  });
+}
+
+/** Removes the light sandbox of a ticket and its copy. Does nothing when there is none. */
+export async function endTriage(options: SandboxOptions, ticket: Ref): Promise<void> {
+  await exclusively(options, ticket, 'triage', () => removeSandbox(options, ticket, 'triage'));
+}
+
+/** The ticket that is worked on or triaged in a folder, by its full path without links. Undefined for any other folder. */
+export function findPlace(options: Pick<SandboxOptions, 'layout' | 'store'>, folder: string): Place | undefined {
+  const { layout, store } = options;
+  const open = (ticket: Ref) => (findTicket(store, ticket)?.stage ?? 'ended') !== 'ended';
+  const within = (parent: string) => (existsSync(parent) && folder.startsWith(`${realpathSync(parent)}/`) ? folder.slice(realpathSync(parent).length + 1) : undefined);
+  const name = within(layout.worktrees);
+  if (name !== undefined) {
+    const ticket = ticketIn(store, name);
+    if (ticket !== undefined && open(ticket)) return placeOf(options, ticket);
+  }
+  const copy = within(copies(layout));
+  const triage = copy === undefined ? undefined : allSandboxes(store).find(({ record }) => record.kind === 'triage' && copy === `${record.name}/code`);
+  return triage !== undefined && open(triage.ticket) ? placeOfTriage(options, triage.ticket) : undefined;
+}
+
+/**
+ * Starts the sandbox of a ticket and tests it, lets `work` use it, stops it and checks the `.git` file. Waits for
+ * another step, or throws a `BusyError` after `waitMs`, and closes an open shell. Throws when an agent changed the
+ * file: that sandbox is then removed.
+ */
+export async function useSandbox<T>(
+  options: SandboxOptions,
+  place: Place,
+  work: (sandbox: OpenSandbox) => Promise<T>,
+  { waitMs }: { waitMs?: number | undefined } = {}
+): Promise<T> {
+  const use = async () => {
+    await options.driver.assertReady();
+    await settle(options, place.ticket, place.kind);
+    return await inSandbox(options, place, work, { checked: true });
+  };
+  return await exclusively(options, place.ticket, place.kind, use, waitMs);
+}
+
+/** The same for a shell, which waits for nobody. Says who is in the way when there is somebody. */
+export async function useForShell<T>(
+  options: SandboxOptions,
+  ticket: Ref,
+  work: (sandbox: OpenSandbox, locks: SandboxLocks) => Promise<T>
+): Promise<{ result: T } | 'run' | 'shell'> {
+  const locks = new SandboxLocks(options.layout, ticket, 'work');
+  const unlock = await locks.tryShell();
+  if (typeof unlock === 'string') return unlock;
+  try {
+    await settle(options, ticket, 'work');
+    return { result: await inSandbox(options, placeOf(options, ticket), sandbox => work(sandbox, locks)) };
+  } finally {
+    unlock();
+  }
+}
+
+/** What the sweeper did, and what it could not do, in words for the developer. */
+export interface Swept {
+  done: string[];
+  failed: string[];
+}
+
+/**
+ * Removes the sandboxes and copies of this factory that belong to no open ticket, and stops those that nobody uses.
+ * Leaves alone what a step or a shell uses, and every sandbox of others. One failure does not stop the rest.
+ */
+export async function sweep(options: SandboxOptions): Promise<Swept> {
+  const { driver, store, layout, onStep } = options;
+  const swept: Swept = { done: [], failed: [] };
+  const attempt = async (work: () => Promise<string | undefined>) => {
+    try {
+      const done = await work();
+      if (done !== undefined) swept.done.push(done);
+    } catch (error) {
+      swept.failed.push((error as Error).message);
+    }
+  };
+  // The list comes first: a sandbox is recorded before it is made, so one without a record is a leftover.
+  const found = (await driver.list()).filter(({ name }) => isOwnName(layout, name));
+  const records = allSandboxes(store);
+  for (const { name } of found) {
+    if (records.some(({ record }) => record.name === name)) continue;
+    await attempt(async () => {
+      await driver.remove(name);
+      return `Removed the sandbox ${name}, which belongs to no ticket`;
+    });
+  }
+  for (const { ticket, record } of records) {
+    const { kind, name } = record;
+    const of = `the sandbox ${name} of ticket ${ticket.key} of ${ticket.tracker}`;
+    const unlock = new SandboxLocks(layout, ticket, kind).tryTake();
+    if (unlock === undefined) continue;
+    await attempt(async () => {
+      try {
+        // Another process can have replaced it since it was listed.
+        if (findSandbox(store, ticket, kind)?.name !== name) return undefined;
+        const box = found.find(box => box.name === name);
+        if (findTicket(store, ticket)?.stage === 'ended') {
+          await removeSandbox(options, ticket, kind);
+          return `Removed ${of}, which has ended`;
+        }
+        if (box === undefined) {
+          // The record stays with the names of the secrets, and the next step makes another sandbox.
+          if (record.state === 'ready') changeSandbox(store, ticket, kind, { state: 'making' });
+          return undefined;
+        }
+        if (record.state === 'making') {
+          await driver.remove(name);
+          return `Removed ${of}, which was not complete`;
+        }
+        if (!box.running) return undefined;
+        const changed = await settle(options, ticket, kind);
+        return `Stopped ${of}${changed ? ', restored the .git file an agent had changed, and removed the sandbox' : ''}`;
+      } finally {
+        unlock();
+      }
+    });
+  }
+  const copied = existsSync(copies(layout)) ? readdirSync(copies(layout)).filter(name => isOwnName(layout, name)) : [];
+  for (const name of copied) {
+    if (allSandboxes(store).some(({ record }) => record.name === name)) continue;
+    await attempt(async () => {
+      await deleteFolder(join(copies(layout), name));
+      return `Removed the copy ${name} of a triage`;
+    });
+  }
+  onStep?.('.git file checked');
+  return swept;
+}
+
+const copies = (layout: Layout): string => join(layout.sandboxes, 'triage');
+// sbx needs a folder that programs can write to, so a triage has an empty one beside the copy.
+const copyFolder = (layout: Layout, name: string): string => join(copies(layout), name, 'code');
+const emptyFolder = (layout: Layout, name: string): string => join(copies(layout), name, 'empty');
+
+/** The start of the names of this factory's sandboxes. It knows them by that also when its state store is lost. */
+function prefixOf({ home }: Layout): string {
+  const path = existsSync(home) ? realpathSync(home) : home;
+  return `wozka-${createHash('sha256').update(path).digest('hex').slice(0, 8)}-`;
+}
+const newName = (layout: Layout): string => `${prefixOf(layout)}${randomBytes(6).toString('hex')}`;
+const isOwnName = (layout: Layout, name: string): boolean => name.startsWith(prefixOf(layout)) && /^[0-9a-f]{12}$/.test(name.slice(prefixOf(layout).length));
+
+async function exclusively<T>(options: SandboxOptions, ticket: Ref, kind: SandboxKind, work: () => Promise<T>, waitMs?: number): Promise<T> {
+  const { layout, store, driver, signal } = options;
+  // Before a lock is made for a ticket that is not recorded.
+  findSandbox(store, ticket, kind);
+  const unlock = await new SandboxLocks(layout, ticket, kind).take(async () => {
+    const name = findSandbox(store, ticket, kind)?.name;
+    if (name !== undefined) await driver.stop(name);
+  }, signal, waitMs);
+  try {
+    return await work();
+  } finally {
+    unlock();
+  }
+}
+
+function placeOf({ layout, store }: Pick<SandboxOptions, 'layout' | 'store'>, ticket: Ref): Place {
+  const known = findWorktree(store, ticket);
+  if (known === undefined) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no worktree`);
+  if (known.state !== 'ready') throw new Error(`The worktree of ticket ${ticket.key} of ${ticket.tracker} is not complete (${known.state}). The next run finishes that.`);
+  const { repo, base, branch } = known;
+  return { ticket, kind: 'work', folder: realpathSync(join(layout.worktrees, known.folder)), work: { repo, base, branch } };
+}
+
+function placeOfTriage({ layout, store }: Pick<SandboxOptions, 'layout' | 'store'>, ticket: Ref): Place | undefined {
+  const record = findSandbox(store, ticket, 'triage');
+  if (record === undefined || !existsSync(copyFolder(layout, record.name))) return undefined;
+  return { ticket, kind: 'triage', folder: realpathSync(copyFolder(layout, record.name)) };
+}
+
+/**
+ * Ends whatever still runs in the sandbox, and restores the `.git` file of the worktree. Returns whether an agent
+ * had changed that. Its sandbox is then removed, because a program there got past what hides the file.
+ */
+async function settle(options: SandboxOptions, ticket: Ref, kind: SandboxKind): Promise<boolean> {
+  const { driver, store, layout, onStep } = options;
+  const record = findSandbox(store, ticket, kind);
+  if (record !== undefined) await driver.stop(record.name);
+  onStep?.('sandbox stopped');
+  if (kind === 'triage') return false;
+  const known = findWorktree(store, ticket);
+  if (known === undefined) return false;
+  const folder = join(layout.worktrees, known.folder);
+  const data = existsSync(folder) ? Clone.reader(layout, known.repo).worktreeData(folder) : undefined;
+  // It was not made yet, or is being removed.
+  if (data === undefined) return false;
+  const result = await restoreGitFile(folder, gitFileFor(data), layout.tmp);
+  onStep?.('.git file checked');
+  if (result === 'same' || record === undefined) return false;
+  await driver.remove(record.name);
+  changeSandbox(store, ticket, kind, { state: 'making' });
+  return true;
+}
+
+async function removeSandbox({ driver, store, layout, onStep }: SandboxOptions, ticket: Ref, kind: SandboxKind): Promise<void> {
+  const record = findSandbox(store, ticket, kind);
+  if (record === undefined) return;
+  await driver.remove(record.name);
+  onStep?.('sandbox removed');
+  if (kind === 'triage') await deleteFolder(join(copies(layout), record.name));
+  forgetSandbox(store, ticket, kind);
+  onStep?.('sandbox forgotten');
+}
+
+interface Start {
+  /** The secrets from now on. By default those that the ticket has. */
+  secrets?: readonly SecretName[];
+  /** `assertReady` was already called. */
+  checked?: boolean;
+}
+
+/** Expects both locks to be held and the sandbox to be settled. */
+async function inSandbox<T>(options: SandboxOptions, place: Place, work: (sandbox: OpenSandbox) => Promise<T>, start: Start = {}): Promise<T> {
+  const { driver } = options;
+  const { ticket, kind, folder } = place;
+  if (!start.checked) await driver.assertReady();
+  let failure: Error | undefined;
+  let result: T | undefined;
+  try {
+    result = await work(await open(options, place, start));
+  } catch (error) {
+    failure = error as Error;
+  }
+  const changed = await settle(options, ticket, kind).catch((error: Error) => {
+    throw failure === undefined ? error : new Error(`${failure.message}\n${error.message}`);
+  });
+  if (changed) {
+    const before = failure === undefined ? '' : `\n${failure.message}`;
+    throw new Error(
+      `A program in the sandbox of ticket ${ticket.key} of ${ticket.tracker} used root to change ${join(folder, '.git')} on this machine. The file was restored ` +
+        `before anything used it, and the sandbox was removed. The other files in the worktree are as they were.${before}`
+    );
+  }
+  if (failure !== undefined) throw failure;
+  return result as T;
+}
+
+/** Starts the sandbox with its list of sites in force. Makes it first when there is none that fits. */
+async function open(options: SandboxOptions, place: Place, start: Start): Promise<OpenSandbox> {
+  const { driver, store, layout, keychain = macKeychain(), signal, onStep } = options;
+  const { ticket, kind, folder, work } = place;
+  const before = findSandbox(store, ticket, kind);
+  const secrets = [...(start.secrets ?? before?.secrets ?? [])];
+  assertSecrets(secrets);
+  const values = await valuesOf(secrets, keychain);
+  const { needs, extras } = work === undefined ? { needs: NOTHING, extras: undefined } : await needsFor(options, work);
+  const sites = [...CLAUDE_SITES, ...registriesOf(needs.presets), ...(extras?.sites ?? []), ...sitesOf(secrets)];
+  // A secret that sbx keeps for a sandbox goes with it, so without that secret there has to be another sandbox.
+  const kept = secrets.flatMap(({ name, site }) => (site === undefined ? [] : [[name, site]]));
+  const tools = kind === 'triage' ? '' : fingerprintOf(needs, [RECIPE, kept]);
+
+  const fits = before?.state === 'ready' && before.tools === tools && (await driver.list()).some(({ name }) => name === before.name);
+  if (!fits) await make(options, place, { needs, sites, tools, secrets, before });
+  else if (!Bun.deepEquals(before.secrets, secrets)) changeSandbox(store, ticket, kind, { secrets });
+  const record = findSandbox(store, ticket, kind)!;
+  const { name } = record;
+
+  // A port of a killed shell would open again.
+  await driver.closePorts(name);
+  await driver.setSites(name, sites, signal);
+  const env: Record<string, string> = toolVariables(needs.tools);
+  for (const { name: variable, site, value } of values) {
+    env[variable] = site === undefined ? value : await driver.keepSecret(name, { name: variable, host: site, value });
+  }
+  await driver.assertClosed(name, sites, signal);
+  onStep?.('sandbox tested');
+
+  if (work !== undefined) {
+    const commit = await Clone.reader(layout, work.repo).commitOf(`refs/heads/${work.branch}`);
+    if (record.commit !== commit) {
+      await saveOwnGit(options, name, folder);
+      changeSandbox(store, ticket, kind, { commit });
+    }
+  }
+  return { name, folder, record: findSandbox(store, ticket, kind)!, env };
+}
+
+const NOTHING: Needs = { presets: [], tools: [], wrappers: [] };
+
+/** What a repo needs, read from its base branch in the clone. Throws when it asks for more than the developer approved. */
+async function needsFor({ layout, store }: SandboxOptions, { repo, base }: { repo: string; base: string }): Promise<{ needs: Needs; extras: Extras | undefined }> {
+  const clone = Clone.reader(layout, repo);
+  const files = await clone.files(await clone.fetched(base));
+  const extras = await readExtras(files);
+  if (extras !== undefined && !isApproved(store, repo, extras.sha256)) {
+    throw new Error(
+      `${repo} asks for more than the factory gives a sandbox by default, in ${EXTRAS_FILE} on the branch ${base}. You have not approved this content, so no sandbox was started. It asks for:\n${describeExtras(extras)}`
+    );
+  }
+  return { needs: await needsOf(files, extras?.tools), extras };
+}
+
+interface Making {
+  needs: Needs;
+  sites: readonly Site[];
+  tools: string;
+  secrets: SecretName[];
+  before: SandboxRecord | undefined;
+}
+
+async function make(options: SandboxOptions, place: Place, { needs, sites, tools, secrets, before }: Making): Promise<void> {
+  const { driver, store, layout, download, mise, signal, onStep } = options;
+  const { ticket, kind, folder, work } = place;
+  if (before !== undefined) await driver.remove(before.name);
+  // A copy for a triage has the name of its sandbox, and there are files in it already.
+  const name = kind === 'triage' ? before!.name : (options.sandboxName ?? newName(layout));
+  const commit = before?.commit ?? '';
+  recordSandbox(store, ticket, { kind, name, tools, secrets });
+  if (kind === 'triage') changeSandbox(store, ticket, kind, { commit });
+  onStep?.('sandbox recorded');
+  if (work === undefined) {
+    // What an agent of an earlier sandbox wrote there is not for the next one.
+    await deleteFolder(emptyFolder(layout, name));
+    mkdirSync(emptyFolder(layout, name), { mode: 0o700 });
+    await driver.make({ name, folder: realpathSync(emptyFolder(layout, name)), readOnly: folder }, signal);
+  } else {
+    await driver.make({ name, folder, gitFile: hidingFile(layout) }, signal);
+  }
+  onStep?.('sandbox made');
+  try {
+    if (needs.tools.length + needs.wrappers.length > 0) {
+      await driver.setSites(name, installSites(needs.tools), signal);
+      await installTools(name, needs, { driver, downloads: join(layout.sandboxes, 'downloads'), download, mise, signal });
+    }
+    onStep?.('tools installed');
+    await driver.setSites(name, sites, signal);
+    onStep?.('sites set');
+    if (work !== undefined) {
+      const current = await Clone.reader(layout, work.repo).commitOf(`refs/heads/${work.branch}`);
+      await saveOwnGit(options, name, folder);
+      changeSandbox(store, ticket, kind, { commit: current });
+    }
+    changeSandbox(store, ticket, kind, { state: 'ready' });
+    onStep?.('sandbox ready');
+  } catch (error) {
+    await driver.remove(name).catch((left: Error) => {
+      throw new Error(`${(error as Error).message}\n${left.message}`);
+    });
+    throw error;
+  }
+}
+
+/** The file that a sandbox sees in the place of the worktree's `.git`. It leads to a repo in the sandbox. */
+function hidingFile({ sandboxes }: Layout): string {
+  mkdirSync(sandboxes, { recursive: true, mode: 0o700 });
+  const [file, text] = [join(sandboxes, 'git-file'), `gitdir: ${BOX_HOME}/.wozka/git\n`];
+  if (existsSync(file) && readFileSync(file, 'utf8') === text) return file;
+  const next = `${file}.${randomBytes(6).toString('hex')}`;
+  writeFileSync(next, text, { mode: 0o444 });
+  renameSync(next, file);
+  return file;
+}
+
+async function saveOwnGit({ driver, signal }: SandboxOptions, name: string, folder: string): Promise<void> {
+  const { code, stderr, timedOut } = await driver.exec(name, ['bash', '-c', ownGit, 'bash', folder], { folder: BOX_HOME, timeoutMs: 10 * 60_000, signal });
+  if (code !== 0) throw new Error(`The sandbox could not get a git repo of its own: ${timedOut ? 'it took too long' : shorten(stderr, 500)}`);
+}

@@ -1,10 +1,12 @@
+import { agentStep } from './cli/agent-step.ts';
 import { install, update } from './cli/change.ts';
 import { asksForHelp, type CliContext, type Command, type Description, helpOf, listOf, UsageError } from './cli/command.ts';
+import { shell } from './cli/shell.ts';
 import { smokeTest } from './cli/smoke-test.ts';
 import { version } from './cli/version.ts';
 
 /** Every command except `help`. A new command gets a file in `src/cli/` and a place here. */
-export const COMMANDS: readonly Command[] = [version, install, update, smokeTest];
+export const COMMANDS: readonly Command[] = [version, install, update, shell, smokeTest, agentStep];
 
 /** Help is answered before anything is parsed, so `help` is described like a command but never run as one. */
 const HELP: Description = {

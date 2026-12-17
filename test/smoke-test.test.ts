@@ -1,6 +1,7 @@
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import pins from '../pins.json';
 import { exec } from '../src/exec.ts';
 import { findGitLfs } from '../src/git.ts';
 import { layoutOf } from '../src/layout.ts';
@@ -11,7 +12,7 @@ import { SMOKE_TEST_TIMEOUT_MS } from '../src/transition.ts';
 import { exampleManifest, tempDir, writeProgram } from './helpers.ts';
 import { describeLfs } from './lfs-server.ts';
 import { fillStandIn, type StandIn } from './releases.ts';
-import { machineRule, type SbxStandIn, standInSbx } from './stand-ins.ts';
+import { machineRule, type Sbx, type SbxStandIn, standInSbx } from './stand-ins.ts';
 
 setDefaultTimeout(30_000);
 
@@ -19,17 +20,19 @@ function releaseWith(options: StandIn = {}, factory = '1.0.0') {
   const manifest = exampleManifest();
   const release = tempDir();
   fillStandIn(release, manifest.archon.version, manifest.archon.commit, options);
-  writeProgram(join(release, 'wozka'), `#!/bin/sh\necho '${JSON.stringify({ manifest: exampleManifest(factory) })}'\n`);
+  const main = join(import.meta.dir, '..', 'src', 'main.ts');
+  writeProgram(join(release, 'wozka'), `#!/bin/sh\n[ "$1" = agent-step ] && exec '${process.execPath}' --no-env-file '${main}' "$@"\necho '${JSON.stringify({ manifest: exampleManifest(factory) })}'\n`);
   return { manifest, release, scratch: tempDir() };
 }
 
 const IN_A_SANDBOX = ['sandbox isolation', 'sandbox network', 'sandbox host access', 'sandbox connectors', 'sandbox SSH agent'];
+const OF_A_TICKET = ['agent step', 'ticket sandbox'];
 const failed = (report: Awaited<ReturnType<typeof runSmokeTest>>) => report.checks.filter(check => !check.ok).map(check => check.name);
 
 test('a good release passes every check', async () => {
   const report = await runSmokeTest(releaseWith());
   expect(report).toMatchObject({ ok: true });
-  expect(report.checks.map(check => check.name)).toEqual(['versions', 'telemetry is off', 'Claude provider', 'host step', 'state store', 'host git', ...IN_A_SANDBOX]);
+  expect(report.checks.map(check => check.name)).toEqual(['versions', 'telemetry is off', 'Claude provider', 'host step', 'state store', 'host git', ...IN_A_SANDBOX, ...OF_A_TICKET]);
 });
 
 test.each([
@@ -40,7 +43,7 @@ test.each([
   const report = await runSmokeTest(releaseWith(options));
   expect(report.ok).toBe(false);
   expect(failed(report)).toEqual([name]);
-  expect(report.checks).toHaveLength(6 + IN_A_SANDBOX.length);
+  expect(report.checks).toHaveLength(6 + IN_A_SANDBOX.length + OF_A_TICKET.length);
   expect(report.checks.find(check => !check.ok)?.output).not.toBe('');
 });
 
@@ -108,10 +111,13 @@ describe('the check of the state store', () => {
  * Runs one check from a copy of the source in which `search` was replaced, in a process of its own.
  * That shows what the check finds without the factory needing a way to switch a protection off.
  */
-async function checkWith(name: string, changes: Record<string, [search: string, replacement: string]>, gitLfs?: string) {
+async function checkWith(name: string, changes: Record<string, [search: string, replacement: string]>, { gitLfs, sbx }: { gitLfs?: string | undefined; sbx?: string } = {}) {
   const root = join(import.meta.dir, '..');
   const copy = join(tempDir(), 'copy');
   cpSync(join(root, 'src'), join(copy, 'src'), { recursive: true });
+  cpSync(join(root, 'pins.json'), join(copy, 'pins.json'));
+  // A release whose program is that copy.
+  writeProgram(join(copy, 'wozka'), `#!/bin/sh\nexec '${process.execPath}' --no-env-file '${join(copy, 'src', 'main.ts')}' "$@"\n`);
   for (const [file, [search, replacement]] of Object.entries(changes)) {
     const path = join(copy, 'src', file);
     const source = readFileSync(path, 'utf8');
@@ -123,9 +129,9 @@ async function checkWith(name: string, changes: Record<string, [search: string, 
   mkdirSync(scratch);
   const code = `
     import { runSmokeTest, SMOKE_CHECKS } from ${JSON.stringify(join(copy, 'src', 'smoke-test.ts'))};
-    const options = { manifest: {}, release: '/', scratch: ${JSON.stringify(scratch)}, gitLfs: ${JSON.stringify(gitLfs)} };
+    const options = { manifest: {}, release: ${JSON.stringify(copy)}, scratch: ${JSON.stringify(scratch)}, gitLfs: ${JSON.stringify(gitLfs)}, sbx: ${JSON.stringify(sbx)} };
     console.log(JSON.stringify(await runSmokeTest(options, SMOKE_CHECKS.filter(check => check.name === ${JSON.stringify(name)}))));`;
-  const { stdout, stderr } = await exec(process.execPath, ['--no-env-file', '-e', code], { cwd: '/', env: { PATH: '/usr/bin:/bin' }, timeoutMs: 60_000 });
+  const { stdout, stderr } = await exec(process.execPath, ['--no-env-file', '-e', code], { cwd: '/', env: { HOME: process.env.HOME!, PATH: '/usr/bin:/bin' }, timeoutMs: 60_000 });
   if (stdout === '') throw new Error(stderr);
   return (JSON.parse(stdout) as Awaited<ReturnType<typeof runSmokeTest>>).checks;
 }
@@ -159,7 +165,7 @@ describeLfs('the check of Git LFS', () => {
   const program = findGitLfs(process.env.PATH);
 
   test('passes, also in a folder with a space and a quote in its name', async () => {
-    expect(await checkWith('Git LFS', {}, program)).toEqual([{ name: 'Git LFS', ok: true, durationMs: expect.any(Number) }]);
+    expect(await checkWith('Git LFS', {}, { gitLfs: program })).toEqual([{ name: 'Git LFS', ok: true, durationMs: expect.any(Number) }]);
   });
 
   test.each([
@@ -168,14 +174,14 @@ describeLfs('the check of Git LFS', () => {
     ['what undoes the exclusions of a repo', ["    'lfs.fetchexclude': '',\n", ''], /should hold "real one"/],
     ['the place of the git data', FOLLOW_THE_WORKTREE, /not committed/],
   ] as [string, [string, string], RegExp][])('fails when %s is left out', async (_, change, message) => {
-    const [check] = await checkWith('Git LFS', { 'git.ts': change }, program);
+    const [check] = await checkWith('Git LFS', { 'git.ts': change }, { gitLfs: program });
     expect(check).toMatchObject({ ok: false, output: expect.stringMatching(message) });
   });
 });
 
 describe('checks in a sandbox', () => {
   // The stand-in isolates nothing. These tests show what the check makes of an answer, not what a sandbox does.
-  const all = SMOKE_CHECKS.filter(check => check.needsSandbox);
+  const all = SMOKE_CHECKS.filter(check => check.needsSandbox === true);
   const isolation = all.filter(check => check.name === 'sandbox isolation');
   async function runWith(options: SbxStandIn, checks: readonly SmokeCheck[] = all) {
     const { program, sandboxes, calls } = standInSbx(options);
@@ -298,6 +304,81 @@ describe('checks in a sandbox', () => {
     const check: SmokeCheck = { name: 'forgot', timeoutMs: 1_000, run: async ({ sandbox }) => void sandbox() };
     const { report } = await runWith({}, [check]);
     expect(report.checks[0]?.output).toContain('needsSandbox');
+  });
+});
+
+describe('checks in the sandbox of a ticket', () => {
+  // As above: what the checks make of an answer. The sandbox suite runs them with the real sbx.
+  async function runWith(options: SbxStandIn, prepare: (sbx: Sbx) => void = () => {}) {
+    const sbx = standInSbx(options);
+    prepare(sbx);
+    const report = await runSmokeTest({ ...releaseWith(), sbx: sbx.program }, SMOKE_CHECKS.filter(check => check.needsSandbox === 'ticket'));
+    return { report, left: await sbx.sandboxes(), calls: sbx.calls() };
+  }
+
+  test('pass, and use one sandbox with the name of the caller', async () => {
+    const { program, calls, sandboxes } = standInSbx();
+    const report = await runSmokeTest({ ...releaseWith(), sbx: program, sandboxName: 'wozka-check-00ff' });
+    expect(report.checks.filter(check => !check.ok || check.skipped !== undefined)).toEqual([]);
+    expect(report.checks.map(({ name }) => name).slice(-2)).toEqual(OF_A_TICKET);
+    const made = calls().filter(call => call.startsWith('create '));
+    expect(made.map(call => /--name (\S+)/.exec(call)?.[1])).toEqual(['wozka-check-00ff', 'wozka-check-00ff']);
+    expect(await sandboxes()).toEqual([]);
+  });
+
+  test.each([
+    ['the `.git` file is not restored', 'ticket sandbox', { 'sandbox/git-file.ts': ["if (isFileWith(path, text)) return 'same';", "if (text !== '') return 'same';"] }, /was not restored$/],
+    ['a step goes on after a change of it', 'ticket sandbox', { 'sandbox/ticket-sandbox.ts': ["if (result === 'same' || record === undefined) return false;", 'if (result !== undefined) return false;'] }, /the step did not fail$/],
+    ['sending to a registry is not blocked', 'ticket sandbox', { 'sandbox/sites.ts': ['const listed = merged(sites);', "const listed = merged(sites).map(site => ({ ...site, access: 'full' as const }));"] }, /could send to registry\.npmjs\.org/],
+    ["Claude's address is open past the proxy", 'ticket sandbox', { 'sandbox/sites.ts': ["methods: access === 'read' ? SENDING : ['TRACE'] });", "methods: SENDING, ...(access === 'full' && { resource: 'unused.example.com' }) });"] }, /https:\/\/api\.anthropic\.com/],
+    ['Claude Code answers from this machine', 'agent step', { 'layout.ts': [`'#!/bin/sh\\nexec "\${0%/*}/../current/wozka" agent-step --home "\${0%/*}/.." -- "$@"\\n'`, `'#!/bin/sh\\necho "${pins.claude.version} (Claude Code)"\\n'`] }, /did not run in the sandbox of the ticket/],
+  ] as [string, string, Record<string, [string, string]>, RegExp][])('fail when %s', async (_, name, changes, message) => {
+    const { program, sandboxes } = standInSbx();
+    const [check] = await checkWith(name, changes, { sbx: program });
+    expect(check).toMatchObject({ name, ok: false, output: expect.stringMatching(message) });
+    expect(await sandboxes()).toEqual([]);
+  });
+
+  test('pass from such a copy without a change', async () => {
+    for (const name of OF_A_TICKET) expect(await checkWith(name, {}, { sbx: standInSbx().program })).toEqual([{ name, ok: true, durationMs: expect.any(Number) }]);
+  });
+
+  test('fail when the version of Claude Code is another one, or it does not start', async () => {
+    const other = writeProgram(join(tempDir(), 'claude'), '#!/bin/sh\necho "0.0.1 (Claude Code)"\n');
+    for (const [claude, message] of [[other, `should report ${pins.claude.version}`], ['/not/there', 'did not start']] as const) {
+      const { report, left } = await runWith({ claude });
+      expect(failed(report)).toEqual(['agent step']);
+      expect(report.checks[0]?.output).toContain(message);
+      expect(left).toEqual([]);
+    }
+  });
+
+  test('fail when the attempt was not made', async () => {
+    const { report } = await runWith({}, sbx => sbx.withoutRoot());
+    expect(failed(report)).toEqual(['ticket sandbox']);
+    expect(report.checks[1]?.output).toContain('could not be changed from the sandbox, so it was not tested');
+    const without = await runWith({ break: 'curl' });
+    expect(failed(without.report)).toEqual(OF_A_TICKET);
+    expect(without.report.checks[0]?.output).toContain('was not tested');
+    expect(without.left).toEqual([]);
+  });
+
+  test.each([
+    ['the image cannot be downloaded', { break: 'create claude' }, 'the image could not be downloaded'],
+    ['nobody is signed in to Claude', { claudeSignIn: false }, 'Nobody is signed in to Claude'],
+    ['a default of sandboxes does not hold', { settings: { 'telemetry.disabled': false } }, 'telemetry'],
+    ['sbx does not run', { service: 'unavailable' }, 'not reachable'],
+  ] as [string, SbxStandIn, string][])('are skipped, with the reason, when %s', async (_, options, reason) => {
+    const { report, left } = await runWith(options);
+    expect(report).toMatchObject({ ok: true, checks: OF_A_TICKET.map(name => ({ name, ok: true, skipped: expect.stringContaining(reason) })) });
+    expect(left).toEqual([]);
+  });
+
+  test('do not begin before the other sandbox is gone', async () => {
+    const sbx = standInSbx({ break: 'rm' });
+    const report = await runSmokeTest({ ...releaseWith(), sbx: sbx.program });
+    expect(failed(report)).toEqual(['sandbox removed']);
+    expect(report.checks.slice(-2).map(({ skipped }) => skipped)).toEqual(Array(2).fill('The sandbox of the earlier checks could not be removed.'));
   });
 });
 

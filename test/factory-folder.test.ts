@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { Archon } from '../src/archon.ts';
 import { gitEnvironment } from '../src/git.ts';
 import { readJournal, writeJournal } from '../src/journal.ts';
-import { activate, activeVersion, claimHome, layoutOf, prepareHome, resolveHome } from '../src/layout.ts';
+import { exec } from '../src/exec.ts';
+import { activate, activeVersion, claimHome, claudeProgram, layoutOf, prepareHome, releaseDir, resolveHome } from '../src/layout.ts';
 import { takeLock } from '../src/lock.ts';
 import { tempDir, writeProgram } from './helpers.ts';
 
@@ -145,7 +146,7 @@ describe('journal', () => {
 describe('launcher', () => {
   function standIn() {
     const dir = tempDir();
-    const place = { program: join(dir, 'archon'), home: join(dir, 'home'), launch: join(dir, 'launch'), tmp: join(dir, 'tmp') };
+    const place = { program: join(dir, 'archon'), home: join(dir, 'home'), launch: join(dir, 'launch'), tmp: join(dir, 'tmp'), claude: join(dir, 'bin', 'claude'), sbx: '/made/up/sbx' };
     for (const path of [place.home, place.launch, place.tmp]) mkdirSync(path);
     writeProgram(place.program, '#!/bin/sh\necho "program=$0"; echo "folder=$(/bin/pwd -P)"; echo "arguments=$*"; /usr/bin/env\n');
     return place;
@@ -164,11 +165,11 @@ describe('launcher', () => {
       // The shell that runs the stand-in adds these itself.
       for (const name of ['PWD', 'SHLVL', '_', 'OLDPWD']) delete env[name];
       expect(Object.keys(env).sort()).toEqual([
-        'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'DO_NOT_TRACK', ...Object.keys(gitEnvironment()).sort(),
-        'HOME', 'HOST', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER',
+        'ARCHON_CLAUDE_FIRST_EVENT_TIMEOUT_MS', 'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'CLAUDE_BIN_PATH', 'DO_NOT_TRACK', ...Object.keys(gitEnvironment()).sort(),
+        'HOME', 'HOST', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER', 'WOZKA_SBX',
       ]);
       expect(env).toMatchObject({
-        ARCHON_HOME: place.home, TMPDIR: place.tmp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', DO_NOT_TRACK: '1', ARCHON_TELEMETRY_DISABLED: '1',
+        CLAUDE_BIN_PATH: place.claude, WOZKA_SBX: '/made/up/sbx', ARCHON_HOME: place.home, TMPDIR: place.tmp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', DO_NOT_TRACK: '1', ARCHON_TELEMETRY_DISABLED: '1',
         HOST: '127.0.0.1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
         GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', GIT_CONFIG_KEY_1: 'core.fsmonitor', GIT_CONFIG_VALUE_1: 'false',
       });
@@ -186,6 +187,8 @@ describe('launcher', () => {
 
   test.each([
     ['HOST', 'HOST=0.0.0.0-secret'],
+    ['CLAUDE_BIN_PATH', 'CLAUDE_BIN_PATH=/secret/claude'],
+    ['WOZKA_SBX', 'WOZKA_SBX=/secret/sbx'],
     ['HOST', 'LOG_LEVEL=debug\r\n  export   HOST = "0.0.0.0-secret"'],
     ['HOST', 'HOST: 0.0.0.0-secret'],
     ['HOST', 'HOST\n=0.0.0.0-secret'],
@@ -212,6 +215,21 @@ describe('launcher', () => {
     const place = standIn();
     mkdirSync(join(place.home, '.env'));
     await expect(new Archon(place).run(['version'])).rejects.toThrow('cannot be read');
+  });
+
+  test('Claude Code is the program of the active release, also after an update', async () => {
+    const layout = layoutOf(tempDir());
+    for (const version of ['1.0.0', '1.1.0']) {
+      mkdirSync(releaseDir(layout, version), { recursive: true });
+      writeProgram(join(releaseDir(layout, version), 'wozka'), `#!/bin/sh\necho ${version} "$@"\n`);
+    }
+    activate(layout, '1.0.0');
+    await prepareHome(layout);
+    const said = async () => (await exec(claudeProgram(layout), ['--resume', 'a b'], { cwd: '/', env: {}, timeoutMs: 10_000 })).stdout;
+    const rest = `agent-step --home ${join(layout.home, 'bin')}/.. -- --resume a b\n`;
+    expect(await said()).toBe(`1.0.0 ${rest}`);
+    activate(layout, '1.1.0');
+    expect(await said()).toBe(`1.1.0 ${rest}`);
   });
 
   test('an answer that is not JSON, says it failed, or takes too long is an error', async () => {

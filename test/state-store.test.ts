@@ -7,6 +7,7 @@ import { type Journal, writeJournal } from '../src/journal.ts';
 import { layoutOf } from '../src/layout.ts';
 import { approve, isApproved } from '../src/state/approvals.ts';
 import { announceComment, confirmComment, isOwnComment, withdrawComment } from '../src/state/comments.ts';
+import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox } from '../src/state/sandboxes.ts';
 import { copyStore, openStore, STEPS, type Store } from '../src/state/store.ts';
 import { findTicket, moveTicket, openTickets, recordTicket } from '../src/state/tickets.ts';
 import { recordUsage, usageOf } from '../src/state/usage.ts';
@@ -358,6 +359,62 @@ describe('own comments', () => {
 
   test('belong to a ticket that is recorded', () => {
     expect(() => announce(openStore(place()))).toThrow('is not recorded');
+  });
+});
+
+describe('sandboxes', () => {
+  const secrets = [{ name: 'NPM_TOKEN', keychain: 'npm', site: 'npm.acme.example', access: 'read' as const }];
+  const WORK = { kind: 'work' as const, name: 'wozka-1', tools: 'node 22', secrets };
+
+  test('a store of the previous form keeps what it holds, and can then hold them', () => {
+    const layout = place();
+    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    recordTicket(before, TICKET);
+    moveTicket(before, TICKET, 'triage', 'spec');
+    before.close();
+    const store = openStore(layout);
+    expect(findTicket(store, TICKET)?.stage).toBe('spec');
+    expect(findSandbox(store, TICKET, 'work')).toBeUndefined();
+    recordSandbox(store, TICKET, WORK);
+    expect(findSandbox(store, TICKET, 'work')).toEqual({ ...WORK, state: 'making', commit: '', plugins: '' });
+  });
+
+  test('a ticket has at most one of each kind, and a new one starts from nothing', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    recordTicket(store, PR);
+    recordSandbox(store, TICKET, WORK);
+    changeSandbox(store, TICKET, 'work', { state: 'ready', commit: 'abc', plugins: '[]' });
+    recordSandbox(store, TICKET, { ...WORK, kind: 'triage', name: 'wozka-2', secrets: [] });
+    recordSandbox(store, PR, { ...WORK, name: 'wozka-3' });
+    expect(findSandbox(store, TICKET, 'work')).toEqual({ ...WORK, state: 'ready', commit: 'abc', plugins: '[]' });
+    recordSandbox(store, TICKET, { ...WORK, name: 'wozka-4' });
+    expect(findSandbox(store, TICKET, 'work')).toMatchObject({ name: 'wozka-4', state: 'making', commit: '', plugins: '' });
+    expect(allSandboxes(store).map(({ ticket, record }) => [ticket.key, record.kind, record.name])).toEqual([
+      ['12', 'triage', 'wozka-2'], ['12', 'work', 'wozka-4'], ['13', 'work', 'wozka-3'],
+    ]);
+    forgetSandbox(store, TICKET, 'work');
+    expect(findSandbox(store, TICKET, 'work')).toBeUndefined();
+    expect(allSandboxes(store)).toHaveLength(2);
+  });
+
+  test('a name in use by another ticket, and a ticket that is not recorded, are errors', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    recordTicket(store, PR);
+    recordSandbox(store, TICKET, WORK);
+    expect(() => recordSandbox(store, PR, WORK)).toThrow();
+    expect(findSandbox(store, TICKET, 'work')?.name).toBe('wozka-1');
+    expect(() => findSandbox(store, { tracker: 'a', key: '99' }, 'work')).toThrow('99');
+  });
+
+  test.each([['state', 'half'], ['kind', 'other']])('an unknown %s is an error', (column, value) => {
+    const layout = place();
+    const store = openStore(layout);
+    recordTicket(store, TICKET);
+    recordSandbox(store, TICKET, WORK);
+    new Database(layout.state).run(`UPDATE sandbox SET ${column} = ?`, [value]);
+    expect(() => allSandboxes(store)).toThrow(`a state this version does not know`);
   });
 });
 

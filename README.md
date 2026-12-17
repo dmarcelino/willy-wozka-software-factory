@@ -24,6 +24,8 @@ The programs are not signed with an Apple developer certificate. Installed with 
 
 `wozka help` lists the commands. `wozka help <command>` shows what one of them does and accepts.
 
+`wozka shell <ticket>` opens a shell in the sandbox of a ticket. Use it to look at, run and test what an agent made, and `--port 3000` to see a running application in your browser. Do not open the ticket's folder in an editor or terminal of your Mac while an agent works. Why, and how the sandboxes work: [docs/sandboxes.md](docs/sandboxes.md).
+
 ## Update
 
 ```bash
@@ -49,17 +51,19 @@ cd ~/.wozka/launch && ARCHON_HOME=~/.wozka/archon-home DO_NOT_TRACK=1 ~/.wozka/c
 
 ## What a sandbox can reach
 
-The only sandbox the factory makes today is the one that tests a new version. The sandboxes for tickets will be made in the same way:
+Agents work in a sandbox, one per ticket:
 
-- No connection to any site or address, also when your own sbx rules allow it. This includes servers on your Mac and the connectors of your claude.ai account.
+- It can connect to Claude, and read from the package registries of the repo's stack. Nothing else, also when your own sbx rules allow it. This includes servers on your Mac and the connectors of your claude.ai account. The full list: [docs/sandboxes.md](docs/sandboxes.md).
 - No SSH agent, no skills of yours, no MCP servers, and no tool to add one.
-- Of your files, only the folder it is given.
+- Of your files, only the ticket's own copy of the code.
 
-The tests try this from inside a sandbox: [docs/testing.md](docs/testing.md). They make a few attempts each, and do not prove that nothing can get out. That your skills stay out is not tested, and rests on sbx's own option for it.
+The sandbox that tests a new version can connect to nothing.
+
+A few attempts to get out are made at every start of a ticket's sandbox, and more by the tests: [docs/testing.md](docs/testing.md). They do not prove that nothing can get out. That your skills stay out is not tested, and rests on sbx's own option for it.
 
 **Known gap: name lookups.** When your sbx rules allow names with a wildcard, such as `*.example.com`, a program in a sandbox can look up any name of that form. It cannot connect to it, but the name itself can carry data to whoever runs the name server. sbx has no way to close this for one sandbox. The factory warns about such rules and asks for no change.
 
-The factory never changes sbx's settings or your rules. Three things it cannot solve for a single sandbox. While one of them is there, no sandbox for a ticket will start, and a warning after installing or updating shows what to do:
+The factory never changes sbx's settings or your rules. Three things it cannot solve for a single sandbox. While one of them is there, no sandbox for a ticket starts, and a warning after installing or updating shows what to do:
 
 - A rule that allows every site, because then every name can be looked up.
 - The telemetry of sbx's service. The factory opts out for its own calls only.

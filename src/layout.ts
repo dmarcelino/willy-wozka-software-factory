@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { initRepo } from './git.ts';
 import { isVersion } from './version-number.ts';
@@ -20,6 +20,8 @@ export interface Layout {
   /** The factory's clones, and the worktree of each ticket: docs/worktrees.md. */
   repos: string;
   worktrees: string;
+  /** For the sandboxes of tickets: docs/sandboxes.md. */
+  sandboxes: string;
 }
 
 export function layoutOf(home: string): Layout {
@@ -37,6 +39,7 @@ export function layoutOf(home: string): Layout {
     state: join(home, 'state.db'),
     repos: join(home, 'repos'),
     worktrees: join(home, 'worktrees'),
+    sandboxes: join(home, 'sandboxes'),
   };
 }
 
@@ -79,7 +82,18 @@ export async function prepareHome(layout: Layout): Promise<void> {
   }
   replaceLink(join(layout.bin, 'wozka'), '../current/wozka');
   replaceLink(join(layout.archonHome, 'plugins'), '../current/archon/plugins');
+  writeClaude(layout);
   if (!existsSync(join(layout.launch, '.git'))) await initRepo(layout.launch);
+}
+
+/** What Archon starts in the place of Claude Code. */
+export const claudeProgram = (layout: Pick<Layout, 'bin'>): string => join(layout.bin, 'claude');
+
+/** Writes it. It leads to the active release, and takes the factory's folder from where it is itself. */
+export function writeClaude(layout: Pick<Layout, 'bin' | 'tmp'>): void {
+  const next = join(layout.tmp, `claude-${process.pid}`);
+  writeFileSync(next, '#!/bin/sh\nexec "${0%/*}/../current/wozka" agent-step --home "${0%/*}/.." -- "$@"\n', { mode: 0o755 });
+  renameSync(next, claudeProgram(layout));
 }
 
 /** Points `path` at `target` in one step: at every moment the old or the new link is there. */

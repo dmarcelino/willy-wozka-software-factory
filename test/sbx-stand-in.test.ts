@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { CheckSandbox, checkSandboxName, sbxProblem } from '../src/check-sandbox.ts';
@@ -7,6 +7,8 @@ import { findSbx, runSbx } from '../src/sbx.ts';
 import { tempDir, writeProgram } from './helpers.ts';
 import { sbxContract } from './sbx-contract.ts';
 import { standInSbx } from './stand-ins.ts';
+
+setDefaultTimeout(60_000);
 
 sbxContract(standInSbx().program);
 
@@ -73,7 +75,7 @@ test('an sbx that answers differently fails the shared tests by name, and its sa
   const file = join(tempDir(), 'different.test.ts');
   const contract = join(import.meta.dir, 'sbx-contract.ts');
   writeFileSync(file, `import { sbxContract } from ${JSON.stringify(contract)};\nsbxContract(${JSON.stringify(program)});\n`);
-  const result = await exec(process.execPath, ['--no-env-file', 'test', file], { cwd: tempDir(), env: { PATH: '/usr/bin:/bin' }, timeoutMs: 60_000 });
+  const result = await exec(process.execPath, ['--no-env-file', 'test', '--timeout', '60000', file], { cwd: tempDir(), env: { PATH: '/usr/bin:/bin' }, timeoutMs: 60_000 });
   expect(result.code).toBe(1);
   expect(result.stderr).toMatch(/\(fail\).*version: the client version/);
   expect(result.stderr).toContain(' 1 fail');

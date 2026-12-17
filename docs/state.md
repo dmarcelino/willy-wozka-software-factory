@@ -1,6 +1,6 @@
 # State store
 
-What the factory remembers between runs and restarts is in one SQLite file, `state.db` in its folder (`~/.wozka` by default). The code is in `src/state/`. The [worktrees](worktrees.md) use it. No command does yet, apart from the test of a new version.
+What the factory remembers between runs and restarts is in one SQLite file, `state.db` in its folder (`~/.wozka` by default). The code is in `src/state/`. The [worktrees](worktrees.md) and the [sandboxes](sandboxes.md) use it. Of the commands, only `wozka shell` and the test of a new version do.
 
 | File | Holds |
 |---|---|
@@ -9,6 +9,7 @@ What the factory remembers between runs and restarts is in one SQLite file, `sta
 | `approvals.ts` | Which content of a repo the developer approved, as a SHA-256 |
 | `usage.ts` | Tokens per ticket and model |
 | `worktrees.ts` | The worktree of each ticket: its repo, branch, base branch and folder, and what is being done with it |
+| `sandboxes.ts` | The sandbox of each ticket for its work, and the one for its triage: its name, what it was made with, and the names of its secrets. Never a value |
 | `store.ts` | Opening the file, its form, and transactions |
 
 It does not hold text of tickets or comments, content of repos, or credentials. Keep it that way: record an id or a SHA-256. `assertSha256` refuses anything else.

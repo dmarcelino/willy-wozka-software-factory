@@ -3,6 +3,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSyn
 import { join } from 'node:path';
 import { writeChecksums } from '../scripts/build-release.ts';
 import { CheckSandbox } from '../src/check-sandbox.ts';
+import { TicketPlace } from '../src/sandbox/smoke-checks.ts';
 import { exec } from '../src/exec.ts';
 import { takeLock } from '../src/lock.ts';
 import { layoutOf } from '../src/layout.ts';
@@ -390,15 +391,19 @@ describe('wozka update', () => {
     });
 
     test.each([
-      ['the telemetry of the service is on', { settings: { 'telemetry.disabled': false } }, ['will not start on this machine', 'sbx settings set telemetry.disabled true']],
-      ['every site is allowed', { rules: [machineRule(['**'])] }, ['will not start on this machine', 'sbx policy rm network --id 0000-example']],
-      ['names with a wildcard are allowed', { rules: [machineRule(['*.example.com'])] }, ['*.example.com', 'Nothing has to be changed']],
-    ] as [string, SbxStandIn, string[]][])('when %s, the update goes on with one warning', async (_, options, shown) => {
+      ['the telemetry of the service is on', { settings: { 'telemetry.disabled': false } }, ['will not start on this machine', 'sbx settings set telemetry.disabled true'], true],
+      ['every site is allowed', { rules: [machineRule(['**'])] }, ['will not start on this machine', 'sbx policy rm network --id 0000-example'], true],
+      ['names with a wildcard are allowed', { rules: [machineRule(['*.example.com'])] }, ['*.example.com', 'Nothing has to be changed'], false],
+    ] as [string, SbxStandIn, string[], boolean][])('when %s, the update goes on with one warning about it', async (_, options, shown, stops) => {
       const { user } = userWithV1();
       const result = await updateWith(user, standInSbx(options));
       expect(result.code).toBe(0);
       for (const text of shown) expect(result.stderr).toContain(text);
-      expect(result.stderr.match(/^Warning: /gm)).toHaveLength(1);
+      const warnings = result.stderr.match(/^Warning: .*/gm) ?? [];
+      const skipped = warnings.filter(line => line.includes('did not run'));
+      // No sandbox for a ticket can be made there, so the two checks with one name themselves.
+      expect(skipped.map(line => /the check "(.*?)"/.exec(line)?.[1])).toEqual(stops ? ['agent step', 'ticket sandbox'] : []);
+      expect(warnings).toHaveLength(skipped.length + 1);
       expect(await versionOf(user)).toBe('2.0.0');
     });
 
@@ -432,18 +437,20 @@ describe('wozka update', () => {
 
     describe('when the update is killed while its sandbox exists', () => {
       /** Kills an update during its smoke test, and makes the sandbox that the test would have had by then. */
-      async function killedWith(sbx: { dir: string; program: string }) {
+      async function killedWith(sbx: { dir: string; program: string }, kind: 'plain' | 'ticket' = 'plain') {
         const { user, home } = userWithV1();
         await drive('update', home, release('v2'), 'testing', `/usr/bin:/bin:${sbx.dir}`);
         const { sandbox } = JSON.parse(readFileSync(join(home, 'update.json'), 'utf8')) as { sandbox: string };
-        await CheckSandbox.make(sbx.program, join(tempDir(), 'folder'), sandbox);
+        if (kind === 'plain') await CheckSandbox.make(sbx.program, join(tempDir(), 'folder'), sandbox);
+        else await TicketPlace.make({ sbx: sbx.program, scratch: tempDir(), release: tempDir(), name: sandbox, signal: new AbortController().signal });
         await runSbx(sbx.program, ['create', 'shell', tempDir(), '--name', 'of-the-developer']);
         return { user, sandbox };
       }
 
-      test('the next update removes it, and no other', async () => {
+      test.each(['plain', 'ticket'] as const)('the next update removes it, and no other: %s', async kind => {
         const sbx = standInSbx();
-        const { user } = await killedWith(sbx);
+        const { user, sandbox } = await killedWith(sbx, kind);
+        expect(await sbx.sandboxes()).toEqual(['of-the-developer', sandbox]);
         expect(await updateWith(user, sbx)).toMatchObject({ code: 0, stderr: '' });
         expect(await sbx.sandboxes()).toEqual(['of-the-developer']);
       });
@@ -461,7 +468,7 @@ describe('wozka update', () => {
       const { user } = userWithV1();
       const result = await wozka(user, 'smoke-test', '--scratch', tempDir());
       expect(result.code).toBe(0);
-      expect(JSON.parse(result.stdout).checks.at(-1)).toMatchObject({ name: 'sandbox SSH agent', skipped: 'sbx was not found.' });
+      expect(JSON.parse(result.stdout).checks.at(-1)).toMatchObject({ name: 'ticket sandbox', skipped: 'sbx was not found.' });
     });
   });
 

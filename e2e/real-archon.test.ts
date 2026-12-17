@@ -11,7 +11,7 @@ import { PINS } from '../scripts/pins.ts';
 import { Archon } from '../src/archon.ts';
 import { exec } from '../src/exec.ts';
 import { findGitLfs, Git, initRepo } from '../src/git.ts';
-import { layoutOf } from '../src/layout.ts';
+import { claudeProgram, layoutOf } from '../src/layout.ts';
 import type { Manifest } from '../src/manifest.ts';
 import { runSmokeTest, SMOKE_CHECKS, type SmokeReport } from '../src/smoke-test.ts';
 import { copyStore, openStore } from '../src/state/store.ts';
@@ -124,7 +124,7 @@ describe('installing and updating on a machine where Archon is already used', ()
 
     // A run from before the update, started the way the factory starts Archon.
     const layout = layoutOf(home);
-    const archon = new Archon({ program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp });
+    const archon = new Archon({ program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) });
     const repo = join(tempDir(), 'repo');
     mkdirSync(join(repo, '.archon', 'workflows'), { recursive: true });
     writeFileSync(join(repo, '.archon', 'workflows', 'example.yaml'), 'name: example\ndescription: One step.\nnodes:\n  - id: step\n    bash: echo hello\n');
@@ -204,7 +204,7 @@ test('git in a step of Archon runs no hook of the user and no monitor of the rep
   const real = process.env.HOME;
   process.env.HOME = user;
   try {
-    const archon = new Archon({ program, home, launch, tmp });
+    const archon = new Archon({ program, home, launch, tmp, claude: '/not/used' });
     const args = ['workflow', 'run', 'commit', '--cwd', repo, '--no-worktree'];
     const run = await archon.run(args);
     expect({ code: run.code, marks: readdirSync(marks) }).toEqual({ code: 0, marks: [] });
@@ -234,7 +234,7 @@ nodes:
     const upstream = await newUpstream({ '.archon/workflows/append.yaml': WORKFLOW });
     const store = openStore(layout);
     const options: WorktreeOptions = { layout, store, remote: () => ({ url: upstream.url, lfsUrl: `${upstream.url}/lfs`, protocol: 'file' }) };
-    const archon = new Archon({ program: join(unpacked, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp });
+    const archon = new Archon({ program: join(unpacked, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) });
     return {
       clone: new Git(cloneFolder(layout, REPO)),
       worktree: async (key: string) => {
@@ -305,7 +305,7 @@ test('Archon\'s server, with the environment of the factory, answers on this mac
   if (others.length === 0) throw new Error('This test needs a machine that is connected to a network');
   const [home, launch, tmp] = [tempDir(), tempDir(), tempDir()];
   await initRepo(launch);
-  const env = new Archon({ program: '', home, launch, tmp }).environment();
+  const env = new Archon({ program: '', home, launch, tmp, claude: '/not/used' }).environment();
   const unused = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
   const { port } = unused;
   await unused.stop(true);

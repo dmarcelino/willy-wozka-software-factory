@@ -21,7 +21,8 @@ export interface MachineDefaults {
   openNames: string[];
 }
 
-interface Rule {
+/** A network rule of sbx. */
+export interface Rule {
   id: string;
   scope: string;
   type: string;
@@ -29,9 +30,25 @@ interface Rule {
   resources: string[];
   active: boolean;
   actions: string[];
+  /** The HTTP methods it is about, when it is not about every connection. */
+  methods?: string[];
+  /** With methods: it is about every path of the site. */
+  whole: boolean;
   editable: boolean;
   /** One of the developer's own, not one of an organization. */
   local: boolean;
+}
+
+/**
+ * The rules that apply to one sandbox, those of the machine included. Throws when one has a form the
+ * factory does not know.
+ */
+export async function rulesOf(program: string, sandbox: string): Promise<Rule[]> {
+  return (await listRules(program, sandbox)).map(entry => {
+    const rule = parseRule(entry);
+    if (rule === undefined) throw new Error(`sbx lists a rule in a form the factory does not know: ${JSON.stringify(entry).slice(0, 300)}`);
+    return rule;
+  });
 }
 
 /** Reads what the machine's rules and settings mean for the defaults. Changes nothing. Expects sbx to be ready. */
@@ -136,15 +153,15 @@ async function listRules(program: string, sandbox?: string): Promise<Record<stri
 
 /** Undefined when the rule has a form the factory does not know. */
 function parseRule(rule: Record<string, unknown>): Rule | undefined {
-  const { id, scope, resource_type: type, decision, resources, status, actions, editable, origin } = rule;
+  const { id, scope, resource_type: type, decision, resources, status, actions, editable, origin, methods, http_targets: targets = [] } = rule;
   const known =
     typeof scope === 'string' && typeof type === 'string' && typeof status === 'string' && isTexts(resources) && isTexts(actions) &&
-    (decision === 'allow' || decision === 'deny');
+    (methods === undefined || isTexts(methods)) && (decision === 'allow' || decision === 'deny');
   if (!known) return undefined;
   const allows = decision === 'allow';
   // An unknown status counts against the factory: an allowing rule as active, a block as not.
   const active = allows ? !status.startsWith('inactive') : status === 'active';
-  return { id: String(id), scope, type, allows, resources, active, actions, editable: editable === true, local: origin === 'local' };
+  return { id: String(id), scope, type, allows, resources, active, actions, ...(methods !== undefined && { methods }), whole: isWhole(targets), editable: editable === true, local: origin === 'local' };
 }
 
 async function readSettings(program: string): Promise<Map<string, unknown>> {
@@ -161,5 +178,9 @@ function listOf(value: unknown): Record<string, unknown>[] {
   if (!Array.isArray(value) || value.some(entry => typeof entry !== 'object' || entry === null)) throw new Error('It gave no list.');
   return value as Record<string, unknown>[];
 }
+
+/** The targets of a rule with methods have no path but the one for everything, and nothing else the factory does not know. */
+const isWhole = (targets: unknown): boolean =>
+  Array.isArray(targets) && targets.every(target => Object.keys(target as object).every(key => key === 'host' || (key === 'path' && (target as { path: unknown }).path === '/**')));
 
 const isTexts = (value: unknown): value is string[] => Array.isArray(value) && value.every(entry => typeof entry === 'string');

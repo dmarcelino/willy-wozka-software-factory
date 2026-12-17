@@ -85,3 +85,68 @@ export function exec(program: string, args: readonly string[], options: ExecOpti
     child.once('close', finish);
   });
 }
+
+export interface FlowOptions {
+  cwd: string;
+  /** The complete environment. Nothing is inherited. */
+  env: Record<string, string>;
+  /** Gets the output as it comes. The program waits while a returned promise is not done. */
+  onOutput: (chunk: Buffer) => void | Promise<void>;
+  onError?: (chunk: Buffer) => void | Promise<void>;
+}
+
+/** A program that still runs. */
+export interface Flow {
+  /** Gives the program input, and waits until it took most of it. Does nothing when it no longer reads. */
+  write(input: string | Uint8Array): Promise<void>;
+  /** Ends its input. */
+  end(): void;
+  /** Sends a signal to the program and everything in its process group. */
+  signal(name: NodeJS.Signals): void;
+  /** Its exit code, once it has ended and all output was handled. Null when a signal ended it. */
+  ended: Promise<number | null>;
+}
+
+/** Starts a program with its arguments as a list, and lets its input and output flow while it runs. There is no time limit. */
+export function flow(program: string, args: readonly string[], { cwd, env, onOutput, onError = () => {} }: FlowOptions): Flow {
+  const child = spawn(program, [...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+  // The program may end before it has read everything.
+  child.stdin.on('error', () => {});
+  const drain = async (from: AsyncIterable<Buffer>, to: (chunk: Buffer) => void | Promise<void>) => {
+    for await (const chunk of from) await to(chunk);
+  };
+  const exited = new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', code => resolve(code));
+  });
+  const ended = Promise.all([exited, drain(child.stdout, onOutput), drain(child.stderr, onError)]).then(([code]) => code);
+  return {
+    write: input =>
+      new Promise(resolve => {
+        if (child.stdin.destroyed || child.stdin.write(input)) return resolve();
+        const done = () => {
+          child.stdin.off('drain', done).off('close', done);
+          resolve();
+        };
+        child.stdin.on('drain', done).on('close', done);
+      }),
+    end: () => void child.stdin.end(),
+    signal: name => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, name);
+      } catch {
+        // It has ended already.
+      }
+    },
+    ended,
+  };
+}
+
+/** Runs a program in the user's terminal and returns its exit code. Null when a signal ended it. */
+export function inTerminal(program: string, args: readonly string[], { cwd, env }: Pick<FlowOptions, 'cwd' | 'env'>): Promise<number | null> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(program, [...args], { cwd, env, stdio: 'inherit' });
+    child.once('error', reject);
+    child.once('exit', code => resolve(code));
+  });
+}

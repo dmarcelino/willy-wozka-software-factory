@@ -57,6 +57,18 @@ export const STEPS: readonly string[] = [
      created_at TEXT NOT NULL,
      UNIQUE (repo, branch)
    ) STRICT;`,
+  `CREATE TABLE sandbox (
+     ticket_id INTEGER NOT NULL REFERENCES ticket (id),
+     kind TEXT NOT NULL,
+     name TEXT NOT NULL UNIQUE,
+     state TEXT NOT NULL,
+     tools TEXT NOT NULL,
+     branch_commit TEXT NOT NULL,
+     secrets TEXT NOT NULL,
+     plugins TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     PRIMARY KEY (ticket_id, kind)
+   ) STRICT;`,
 ];
 
 export interface StoreOptions {

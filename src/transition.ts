@@ -6,7 +6,7 @@ import { checkSandboxName, removeLeftSandbox } from './check-sandbox.ts';
 import { exec, SYSTEM_PATH } from './exec.ts';
 import { findGitLfs } from './git.ts';
 import { clearJournal, type Journal, readJournal, writeJournal } from './journal.ts';
-import { activate, activeVersion, archonProgram, type Layout, releaseDir, stagingDir } from './layout.ts';
+import { activate, activeVersion, archonProgram, claudeProgram, type Layout, releaseDir, stagingDir } from './layout.ts';
 import { type Manifest, parseManifest } from './manifest.ts';
 import { CHECKSUMS_FILE, FACTORY_FILE, fetchVerified, parseChecksums, type ReleaseSource, verify } from './release.ts';
 import { findSbx } from './sbx.ts';
@@ -17,7 +17,7 @@ import { copyStore } from './state/store.ts';
 export const HOLD_REASON = 'wozka update in progress (lifted by wozka update)';
 
 /** More than the limits of all checks together, and of making and removing a sandbox. A newer version, with more checks, is held to it too. */
-export const SMOKE_TEST_TIMEOUT_MS = 30 * 60_000;
+export const SMOKE_TEST_TIMEOUT_MS = 60 * 60_000;
 
 /** The points at which a test can interrupt the sequence. */
 export type Step =
@@ -44,6 +44,7 @@ export function liveArchon(layout: Layout): Archon {
     home: layout.archonHome,
     launch: layout.launch,
     tmp: layout.tmp,
+    claude: claudeProgram(layout),
   });
 }
 

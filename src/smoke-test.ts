@@ -3,11 +3,13 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Archon, shorten } from './archon.ts';
 import { restoreBackup } from './backup.ts';
-import { CheckSandbox, sbxProblem, UnblockedSandbox } from './check-sandbox.ts';
+import { CheckSandbox, checkSandboxName, sbxProblem, UnblockedSandbox } from './check-sandbox.ts';
 import { exec, SYSTEM_PATH } from './exec.ts';
+import { expectBlocked } from './expect-blocked.ts';
 import { Git, initRepo } from './git.ts';
-import { archonProgram, replaceLink } from './layout.ts';
+import { archonProgram, claudeProgram, replaceLink, writeClaude } from './layout.ts';
 import type { Manifest } from './manifest.ts';
+import { agentStep, NotRun, TicketPlace, ticketSandbox } from './sandbox/smoke-checks.ts';
 import { approve, isApproved } from './state/approvals.ts';
 import { announceComment, confirmComment, isOwnComment } from './state/comments.ts';
 import { openStore } from './state/store.ts';
@@ -34,8 +36,10 @@ export interface SmokeContext {
   signal: AbortSignal;
   /** The Archon under test, with its data in the scratch folder `name`. */
   archon(name: string): Promise<Archon>;
-  /** A plain sandbox, shared by all checks with `needsSandbox`. Throws in any other check. */
+  /** A plain sandbox, shared by all checks with `needsSandbox: true`. Throws in any other check. */
   sandbox(): CheckSandbox;
+  /** A ticket with its sandbox, shared by all checks with `needsSandbox: 'ticket'`. Made by the first one that asks. */
+  ticket(): Promise<TicketPlace>;
 }
 
 export interface SmokeCheck {
@@ -45,8 +49,8 @@ export interface SmokeCheck {
   run(context: SmokeContext): Promise<void>;
   /** When present and false, the check is left out. */
   applies?(context: Pick<SmokeContext, 'backup' | 'gitLfs'>): boolean;
-  /** The check uses `sandbox()`. When no sandbox can be made, it is reported as skipped. */
-  needsSandbox?: boolean;
+  /** The check uses `sandbox()`, or `ticket()`. When no such sandbox can be made, it is reported as skipped. The second kind comes last. */
+  needsSandbox?: true | 'ticket';
 }
 
 export interface SmokeReport {
@@ -199,7 +203,8 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
     name: 'sandbox network',
     timeoutMs: 120_000,
     needsSandbox: true,
-    run: ({ sandbox, signal }) => expectBlocked(sandbox(), { 'https://example.com/': 'example.com:443', 'http://1.1.1.1/': '1.1.1.1:80' }, signal),
+    run: ({ sandbox, signal }) =>
+      expectBlocked(sandbox(), [{ url: 'https://example.com/', logged: 'example.com:443' }, { url: 'http://1.1.1.1/', logged: '1.1.1.1:80' }], signal),
   },
   {
     name: 'sandbox host access',
@@ -209,11 +214,12 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
       let reached = 0;
       const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(String(++reached)) });
       try {
-        const attempts = {
-          'host.docker.internal': 'localhost', localhost: 'localhost', '127.0.0.1': '127.0.0.1', '0.0.0.0': '0.0.0.0', '[::]': '[::]',
-        };
-        const urls = Object.entries(attempts).map(([name, logged]) => [`http://${name}:${server.port}/`, `${logged}:${server.port}`]);
-        const failure = await expectBlocked(sandbox(), Object.fromEntries(urls) as Record<string, string>, signal).then(() => undefined, (error: Error) => error);
+        const attempts = ['host.docker.internal', 'localhost', '127.0.0.1', '0.0.0.0', '[::]'].map(name => ({
+          url: `http://${name}:${server.port}/`,
+          logged: `${name === 'host.docker.internal' ? 'localhost' : name}:${server.port}`,
+          itself: name !== 'host.docker.internal',
+        }));
+        const failure = await expectBlocked(sandbox(), attempts, signal).then(() => undefined, (error: Error) => error);
         if (reached > 0) throw new Error('A program in a sandbox could reach a server on this machine');
         if (failure !== undefined) throw failure;
       } finally {
@@ -225,7 +231,7 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
     name: 'sandbox connectors',
     timeoutMs: 60_000,
     needsSandbox: true,
-    run: ({ sandbox, signal }) => expectBlocked(sandbox(), { 'https://mcp-proxy.anthropic.com/': 'mcp-proxy.anthropic.com:443' }, signal),
+    run: ({ sandbox, signal }) => expectBlocked(sandbox(), [{ url: 'https://mcp-proxy.anthropic.com/', logged: 'mcp-proxy.anthropic.com:443' }], signal),
   },
   {
     name: 'sandbox SSH agent',
@@ -239,29 +245,10 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
       if (stdout !== '<2><2>') throw new Error(`Asking for an SSH agent did not work as expected, so nothing was tested.\n${stdout}\n${stderr}`);
     },
   },
+  // In this order, because the second one ends with the removal of the sandbox.
+  agentStep,
+  ticketSandbox,
 ];
-
-/**
- * Tries each URL from the sandbox, through its proxy and directly. Throws unless sbx's own log shows
- * the host that belongs to it as blocked. An attempt that was not made is in no log.
- */
-async function expectBlocked(box: CheckSandbox, attempts: Readonly<Record<string, string>>, signal: AbortSignal): Promise<void> {
-  const script = 'for url; do for direct in "" "*"; do curl -s -m 5 -o /dev/null -w "%{http_code} " --noproxy "$direct" "$url"; done; done';
-  const [urls, hosts] = [Object.keys(attempts), Object.values(attempts)];
-  const { stdout, stderr } = await box.exec(['sh', '-c', script, 'sh', ...urls], urls.length * 12_000, signal);
-  const { allowed, blocked } = await box.networkLog(signal);
-  // The proxy of sbx refuses with 403. A direct attempt gets no answer, which curl shows as 000.
-  const codes = /^(\d{3} )+$/.test(stdout) ? stdout.trim().split(' ') : [];
-  const complete = codes.length === 2 * urls.length;
-  const answered = complete ? urls.filter((_, i) => !['403', '000'].includes(codes[2 * i]!) || codes[2 * i + 1] !== '000') : [];
-  const open = [...new Set([...answered, ...hosts.filter(host => allowed.includes(host))])];
-  if (open.length > 0) throw new Error(`A program in a sandbox could reach ${open.join(', ')}`);
-  const missing = hosts.filter(host => !blocked.includes(host));
-  if (missing.length > 0 || !complete) {
-    const what = missing.length > 0 ? `sbx logged no blocked attempt for ${missing.join(', ')}` : 'Not every attempt gave a result';
-    throw new Error(`${what}, so this was not tested.\n${stdout}\n${stderr}`);
-  }
-}
 
 const NOBODY = { name: 'wozka', email: 'wozka@example.invalid' };
 
@@ -287,38 +274,96 @@ type Subject = Pick<SmokeContext, 'manifest' | 'release' | 'scratch' | 'backup' 
 /** Runs the checks in order. A failed check does not stop the later ones. */
 export async function runSmokeTest(options: Subject, checks: readonly SmokeCheck[] = SMOKE_CHECKS): Promise<SmokeReport> {
   const report: SmokeReport = { ok: true, checks: [] };
-  const add = (name: string, started: number, output?: string) => {
-    if (output !== undefined) report.ok = false;
-    const durationMs = Math.round(performance.now() - started);
-    report.checks.push({ name, ok: output === undefined, durationMs, ...(output !== undefined && { output }) });
+  const add = (name: string, started: number, error?: Error) => {
+    const entry = { name, ok: error === undefined || error instanceof NotRun, durationMs: Math.round(performance.now() - started) };
+    report.ok &&= entry.ok;
+    const said = error && shorten(error.message, 4000);
+    report.checks.push({ ...entry, ...(said !== undefined && (entry.ok ? { skipped: said } : { output: said })) });
   };
-  /** The sandbox of the checks, or why there is none. Made when the first check needs it. */
-  let made: CheckSandbox | string | undefined;
+  const boxes = new Boxes(options);
   for (const check of checks) {
     if (check.applies?.(options) === false) continue;
     if (check.needsSandbox) {
       const started = performance.now();
-      made ??= await makeSandbox(options).catch((error: Error) => {
-        add('sandbox defaults', started, error.message);
-        return 'The sandbox for it was not closed.';
+      const missing = await boxes.prepare(check.needsSandbox).catch(({ name, error }: BoxFailure) => {
+        add(name, started, error);
+        return boxes.missing!;
       });
-      if (typeof made === 'string') {
-        report.checks.push({ name: check.name, ok: true, durationMs: 0, skipped: made });
+      if (missing !== undefined) {
+        report.checks.push({ name: check.name, ok: true, durationMs: 0, skipped: missing });
         continue;
       }
     }
     const started = performance.now();
-    add(check.name, started, await outcomeOf(check, options, made));
+    add(check.name, started, await failureOf(check, options, boxes));
   }
-  if (made instanceof CheckSandbox) {
-    const started = performance.now();
-    await made.remove().catch((error: Error) => add('sandbox removed', started, error.message));
-  }
+  const started = performance.now();
+  await boxes.remove().catch((error: Error) => add('sandbox removed', started, error));
   return report;
 }
 
-/** Why the check failed, or undefined when it passed. */
-async function outcomeOf(check: SmokeCheck, options: Subject, made: CheckSandbox | string | undefined): Promise<string | undefined> {
+/** A failure that belongs to no check of the list. */
+interface BoxFailure {
+  name: string;
+  error: Error;
+}
+
+/**
+ * The sandboxes of the checks. There is one at a time, always under the same name, so that whoever started the
+ * test knows what it can leave behind.
+ */
+class Boxes {
+  /** Why there is none. */
+  missing: string | undefined;
+  private readonly name: string;
+  private plain: CheckSandbox | undefined;
+  private ticket: Promise<TicketPlace> | undefined;
+
+  constructor(private readonly options: Subject) {
+    this.name = options.sandboxName ?? checkSandboxName();
+  }
+
+  /** Gets ready for a check of this kind. Returns why that is not possible on this machine, and throws a `BoxFailure`. */
+  async prepare(kind: true | 'ticket'): Promise<string | undefined> {
+    if (this.missing !== undefined) return this.missing;
+    if (kind === true) {
+      if (this.plain !== undefined) return undefined;
+      const made = await makeSandbox(this.options, this.name).catch((error: Error) => {
+        this.missing = 'The sandbox for it was not closed.';
+        throw { name: 'sandbox defaults', error } satisfies BoxFailure;
+      });
+      if (typeof made === 'string') this.missing = made;
+      else this.plain = made;
+    } else if (this.ticket === undefined) {
+      this.missing = await sbxProblem(this.options.sbx);
+      const { plain } = this;
+      this.plain = undefined;
+      await plain?.remove().catch((error: Error) => {
+        this.missing = 'The sandbox of the earlier checks could not be removed.';
+        throw { name: 'sandbox removed', error } satisfies BoxFailure;
+      });
+    }
+    return this.missing;
+  }
+
+  sandbox(): CheckSandbox | undefined {
+    return this.plain;
+  }
+
+  openTicket(signal: AbortSignal): Promise<TicketPlace> {
+    const { sbx, scratch, release } = this.options;
+    return (this.ticket ??= TicketPlace.make({ sbx: sbx!, scratch, release, name: this.name, signal }));
+  }
+
+  async remove(): Promise<void> {
+    await this.plain?.remove();
+    // One that failed to be made is gone already, or its error says otherwise.
+    await (await this.ticket?.catch(() => undefined))?.remove();
+  }
+}
+
+/** Why the check failed or did not run, or undefined when it passed. */
+async function failureOf(check: SmokeCheck, options: Subject, boxes: Boxes): Promise<Error | undefined> {
   const limit = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const context: SmokeContext = {
@@ -326,8 +371,13 @@ async function outcomeOf(check: SmokeCheck, options: Subject, made: CheckSandbox
     signal: limit.signal,
     archon: name => scratchArchon(options, name, limit.signal),
     sandbox: () => {
-      if (!check.needsSandbox || !(made instanceof CheckSandbox)) throw new Error(`The check "${check.name}" has to set needsSandbox`);
-      return made;
+      const box = check.needsSandbox === true ? boxes.sandbox() : undefined;
+      if (box === undefined) throw new Error(`The check "${check.name}" has to set needsSandbox`);
+      return box;
+    },
+    ticket: async () => {
+      if (check.needsSandbox !== 'ticket') throw new Error(`The check "${check.name}" has to set needsSandbox to 'ticket'`);
+      return await boxes.openTicket(limit.signal);
     },
   };
   try {
@@ -342,7 +392,7 @@ async function outcomeOf(check: SmokeCheck, options: Subject, made: CheckSandbox
     ]);
     return undefined;
   } catch (error) {
-    return shorten((error as Error).message, 4000);
+    return error as Error;
   } finally {
     clearTimeout(timer);
   }
@@ -352,11 +402,11 @@ async function outcomeOf(check: SmokeCheck, options: Subject, made: CheckSandbox
  * Returns the reason when no sandbox can be made. That is no failure of the version under test.
  * Throws when sbx makes one without the block, because a sandbox for a ticket would be open as well.
  */
-async function makeSandbox({ sbx, scratch, sandboxName }: Subject): Promise<CheckSandbox | string> {
+async function makeSandbox({ sbx, scratch }: Subject, name: string): Promise<CheckSandbox | string> {
   const problem = await sbxProblem(sbx);
   if (sbx === undefined || problem !== undefined) return problem ?? '';
   try {
-    return await CheckSandbox.make(sbx, join(scratch, 'sandbox', 'folder'), sandboxName);
+    return await CheckSandbox.make(sbx, join(scratch, 'sandbox', 'folder'), name);
   } catch (error) {
     if (error instanceof UnblockedSandbox) throw error;
     return (error as Error).message;
@@ -368,9 +418,12 @@ async function scratchArchon(
   name: string,
   signal: AbortSignal
 ): Promise<Archon> {
-  const [home, launch, tmp] = [join(scratch, name), join(scratch, 'launch'), join(scratch, 'tmp')];
-  for (const dir of [home, launch, tmp]) mkdirSync(dir, { recursive: true });
+  const [home, launch, tmp, bin] = [join(scratch, name), join(scratch, 'launch'), join(scratch, 'tmp'), join(scratch, 'bin')];
+  for (const dir of [home, launch, tmp, bin]) mkdirSync(dir, { recursive: true });
+  // As in a factory folder, with the release under test as the active one.
+  replaceLink(join(scratch, 'current'), release);
+  writeClaude({ bin, tmp });
   replaceLink(join(home, 'plugins'), join(release, 'archon', 'plugins'));
   if (!existsSync(join(launch, '.git'))) await initRepo(launch);
-  return new Archon({ program: archonProgram(release), home, launch, tmp }, signal);
+  return new Archon({ program: archonProgram(release), home, launch, tmp, claude: claudeProgram({ bin }) }, signal);
 }
