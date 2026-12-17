@@ -31,6 +31,8 @@ jobs:
       - name: Check that the tag is the version in package.json
         if: github.ref_type == 'tag'
         run: test "$GITHUB_REF_NAME" = "v$(bun --print 'require("./package.json").version')"
+      # The tests of Git LFS need it. The images of GitHub have it.
+      - run: git-lfs version || brew install git-lfs
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run test

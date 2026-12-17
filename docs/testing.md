@@ -4,11 +4,14 @@ There are three suites. They differ in what they need.
 
 | Command | Folder | Needs | Runs in CI |
 |---|---|---|---|
-| `bun run test` | `test/` | Nothing but Bun | Yes |
+| `bun run test` | `test/` | Bun and the git of macOS. `git-lfs` for some tests | Yes |
 | `bun run test:e2e` | `e2e/` | The Archon package: [releasing.md](releasing.md), "Build one locally" | Yes |
 | `bun run test:sandbox` | `sandbox/` | sbx ready, and the files of a release | No |
 
-A suite that cannot run fails and says what is missing. One test can be skipped, and is then reported: whether a sandbox gets the SSH agent of the developer can only be shown on a machine where sbx forwards it (`ssh.agentForwardingEnabled`, on by default).
+A suite that cannot run fails and says what is missing. Some tests can be skipped, and are then reported:
+
+- The tests of Git LFS, when there is no `git-lfs` on your `PATH`: those in `test/git.test.ts`, `test/clone.test.ts`, `test/worktree.test.ts` and `test/smoke-test.test.ts` under a name with "LFS". In CI they fail instead.
+- Whether a sandbox gets the SSH agent of the developer can only be shown on a machine where sbx forwards it (`ssh.agentForwardingEnabled`, on by default).
 
 ## The sandbox suite
 
@@ -28,7 +31,7 @@ The suite uses your own sbx. It makes sandboxes named `wozka-check-...`, removes
 
 ## Stand-ins
 
-The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `test/stand-in-sbx.sh`, with `curl` and `ssh-add` for inside its sandboxes, filled in by `test/stand-ins.ts`. A stand-in imitates only the calls the factory makes, and fails with the name of any other. There is none for GitHub yet, because nothing calls GitHub.
+The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `test/stand-in-sbx.sh`, with `curl` and `ssh-add` for inside its sandboxes, filled in by `test/stand-ins.ts`. A stand-in imitates only the calls the factory makes, and fails with the name of any other. There is none for git: the tests use the real one, with repos on this machine in the place of GitHub (`test/git-repos.ts`) and a small LFS server (`test/lfs-server.ts`). There is none for GitHub's API yet, because nothing calls it.
 
 When the factory starts to use something new of sbx:
 
@@ -40,7 +43,11 @@ The stand-in for sbx isolates nothing. It runs commands on your machine.
 
 ## Add an escape test
 
-An escape test shows that something in a sandbox cannot get out. Only a real sandbox can show that, so make it a check of the smoke test with `needsSandbox`: [smoke-test.md](smoke-test.md). It then runs in the sandbox suite, and on every installation and update where sbx is ready.
+An escape test shows that an agent cannot get out. There are two kinds.
+
+**A program on the host that meets files of an agent**, such as git in a worktree. It needs no sandbox: plant the files, let the factory do its work, and look whether a planted program ran. Show in the same test that it does run without the protection. `test/worktree.test.ts` has examples. When the program comes with the machine and not with the release, add a check to the smoke test too, as `src/worktree/smoke-checks.ts` does.
+
+**A program in a sandbox that tries to get out.** Only a real sandbox can show that, so make it a check of the smoke test with `needsSandbox`: [smoke-test.md](smoke-test.md). It then runs in the sandbox suite, and on every installation and update where sbx is ready.
 
 - Let the check also do what is allowed, in the same `exec` call, and let that call print the result of the attempt. Otherwise a sandbox in which nothing works passes, or an attempt that was never made.
 - For a connection, take the network log of sbx as the evidence that the attempt was made and blocked. `expectBlocked` in `src/smoke-test.ts` does this.

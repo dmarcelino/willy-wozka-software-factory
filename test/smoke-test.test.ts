@@ -1,12 +1,15 @@
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { exec } from '../src/exec.ts';
+import { findGitLfs } from '../src/git.ts';
 import { layoutOf } from '../src/layout.ts';
 import { runSmokeTest, type SmokeCheck, SMOKE_CHECKS } from '../src/smoke-test.ts';
 import { openStore, STEPS } from '../src/state/store.ts';
 import { openTickets, recordTicket } from '../src/state/tickets.ts';
 import { SMOKE_TEST_TIMEOUT_MS } from '../src/transition.ts';
 import { exampleManifest, tempDir, writeProgram } from './helpers.ts';
+import { describeLfs } from './lfs-server.ts';
 import { fillStandIn, type StandIn } from './releases.ts';
 import { machineRule, type SbxStandIn, standInSbx } from './stand-ins.ts';
 
@@ -26,7 +29,7 @@ const failed = (report: Awaited<ReturnType<typeof runSmokeTest>>) => report.chec
 test('a good release passes every check', async () => {
   const report = await runSmokeTest(releaseWith());
   expect(report).toMatchObject({ ok: true });
-  expect(report.checks.map(check => check.name)).toEqual(['versions', 'telemetry is off', 'Claude provider', 'host step', 'state store', ...IN_A_SANDBOX]);
+  expect(report.checks.map(check => check.name)).toEqual(['versions', 'telemetry is off', 'Claude provider', 'host step', 'state store', 'host git', ...IN_A_SANDBOX]);
 });
 
 test.each([
@@ -37,7 +40,7 @@ test.each([
   const report = await runSmokeTest(releaseWith(options));
   expect(report.ok).toBe(false);
   expect(failed(report)).toEqual([name]);
-  expect(report.checks).toHaveLength(5 + IN_A_SANDBOX.length);
+  expect(report.checks).toHaveLength(6 + IN_A_SANDBOX.length);
   expect(report.checks.find(check => !check.ok)?.output).not.toBe('');
 });
 
@@ -98,6 +101,75 @@ describe('the check of the state store', () => {
     writeFileSync(layout.state, 'This is not a database. '.repeat(500));
     const damaged = await runSmokeTest({ ...releaseWith(), state: layout.state }, check);
     expect(damaged.checks).toMatchObject([{ ok: false, output: expect.stringContaining('is damaged') }]);
+  });
+});
+
+/**
+ * Runs one check from a copy of the source in which `search` was replaced, in a process of its own.
+ * That shows what the check finds without the factory needing a way to switch a protection off.
+ */
+async function checkWith(name: string, changes: Record<string, [search: string, replacement: string]>, gitLfs?: string) {
+  const root = join(import.meta.dir, '..');
+  const copy = join(tempDir(), 'copy');
+  cpSync(join(root, 'src'), join(copy, 'src'), { recursive: true });
+  for (const [file, [search, replacement]] of Object.entries(changes)) {
+    const path = join(copy, 'src', file);
+    const source = readFileSync(path, 'utf8');
+    expect(source.split(search)).toHaveLength(2);
+    writeFileSync(path, source.replace(search, () => replacement));
+  }
+  // A path that a shell would split or end early.
+  const scratch = join(tempDir(), "it's a folder");
+  mkdirSync(scratch);
+  const code = `
+    import { runSmokeTest, SMOKE_CHECKS } from ${JSON.stringify(join(copy, 'src', 'smoke-test.ts'))};
+    const options = { manifest: {}, release: '/', scratch: ${JSON.stringify(scratch)}, gitLfs: ${JSON.stringify(gitLfs)} };
+    console.log(JSON.stringify(await runSmokeTest(options, SMOKE_CHECKS.filter(check => check.name === ${JSON.stringify(name)}))));`;
+  const { stdout, stderr } = await exec(process.execPath, ['--no-env-file', '-e', code], { cwd: '/', env: { PATH: '/usr/bin:/bin' }, timeoutMs: 60_000 });
+  if (stdout === '') throw new Error(stderr);
+  return (JSON.parse(stdout) as Awaited<ReturnType<typeof runSmokeTest>>).checks;
+}
+const FOLLOW_THE_WORKTREE: [string, string] = ['[...place, ...args], `git', "[...(worktree === undefined ? place : ['-C', worktree]), ...args], `git"];
+
+describe('the check of git', () => {
+  test('passes, also in a folder with a space and a quote in its name', async () => {
+    expect(await checkWith('host git', {})).toEqual([{ name: 'host git', ok: true, durationMs: expect.any(Number) }]);
+  });
+
+  test.each([
+    ['the place of the git data', { 'git.ts': FOLLOW_THE_WORKTREE }, /the git of the factory ran what was planted: .*filter/],
+    ['the setting for hooks', { 'git.ts': ["  'core.hooksPath': '/dev/null',\n", ''] }, /Archon's own git ran what was planted: hook$/],
+    ['the setting for the monitor', { 'git.ts': ["  'core.fsmonitor': 'false',\n", ''] }, /Archon's own git ran what was planted: monitor$/],
+  ] as [string, Record<string, [string, string]>, RegExp][])('fails when %s is left out', async (_, changes, message) => {
+    const [check] = await checkWith('host git', changes);
+    expect(check).toMatchObject({ ok: false, output: expect.stringMatching(message) });
+  });
+
+  test('fails when plain git runs nothing that was planted', async () => {
+    const [check] = await checkWith('host git', { 'git.ts': ['exec(PROGRAM, args, { cwd: dir, env, timeoutMs: 30_000 })', "exec('/usr/bin/true', args, { cwd: dir, env, timeoutMs: 30_000 })"] });
+    expect(check).toMatchObject({ ok: false, output: expect.stringContaining('so nothing was tested') });
+  });
+});
+
+test('the check of Git LFS is left out, without a word, when there is no git-lfs', async () => {
+  expect(await checkWith('Git LFS', {})).toEqual([]);
+});
+
+describeLfs('the check of Git LFS', () => {
+  const program = findGitLfs(process.env.PATH);
+
+  test('passes, also in a folder with a space and a quote in its name', async () => {
+    expect(await checkWith('Git LFS', {}, program)).toEqual([{ name: 'Git LFS', ok: true, durationMs: expect.any(Number) }]);
+  });
+
+  test.each([
+    ['the address', ["    'lfs.url': url,\n", ''], /address named in the repo/],
+    ['the filter', ["'filter.lfs.process'", "'filter.lfs.unused'"], /./],
+    ['what undoes the exclusions of a repo', ["    'lfs.fetchexclude': '',\n", ''], /should hold "real one"/],
+    ['the place of the git data', FOLLOW_THE_WORKTREE, /not committed/],
+  ] as [string, [string, string], RegExp][])('fails when %s is left out', async (_, change, message) => {
+    const [check] = await checkWith('Git LFS', { 'git.ts': change }, program);
+    expect(check).toMatchObject({ ok: false, output: expect.stringMatching(message) });
   });
 });
 

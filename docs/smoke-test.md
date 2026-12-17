@@ -6,6 +6,15 @@ The test uses scratch folders only. It calls no model, and can pass on a machine
 
 One check creates a state store and reads back what it recorded. When the factory already has a store, the check does this on a copy of it: [state.md](state.md).
 
+Two checks are about programs of this machine, which no release brings along. They plant in a worktree what an agent could plant there, and then use it as the factory does. They need no sandbox and no internet.
+
+| Check of this machine | Passes when |
+|---|---|
+| `host git` | Creating, updating and removing a worktree runs none of the planted programs. First the check shows that plain git does run them. It also tries the settings Archon's own git gets, which only have to stop a hook and a file-system monitor |
+| `Git LFS` | A worktree holds the real content of an LFS file, and neither a planted program nor a planted address is used. Left out without a warning when there is no `git-lfs` |
+
+A `git-lfs` that fails its check stops the update, also when none of your repos use LFS. Update it, or take it off your `PATH`.
+
 Some checks run in a sandbox. When sbx is installed, its service is running and someone is signed in, the test makes one plain sandbox for them and removes it afterwards. Otherwise these checks are skipped, the installation or update goes on, and a warning names each of them with the reason. A check that ran and failed stops it.
 
 | Check in a sandbox | Passes when |
@@ -49,6 +58,7 @@ What a check gets:
 | `scratch` | A folder for this test only, removed afterwards |
 | `backup` | On an update, a copy of the factory's Archon data. Use `applies` to leave a check out when there is none |
 | `state` | A copy of the factory's state store, when it has one. A check may change it |
+| `gitLfs` | The path of the user's `git-lfs`, when there is one |
 | `signal` | Aborted when the time is up. Pass it to programs you start with `exec` |
 | `archon(name)` | The Archon under test, with its data in the scratch folder `name` |
 | `sandbox()` | The sandbox of the checks. Only for a check with `needsSandbox: true`. `folder` is the one folder it shares with the host, and `exec([...])` runs a program in it |
@@ -62,5 +72,5 @@ An update is done by the old version and tested by the new one. They have to und
 - The names of the release files and the form of `checksums.txt` (`src/release.ts`).
 - The folders inside the Archon package: `archon/archon`, `archon/plugins/` and `licenses/`.
 - `wozka version --json`, with the manifest under `manifest`.
-- `wozka smoke-test --scratch <folder> [--backup <folder>] [--state <file>] [--sbx <program> [--sandbox-name <name>]]`. It exits with 0 when no check failed and prints `{"ok": true, "checks": [{"name": "...", "ok": true, "output": "..."}]}`. A check that did not run has `"ok": true` and the reason in `"skipped"`.
+- `wozka smoke-test --scratch <folder> [--backup <folder>] [--state <file>] [--sbx <program> [--sandbox-name <name>]] [--git-lfs <program>]`. It exits with 0 when no check failed and prints `{"ok": true, "checks": [{"name": "...", "ok": true, "output": "..."}]}`. A check that did not run has `"ok": true` and the reason in `"skipped"`.
 - `update.json` in the factory's folder (`src/journal.ts`), whose presence also tells every version not to change the form of the state store, and the reason of the factory's hold (`HOLD_REASON` in `src/transition.ts`), because the new version may have to finish what the old one began.

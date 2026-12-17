@@ -3,9 +3,10 @@ import { join } from 'node:path';
 import { Archon, shorten } from './archon.ts';
 import { restoreBackup } from './backup.ts';
 import { checkSandboxName, removeLeftSandbox } from './check-sandbox.ts';
-import { exec } from './exec.ts';
+import { exec, SYSTEM_PATH } from './exec.ts';
+import { findGitLfs } from './git.ts';
 import { clearJournal, type Journal, readJournal, writeJournal } from './journal.ts';
-import { activate, activeVersion, archonProgram, type Layout, releaseDir, stagingDir, SYSTEM_PATH } from './layout.ts';
+import { activate, activeVersion, archonProgram, type Layout, releaseDir, stagingDir } from './layout.ts';
 import { type Manifest, parseManifest } from './manifest.ts';
 import { CHECKSUMS_FILE, FACTORY_FILE, fetchVerified, parseChecksums, type ReleaseSource, verify } from './release.ts';
 import { findSbx } from './sbx.ts';
@@ -208,6 +209,8 @@ async function smokeTest({ layout, env, warn, onStep }: TransitionOptions, relea
       writeJournal(layout.journal, journal);
       args.push('--sbx', sbx, '--sandbox-name', journal.sandbox);
     }
+    const gitLfs = findGitLfs(env.PATH);
+    if (gitLfs !== undefined) args.push('--git-lfs', gitLfs);
     onStep?.('testing');
     const result = await exec(join(release, 'wozka'), args, {
       cwd: scratch,

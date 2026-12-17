@@ -1,8 +1,8 @@
 import { realpathSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { sbxProblem } from './check-sandbox.ts';
-import { activeVersion, claimHome, type Layout, prepareHome, releaseDir, SYSTEM_PATH } from './layout.ts';
-import { exec } from './exec.ts';
+import { activeVersion, claimHome, type Layout, prepareHome, releaseDir } from './layout.ts';
+import { exec, SYSTEM_PATH } from './exec.ts';
 import { takeLock } from './lock.ts';
 import { type Manifest, parseManifest } from './manifest.ts';
 import { defaultsWarnings, readMachineDefaults } from './sandbox-defaults.ts';

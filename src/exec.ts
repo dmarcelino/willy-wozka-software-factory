@@ -1,4 +1,8 @@
 import { spawn } from 'node:child_process';
+import { delimiter, isAbsolute } from 'node:path';
+
+/** The PATH of every program the factory starts for itself. */
+export const SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 
 export interface ExecResult {
   code: number | null;
@@ -14,11 +18,19 @@ export interface ExecOptions {
   timeoutMs: number;
   /** Ends the program early, reported as `timedOut`. */
   signal?: AbortSignal | undefined;
+  /** Asks the program to end first, and kills it only when it has not after this many milliseconds. */
+  graceMs?: number;
+}
+
+/** The full path of a program on the user's PATH. A relative entry could name a folder an agent writes to, so it does not count. */
+export function findProgram(name: string, path = ''): string | undefined {
+  const absolute = path.split(delimiter).filter(isAbsolute).join(delimiter);
+  return Bun.which(name, { PATH: absolute }) ?? undefined;
 }
 
 /**
  * Runs a program with its arguments as a list, never through a shell. Past the time limit the
- * program and everything in its process group are killed. Throws only when the program cannot be started.
+ * program and everything in its process group are ended. Throws only when the program cannot be started.
  */
 export function exec(program: string, args: readonly string[], options: ExecOptions): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
@@ -37,24 +49,35 @@ export function exec(program: string, args: readonly string[], options: ExecOpti
       stopWaiting();
       resolve({ code, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString(), timedOut });
     };
-    const kill = () => {
-      timedOut = true;
+    const signalGroup = (name: NodeJS.Signals) => {
       try {
-        if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
+        if (child.pid !== undefined) process.kill(-child.pid, name);
       } catch {
-        // It ended between the time limit and the kill.
+        // It ended between the time limit and the signal.
       }
+    };
+    const kill = () => {
+      signalGroup('SIGKILL');
       // Do not wait for pipes that something outside the group may still hold open.
       child.stdout.destroy();
       child.stderr.destroy();
     };
-    const timer = setTimeout(kill, options.timeoutMs);
-    options.signal?.addEventListener('abort', kill, { once: true });
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    const end = () => {
+      if (timedOut) return;
+      timedOut = true;
+      if (options.graceMs === undefined) return kill();
+      signalGroup('SIGTERM');
+      grace = setTimeout(kill, options.graceMs);
+    };
+    const timer = setTimeout(end, options.timeoutMs);
+    options.signal?.addEventListener('abort', end, { once: true });
     const stopWaiting = () => {
       clearTimeout(timer);
-      options.signal?.removeEventListener('abort', kill);
+      clearTimeout(grace);
+      options.signal?.removeEventListener('abort', end);
     };
-    if (options.signal?.aborted) kill();
+    if (options.signal?.aborted) end();
     child.once('error', error => {
       stopWaiting();
       reject(error);

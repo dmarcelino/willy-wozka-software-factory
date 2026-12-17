@@ -47,6 +47,16 @@ export const STEPS: readonly string[] = [
      recorded_at TEXT NOT NULL,
      PRIMARY KEY (ticket_id, measurement, model)
    ) STRICT;`,
+  `CREATE TABLE worktree (
+     ticket_id INTEGER PRIMARY KEY REFERENCES ticket (id),
+     repo TEXT NOT NULL COLLATE NOCASE,
+     branch TEXT NOT NULL COLLATE NOCASE,
+     base TEXT NOT NULL,
+     folder TEXT NOT NULL,
+     state TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     UNIQUE (repo, branch)
+   ) STRICT;`,
 ];
 
 export interface StoreOptions {

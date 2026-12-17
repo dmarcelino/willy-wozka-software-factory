@@ -14,6 +14,7 @@ export const smokeTest = command({
     backup: { type: 'string', value: 'folder', help: "A copy of the factory's Archon data to open" },
     state: { type: 'string', value: 'file', help: "A copy of the factory's state store, by its full path. The test changes it" },
     sbx: { type: 'string', value: 'program', help: "The user's sbx, by its full path. Without it, checks in a sandbox are skipped" },
+    'git-lfs': { type: 'string', value: 'program', help: "The user's git-lfs, by its full path. Without it, the check of Git LFS is left out" },
     'sandbox-name': { type: 'string', value: 'name', help: 'What to call the sandbox of the checks: wozka-check-<hex digits>' },
   },
   async run({ values, context: { manifest, out } }) {
@@ -21,10 +22,13 @@ export const smokeTest = command({
     if (!values.scratch || !isAbsolute(values.scratch)) throw new Error('--scratch must name an empty folder by its full path');
     if (values.state !== undefined && !isAbsolute(values.state)) throw new Error('--state must name a file by its full path');
     if (values.sbx !== undefined && !isAbsolute(values.sbx)) throw new Error('--sbx must name a program by its full path');
+    const gitLfs = values['git-lfs'];
+    if (gitLfs !== undefined && !isAbsolute(gitLfs)) throw new Error('--git-lfs must name a program by its full path');
     const sandboxName = values['sandbox-name'];
     if (sandboxName !== undefined && !isCheckSandboxName(sandboxName)) throw new Error('--sandbox-name must be wozka-check-<hex digits>');
     const release = dirname(realpathSync(process.execPath));
-    const report = await runSmokeTest({ manifest, release, scratch: values.scratch, backup: values.backup, state: values.state, sbx: values.sbx, sandboxName });
+    const { scratch, backup, state, sbx } = values;
+    const report = await runSmokeTest({ manifest, release, scratch, backup, state, sbx, gitLfs, sandboxName });
     out(JSON.stringify(report, null, 2));
     return report.ok ? 0 : 1;
   },

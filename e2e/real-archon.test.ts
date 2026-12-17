@@ -1,20 +1,24 @@
 // Tests with the real Archon. They need the work folder and the package of `bun run build:archon`:
 //   WOZKA_E2E_WORK=<folder> WOZKA_E2E_PACKAGE=<file.tar.gz> bun run test:e2e
 import { beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { packArchon } from '../scripts/build-archon.ts';
 import { buildFactory } from '../scripts/build-factory.ts';
 import { buildRelease } from '../scripts/build-release.ts';
 import { PINS } from '../scripts/pins.ts';
 import { Archon } from '../src/archon.ts';
 import { exec } from '../src/exec.ts';
-import { initRepo, layoutOf } from '../src/layout.ts';
+import { findGitLfs, Git, initRepo } from '../src/git.ts';
+import { layoutOf } from '../src/layout.ts';
 import type { Manifest } from '../src/manifest.ts';
 import { runSmokeTest, SMOKE_CHECKS, type SmokeReport } from '../src/smoke-test.ts';
 import { copyStore, openStore } from '../src/state/store.ts';
 import { findTicket, recordTicket } from '../src/state/tickets.ts';
+import { cloneFolder } from '../src/worktree/names.ts';
+import { ensureWorktree, removeWorktree, type WorktreeOptions } from '../src/worktree/worktrees.ts';
+import { newUpstream } from '../test/git-repos.ts';
 import { tempDir, writeProgram } from '../test/helpers.ts';
 import { asUser } from '../test/releases.ts';
 
@@ -145,10 +149,15 @@ describe('installing and updating on a machine where Archon is already used', ()
     expect(findTicket(openStore(layout), ticket)).toEqual(ticket);
 
     // An update says nothing about checks that passed, so this asks the new version for its report.
+    const gitLfs = findGitLfs(process.env.PATH);
+    if (process.env.CI) expect(gitLfs).toBeDefined();
     const copy = join(tempDir(), 'state.db');
     copyStore(layout.state, copy);
-    const tested = await asUser(user, join(home, 'bin', 'wozka'), ['smoke-test', '--scratch', tempDir(), '--state', copy], shell, folder);
-    expect((JSON.parse(tested.stdout) as SmokeReport).checks).toContainEqual({ name: 'state store', ok: true, durationMs: expect.any(Number) });
+    const tested = await asUser(user, join(home, 'bin', 'wozka'), ['smoke-test', '--scratch', tempDir(), '--state', copy, ...(gitLfs === undefined ? [] : ['--git-lfs', gitLfs])], shell, folder);
+    const { checks } = JSON.parse(tested.stdout) as SmokeReport;
+    for (const name of ['state store', 'host git', ...(gitLfs === undefined ? [] : ['Git LFS'])]) {
+      expect(checks).toContainEqual({ name, ok: true, durationMs: expect.any(Number) });
+    }
 
     // Nothing outside the factory's folder was written, read for settings, or started.
     expect(readdirSync(user).sort()).toEqual(['.archon', '.wozka', '.zshrc']);
@@ -173,6 +182,120 @@ describe('installing and updating on a machine where Archon is already used', ()
     });
     expect(readdirSync(given)).not.toContain('archon.db');
     expect(readdirSync(user)).toContain('.archon');
+  });
+});
+
+test('git in a step of Archon runs no hook of the user and no monitor of the repo, and does without the settings', async () => {
+  const [user, home, launch, tmp, marks] = [tempDir(), tempDir(), tempDir(), tempDir(), tempDir()];
+  const repo = join(tempDir(), 'repo');
+  const trap = (name: string) => writeProgram(join(user, name), `#!/bin/sh\ntouch '${join(marks, name)}'\n`);
+  const hooks = dirname(trap('pre-commit'));
+  writeFileSync(join(user, '.gitconfig'), `[core]\n\thooksPath = ${hooks}\n`);
+  mkdirSync(join(repo, '.archon', 'workflows'), { recursive: true });
+  const author = '-c user.name=example -c user.email=example@example.invalid';
+  writeFileSync(
+    join(repo, '.archon', 'workflows', 'commit.yaml'),
+    `name: commit\ndescription: One step that commits.\nnodes:\n  - id: step\n    bash: date > file.txt && git add file.txt && git ${author} commit --quiet --allow-empty -m example && git status\n`
+  );
+  await initRepo(repo);
+  await new Git(join(repo, '.git')).text(['config', 'core.fsmonitor', trap('monitor')]);
+  await initRepo(launch);
+  const program = join(unpacked, 'archon', 'archon');
+  const real = process.env.HOME;
+  process.env.HOME = user;
+  try {
+    const archon = new Archon({ program, home, launch, tmp });
+    const args = ['workflow', 'run', 'commit', '--cwd', repo, '--no-worktree'];
+    const run = await archon.run(args);
+    expect({ code: run.code, marks: readdirSync(marks) }).toEqual({ code: 0, marks: [] });
+
+    const env = Object.fromEntries(Object.entries(archon.environment()).filter(([name]) => !name.startsWith('GIT_')));
+    expect((await exec(program, args, { cwd: launch, env, timeoutMs: 60_000 })).code).toBe(0);
+    expect(readdirSync(marks).sort()).toEqual(['monitor', 'pre-commit']);
+  } finally {
+    process.env.HOME = real;
+  }
+});
+
+describe('runs in the worktree of a ticket', () => {
+  const REPO = 'github.com/acme/webshop';
+  const WORKFLOW = `name: append
+description: Adds a line to a file, and takes a moment.
+nodes:
+  - id: step
+    bash: pwd -P >> runs.txt && sleep 2 && echo done >> runs.txt
+`;
+
+  /** A factory with its own data for Archon, and three tickets of one repo. */
+  async function factory() {
+    const layout = layoutOf(tempDir());
+    for (const dir of [layout.archonHome, layout.launch, layout.tmp]) mkdirSync(dir, { recursive: true });
+    await initRepo(layout.launch);
+    const upstream = await newUpstream({ '.archon/workflows/append.yaml': WORKFLOW });
+    const store = openStore(layout);
+    const options: WorktreeOptions = { layout, store, remote: () => ({ url: upstream.url, lfsUrl: `${upstream.url}/lfs`, protocol: 'file' }) };
+    const archon = new Archon({ program: join(unpacked, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp });
+    return {
+      clone: new Git(cloneFolder(layout, REPO)),
+      worktree: async (key: string) => {
+        const ticket = recordTicket(store, { tracker: REPO, key });
+        const { folder } = await ensureWorktree(options, ticket, { repo: REPO, title: 'Example' });
+        return { folder, remove: () => removeWorktree(options, ticket) };
+      },
+      run: (folder: string) => archon.run(['workflow', 'run', 'append', '--cwd', folder, '--no-worktree'], 60_000),
+      statuses: async () => ((await archon.json(['workflow', 'runs', '--all'])).runs as { status: string }[]).map(run => run.status),
+    };
+  }
+  /** What one run leaves in `runs.txt`. */
+  const lines = (folder: string, runs = 1) => `${realpathSync(folder)}\ndone\n`.repeat(runs);
+  const left = (folder: string) => readFileSync(join(folder, 'runs.txt'), 'utf8');
+
+  test('a second run sees what the first left, also when the worktree was asked for again', async () => {
+    const { worktree, run, statuses } = await factory();
+    const { folder } = await worktree('1');
+    expect((await run(folder)).code).toBe(0);
+    expect((await worktree('1')).folder).toBe(folder);
+    expect((await run(folder)).code).toBe(0);
+    expect(left(folder)).toBe(lines(folder, 2));
+    expect(await statuses()).toEqual(['completed', 'completed']);
+  });
+
+  test('two tickets run at the same time, each in its own', async () => {
+    const { worktree, run, statuses } = await factory();
+    const [first, second] = [await worktree('1'), await worktree('2')];
+    const started = performance.now();
+    const results = await Promise.all([run(first.folder), run(second.folder)]);
+    const took = performance.now() - started;
+    expect(results.map(({ code }) => code)).toEqual([0, 0]);
+    expect(left(first.folder)).toBe(lines(first.folder));
+    expect(left(second.folder)).toBe(lines(second.folder));
+    expect(await statuses()).toEqual(['completed', 'completed']);
+    // One after the other would take at least twice the two seconds of a step.
+    expect(took).toBeLessThan(4_000);
+  });
+
+  test('a later ticket runs after the worktree of the first was removed', async () => {
+    const { worktree, run } = await factory();
+    const first = await worktree('1');
+    expect((await run(first.folder)).code).toBe(0);
+    await first.remove();
+    const second = await worktree('2');
+    expect((await run(second.folder)).code).toBe(0);
+    expect(left(second.folder)).toBe(lines(second.folder));
+    expect(existsSync(first.folder)).toBe(false);
+  });
+
+  test('control: with a remote address in the clone, that later run fails', async () => {
+    const { clone, worktree, run } = await factory();
+    const first = await worktree('1');
+    await clone.text(['config', 'remote.origin.url', `https://${REPO}.git`]);
+    expect((await run(first.folder)).code).toBe(0);
+    await first.remove();
+    const second = await worktree('2');
+    const result = await run(second.folder);
+    expect(result.code).not.toBe(0);
+    expect(existsSync(join(second.folder, 'runs.txt'))).toBe(false);
+    expect(result.stderr).toContain(`restore a checkout of that project at ${realpathSync(dirname(first.folder))}/1`);
   });
 });
 

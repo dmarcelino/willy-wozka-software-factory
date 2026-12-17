@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
-import { exec, type ExecResult } from './exec.ts';
-import { SYSTEM_PATH } from './layout.ts';
+import { exec, type ExecResult, SYSTEM_PATH } from './exec.ts';
+import { gitEnvironment } from './git.ts';
 
 export interface ArchonPlace {
   /** The full path of the Archon program. */
@@ -49,6 +49,8 @@ export class Archon {
       HOST: '127.0.0.1',
       DO_NOT_TRACK: '1',
       ARCHON_TELEMETRY_DISABLED: '1',
+      // For the git it starts. This does not cover a `.git` file an agent has changed: docs/worktrees.md.
+      ...gitEnvironment(),
     };
   }
 

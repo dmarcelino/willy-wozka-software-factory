@@ -1,6 +1,4 @@
-import { delimiter, isAbsolute } from 'node:path';
-import { exec, type ExecResult } from './exec.ts';
-import { SYSTEM_PATH } from './layout.ts';
+import { exec, type ExecResult, findProgram, SYSTEM_PATH } from './exec.ts';
 
 export type SbxCheck =
   | { status: 'tested' | 'untested'; installed: string }
@@ -21,11 +19,8 @@ export function runSbx(program: string, args: readonly string[], timeoutMs = 30_
   return exec(program, args, { cwd: '/', env, timeoutMs, signal });
 }
 
-/** The full path of the sbx on the user's PATH. A relative entry could name a folder an agent writes to, so it does not count. */
-export function findSbx(path = ''): string | undefined {
-  const absolute = path.split(delimiter).filter(isAbsolute).join(delimiter);
-  return Bun.which('sbx', { PATH: absolute }) ?? undefined;
-}
+/** The full path of the sbx on the user's PATH. */
+export const findSbx = (path?: string): string | undefined => findProgram('sbx', path);
 
 /** Reads the version of the sbx on the user's PATH. Its service does not have to run. */
 export async function checkSbx(tested: readonly string[], env: Record<string, string | undefined>): Promise<SbxCheck> {

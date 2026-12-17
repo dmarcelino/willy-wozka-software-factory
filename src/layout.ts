@@ -1,10 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { exec } from './exec.ts';
+import { initRepo } from './git.ts';
 import { isVersion } from './version-number.ts';
-
-/** The PATH of every program the factory starts for itself. */
-export const SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 
 /** Where everything is in the factory's folder. */
 export interface Layout {
@@ -20,6 +17,9 @@ export interface Layout {
   journal: string;
   /** What the factory remembers: docs/state.md. */
   state: string;
+  /** The factory's clones, and the worktree of each ticket: docs/worktrees.md. */
+  repos: string;
+  worktrees: string;
 }
 
 export function layoutOf(home: string): Layout {
@@ -35,6 +35,8 @@ export function layoutOf(home: string): Layout {
     lock: join(home, 'lock'),
     journal: join(home, 'update.json'),
     state: join(home, 'state.db'),
+    repos: join(home, 'repos'),
+    worktrees: join(home, 'worktrees'),
   };
 }
 
@@ -78,21 +80,6 @@ export async function prepareHome(layout: Layout): Promise<void> {
   replaceLink(join(layout.bin, 'wozka'), '../current/wozka');
   replaceLink(join(layout.archonHome, 'plugins'), '../current/archon/plugins');
   if (!existsSync(join(layout.launch, '.git'))) await initRepo(layout.launch);
-}
-
-/** An empty git repo without hooks or templates. */
-export async function initRepo(dir: string): Promise<void> {
-  await git(dir, ['init', '--quiet', '--template=', '--initial-branch=main']);
-}
-
-/** Runs git without the user's or the system's git settings. */
-export async function git(dir: string, args: readonly string[]): Promise<void> {
-  const result = await exec('/usr/bin/git', args, {
-    cwd: dir,
-    env: { PATH: SYSTEM_PATH, HOME: dir, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
-    timeoutMs: 30_000,
-  });
-  if (result.code !== 0) throw new Error(`git ${args[0]} failed in ${dir}: ${result.stderr.trim()}`);
 }
 
 /** Points `path` at `target` in one step: at every moment the old or the new link is there. */

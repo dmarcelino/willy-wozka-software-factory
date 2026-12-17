@@ -1,0 +1,97 @@
+# Worktrees
+
+Each ticket gets its own copy of the code: one git worktree, made from the factory's own clone of the repo. The code is in `src/worktree/`. No command uses it yet, apart from the test of a new version.
+
+| In the factory's folder (`~/.wozka` by default) | Holds |
+|---|---|
+| `repos/github.com/acme/webshop.git` | The clone: all git data, without files |
+| `worktrees/github.com/acme/webshop/12` | The files for issue 12 of that repo |
+| `worktrees/acme.atlassian.net/plat-7` | The files for Jira ticket PLAT-7, whatever repo it is about |
+
+Your own checkouts are not used or touched.
+
+**An agent writes in the worktree, so nothing in it can be trusted.** The factory's git therefore gets the place of the git data from the factory's own records. It ignores the `.git` file in the worktree and your own git settings, and runs no hooks. This is all in `src/git.ts`. Start git through `Git` there and nowhere else. A test fails when another file starts it.
+
+## The three calls
+
+| Call | Does | The caller then |
+|---|---|---|
+| `ensureWorktree` | Returns the ticket's worktree, or makes it. Also finishes or undoes what was interrupted, so call it before every run | Runs the tests again when `updated` is true: an interrupted update was finished |
+| `updateWorktree` | Merges the latest commit of the base branch into the ticket's branch | See below |
+| `removeWorktree` | Deletes the folder and the local branch, with everything that was not pushed. Deletes nothing on GitHub | |
+
+`updateWorktree` returns one of these as `result`:
+
+| `result` | Means | The caller then |
+|---|---|---|
+| `current` | There was nothing new | Goes on |
+| `updated` | The files have changed | Runs the tests again |
+| `conflict` | Both sides changed the same. The conflict changed nothing, and `files` names the files. When `updated` is true, an interrupted update was finished before it | Has to decide. Who resolves a conflict is still open. Runs the tests again when `updated` is true |
+
+For example, before a pull request is opened:
+
+```ts
+import type { Author } from '../src/git.ts';
+import type { Ref } from '../src/state/tickets.ts';
+import { ensureWorktree, updateWorktree, type WorktreeOptions } from '../src/worktree/worktrees.ts';
+
+/** Returns the folder to test and open a pull request for. */
+export async function bringUpToDate(options: WorktreeOptions, ticket: Ref, title: string, author: Author) {
+  const { folder, branch, updated } = await ensureWorktree(options, ticket, { repo: 'github.com/acme/webshop', title });
+  // Here the sandbox of the ticket has to be stopped.
+  const update = await updateWorktree(options, ticket, author);
+  if (update.result === 'conflict') throw new Error(`${branch} conflicts with the base branch in ${update.files.join(', ')}`);
+  return { folder, testAgain: updated || update.result === 'updated' };
+}
+```
+
+`options` holds the folders (`layoutOf`), the state store (`openStore`) and the path of `git-lfs` (`findGitLfs`). The ticket has to be recorded in the store first.
+
+What a caller has to do:
+
+- **Stop the ticket's sandbox before `updateWorktree`, and remove it before `removeWorktree`.** Otherwise a program in it could swap a folder for a link at the wrong moment, and git would write or delete somewhere else. The calls do not check this.
+- **Commit before updating.** `updateWorktree` refuses when there are changes that are not committed. Git can also show a file as changed that nobody touched, for example one with the line endings of Windows. Such a file does not count, as long as it is exactly what was committed.
+- **Leave the worktree on its branch.** `updateWorktree` refuses when it is on another one, because it would move that one.
+- **Name the author** of the merge commit. There is no default.
+- **Start Archon with** `--cwd <folder> --no-worktree`. Until the sandbox hides the `.git` file, start no run after a step in which an agent could write to the worktree: Archon's own git does follow that file. The factory's settings keep it from running hooks and a file-system monitor, but not other programs the file can lead to.
+
+A call waits up to 30 minutes for another ticket that uses the same clone, and then fails without having changed anything.
+
+## Branches
+
+A new worktree starts from the latest commit of the base branch: the repo's default branch, or the one the caller names as `base`. Its branch is the key and the title of the ticket, such as `wozka/12-worktree-manager`. It keeps that name when the title changes. Everyone who can read the repo can read the title there, also that of an internal Jira ticket.
+
+With `branch`, the worktree is on that existing branch of the repo, for example of a pull request. Git cannot keep `feature` and `feature/a` side by side, so the second has to wait until the worktree on the first is removed.
+
+The factory leaves alone what it has no record of. When there is already a folder for the ticket, or a branch of it under any title, the call fails and names it. Nothing is made until somebody has moved it away.
+
+## Git LFS
+
+When a repo keeps files in Git LFS, the worktree holds the real files. The factory uses the `git-lfs` on your `PATH`, and takes the files from GitHub only, whatever the repo's `.lfsconfig` says. Without `git-lfs`, only repos that use it fail, with a message that says how to install it.
+
+## The clone has no remote address
+
+`git remote` shows nothing in a clone, and `git fetch` there does not work. Do not add an address. With one, Archon takes all worktrees of the repo for one project, in the folder of the first ticket. Once that worktree is removed, it refuses every later run. `e2e/real-archon.test.ts` shows this.
+
+The factory passes the address along with each fetch.
+
+## Look at a worktree safely
+
+Git in a worktree can start programs an agent has planted, and so can an editor or a shell prompt that runs git for you.
+
+- Open the folder in an editor that trusts nothing in it, such as VS Code in Restricted Mode. Do not choose to trust it.
+- Do not run git, a build or tests there, and do not `cd` into it when your prompt shows the git branch.
+- To see the commits, ask the clone. An agent cannot write to it:
+
+```bash
+git --git-dir="$HOME/.wozka/repos/github.com/acme/webshop.git" log wozka/12-worktree-manager
+```
+
+## What does not work yet
+
+- Repos with two names that differ only in upper and lower case, such as `README.md` and `readme.md`, on a disk that cannot keep them apart. That is the usual kind on a Mac. No worktree is made, and an update that would bring in such a name is refused.
+- The repo's own merge rules (`merge=` in `.gitattributes`) with a git older than 2.41. An update can then report a conflict where there is none. `/usr/bin/git --version` shows yours.
+- Private repos: the factory has no GitHub token yet.
+- Submodules: their folders are empty.
+- LFS files on another server than GitHub.
+- Clones are never removed, and neither are LFS files in them.

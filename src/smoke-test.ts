@@ -4,14 +4,16 @@ import { dirname, join } from 'node:path';
 import { Archon, shorten } from './archon.ts';
 import { restoreBackup } from './backup.ts';
 import { CheckSandbox, sbxProblem, UnblockedSandbox } from './check-sandbox.ts';
-import { exec } from './exec.ts';
-import { archonProgram, git, initRepo, replaceLink, SYSTEM_PATH } from './layout.ts';
+import { exec, SYSTEM_PATH } from './exec.ts';
+import { Git, initRepo } from './git.ts';
+import { archonProgram, replaceLink } from './layout.ts';
 import type { Manifest } from './manifest.ts';
 import { approve, isApproved } from './state/approvals.ts';
 import { announceComment, confirmComment, isOwnComment } from './state/comments.ts';
 import { openStore } from './state/store.ts';
 import { findTicket, moveTicket, recordTicket } from './state/tickets.ts';
 import { recordUsage, usageOf } from './state/usage.ts';
+import { gitLfs, hostGit } from './worktree/smoke-checks.ts';
 
 /** What a check gets to work with. All folders are scratch folders, never the factory's own. */
 export interface SmokeContext {
@@ -26,6 +28,8 @@ export interface SmokeContext {
   state?: string | undefined;
   /** The user's sbx, by its full path, when there is one. */
   sbx?: string | undefined;
+  /** The user's git-lfs, by its full path, when there is one. */
+  gitLfs?: string | undefined;
   /** Ends when the check is out of time. Pass it to everything that can take long. */
   signal: AbortSignal;
   /** The Archon under test, with its data in the scratch folder `name`. */
@@ -40,7 +44,7 @@ export interface SmokeCheck {
   /** Throws when the check fails. The message is what the user sees. */
   run(context: SmokeContext): Promise<void>;
   /** When present and false, the check is left out. */
-  applies?(context: Pick<SmokeContext, 'backup'>): boolean;
+  applies?(context: Pick<SmokeContext, 'backup' | 'gitLfs'>): boolean;
   /** The check uses `sandbox()`. When no sandbox can be made, it is reported as skipped. */
   needsSandbox?: boolean;
 }
@@ -169,6 +173,8 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
       if (lost.length > 0) throw new Error(`The state store did not give back what was recorded: ${lost.join(', ')}`);
     },
   },
+  hostGit,
+  gitLfs,
   {
     name: 'sandbox isolation',
     timeoutMs: 60_000,
@@ -257,6 +263,8 @@ async function expectBlocked(box: CheckSandbox, attempts: Readonly<Record<string
   }
 }
 
+const NOBODY = { name: 'wozka', email: 'wozka@example.invalid' };
+
 async function scratchRepo(scratch: string): Promise<string> {
   const repo = join(scratch, 'repo');
   if (existsSync(repo)) return repo;
@@ -264,14 +272,14 @@ async function scratchRepo(scratch: string): Promise<string> {
   mkdirSync(workflows, { recursive: true });
   for (const [name, source] of Object.entries(WORKFLOWS)) writeFileSync(join(workflows, `${name}.yaml`), source);
   await initRepo(repo);
-  await git(repo, ['add', '--all']);
+  const git = new Git(join(repo, '.git'), { worktree: repo });
+  await git.text(['add', '--all']);
   // Archon wants at least one commit in a repo.
-  const author = ['-c', 'user.name=wozka', '-c', 'user.email=wozka@example.invalid', '-c', 'commit.gpgSign=false'];
-  await git(repo, [...author, 'commit', '--quiet', '--message', 'smoke test']);
+  await git.text(['commit', '--quiet', '--message', 'smoke test'], { author: NOBODY });
   return repo;
 }
 
-type Subject = Pick<SmokeContext, 'manifest' | 'release' | 'scratch' | 'backup' | 'state' | 'sbx'> & {
+type Subject = Pick<SmokeContext, 'manifest' | 'release' | 'scratch' | 'backup' | 'state' | 'sbx' | 'gitLfs'> & {
   /** What to call the sandbox. The caller knows it then, also when this process is killed. */
   sandboxName?: string | undefined;
 };

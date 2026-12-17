@@ -1,0 +1,327 @@
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { exec, SYSTEM_PATH } from '../exec.ts';
+import type { Author, Git } from '../git.ts';
+import type { Layout } from '../layout.ts';
+import type { Store } from '../state/store.ts';
+import type { Ref } from '../state/tickets.ts';
+import { assertBranchFree, findWorktree, forgetWorktree, recordWorktree, setWorktreeState, type WorktreeRecord } from '../state/worktrees.ts';
+import { Clone, type CloneOptions, isOfTicket } from './clone.ts';
+import { checkedRepo, newBranch, ticketFolder } from './names.ts';
+
+/** The points at which a test can interrupt a call. */
+export type Step =
+  | 'recorded' | 'added' | 'ready'
+  | 'merged' | 'updating' | 'moved' | 'updated'
+  | 'removing' | 'folder gone' | 'data gone' | 'branch gone';
+
+export interface WorktreeOptions extends CloneOptions {
+  layout: Pick<Layout, 'repos' | 'worktrees'>;
+  store: Store;
+  onStep?: ((step: Step) => void) | undefined;
+}
+
+export interface Wanted {
+  repo: string;
+  /** The title of the ticket. Only a new worktree uses it, for the name of its branch. */
+  title: string;
+  /** The branch to start from and to stay up to date with. By default the repo's default branch. */
+  base?: string | undefined;
+  /** An existing branch of the repo to work on, in place of a new one. */
+  branch?: string | undefined;
+}
+
+export interface Worktree {
+  /** The full path of its folder. */
+  folder: string;
+  branch: string;
+  base: string;
+  /** The latest commit of the base branch the factory has fetched. */
+  baseCommit: string;
+  /** This call finished an update that was interrupted, so the files are not what they were last tested with. */
+  updated: boolean;
+}
+
+export type UpdateResult =
+  | { result: 'current' | 'updated' }
+  /** `updated` as in `Worktree`. The conflict itself changed nothing. */
+  | { result: 'conflict'; files: string[]; updated: boolean };
+
+/**
+ * Returns the worktree of a recorded ticket with everything in it, or makes it when there is none. Every
+ * run begins with this call, because it also finishes what was interrupted.
+ */
+export async function ensureWorktree(options: WorktreeOptions, ticket: Ref, wanted: Wanted): Promise<Worktree> {
+  const { layout, store } = options;
+  const repo = checkedRepo(wanted.repo);
+  const folder = ticketFolder(ticket);
+  // Before anything is made for a ticket that is not recorded, or for one that works on another repo.
+  assertSame(ticket, findWorktree(store, ticket), wanted);
+  return await Clone.use(layout, repo, options, async clone => {
+    const known = findWorktree(store, ticket);
+    assertSame(ticket, known, wanted);
+    if (known?.state === 'removing') throw beingRemoved(ticket);
+    if (known?.state === 'creating') await undoCreation(options, clone, ticket, known);
+    else if (known !== undefined) {
+      const path = existingFolder(options, ticket, known);
+      const updated = known.state === 'updating';
+      if (updated) await finishUpdate(options, clone, ticket, known);
+      return { folder: path, branch: known.branch, base: known.base, baseCommit: await clone.fetched(known.base), updated };
+    }
+    return await create(options, clone, ticket, folder, wanted);
+  });
+}
+
+/**
+ * Merges the latest commit of the base branch into the ticket's branch. A conflict changes nothing. No
+ * program may be running in the ticket's sandbox.
+ */
+export async function updateWorktree(options: WorktreeOptions, ticket: Ref, author: Author): Promise<UpdateResult> {
+  const { layout, store, onStep } = options;
+  const { repo } = recorded(ticket, findWorktree(store, ticket));
+  return await Clone.use(layout, repo, options, async clone => {
+    const known = recorded(ticket, findWorktree(store, ticket));
+    assertIn(clone, ticket, known);
+    if (known.state === 'removing') throw beingRemoved(ticket);
+    if (known.state === 'creating') {
+      await undoCreation(options, clone, ticket, known);
+      throw noWorktree(ticket);
+    }
+    const folder = existingFolder(options, ticket, known);
+    const { branch, base } = known;
+    // An interrupted update is continued from its commit, and finished last. When something fails before
+    // that, the next call still knows that the files have to change.
+    const interrupted = known.state === 'updating';
+    if (!interrupted) {
+      const worktree = clone.worktree(folder);
+      await assertOnBranch(worktree, folder, branch);
+      const changes = await changesIn(worktree, folder);
+      if (changes.length > 0) throw new Error(`${folder} has changes that are not committed, so it was not updated:\n${changes.join('\n')}`);
+    }
+
+    await clone.fetch(base);
+    const [ours, theirs] = [await clone.commitOf(interrupted ? pendingUpdate(known) : `refs/heads/${branch}`), await clone.fetched(base)];
+    const contained = await clone.git.run(['merge-base', '--is-ancestor', theirs, ours], { accept: [0, 1] });
+    if (contained.code === 0) {
+      if (interrupted) await finishUpdate(options, clone, ticket, known);
+      return { result: interrupted ? 'updated' : 'current' };
+    }
+
+    // In the clone and not in the worktree. The rules for merging come from the commit, not from a file there.
+    const merge = await clone.git.run(
+      ['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', ours, theirs],
+      { accept: [0, 1], attributesFrom: ours }
+    );
+    const [tree, ...files] = merge.stdout.split('\0').filter(part => part !== '');
+    if (merge.code === 1) {
+      if (interrupted) await finishUpdate(options, clone, ticket, known);
+      return { result: 'conflict', files, updated: interrupted };
+    }
+    const message = `Merge branch '${base}' into ${branch}`;
+    const commit = (await clone.git.text(['commit-tree', tree!, '-p', ours, '-p', theirs, '-m', message], { author })).trim();
+    await clone.assertNamesFit(commit);
+    await clone.fetchLfs(commit);
+    await clone.git.text(['update-ref', pendingUpdate(known), commit]);
+    onStep?.('merged');
+    setWorktreeState(store, ticket, 'updating');
+    onStep?.('updating');
+    await finishUpdate(options, clone, ticket, known);
+    return { result: 'updated' };
+  });
+}
+
+/**
+ * Removes the worktree of a ticket with its local branch and whatever was not committed or pushed. Does
+ * nothing when there is none. The ticket's sandbox has to be gone.
+ */
+export async function removeWorktree(options: WorktreeOptions, ticket: Ref): Promise<void> {
+  const { layout, store, onStep } = options;
+  const first = findWorktree(store, ticket);
+  if (first === undefined) return;
+  await Clone.use(layout, first.repo, options, async clone => {
+    const known = findWorktree(store, ticket);
+    if (known === undefined) return;
+    assertIn(clone, ticket, known);
+    setWorktreeState(store, ticket, 'removing');
+    onStep?.('removing');
+    await deleteAll(options, clone, ticket, known);
+  });
+}
+
+async function create(options: WorktreeOptions, clone: Clone, ticket: Ref, folder: string, wanted: Wanted): Promise<Worktree> {
+  const { layout, store, onStep } = options;
+  const { repo } = clone;
+  const branch = wanted.branch ?? newBranch(ticket.key, wanted.title);
+  for (const name of [branch, ...(wanted.base === undefined ? [] : [wanted.base])]) await checkBranchName(clone, name);
+
+  const path = join(layout.worktrees, folder);
+  if (lstatSync(path, { throwIfNoEntry: false }) !== undefined) {
+    throw new Error(`${path} is there already, but the factory has no record of it. It was left as it is. Move it away to work on this ticket.`);
+  }
+
+  // Before it is recorded: undoing a creation deletes the folder and the branch.
+  assertBranchFree(store, repo, branch);
+  const inClone = await clone.branches();
+  const taken = inClone.find(name => clash(name, branch));
+  if (taken?.toLowerCase() === branch.toLowerCase()) {
+    throw new Error(`The factory's clone of ${repo} has a branch ${branch} already, but no record of it. It was left as it is.`);
+  }
+  if (taken !== undefined) {
+    throw new Error(`Git cannot keep the branches ${branch} and ${taken} side by side, and the factory's clone of ${repo} has ${taken}. Remove the worktree on it first.`);
+  }
+
+  const { main, names } = await clone.remoteBranches(...[wanted.base, wanted.branch].filter(name => name !== undefined));
+  const base = wanted.base ?? main;
+  if (base === undefined) throw new Error(`${repo} has no default branch. It may be empty.`);
+  if (wanted.base !== undefined && !names.includes(base)) throw new Error(`${repo} has no branch ${base} to start from`);
+  if (wanted.branch === undefined) {
+    const left = [...names, ...inClone].find(name => isOfTicket(name, ticket.key));
+    if (left !== undefined) {
+      // Two trackers can use the same key.
+      assertBranchFree(store, repo, left);
+      throw new Error(`${repo} has a branch ${left} already, but the factory has no record of it. It was left as it is. Delete or rename it to work on this ticket.`);
+    }
+  } else {
+    if (branch.toLowerCase() === base.toLowerCase()) throw new Error(`${branch} is the base branch of ${repo}, so no ticket can work on it`);
+    if (!names.includes(branch)) throw new Error(`${repo} has no branch ${branch}`);
+  }
+
+  await clone.fetch(...new Set([base, wanted.branch ?? base]));
+  const start = await clone.fetched(wanted.branch ?? base);
+  await clone.assertNamesFit(start);
+  await clone.fetchLfs(start);
+
+  recordWorktree(store, ticket, { repo, branch, base, folder });
+  const known = recorded(ticket, findWorktree(store, ticket));
+  try {
+    onStep?.('recorded');
+    // Locked, or git would drop its data on the worktree some time after an agent has deleted the .git file.
+    await clone.git.text(['worktree', 'add', '--quiet', '--lock', '-b', branch, path, start]);
+    onStep?.('added');
+    setWorktreeState(store, ticket, 'ready');
+    onStep?.('ready');
+  } catch (error) {
+    await undoCreation(options, clone, ticket, known);
+    throw error;
+  }
+  return { folder: path, branch, base, baseCommit: await clone.fetched(base), updated: false };
+}
+
+/** Nothing was given to an agent yet, and neither folder nor branch was there before. */
+async function undoCreation(options: WorktreeOptions, clone: Clone, ticket: Ref, known: WorktreeRecord): Promise<void> {
+  await deleteAll({ ...options, onStep: undefined }, clone, ticket, known);
+}
+
+/** Moves the branch and the files to the merge. Doing it again, from wherever it stopped, gives the same. */
+async function finishUpdate({ layout, store, onStep }: WorktreeOptions, clone: Clone, ticket: Ref, known: WorktreeRecord): Promise<void> {
+  const folder = join(layout.worktrees, known.folder);
+  const worktree = clone.worktree(folder);
+  await assertOnBranch(worktree, folder, known.branch);
+  // Again, because git-lfs can be gone since the update was interrupted. Git would then write pointers without an error.
+  await clone.fetchLfs(await clone.commitOf(pendingUpdate(known)));
+  await worktree.text(['reset', '--quiet', '--hard', pendingUpdate(known)]);
+  onStep?.('moved');
+  setWorktreeState(store, ticket, 'ready');
+  onStep?.('updated');
+  await clone.deleteRef(pendingUpdate(known));
+}
+
+/** Each part can be gone already. */
+async function deleteAll({ layout, store, onStep }: WorktreeOptions, clone: Clone, ticket: Ref, known: WorktreeRecord): Promise<void> {
+  const folder = join(layout.worktrees, known.folder);
+  await deleteFolder(folder);
+  onStep?.('folder gone');
+  // Git does this only once the folder is gone. Before that it wants the .git file an agent may have changed.
+  if (clone.worktreeData(folder) !== undefined) await clone.git.text(['worktree', 'remove', '--force', '--force', folder]);
+  onStep?.('data gone');
+  for (const ref of [`refs/heads/${known.branch}`, pendingUpdate(known)]) await clone.deleteRef(ref);
+  onStep?.('branch gone');
+  forgetWorktree(store, ticket);
+}
+
+/** Does not follow links. */
+async function deleteFolder(folder: string): Promise<void> {
+  try {
+    rmSync(folder, { recursive: true, force: true });
+  } catch {
+    // Some tools make folders nobody may write to, such as the module cache of Go.
+    await exec('/bin/chmod', ['-R', '-P', 'u+rwX', folder], { cwd: '/', env: { PATH: SYSTEM_PATH }, timeoutMs: 5 * 60_000 });
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+const pendingUpdate = ({ ticket }: WorktreeRecord): string => `refs/wozka/update/${ticket}`;
+
+async function checkBranchName(clone: Clone, name: string): Promise<void> {
+  const answer = await clone.git.run(['check-ref-format', '--branch', name], { accept: [0, 1, 128] });
+  // Git also takes `@{-1}`, for the branch before this one.
+  if (answer.code !== 0 || answer.stdout.trimEnd() !== name) throw new Error(`"${name}" is not the name of a branch`);
+}
+
+function existingFolder({ layout }: WorktreeOptions, { tracker, key }: Ref, known: WorktreeRecord): string {
+  const folder = join(layout.worktrees, known.folder);
+  if (lstatSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) {
+    throw new Error(`The worktree of ticket ${key} of ${tracker} should be in ${folder}, but that folder is not there. No new one was made in its place.`);
+  }
+  return folder;
+}
+
+function assertSame({ tracker, key }: Ref, known: WorktreeRecord | undefined, { repo, base, branch }: Wanted): void {
+  if (known === undefined) return;
+  const differs = (a: string | undefined, b: string) => a !== undefined && a.toLowerCase() !== b.toLowerCase();
+  if (differs(repo, known.repo) || differs(base, known.base) || differs(branch, known.branch)) {
+    throw new Error(`Ticket ${key} of ${tracker} has a worktree already: ${known.branch}, from ${known.base} of ${known.repo}`);
+  }
+}
+
+function recorded(ticket: Ref, known: WorktreeRecord | undefined): WorktreeRecord {
+  if (known === undefined) throw noWorktree(ticket);
+  return known;
+}
+
+/** Whether git cannot keep both: the same name, or one is the start of the path of the other. macOS sees no upper and lower case. */
+function clash(one: string, other: string): boolean {
+  const [a, b] = [`${one}/`.toLowerCase(), `${other}/`.toLowerCase()];
+  return a.startsWith(b) || b.startsWith(a);
+}
+
+/**
+ * What was changed in a worktree and not committed, in the form of git's short status. Git also shows files that
+ * nobody touched, when the repo holds them in another form than its own rules ask for: without LFS, or with
+ * the line endings of Windows. Those have exactly the content and the mode that was committed, and are left out.
+ */
+async function changesIn(worktree: Git, folder: string): Promise<string[]> {
+  // Not into submodules: git would follow the configuration an agent can write there.
+  const ignore = '--ignore-submodules=all';
+  const shown = (await worktree.text(['status', '--porcelain', '-z', '--no-renames', ignore])).split('\0').filter(line => line !== '');
+  if (!shown.some(line => line.startsWith(' M '))) return shown;
+  // `:<mode before> <mode now> <id before> <zeros> M`, and then the name.
+  const parts = (await worktree.text(['diff-files', '--raw', '--no-abbrev', '-z', ignore])).split('\0');
+  const before = new Map<string, string[]>();
+  for (let i = 0; i + 1 < parts.length; i += 2) before.set(parts[i + 1]!, parts[i]!.slice(1).split(' '));
+  return shown.filter(line => {
+    const name = line.slice(3);
+    const [oldMode, mode, id] = before.get(name) ?? [];
+    const path = join(folder, name);
+    if (!line.startsWith(' M ') || id === undefined || oldMode !== mode || !lstatSync(path).isFile()) return true;
+    const content = readFileSync(path);
+    return createHash(id.length === 40 ? 'sha1' : 'sha256').update(`blob ${content.length}\0`).update(content).digest('hex') !== id;
+  });
+}
+
+/** A hard reset moves the branch the worktree is on, whichever that is. */
+async function assertOnBranch(worktree: Git, folder: string, branch: string): Promise<void> {
+  const ref = (await worktree.run(['symbolic-ref', '--quiet', 'HEAD'], { accept: [0, 1] })).stdout.trim();
+  if (ref === `refs/heads/${branch}`) return;
+  throw new Error(`${folder} is on ${ref || 'no branch'} and not on the branch of its ticket, ${branch}, so it was not updated`);
+}
+
+/** While a call waited for the clone, another can have replaced the worktree with one of another repo. */
+function assertIn(clone: Clone, { tracker, key }: Ref, { repo }: WorktreeRecord): void {
+  if (repo.toLowerCase() === clone.repo.toLowerCase()) return;
+  throw new Error(`Ticket ${key} of ${tracker} now has a worktree of ${repo}, and not of ${clone.repo} any more. Nothing was changed.`);
+}
+
+const noWorktree = ({ tracker, key }: Ref) => new Error(`Ticket ${key} of ${tracker} has no worktree`);
+const beingRemoved = ({ tracker, key }: Ref) => new Error(`The worktree of ticket ${key} of ${tracker} is being removed. Remove it again to finish that.`);

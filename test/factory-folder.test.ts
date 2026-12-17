@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Archon } from '../src/archon.ts';
+import { gitEnvironment } from '../src/git.ts';
 import { readJournal, writeJournal } from '../src/journal.ts';
 import { activate, activeVersion, claimHome, layoutOf, prepareHome, resolveHome } from '../src/layout.ts';
 import { takeLock } from '../src/lock.ts';
@@ -163,11 +164,13 @@ describe('launcher', () => {
       // The shell that runs the stand-in adds these itself.
       for (const name of ['PWD', 'SHLVL', '_', 'OLDPWD']) delete env[name];
       expect(Object.keys(env).sort()).toEqual([
-        'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'DO_NOT_TRACK', 'HOME', 'HOST', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER',
+        'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'DO_NOT_TRACK', ...Object.keys(gitEnvironment()).sort(),
+        'HOME', 'HOST', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER',
       ]);
       expect(env).toMatchObject({
         ARCHON_HOME: place.home, TMPDIR: place.tmp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', DO_NOT_TRACK: '1', ARCHON_TELEMETRY_DISABLED: '1',
-        HOST: '127.0.0.1',
+        HOST: '127.0.0.1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
+        GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', GIT_CONFIG_KEY_1: 'core.fsmonitor', GIT_CONFIG_VALUE_1: 'false',
       });
     } finally {
       for (const name of Object.keys(planted)) delete process.env[name];
@@ -190,6 +193,7 @@ describe('launcher', () => {
     ['HOST', '\uFEFFHOST=0.0.0.0-secret'],
     ['HOST', 'NOTE="several\nlines"\nHOST=0.0.0.0-secret'],
     ['ARCHON_TELEMETRY_DISABLED, PATH', 'ARCHON_TELEMETRY_DISABLED=secret\nPATH=/secret\nPATH=/secret'],
+    ['GIT_CONFIG_COUNT, GIT_CONFIG_GLOBAL', 'GIT_CONFIG_COUNT=0-secret\nGIT_CONFIG_GLOBAL=/secret'],
   ])('does not start Archon when its settings file sets %s: %j', async (names, text) => {
     const place = standIn();
     writeFileSync(join(place.home, '.env'), text);

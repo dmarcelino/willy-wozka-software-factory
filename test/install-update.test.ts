@@ -10,7 +10,7 @@ import { runSbx } from '../src/sbx.ts';
 import { openStore, STEPS } from '../src/state/store.ts';
 import { openTickets, recordTicket } from '../src/state/tickets.ts';
 import { HOLD_REASON } from '../src/transition.ts';
-import { tempDir } from './helpers.ts';
+import { tempDir, writeProgram } from './helpers.ts';
 import { asUser, type StandIn, standInRelease } from './releases.ts';
 import { machineRule, type SbxStandIn, standInSbx } from './stand-ins.ts';
 
@@ -342,6 +342,30 @@ describe('wozka update', () => {
     expect(stateOf(home)).toEqual(before);
     rmSync(settings);
     expect((await updateTo(user, 'v2')).code).toBe(0);
+  });
+
+  describe('with Git LFS', () => {
+    const updateWith = (user: string, dir: string) =>
+      asUser(user, join(user, '.wozka', 'bin', 'wozka'), ['update', '--from', release('v2')], { PATH: `/usr/bin:/bin:${dir}` });
+
+    test('the git-lfs on the PATH of the user is tested, and stops the update when it does not work', async () => {
+      const { user, home } = userWithV1();
+      const before = stateOf(home);
+      const dir = tempDir();
+      writeProgram(join(dir, 'git-lfs'), '#!/bin/sh\necho "this is not the real one" >&2\nexit 1\n');
+      const result = await updateWith(user, dir);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain('Check "Git LFS" failed');
+      expect(result.stderr).toContain('this is not the real one');
+      expect(stateOf(home)).toEqual(before);
+    });
+
+    test('nothing is said about it on a machine without', async () => {
+      const { user } = userWithV1();
+      const result = await updateWith(user, tempDir());
+      expect(result.code).toBe(0);
+      expect(result.stdout + result.stderr).not.toContain('LFS');
+    });
   });
 
   describe('with checks in a sandbox', () => {
