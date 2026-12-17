@@ -57,7 +57,7 @@ export class TicketPlace {
     const store = openStore(layout);
     try {
       recordTicket(store, TICKET);
-      approve(store, REPO, createHash('sha256').update(EXTRAS).digest('hex'));
+      approve(store, REPO, 'sandbox', createHash('sha256').update(EXTRAS).digest('hex'));
       const remote = () => ({ url: upstream.url, lfsUrl: `${upstream.url}/lfs`, protocol: 'file' as const });
       const options: SandboxOptions = { layout, store, driver, remote, sandboxName: name };
       const { folder } = await openTicket({ ...options, signal }, TICKET, { repo: REPO, title: 'Smoke test' });

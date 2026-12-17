@@ -53,4 +53,4 @@ WOZKA_E2E_WORK=/tmp/wozka-build WOZKA_E2E_PACKAGE=/tmp/wozka-build/archon-packag
 1. Set `commit` to the full commit of the `v0.20.0` tag and `version` to `0.20.0`.
 2. Replace the build in `scripts/build-archon.ts` by a download of the official programs, checked against their published hashes, and let `archon provider add claude` fill `archon/plugins`. Then delete `scripts/archon-receipt.ts`.
 3. Keep the layout of the package, so that installed factories can update to it.
-4. Run the end-to-end tests. Check that an installed factory with `0.20.0-wozka.3ff489a92` updates and keeps its runs.
+4. Run the end-to-end tests, and look at what the new Archon reads from a repo: [testing.md](testing.md#look-at-what-a-new-archon-reads-from-a-repo). Check that an installed factory with `0.20.0-wozka.3ff489a92` updates and keeps its runs.

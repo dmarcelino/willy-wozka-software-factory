@@ -161,7 +161,7 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
       moveTicket(store, ticket, 'triage', 'ended');
       announceComment(store, comment);
       confirmComment(store, comment, ticket.key);
-      approve(store, ticket.tracker, fingerprint);
+      approve(store, ticket.tracker, 'archon', fingerprint);
       recordUsage(store, ticket, 'smoke test', used);
       store.close();
 
@@ -169,7 +169,7 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
       const found = {
         ticket: findTicket(again, ticket)?.stage === 'ended',
         comment: isOwnComment(again, ticket, { id: ticket.key, fingerprint }),
-        approval: isApproved(again, ticket.tracker, fingerprint),
+        approval: isApproved(again, ticket.tracker, 'archon', fingerprint),
         usage: Bun.deepEquals(usageOf(again, ticket), [used]),
       };
       again.close();

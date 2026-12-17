@@ -26,7 +26,7 @@ export async function commitRaw(dir: string, files: Record<string, string>): Pro
   for (const [name, content] of Object.entries(files)) {
     writeFileSync(file, content);
     const id = (await git.text(['hash-object', '-w', '--no-filters', file])).trim();
-    await git.text(['update-index', '--add', '--cacheinfo', `100644,${id},${name}`]);
+    await git.text(['update-index', '--add', '--cacheinfo', `100644,${id},${name}`], { exactNames: true });
   }
   await git.text(['commit', '--quiet', '--message', `add ${Object.keys(files).join(', ')}`], { author: AUTHOR });
 }

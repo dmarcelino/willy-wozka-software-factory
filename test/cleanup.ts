@@ -2,4 +2,5 @@
 import { afterAll } from 'bun:test';
 import { removeTempDirs } from './helpers.ts';
 
-afterAll(removeTempDirs);
+// The folders of a whole run can take longer than the usual 5 seconds.
+afterAll(removeTempDirs, 120_000);

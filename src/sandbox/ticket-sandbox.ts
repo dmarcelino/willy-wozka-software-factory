@@ -3,13 +3,14 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameS
 import { join } from 'node:path';
 import { shorten } from '../archon.ts';
 import type { Author } from '../git.ts';
+import { type Missing, missingInWorktree, missingOnBase, NotApproved, type Subject } from '../guard/guard.ts';
 import { type Keychain, macKeychain } from '../keychain.ts';
 import type { Layout } from '../layout.ts';
 import { isApproved } from '../state/approvals.ts';
 import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox, type SandboxKind, type SandboxRecord, type SecretName } from '../state/sandboxes.ts';
 import { findTicket, type Ref } from '../state/tickets.ts';
 import { findWorktree, ticketIn } from '../state/worktrees.ts';
-import { Clone } from '../worktree/clone.ts';
+import { Clone, fetchBase } from '../worktree/clone.ts';
 import { copyCommit } from '../worktree/copy.ts';
 import { checkedRepo } from '../worktree/names.ts';
 import {
@@ -19,7 +20,7 @@ import type { SandboxDriver } from './driver.ts';
 import { describeExtras, EXTRAS_FILE, type Extras, readExtras } from './extras.ts';
 import { gitFileFor, restoreGitFile } from './git-file.ts';
 import type { Download } from './gradle.ts';
-import { SandboxLocks } from './locks.ts';
+import { type Ahead, SandboxLocks } from './locks.ts';
 import ownGit from './own-git.sh' with { type: 'text' };
 import { fingerprintOf, type Needs, needsOf, registriesOf } from './presets.ts';
 import { assertSecrets, sitesOf, valuesOf } from './secrets.ts';
@@ -70,8 +71,44 @@ export interface Place {
 }
 
 /**
+ * Opens the ticket, and lets `work` run Archon in its worktree. Until that has ended, there is no other run of the
+ * ticket and no shell, so nothing but the steps of this run changes what the developer approved. Throws what
+ * `openTicket` throws, also when the run itself left files that have to be approved, and when another run is active.
+ */
+export async function duringRun<T>(options: SandboxOptions, ticket: Ref, wanted: TicketWish, work: (worktree: Worktree) => Promise<T>): Promise<T> {
+  // Before a lock is made for a ticket that is not recorded.
+  findSandbox(options.store, ticket, 'work');
+  const end = await new SandboxLocks(options.layout, ticket, 'work').tryRun();
+  if (end === undefined) throw new Error(`A run of ticket ${ticket.key} of ${ticket.tracker} is active already. Nothing was started.`);
+  try {
+    const worktree = await openTicket(options, ticket, wanted);
+    let failure: Error | undefined;
+    let result: T | undefined;
+    try {
+      result = await work(worktree);
+    } catch (error) {
+      failure = error as Error;
+    }
+    const before = failure === undefined ? '' : `\n${failure.message}`;
+    // Archon does not pass on why a step failed, so without this nobody would see what has to be approved.
+    await exclusively(options, ticket, 'work', async () => {
+      if (findWorktree(options.store, ticket) === undefined) return;
+      if (await settle(options, ticket, 'work')) throw new Error(gitFileChanged(ticket));
+      await assertWorktree(options, ticket, `The run does not count as done. Its files stay in the worktree.${before}`);
+    }).catch((error: Error) => {
+      throw error instanceof NotApproved ? error : new Error(`${error.message}${before}`);
+    });
+    if (failure !== undefined) throw failure;
+    return result as T;
+  } finally {
+    end();
+  }
+}
+
+/**
  * Returns the worktree of a ticket with its sandbox, and makes what is missing. Afterwards the sandbox is stopped, and
- * nothing in it runs. Every run begins with this call, because it also finishes or undoes what was interrupted.
+ * nothing in it runs. Every run begins with this call, because it also finishes or undoes what was interrupted. Throws
+ * a `NotApproved`, and starts no sandbox, when the repo has files that the developer has to approve first.
  */
 export async function openTicket(options: SandboxOptions, ticket: Ref, wanted: TicketWish): Promise<Worktree> {
   const { driver, store, layout } = options;
@@ -84,17 +121,25 @@ export async function openTicket(options: SandboxOptions, ticket: Ref, wanted: T
     const worktree = await ensureWorktree(options, ticket, wanted);
     // A new one was just fetched. For another one, the base branch can ask for other tools and sites by now.
     if (known?.state === 'ready') await Clone.use(layout, known.repo, options, clone => clone.fetch(known.base));
-    await inSandbox(options, placeOf(options, ticket), async () => {}, { secrets, checked: true });
     const { repo, base } = findWorktree(store, ticket)!;
+    const clone = Clone.reader(layout, repo, options);
+    const missing = [...(await missingOnBase({ layout, store, clone }, await clone.fetched(base))), ...(await missingInWorktree({ layout, store, clone }, worktree.folder))];
+    refuse({ repo, base, ticket }, missing, 'Nothing was started.');
+    await inSandbox(options, placeOf(options, ticket), async () => {}, { secrets, checked: true });
     return { ...worktree, baseCommit: await Clone.reader(layout, repo, options).fetched(base) };
   });
 }
 
-/** Stops the sandbox of the ticket, and merges the latest commit of the base branch into its branch. */
+/**
+ * Stops the sandbox of the ticket, and merges the latest commit of the base branch into its branch. Throws a `NotApproved`
+ * when the worktree then has files that the developer has to approve. The merge stays, so the tests have to run again.
+ */
 export async function updateTicket(options: SandboxOptions, ticket: Ref, author: Author): Promise<UpdateResult> {
   return await exclusively(options, ticket, 'work', async () => {
     await settle(options, ticket, 'work');
-    return await updateWorktree(options, ticket, author);
+    const result = await updateWorktree(options, ticket, author);
+    await assertWorktree(options, ticket, 'What was merged stays in the worktree.');
+    return result;
   });
 }
 
@@ -117,7 +162,8 @@ export interface Triage {
 
 /**
  * Makes a light sandbox for a triage, with a copy of the latest base branch. It has no tools, no secrets, and
- * reaches only Claude. One that is there for the same commit stays.
+ * reaches only Claude. One that is there for the same commit stays. Throws a `NotApproved` as `openTicket` does, but
+ * not for the `.wozka/sandbox.yaml` alone, which a triage does not use.
  */
 export async function openTriage(options: SandboxOptions, ticket: Ref, wanted: { repo: string; base?: string | undefined }): Promise<Triage> {
   const { driver, store, layout, onStep } = options;
@@ -126,12 +172,10 @@ export async function openTriage(options: SandboxOptions, ticket: Ref, wanted: {
   return await exclusively(options, ticket, 'triage', async () => {
     await driver.assertReady();
     await settle(options, ticket, 'triage');
-    const commit = await Clone.use(layout, repo, options, async clone => {
-      const base = wanted.base ?? (await clone.remoteBranches()).main;
-      if (base === undefined) throw new Error(`${repo} has no default branch. It may be empty.`);
-      await clone.fetch(base);
-      return await clone.fetched(base);
-    });
+    const { commit, base } = await fetchBase(layout, repo, options, wanted.base);
+    // Archon reads the copy too. Nobody in the sandbox can write to that, so this is the only check.
+    const missing = await missingOnBase({ layout, store, clone: Clone.reader(layout, repo, options) }, commit);
+    if (missing.some(({ kind }) => kind === 'archon')) refuse({ repo, base, named: wanted.base !== undefined }, missing, 'Nothing was started.');
     const known = findSandbox(store, ticket, 'triage');
     if (known === undefined || known.commit !== commit || known.state !== 'ready' || !existsSync(copyFolder(layout, known.name))) {
       await removeSandbox(options, ticket, 'triage');
@@ -171,7 +215,8 @@ export function findPlace(options: Pick<SandboxOptions, 'layout' | 'store'>, fol
 /**
  * Starts the sandbox of a ticket and tests it, lets `work` use it, stops it and checks the `.git` file. Waits for
  * another step, or throws a `BusyError` after `waitMs`, and closes an open shell. Throws when an agent changed the
- * file: that sandbox is then removed.
+ * file: that sandbox is then removed. Throws a `NotApproved` when the worktree then has files that the developer has
+ * to approve, because Archon can read them again in the same run. The sandbox and the files stay.
  */
 export async function useSandbox<T>(
   options: SandboxOptions,
@@ -187,18 +232,40 @@ export async function useSandbox<T>(
   return await exclusively(options, place.ticket, place.kind, use, waitMs);
 }
 
-/** The same for a shell, which waits for nobody. Says who is in the way when there is somebody. */
+/** The same for a shell, which waits for nobody. Says who is in the way when there is somebody. What is not approved goes to `say`. */
 export async function useForShell<T>(
   options: SandboxOptions,
   ticket: Ref,
-  work: (sandbox: OpenSandbox, locks: SandboxLocks) => Promise<T>
-): Promise<{ result: T } | 'run' | 'shell'> {
+  work: (sandbox: OpenSandbox, locks: SandboxLocks) => Promise<T>,
+  say: (line: string) => void
+): Promise<{ result: T } | Ahead | 'shell'> {
   const locks = new SandboxLocks(options.layout, ticket, 'work');
   const unlock = await locks.tryShell();
   if (typeof unlock === 'string') return unlock;
   try {
     await settle(options, ticket, 'work');
-    return { result: await inSandbox(options, placeOf(options, ticket), sandbox => work(sandbox, locks)) };
+    // No run is active, and the next one begins with a check.
+    return { result: await inSandbox(options, placeOf(options, ticket), sandbox => work(sandbox, locks), { onMissing: ({ message }) => say(message) }) };
+  } finally {
+    unlock();
+  }
+}
+
+/**
+ * Lets `read` look at the worktree of a ticket while nothing runs in its sandbox and no run of it is active. Waits for
+ * nobody. Says who is in the way when there is somebody.
+ */
+export async function whileIdle<T>(
+  options: SandboxOptions,
+  ticket: Ref,
+  read: (worktree: { repo: string; base: string; folder: string }) => Promise<T>
+): Promise<{ result: T } | Ahead | 'shell'> {
+  const unlock = await new SandboxLocks(options.layout, ticket, 'work').tryIdle();
+  if (typeof unlock === 'string') return unlock;
+  try {
+    const { folder, work } = placeOf(options, ticket);
+    if (await settle(options, ticket, 'work')) throw new Error(gitFileChanged(ticket));
+    return { result: await read({ repo: work!.repo, base: work!.base, folder }) };
   } finally {
     unlock();
   }
@@ -354,11 +421,17 @@ async function removeSandbox({ driver, store, layout, onStep }: SandboxOptions, 
   onStep?.('sandbox forgotten');
 }
 
+/** For when nobody saw during which step it was, for example because the process of that step was killed. */
+const gitFileChanged = ({ key, tracker }: Ref): string =>
+  `The .git file in the worktree of ticket ${key} of ${tracker} was changed, which only a program with root in its sandbox should be able to do. It was restored, and the sandbox was removed. The other files in the worktree are as they were.`;
+
 interface Start {
   /** The secrets from now on. By default those that the ticket has. */
   secrets?: readonly SecretName[];
   /** `assertReady` was already called. */
   checked?: boolean;
+  /** Gets what the developer has to approve after `work`. Without it, that is thrown. */
+  onMissing?: (refusal: NotApproved) => void;
 }
 
 /** Expects both locks to be held and the sandbox to be settled. */
@@ -383,8 +456,27 @@ async function inSandbox<T>(options: SandboxOptions, place: Place, work: (sandbo
         `before anything used it, and the sandbox was removed. The other files in the worktree are as they were.${before}`
     );
   }
+  if (place.work !== undefined) {
+    const before = failure === undefined ? '' : `\n${failure.message}`;
+    const refusal = await assertWorktree(options, ticket, start.onMissing === undefined ? `The step does not count as done. Its files stay in the worktree.${before}` : 'Until then, no run of this ticket starts.').catch((error: Error) => error);
+    if (refusal instanceof NotApproved && start.onMissing !== undefined) start.onMissing(refusal);
+    else if (refusal instanceof NotApproved) throw refusal;
+    else if (refusal !== undefined) throw new Error(`${refusal.message}${before}`);
+  }
   if (failure !== undefined) throw failure;
   return result as T;
+}
+
+/** Throws a `NotApproved` for what the developer has to approve in the worktree. Nothing may run in the sandbox meanwhile. */
+async function assertWorktree(options: SandboxOptions, ticket: Ref, consequence: string): Promise<void> {
+  const { layout, store } = options;
+  const { repo, base, folder } = findWorktree(store, ticket)!;
+  const clone = Clone.reader(layout, repo, options);
+  refuse({ repo, base, ticket }, await missingInWorktree({ layout, store, clone }, join(layout.worktrees, folder)), consequence);
+}
+
+function refuse(subject: Subject, missing: readonly Missing[], consequence: string): void {
+  if (missing.length > 0) throw new NotApproved(subject, missing, consequence);
 }
 
 /** Starts the sandbox with its list of sites in force. Makes it first when there is none that fits. */
@@ -395,7 +487,7 @@ async function open(options: SandboxOptions, place: Place, start: Start): Promis
   const secrets = [...(start.secrets ?? before?.secrets ?? [])];
   assertSecrets(secrets);
   const values = await valuesOf(secrets, keychain);
-  const { needs, extras } = work === undefined ? { needs: NOTHING, extras: undefined } : await needsFor(options, work);
+  const { needs, extras } = work === undefined ? { needs: NOTHING, extras: undefined } : await needsFor(options, work, ticket);
   const sites = [...CLAUDE_SITES, ...registriesOf(needs.presets), ...(extras?.sites ?? []), ...sitesOf(secrets)];
   // A secret that sbx keeps for a sandbox goes with it, so without that secret there has to be another sandbox.
   const kept = secrets.flatMap(({ name, site }) => (site === undefined ? [] : [[name, site]]));
@@ -430,14 +522,13 @@ async function open(options: SandboxOptions, place: Place, start: Start): Promis
 const NOTHING: Needs = { presets: [], tools: [], wrappers: [] };
 
 /** What a repo needs, read from its base branch in the clone. Throws when it asks for more than the developer approved. */
-async function needsFor({ layout, store }: SandboxOptions, { repo, base }: { repo: string; base: string }): Promise<{ needs: Needs; extras: Extras | undefined }> {
+async function needsFor({ layout, store }: SandboxOptions, { repo, base }: { repo: string; base: string }, ticket: Ref): Promise<{ needs: Needs; extras: Extras | undefined }> {
   const clone = Clone.reader(layout, repo);
   const files = await clone.files(await clone.fetched(base));
   const extras = await readExtras(files);
-  if (extras !== undefined && !isApproved(store, repo, extras.sha256)) {
-    throw new Error(
-      `${repo} asks for more than the factory gives a sandbox by default, in ${EXTRAS_FILE} on the branch ${base}. You have not approved this content, so no sandbox was started. It asks for:\n${describeExtras(extras)}`
-    );
+  if (extras !== undefined && !isApproved(store, repo, 'sandbox', extras.sha256)) {
+    // The branch can have moved since the check at the start of the run.
+    throw new NotApproved({ repo, base, ticket }, [{ where: 'base branch', kind: 'sandbox', files: [EXTRAS_FILE], asks: describeExtras(extras) }], 'No sandbox was started.');
   }
   return { needs: await needsOf(files, extras?.tools), extras };
 }

@@ -69,6 +69,16 @@ export const STEPS: readonly string[] = [
      created_at TEXT NOT NULL,
      PRIMARY KEY (ticket_id, kind)
    ) STRICT;`,
+  // Until here, only a `.wozka/sandbox.yaml` was ever approved.
+  `CREATE TABLE repo_approval (
+     repo TEXT NOT NULL COLLATE NOCASE,
+     kind TEXT NOT NULL,
+     content TEXT NOT NULL,
+     approved_at TEXT NOT NULL,
+     PRIMARY KEY (repo, kind, content)
+   ) STRICT;
+   INSERT INTO repo_approval SELECT repo, 'sandbox', content, approved_at FROM approval;
+   DROP TABLE approval;`,
 ];
 
 export interface StoreOptions {

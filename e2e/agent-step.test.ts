@@ -33,6 +33,7 @@ afterAll(() => {
 /** A ticket whose repo has this workflow, ready for a run. */
 async function ticket(name: string, nodes: string) {
   const at = await ticketFactory({ files: { 'README.md': 'example\n', [`.archon/workflows/${name}.yaml`]: workflow(name, nodes) } });
+  await at.approveBase();
   const { folder } = await at.open();
   const agents = await installAgents(at.layout, at.sbx.program);
   return {

@@ -60,6 +60,8 @@ export interface CallOptions {
   author?: Author;
   /** The call connects to a server, so it can take long. */
   network?: boolean;
+  /** The arguments name files as they are in the repo. Git on a Mac otherwise changes accents in them, and does not find the file. */
+  exactNames?: boolean;
   /** Another index than the one of the worktree. */
   index?: string;
   /** The commit whose .gitattributes files count, where there is no worktree. Only git 2.41 and later look at it. */
@@ -104,7 +106,7 @@ export class Git {
     program: string,
     args: readonly string[],
     name: string,
-    { accept = [0], author, network = false, attributesFrom, index }: CallOptions,
+    { accept = [0], author, network = false, exactNames = false, attributesFrom, index }: CallOptions,
     more: Record<string, string> = {}
   ): Promise<ExecResult> {
     const { lfs, protocol = 'https', signal } = this.options;
@@ -117,7 +119,7 @@ export class Git {
         HOME: this.dir,
         LC_ALL: 'C',
         GIT_ALLOW_PROTOCOL: protocol,
-        ...gitEnvironment(lfs && lfsSettings(lfs)),
+        ...gitEnvironment({ ...(lfs && lfsSettings(lfs)), ...(exactNames && { 'core.precomposeunicode': 'false' }) }),
         ...(author && authorVariables(author)),
         // Not the option --attr-source: an older git refuses that one, and ignores this.
         ...(attributesFrom !== undefined && { GIT_ATTR_SOURCE: attributesFrom }),

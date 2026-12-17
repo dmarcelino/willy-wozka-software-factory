@@ -4,11 +4,13 @@ import { dirname, join } from 'node:path';
 import pins from '../pins.json';
 import { exec } from '../src/exec.ts';
 import { Git } from '../src/git.ts';
+import { type Found, isProblem, readCommit, readContent } from '../src/guard/content.ts';
 import { layoutOf } from '../src/layout.ts';
 import { registriesOf } from '../src/sandbox/presets.ts';
 import { SbxDriver } from '../src/sandbox/sbx-driver.ts';
 import { endTicket, openTicket, type SandboxOptions, type TicketWish, updateTicket } from '../src/sandbox/ticket-sandbox.ts';
 import { INSTALL_HOSTS } from '../src/sandbox/toolchain.ts';
+import { approve } from '../src/state/approvals.ts';
 import { findSandbox } from '../src/state/sandboxes.ts';
 import { openStore } from '../src/state/store.ts';
 import { recordTicket, type Ref } from '../src/state/tickets.ts';
@@ -41,7 +43,17 @@ export async function ticketFactory({ files = { 'README.md': 'example\n' }, sbx:
   const options: SandboxOptions = { layout, store, driver, remote };
   const folder = (ticket: Ref = TICKET) => join(layout.worktrees, ticket.tracker, ticket.key);
   const wish = (more: Partial<TicketWish> = {}): TicketWish => ({ repo: REPO, title: 'Example', ...more });
+  const approved = (found: Found) => {
+    if (found === undefined || isProblem(found)) throw new Error(`There is nothing to approve: ${JSON.stringify(found)}`);
+    approve(store, REPO, 'archon', found.fingerprint);
+  };
   return {
+    /** Approves the `.archon/` of the latest base branch, or of a worktree, without the command. */
+    approveBase: async () => approved(await Clone.use(layout, REPO, options, async clone => {
+      await clone.fetch('main');
+      return await readCommit(clone, await clone.fetched('main'), layout);
+    })),
+    approveWorktree: (ticket: Ref = TICKET) => approved(readContent(folder(ticket))),
     upstream, sbx, layout, store, driver, options, folder,
     open: (ticket: Ref = TICKET, more: Partial<TicketWish> = {}) => openTicket(options, ticket, wish(more)),
     update: (ticket: Ref = TICKET) => updateTicket(options, ticket, AUTHOR),

@@ -2,13 +2,14 @@
 
 Each ticket gets its own sandbox next to its [worktree](worktrees.md). Agents, builds and tests of a ticket run in it, and Archon stays on your Mac. The code is in `src/sandbox/`. sbx is the only thing that can isolate them today, and only `src/sandbox/sbx-driver.ts` knows about it.
 
-`wozka shell` is the only command that uses them yet. The rest is for the parts of the factory that come later.
+Of the commands, `wozka shell` and `wozka approve` use them. No command starts a run yet: that is for the parts of the factory that come later.
 
 ## The life of a sandbox
 
 | Call in `ticket-sandbox.ts` | Does |
 |---|---|
-| `openTicket` | Returns the worktree, and makes the worktree and the sandbox when they are missing. Also finishes or undoes what was interrupted, so call it before every run |
+| `duringRun` | Opens the ticket with `openTicket` and lets you run Archon in it. Until that has ended, there is no other run of the ticket and no shell. Every run belongs in it |
+| `openTicket` | Returns the worktree, and makes the worktree and the sandbox when they are missing. Also finishes or undoes what was interrupted |
 | `updateTicket` | Stops the sandbox and merges the base branch into the ticket's branch |
 | `endTicket` | Removes the sandbox, and then the worktree with everything that was not pushed |
 | `openTriage`, `endTriage` | The same for a triage: a light sandbox with a copy of the base branch that it can only read. No tools and no secrets |
@@ -21,13 +22,14 @@ For example, one run of a ticket:
 ```ts
 import type { Archon } from '../src/archon.ts';
 import type { Author } from '../src/git.ts';
-import { openTicket, type SandboxOptions, updateTicket } from '../src/sandbox/ticket-sandbox.ts';
+import { duringRun, type SandboxOptions, updateTicket } from '../src/sandbox/ticket-sandbox.ts';
 import type { Ref } from '../src/state/tickets.ts';
 
-/** Runs a workflow on a ticket and brings its branch up to date. Returns whether the tests have to run again. */
-export async function runOn(options: SandboxOptions, archon: Archon, ticket: Ref, title: string, workflow: string, author: Author) {
-  const { folder } = await openTicket(options, ticket, { repo: 'github.com/acme/webshop', title });
-  const run = await archon.run(['workflow', 'run', workflow, '--cwd', folder, '--no-worktree'], 60 * 60_000);
+/** Runs a workflow of the factory on a ticket and brings its branch up to date. Returns whether the tests have to run again. */
+export async function runOn(options: SandboxOptions, archon: Archon, ticket: Ref, title: string, workflow: string, workflows: string, author: Author) {
+  const run = await duringRun(options, ticket, { repo: 'github.com/acme/webshop', title }, ({ folder }) =>
+    archon.run(['workflow', 'run', workflow, '--cwd', folder, '--no-worktree', '--workflow-source', workflows], 60 * 60_000)
+  );
   if (run.code !== 0) throw new Error(`${workflow} failed: ${run.stderr}`);
   const update = await updateTicket(options, ticket, author);
   if (update.result === 'conflict') throw new Error(`Conflict with the base branch in ${update.files.join(', ')}`);
@@ -38,10 +40,47 @@ export async function runOn(options: SandboxOptions, archon: Archon, ticket: Ref
 What a caller has to do:
 
 - **No host step beside an agent step.** A host step after an agent step finds the sandbox stopped and the `.git` file checked. One that runs at the same time does not.
-- **Run Archon with** `--cwd <folder> --no-worktree`, with the folder of `openTicket` or `openTriage`. In any other folder an agent step fails.
+- **Run Archon inside `duringRun`, with** `--cwd <folder> --no-worktree`, with the folder it gives you. In any other folder an agent step fails. A triage needs no `duringRun`: use the folder of `openTriage`, which an agent can only read.
+- **Always name the workflows with `--workflow-source`.** Otherwise Archon takes them from the worktree, also from places that nobody approved. Never use `--detach`: Archon then reads `.env` files in the worktree.
+- **No child workflow beside an agent step, and none that runs whatever came before it** (`trigger_rule: all_done`). It would read what an agent wrote in `.archon/` before the check, or in spite of it.
+- **Show a `NotApproved` to the developer.** Its text says what to do. `JSON.stringify` gives the same as data. After `updateTicket` it does not undo the merge, so run the tests again.
 - **Do not count on an earlier conversation.** It is gone when the sandbox was made again. Keep what matters in files.
 - **Commit before `updateTicket`**, as for `updateWorktree`.
 - **Treat the files in the worktree as an agent's**: [worktrees.md](worktrees.md), "Look at a worktree safely".
+
+## What a repo may do on your Mac
+
+Archon reads the `.archon/` folder of a repo, and what is in it can start programs on your Mac, outside the sandbox. An agent can write there too. So nothing starts unless you approved exactly the files that are there:
+
+| When | Where the factory looks |
+|---|---|
+| Before a run | The base branch and the worktree, with files that are not committed or that git ignores. Also `.wozka/sandbox.yaml` on the base branch |
+| Before a triage | The base branch |
+| After each agent step, after a merge of the base branch, and at the end of a run | The worktree |
+
+A repo without `.archon/` needs no approval. The same files need only one, wherever they are, and an approval stays when you give another. Every file counts with its name, its content and whether it can be run. The code is in `src/guard/`.
+
+Some things cannot be approved: `.archon` as a link or in another spelling such as `.Archon`, a link, a submodule or a pipe in it, a name that git keeps for itself, and more than 1,000 files or 10 MB. Put plain files in their place. To change the files of a ticket, use [`wozka shell`](#wozka-shell).
+
+### Approve it
+
+```bash
+wozka approve github.com/acme/webshop
+```
+
+shows the files on the default branch, or what changed in them since your last approval, and asks. Only `yes` approves, typed after the question, and only what was shown: when the files change while you read, the next run asks again. A refusal names the command you need.
+
+- `--base` names another branch.
+- `wozka approve 12` is for a ticket. It also shows what is in its worktree, for example when the ticket is about the repo's workflows. It does not interrupt a run or a shell. The `.wozka/sandbox.yaml` in a worktree never counts, so it is not shown.
+- **An approval counts for the whole repo**, also one you gave for a ticket: the same files are allowed in every ticket.
+- Characters that could mislead you, such as codes for the terminal, are shown as a code like `\u{1b}`. A file that is not text is only named, with its size and SHA-256.
+- `wozka approvals` lists what you approved, and `wozka revoke github.com/acme/webshop` takes all of it back for a repo. A run that is active then ends at its next check.
+
+What you approved is kept in the factory's clone of the repo, to show you later what changed. When the clone is gone, everything is shown again.
+
+The command needs a terminal, and no option skips the question. That makes it harder for a program to approve in your place, but not impossible: one that runs as you, outside a sandbox, can imitate a terminal or change the factory's files.
+
+**What is not checked:** files elsewhere in the repo that an approved file starts. When you approve a workflow that runs `npm test` on your Mac, an agent can change what that does.
 
 ## What a program in it can reach
 
@@ -122,7 +161,7 @@ tools:
   java: "21"
 ```
 
-It counts only when you approved exactly this content, and every change needs a new approval. There is no command for that yet, so a repo with this file gets no sandbox today.
+It counts only when you approved exactly this content, with [`wozka approve github.com/acme/webshop`](#approve-it). Every change needs a new approval, and until then the repo gets no sandbox.
 
 Only full names are possible, with a port when it is not 443 (`npm.acme.example:8443`). A site of Claude, this Mac, and a site for which your sbx has a credential of yours are refused. The last would let an agent act as you.
 
@@ -150,7 +189,7 @@ wozka shell 12 --port 3000
 opens a shell in the sandbox of ticket 12, with the files, tools, sites and secrets an agent has. This is the safe way to look at, run and test the code of a ticket. When two repos have a ticket 12, name it as `github.com/acme/webshop/12`.
 
 - `--port` opens a port of the sandbox on `localhost`, at the number the command shows, until you leave the shell. The application has to listen on `0.0.0.0`. Many listen only on `localhost` by themselves, and need an option such as `--host 0.0.0.0`.
-- While an agent works on the ticket, there is no shell. When a step starts, it closes the shell. Saved files stay.
+- During a run of the ticket there is no shell, also not between two of its steps. When a run starts, it closes the shell. Saved files stay.
 - Leaving the shell ends what it left in the background. A program started there with `sudo` has to be ended first.
 
-**Do not open the worktree in an editor or a terminal of your Mac while an agent works.** An agent can change where git looks for its data, and git can then start a program it has planted. Many editors and shell prompts run git by themselves. Between steps the `.git` file is checked, but the other files are still an agent's.
+**Do not open the worktree in an editor or a terminal of your Mac while an agent works.** An agent can change where git looks for its data, and git can then start a program it has planted. Many editors and shell prompts run git by themselves. Between steps the `.git` file and `.archon/` are checked, but the other files are still an agent's.

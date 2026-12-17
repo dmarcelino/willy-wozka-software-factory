@@ -1,12 +1,12 @@
 # State store
 
-What the factory remembers between runs and restarts is in one SQLite file, `state.db` in its folder (`~/.wozka` by default). The code is in `src/state/`. The [worktrees](worktrees.md) and the [sandboxes](sandboxes.md) use it. Of the commands, only `wozka shell` and the test of a new version do.
+What the factory remembers between runs and restarts is in one SQLite file, `state.db` in its folder (`~/.wozka` by default). The code is in `src/state/`. The [worktrees](worktrees.md) and the [sandboxes](sandboxes.md) use it. Of the commands, `wozka shell`, `wozka approve`, `wozka approvals`, `wozka revoke` and the test of a new version do.
 
 | File | Holds |
 |---|---|
 | `tickets.ts` | Each ticket with its stage |
 | `comments.ts` | The comments the factory posted: a fingerprint from before posting, then the id |
-| `approvals.ts` | Which content of a repo the developer approved, as a SHA-256 |
+| `approvals.ts` | Which content of a repo the developer approved, as a SHA-256, and of which kind: `archon` for its `.archon/` folder, `sandbox` for its `.wozka/sandbox.yaml` |
 | `usage.ts` | Tokens per ticket and model |
 | `worktrees.ts` | The worktree of each ticket: its repo, branch, base branch and folder, and what is being done with it |
 | `sandboxes.ts` | The sandbox of each ticket for its work, and the one for its triage: its name, what it was made with, and the names of its secrets. Never a value |
@@ -19,9 +19,10 @@ It does not hold text of tickets or comments, content of repos, or credentials. 
 - **Everything goes through `store.transaction`.** It does all of its work or nothing, with no other process in between. Put what belongs together in one transaction, such as looking at a stage and changing it.
 - **A ticket moves only from the stage you name.** `moveTicket` returns `false` when another process was first. Stop then.
 - **Announce a comment before posting it** (`announceComment`), and then confirm it with its id, or withdraw it when it was certainly not posted. `isOwnComment` recognises it at every moment in between.
+- **An approval stays until it is taken back.** `approve` adds one, and `revoke` takes back all of a repo. The content itself is not here but in the factory's clone of the repo: [sandboxes.md](sandboxes.md).
 - **There is no backup.** A store that is gone becomes an empty one. A damaged one is an error that names the file, and nothing replaces it.
 
-Only the user's own account can read the file. A program that runs as the developer can change it, approvals included.
+Only the user's own account can read the file. A program that runs as the developer can change it, approvals included. They are not signed: the factory's program has no signature by which macOS could tell it from another, so such a program could probably read the key for that as well. This was not tried.
 
 ## During an update
 

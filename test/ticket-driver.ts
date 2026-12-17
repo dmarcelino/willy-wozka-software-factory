@@ -1,10 +1,10 @@
 // Runs one call for the sandbox of a ticket from source, and kills itself at the given step, as a crash would.
 // The sandbox suite compiles it, as a release is.
-// Usage: ticket-driver.ts <open|update|end|triage|endTriage|sweep|use|script> <step or -> <JSON with home, url, sbx, ticket, wanted>
+// Usage: ticket-driver.ts <open|update|end|triage|endTriage|sweep|use|script|run> <step or -> <JSON with home, url, sbx, ticket, wanted>
 import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { layoutOf } from '../src/layout.ts';
 import { SbxDriver } from '../src/sandbox/sbx-driver.ts';
-import { endTicket, endTriage, findPlace, openTicket, openTriage, type SandboxOptions, sweep, updateTicket, useSandbox } from '../src/sandbox/ticket-sandbox.ts';
+import { duringRun, endTicket, endTriage, findPlace, openTicket, openTriage, type SandboxOptions, sweep, updateTicket, useSandbox } from '../src/sandbox/ticket-sandbox.ts';
 import { approve } from '../src/state/approvals.ts';
 import { openStore } from '../src/state/store.ts';
 import { recordTicket } from '../src/state/tickets.ts';
@@ -15,7 +15,7 @@ const { home, url, sbx, ticket, wanted, mise, folder, mark, holdMs = 0, script, 
 const layout = layoutOf(home);
 const store = openStore(layout);
 recordTicket(store, ticket);
-for (const { repo, sha256 } of approved) approve(store, repo, sha256);
+for (const { repo, kind = 'sandbox', sha256 } of approved) approve(store, repo, kind, sha256);
 const options: SandboxOptions = {
   layout,
   store,
@@ -37,6 +37,13 @@ else if (call === 'script') {
     options.driver.exec(name, ['bash', '-c', script], { env, folder, timeoutMs: 10 * 60_000 })
   );
   console.log(JSON.stringify(result));
+}
+else if (call === 'run') {
+  // Holds a run as Archon would, without a step.
+  await duringRun(options, ticket, wanted, async () => {
+    writeFileSync(mark, '');
+    while (existsSync(mark)) await Bun.sleep(50);
+  });
 }
 else if (call === 'endTriage') await endTriage(options, ticket);
 else if (call === 'sweep') console.log(JSON.stringify(await sweep(options)));

@@ -53,7 +53,7 @@ What a caller has to do:
 - **Commit before updating.** `updateWorktree` refuses when there are changes that are not committed. Git can also show a file as changed that nobody touched, for example one with the line endings of Windows. Such a file does not count, as long as it is exactly what was committed.
 - **Leave the worktree on its branch.** `updateWorktree` refuses when it is on another one, because it would move that one.
 - **Name the author** of the merge commit. There is no default.
-- **Start Archon with** `--cwd <folder> --no-worktree`. Archon's own git follows the `.git` file in the worktree. The sandbox therefore hides that file from agents, and the factory checks it after each step: [sandboxes.md](sandboxes.md). Let nothing else run an agent in a worktree.
+- **Start Archon only inside `duringRun`** ([sandboxes.md](sandboxes.md)), with `--cwd <folder> --no-worktree`. Archon reads the worktree's `.archon/`, which can start programs on your Mac, and `duringRun` checks that you approved it. These calls here do not. Archon's own git follows the `.git` file in the worktree. The sandbox therefore hides that file from agents, and the factory checks it after each step: [sandboxes.md](sandboxes.md). Let nothing else run an agent in a worktree.
 
 A call waits up to 30 minutes for another ticket that uses the same clone, and then fails without having changed anything.
 

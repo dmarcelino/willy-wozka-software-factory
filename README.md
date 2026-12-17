@@ -26,6 +26,16 @@ The programs are not signed with an Apple developer certificate. Installed with 
 
 `wozka shell <ticket>` opens a shell in the sandbox of a ticket. Use it to look at, run and test what an agent made, and `--port 3000` to see a running application in your browser. Do not open the ticket's folder in an editor or terminal of your Mac while an agent works. Why, and how the sandboxes work: [docs/sandboxes.md](docs/sandboxes.md).
 
+A repo can have files that start programs on your Mac, or ask for more than a sandbox gets by default. The factory starts nothing for such a repo until you approve exactly those files:
+
+| Command | Does |
+|---|---|
+| `wozka approve github.com/acme/webshop` | Shows the files, or what changed since your last approval, and asks whether you approve them. With a ticket, such as `wozka approve 12`, also what an agent changed in them |
+| `wozka approvals` | Lists what you approved |
+| `wozka revoke github.com/acme/webshop` | Takes back everything you approved of a repo |
+
+Read before you type `yes`: what is in `.archon/` can run with your rights, outside the sandbox. More in [docs/sandboxes.md](docs/sandboxes.md#what-a-repo-may-do-on-your-mac).
+
 ## Update
 
 ```bash

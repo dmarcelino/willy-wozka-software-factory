@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Git, initRepo, type Lfs, NETWORK_LIMIT_MS } from '../git.ts';
+import { visibleName } from '../guard/visible.ts';
 import type { Layout } from '../layout.ts';
 import { waitForLock } from '../lock.ts';
 import { checkedRepo, cloneFolder, ticketBranch } from './names.ts';
@@ -90,7 +91,7 @@ export class Clone {
     const names = new Map<string, FileKind>();
     for (const line of (await this.git.text(['ls-tree', '-r', '-z', commit])).split('\0')) {
       const [, mode, name] = /^(\d+) \w+ [0-9a-f]+\t([\s\S]+)$/.exec(line) ?? [];
-      if (mode !== undefined) names.set(name!, mode === '120000' ? 'link' : mode === '160000' ? 'submodule' : 'file');
+      if (mode !== undefined) names.set(name!, kindOf(mode));
     }
     return {
       names,
@@ -105,6 +106,37 @@ export class Clone {
         return text;
       },
     };
+  }
+
+  /**
+   * What is in the root of a commit. With `folder`, the name of a folder in the root, every file in there and in the
+   * folders below it. Names are full ones.
+   */
+  async entries(commit: string, folder?: string): Promise<{ name: string; kind: FileKind | 'folder' }[]> {
+    const lines = (await this.git.text(['ls-tree', '-z', ...(folder === undefined ? [commit] : ['-r', commit, '--', `${folder}/`])])).split('\0');
+    return lines.flatMap(line => {
+      const [, mode, name] = /^(\d+) \w+ [0-9a-f]+\t([\s\S]+)$/.exec(line) ?? [];
+      return mode === undefined ? [] : [{ name: name!, kind: mode === '040000' ? 'folder' as const : kindOf(mode) }];
+    });
+  }
+
+  /**
+   * Writes some files of a commit into the new folder `folder`, exactly as a worktree would have them: with its
+   * rules for line endings, and real files for those in Git LFS.
+   */
+  async writeFiles(commit: string, names: readonly string[], folder: string): Promise<void> {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const git = this.git.at(this.dir, folder);
+    const index = `${folder}.index`;
+    // Most repos have none among these files, and then nothing has to be downloaded or installed.
+    const pointers = await this.git.run(['--literal-pathspecs', 'grep', '--quiet', '-e', '^version https://git-lfs', commit, '--', ...topOf(names)], { accept: [0, 1] });
+    if (pointers.code === 0) for (const top of topOf(names)) await this.fetchLfs(commit, top);
+    try {
+      await git.text(['read-tree', commit], { index });
+      for (let i = 0; i < names.length; i += 100) await git.text(['checkout-index', '--quiet', '--', ...names.slice(i, i + 100)], { index, exactNames: true });
+    } finally {
+      rmSync(index, { force: true });
+    }
   }
 
   async remoteBranches(...wanted: string[]): Promise<RemoteBranches> {
@@ -159,7 +191,7 @@ export class Clone {
       const folded = name.normalize('NFC').toLowerCase();
       const other = seen.get(folded);
       if (other !== undefined) {
-        throw new Error(`${this.repo} has two files that this disk cannot keep apart: ${other} and ${name}. Rename one of them in the repo.`);
+        throw new Error(`${this.repo} has two files that this disk cannot keep apart: ${visibleName(other)} and ${visibleName(name)}. Rename one of them in the repo.`);
       }
       seen.set(folded, name);
     }
@@ -167,9 +199,9 @@ export class Clone {
 
   /**
    * Downloads the LFS files of a commit, so that no connection is needed when its files are written.
-   * Throws when the commit uses LFS and a file cannot be had.
+   * Throws when the commit uses LFS and a file cannot be had. With `folder`, only those in that folder of the root.
    */
-  async fetchLfs(commit: string): Promise<void> {
+  async fetchLfs(commit: string, folder?: string): Promise<void> {
     const rule = '^[[:space:]]*[^#[:space:]].*[[:space:]]filter=lfs([[:space:]]|$)';
     const found = await this.git.run(
       ['grep', '--quiet', '--extended-regexp', '-e', rule, commit, '--', ':(top,glob)**/.gitattributes'],
@@ -179,7 +211,7 @@ export class Clone {
     if (!this.git.hasLfs) {
       throw new Error(`${this.repo} keeps files in Git LFS, and git-lfs was not found on your PATH. Install it and try again: ${INSTALL_LFS}`);
     }
-    await this.git.lfs(['fetch', this.remote.lfsUrl, commit], { network: true });
+    await this.git.lfs(['fetch', ...(folder === undefined ? [] : [`--include=${folder}/**`]), this.remote.lfsUrl, commit], { network: true });
   }
 
   /**
@@ -212,6 +244,21 @@ export class Clone {
     return this.git.at(data, folder);
   }
 }
+
+/** Gets the latest commit of a branch, or of the default one when none is named. Makes the clone when there is none. */
+export async function fetchBase(layout: Pick<Layout, 'repos'>, repo: string, options: CloneOptions, named?: string): Promise<{ base: string; commit: string }> {
+  return await Clone.use(layout, repo, options, async clone => {
+    const base = named ?? (await clone.remoteBranches()).main;
+    if (base === undefined) throw new Error(`${repo} has no default branch. It may be empty.`);
+    await clone.fetch(base);
+    return { base, commit: await clone.fetched(base) };
+  });
+}
+
+const kindOf = (mode: string): FileKind => (mode === '120000' ? 'link' : mode === '160000' ? 'submodule' : 'file');
+
+/** The folders of the root that names are in. */
+const topOf = (names: readonly string[]): string[] => [...new Set(names.map(name => name.split('/')[0]!))];
 
 /**
  * Where the clone keeps the latest commit of a branch on the server. Not under the name of the branch: git

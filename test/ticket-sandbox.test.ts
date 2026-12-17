@@ -436,25 +436,25 @@ describe('a repo that asks for more', () => {
   test('gets no sandbox until exactly this content is approved for it', async () => {
     const at = await asking();
     await expect(at.open()).rejects.toThrow('npm.acme.example: for reading');
-    approve(at.store, 'github.com/acme/other', sha256(FILE));
-    approve(at.store, REPO, sha256(`${FILE}\n`));
-    await expect(at.open()).rejects.toThrow('You have not approved this content');
+    approve(at.store, 'github.com/acme/other', 'sandbox', sha256(FILE));
+    approve(at.store, REPO, 'sandbox', sha256(`${FILE}\n`));
+    await expect(at.open()).rejects.toThrow(`approve it, with: wozka approve ${REPO}/12`);
     expect(at.sbx.calls().some(call => call.startsWith('create'))).toBe(false);
-    approve(at.store, REPO, sha256(FILE));
+    approve(at.store, REPO, 'sandbox', sha256(FILE));
     await at.open();
     expect(await openSites(at)).toEqual(['api.anthropic.com', 'npm.acme.example']);
   });
 
   test('is asked again when the file changed. Then only the list changes, and the sandbox stays', async () => {
     const at = await asking();
-    approve(at.store, REPO, sha256(FILE));
+    approve(at.store, REPO, 'sandbox', sha256(FILE));
     await at.open();
     const name = at.name();
     const next = 'sites:\n  - other.acme.example\n';
     await commit(at.upstream.dir, { [EXTRAS_FILE]: next });
     await expect(at.open()).rejects.toThrow('other.acme.example');
     await expect(useSandbox(at.options, place(at), async () => {})).rejects.toThrow('You have not approved');
-    approve(at.store, REPO, sha256(next));
+    approve(at.store, REPO, 'sandbox', sha256(next));
     await at.open();
     expect(at.name()).toBe(name);
     expect(await openSites(at)).toEqual(['api.anthropic.com', 'other.acme.example']);
@@ -462,7 +462,7 @@ describe('a repo that asks for more', () => {
 
   test('a change by an agent in its worktree does not count', async () => {
     const at = await asking();
-    approve(at.store, REPO, sha256(FILE));
+    approve(at.store, REPO, 'sandbox', sha256(FILE));
     await at.open();
     writeFileSync(join(at.folder(), EXTRAS_FILE), 'sites:\n  - other.acme.example\n');
     await useSandbox(at.options, place(at), async () => {});

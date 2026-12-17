@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { exec } from '../src/exec.ts';
 import { findSandbox } from '../src/state/sandboxes.ts';
@@ -49,6 +49,17 @@ describe('a shell', () => {
     const size = readFileSync(join(at.folder(), 'beat')).length;
     await Bun.sleep(300);
     expect(readFileSync(join(at.folder(), 'beat')).length).toBe(size);
+  });
+
+  test('shows what has to be approved before the next run, and keeps its own exit code', async () => {
+    const at = await opened();
+    const open = shell(at, '12');
+    await open.until(READY);
+    open.type('mkdir .archon; echo x > .archon/config.yaml; exit 4');
+    const { code, text } = await open.ended;
+    expect(code).toBe(4);
+    expect(text).toContain('.archon/config.yaml');
+    expect(text).toContain('wozka approve github.com/acme/webshop/12');
   });
 
   test('checks the .git file when it has ended', async () => {
@@ -220,6 +231,50 @@ describe('a run goes first', () => {
       if (code !== 0) expect(text).toMatch(/An agent is working|has started, so the shell was closed/);
     }
     expect(await running(at)).toEqual([]);
+  });
+
+  test('between two steps of a run there is no shell, and after the run there is', async () => {
+    const at = await opened();
+    const mark = join(tempDir(), 'mark');
+    const run = at.drive('run', '-', { mark });
+    while (!existsSync(mark)) await Bun.sleep(50);
+    expect(await said(at, '12')).toEqual({ code: 1, text: expect.stringContaining('A run of ticket github.com/acme/webshop/12 is active') });
+    rmSync(mark);
+    expect(await run).toMatchObject({ code: 0, stderr: '' });
+    const open = shell(at, '12');
+    await open.until(READY);
+    open.type('exit');
+    expect((await open.ended).code).toBe(0);
+  });
+
+  test('a run that begins closes the shell before it checks the files', async () => {
+    const at = await opened();
+    const open = shell(at, '12');
+    await open.until(READY);
+    open.type('mkdir .archon; echo x > .archon/config.yaml; sleep 1000');
+    while (!existsSync(join(at.folder(), '.archon', 'config.yaml'))) await Bun.sleep(50);
+    const run = await at.drive('run', '-', { mark: join(tempDir(), 'mark') });
+    expect(run.code).toBe(1);
+    expect(run.stderr).toContain('wozka approve github.com/acme/webshop/12');
+    expect(await open.ended).toMatchObject({ code: 1, text: expect.stringContaining('has started, so the shell was closed') });
+    expect(await running(at)).toEqual([]);
+  });
+
+  test('also one that begins while the sandbox is still starting for the shell', async () => {
+    const at = await opened();
+    for (const wait of [0, 200, 400, 700, 1000]) {
+      const mark = join(tempDir(), 'mark');
+      const open = shell(at, '12');
+      await Bun.sleep(wait);
+      const run = at.drive('run', '-', { mark });
+      while (!existsSync(mark)) await Bun.sleep(50);
+      // The run has begun, so whatever the shell was doing, it is over or refused.
+      const { code, text } = await open.ended;
+      expect([code, text]).toEqual([1, expect.stringMatching(/is active|An agent is working|has started, so the shell was closed/)]);
+      expect(await running(at)).toEqual([]);
+      rmSync(mark);
+      expect(await run).toMatchObject({ code: 0, stderr: '' });
+    }
   });
 
   test('a second shell is refused, and the first goes on', async () => {

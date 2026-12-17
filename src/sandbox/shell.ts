@@ -1,11 +1,11 @@
 import type { Store } from '../state/store.ts';
 import { findSandbox } from '../state/sandboxes.ts';
 import { openTickets, type Ref } from '../state/tickets.ts';
-import { SandboxLocks } from './locks.ts';
+import { type Ahead, SandboxLocks } from './locks.ts';
 import { type SandboxOptions, useForShell } from './ticket-sandbox.ts';
 
 /** The form that names one ticket, such as `github.com/acme/webshop/12`. */
-const nameOf = ({ tracker, key }: Ref) => `${tracker}/${key}`;
+export const nameOf = ({ tracker, key }: Ref) => `${tracker}/${key}`;
 
 /** The open ticket the developer means. Upper and lower case are the same, as for its folder. */
 export function ticketNamed(store: Store, name: string): Ref {
@@ -29,6 +29,13 @@ export interface ShellOptions extends SandboxOptions {
   say: (line: string) => void;
 }
 
+/** Says who uses the ticket, for a command that waits for nobody. */
+export function inTheWay(name: string, who: Ahead | 'shell'): string {
+  if (who === 'step') return `An agent is working in the sandbox of ticket ${name}, or the factory is checking its files or bringing them up to date. Try again when that is done`;
+  if (who === 'run') return `A run of ticket ${name} is active. Try again when it has ended`;
+  return `There is a shell in the sandbox of ticket ${name} already`;
+}
+
 /** Opens a shell in the sandbox of the ticket, in the developer's terminal, and returns its exit code. */
 export async function openShell(options: ShellOptions, ticket: Ref): Promise<number> {
   const { driver, store, ports, say, signal } = options;
@@ -40,7 +47,8 @@ export async function openShell(options: ShellOptions, ticket: Ref): Promise<num
   }
   const started = `A run of ticket ${name} has started, so the shell was closed. Files saved in the worktree are still there`;
   const ended = await useForShell(options, ticket, async (box, locks) => {
-    if (await locks.runWaits()) return 'run';
+    const first = await locks.ahead();
+    if (first !== undefined) return first;
     for (const port of ports) say(`Port ${port}: http://localhost:${await driver.publishPort(box.name, port)}`);
     say(`This is the sandbox of ticket ${name}. Leave it with: exit`);
     // Without this, a closed terminal would leave it running until somebody else needs the sandbox.
@@ -50,18 +58,17 @@ export async function openShell(options: ShellOptions, ticket: Ref): Promise<num
     try {
       const code = await driver.terminal(box.name, BASH, { env: box.env, folder: box.folder });
       // Still before the sandbox is given back, so a run that closed the shell is waiting for it.
-      return (await locks.runWaits()) ? 'run' : (code ?? 1);
+      return (await locks.ahead()) === undefined ? (code ?? 1) : 'closed';
     } finally {
       signal?.removeEventListener('abort', stop);
       await driver.closePorts(box.name).catch(() => {});
     }
-  }).catch(async (error: Error) => {
+  }, say).catch(async (error: Error) => {
     // A run also stops a sandbox that is still starting for the shell.
-    if (!(await new SandboxLocks(options.layout, ticket, 'work').runWaits())) throw error;
+    if ((await new SandboxLocks(options.layout, ticket, 'work').ahead()) === undefined) throw error;
     throw new Error(`${started}.\n${error.message}`);
   });
-  if (ended === 'run') throw new Error(`An agent is working in the sandbox of ticket ${name}, or the factory is bringing it up to date. Try again when that is done`);
-  if (ended === 'shell') throw new Error(`There is a shell in the sandbox of ticket ${name} already`);
-  if (ended.result === 'run') throw new Error(started);
+  if (typeof ended === 'string') throw new Error(inTheWay(name, ended));
+  if (ended.result === 'closed' || ended.result === 'step' || ended.result === 'run') throw new Error(started);
   return ended.result;
 }

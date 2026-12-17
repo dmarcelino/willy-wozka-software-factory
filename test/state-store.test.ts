@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
 import { type Journal, writeJournal } from '../src/journal.ts';
 import { layoutOf } from '../src/layout.ts';
-import { approve, isApproved } from '../src/state/approvals.ts';
+import { approvalsOf, approve, isApproved, revoke } from '../src/state/approvals.ts';
 import { announceComment, confirmComment, isOwnComment, withdrawComment } from '../src/state/comments.ts';
 import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox } from '../src/state/sandboxes.ts';
 import { copyStore, openStore, STEPS, type Store } from '../src/state/store.ts';
@@ -418,17 +418,55 @@ describe('sandboxes', () => {
   });
 });
 
-test('an approval counts for exactly that content of that repo, and stays when another is added', () => {
-  const store = openStore(place());
+describe('approvals', () => {
   const repo = 'github.com/acme/webshop';
-  approve(store, repo, sha('one'));
-  approve(store, repo, sha('one'));
-  expect(isApproved(store, repo, sha('one'))).toBe(true);
-  expect(isApproved(store, 'github.com/Acme/WebShop', sha('one'))).toBe(true);
-  expect(isApproved(store, 'github.com/acme/app', sha('one'))).toBe(false);
-  expect(isApproved(store, repo, sha('one '))).toBe(false);
-  approve(store, repo, sha('two'));
-  expect([sha('one'), sha('two')].map(content => isApproved(store, repo, content))).toEqual([true, true]);
+  const other = 'github.com/acme/app';
+
+  test('count for exactly that content of that repo and kind, and stay when another is added', () => {
+    const store = openStore(place());
+    approve(store, repo, 'archon', sha('one'));
+    approve(store, repo, 'archon', sha('one'));
+    expect(isApproved(store, repo, 'archon', sha('one'))).toBe(true);
+    expect(isApproved(store, 'github.com/Acme/WebShop', 'archon', sha('one'))).toBe(true);
+    expect(isApproved(store, other, 'archon', sha('one'))).toBe(false);
+    expect(isApproved(store, repo, 'sandbox', sha('one'))).toBe(false);
+    expect(isApproved(store, repo, 'archon', sha('one '))).toBe(false);
+    approve(store, repo, 'archon', sha('two'));
+    expect([sha('one'), sha('two')].map(content => isApproved(store, repo, 'archon', content))).toEqual([true, true]);
+  });
+
+  test('are listed with the latest first, for one repo or all', () => {
+    const store = openStore(place());
+    approve(store, repo, 'archon', sha('one'));
+    approve(store, other, 'sandbox', sha('two'));
+    approve(store, repo, 'sandbox', sha('three'));
+    expect(approvalsOf(store).map(({ repo, kind, content }) => [repo, kind, content])).toEqual([[repo, 'sandbox', sha('three')], [other, 'sandbox', sha('two')], [repo, 'archon', sha('one')]]);
+    expect(approvalsOf(store, 'github.com/ACME/webshop').map(({ content }) => content)).toEqual([sha('three'), sha('one')]);
+    store.transaction(db => db.run("UPDATE repo_approval SET approved_at = '2999-01-01T00:00:00.000Z' WHERE content = ?", [sha('one')]));
+    expect(approvalsOf(store)[0]).toEqual({ repo, kind: 'archon', content: sha('one'), approvedAt: '2999-01-01T00:00:00.000Z' });
+  });
+
+  test('can be taken back for one repo, also in another spelling', () => {
+    const store = openStore(place());
+    approve(store, repo, 'archon', sha('one'));
+    approve(store, repo, 'sandbox', sha('two'));
+    approve(store, other, 'archon', sha('one'));
+    expect(revoke(store, 'github.com/Acme/Webshop').map(({ kind }) => kind).sort()).toEqual(['archon', 'sandbox']);
+    expect(isApproved(store, repo, 'archon', sha('one'))).toBe(false);
+    expect(approvalsOf(store).map(({ repo }) => repo)).toEqual([other]);
+    expect(revoke(store, repo)).toEqual([]);
+  });
+
+  test('of an older version are for what it could approve', () => {
+    const layout = place();
+    const older = openStore(layout, { steps: STEPS.slice(0, 3) });
+    older.transaction(db => db.run("INSERT INTO approval VALUES (?, ?, '2026-12-17T00:00:00.000Z')", [repo, sha('one')]));
+    older.close();
+    const store = openStore(layout);
+    expect(isApproved(store, repo, 'sandbox', sha('one'))).toBe(true);
+    expect(isApproved(store, repo, 'archon', sha('one'))).toBe(false);
+    expect(approvalsOf(store)).toMatchObject([{ approvedAt: '2026-12-17T00:00:00.000Z' }]);
+  });
 });
 
 test('usage adds up per model, and a measurement that is reported again counts once', () => {
@@ -462,8 +500,8 @@ test('text in place of a SHA-256 is refused, not repeated in the message, and no
     () => confirmComment(store, { ticket: TICKET, thread: TICKET, fingerprint: text }, 'c1'),
     () => withdrawComment(store, { ticket: TICKET, thread: TICKET, fingerprint: text }),
     () => isOwnComment(store, TICKET, { id: 'c1', fingerprint: text }),
-    () => approve(store, 'github.com/acme/webshop', text),
-    () => isApproved(store, 'github.com/acme/webshop', text),
+    () => approve(store, 'github.com/acme/webshop', 'archon', text),
+    () => isApproved(store, 'github.com/acme/webshop', 'archon', text),
   ]) {
     let message = '';
     try {

@@ -59,6 +59,30 @@ When the factory starts to use something new of sbx:
 
 The stand-in for sbx isolates nothing. It runs commands on your machine.
 
+## Look at what a new Archon reads from a repo
+
+Archon reads files of the repo it works in, on your Mac. The [check of `.archon/`](sandboxes.md#what-a-repo-may-do-on-your-mac) covers only what is known, so do this whenever `pins.json` gets another commit of Archon:
+
+1. Run the end-to-end tests. `e2e/repo-guard.test.ts` fails when a file below has another effect than before.
+2. Look through Archon's changes since the old commit for a file that it newly reads from the folder of a run, and for a new way to name one. Searches for `.archon`, `cwd`, `readFile` and `Bun.file` are a start.
+3. Add what you find to this table, with what protects from it and a test. The test shows first that the file has an effect without the protection.
+
+| File in the repo | What protects your Mac | Test |
+|---|---|---|
+| `.archon/` | The approval | `e2e/repo-guard.test.ts`, "what an agent leaves in the worktree" and "with the guard" |
+| `.archon/` on the base branch, read by Archon itself | Runs are in place, so Archon does not read it | The same file, "a run in place does not read the base branch" |
+| `archon-plugin.json` | `--workflow-source` | The same file, "a pack of workflows in the root…" |
+| A folder that `commands.folder` in the settings names | The setting is approved. What is in the folder are prompts | The same file, "a folder outside it that the settings name…" |
+| `.env` files | Runs are not detached | The same file, ".env files have no effect" and "a run in the background does read them…" |
+| The program for Claude Code, named in the settings | The factory names its own | The same file, "settings do not replace the program…" |
+| `.claude/settings.json` and others for Claude Code | It runs in the sandbox, and no answer from there runs on your Mac | `e2e/agent-step.test.ts`, "…does not run on this machine" and its control |
+| `.wozka/sandbox.yaml` | The approval | `test/ticket-sandbox.test.ts`, "a repo that asks for more" |
+| `.git` | Checked after each step | `e2e/agent-step.test.ts`, "an agent that changed the .git file…" |
+| `.gitattributes`, `.lfsconfig` | The settings of the factory's git | `test/worktree.test.ts` and `test/git.test.ts`, the tests that name them |
+| Version files and `package.json` | Read as data, in a fixed form | `test/ticket-sandbox.test.ts`, "text that is no version: no sandbox" |
+
+Not in the table, because no test exists for it: an `mcp:` file that a workflow names is read from the folder of the run, according to Archon's source. The factory's workflows must not name one there.
+
 ## Add an escape test
 
 An escape test shows that an agent cannot get out. There are two kinds.
