@@ -3,8 +3,8 @@ import { visible } from '../visible.ts';
 import { checkedRepo } from '../worktree/names.ts';
 
 // The developer's own settings on this machine: docs/configuration.md. The factory only reads the file. A repo has no
-// say in it. Only what the poller needs is here so far; another key is refused, so that a later version can add one
-// without an old file meaning something else.
+// say in it. What the poller needs, and the limits of the circuit breaker. Another key is refused, so that a later
+// version can add one without an old file meaning something else.
 
 export type TriggerMode = 'label+assignee' | 'label';
 
@@ -15,15 +15,29 @@ export interface Project {
   people: string[];
 }
 
+/** How many of something a ticket may have within an hour, and within 24 hours. */
+export interface Limit {
+  hour: number;
+  day: number;
+}
+
+/** The limits of the circuit breaker, per ticket. */
+export interface Limits {
+  runs: Limit;
+  comments: Limit;
+}
+
 export interface MachineConfig {
   projects: Project[];
   trigger: { label: string; mode: TriggerMode };
   labels: { approved: string };
   /** Seconds between two passes. */
   interval: number;
+  limits: Limits;
 }
 
 export const DEFAULTS = { label: 'wozka', mode: 'label+assignee' as TriggerMode, approved: 'approved', interval: 30 };
+export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({ runs: Object.freeze({ hour: 5, day: 20 }), comments: Object.freeze({ hour: 10, day: 40 }) });
 const MIN_INTERVAL = 10;
 /** GitHub allows no longer name for a label. */
 const MAX_LABEL = 50;
@@ -57,11 +71,22 @@ export function readMachineConfig(path: string): MachineConfig {
   return checkConfig(content, path);
 }
 
+/**
+ * The limits of the circuit breaker, read again at each call so that a change counts at once. Without a file, the
+ * defaults. A file with a mistake throws, as for `wozka watch`.
+ */
+export function readLimits(path: string): Limits {
+  if (!existsSync(path)) return copyOf(DEFAULT_LIMITS);
+  return readMachineConfig(path).limits;
+}
+
+const copyOf = ({ runs, comments }: Limits): Limits => ({ runs: { ...runs }, comments: { ...comments } });
+
 /** The same check for content that was read already. */
 export function checkConfig(content: unknown, path = 'The machine configuration'): MachineConfig {
   const wrong = (where: string, what: string) => new ConfigError(`${path}: ${where} ${what}`);
   const top = objectAt(content, 'The file', wrong);
-  onlyKeys(top, ['projects', 'trigger', 'labels', 'interval'], 'The file', wrong);
+  onlyKeys(top, ['projects', 'trigger', 'labels', 'interval', 'limits'], 'The file', wrong);
 
   const trigger = top.trigger === undefined ? {} : objectAt(top.trigger, '`trigger`', wrong);
   onlyKeys(trigger, ['label', 'mode'], '`trigger`', wrong);
@@ -80,6 +105,8 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
   if (typeof interval !== 'number' || !Number.isInteger(interval) || interval < MIN_INTERVAL) {
     throw wrong('`interval`', `is ${shown(interval)}. It has to be a whole number of seconds, at least ${MIN_INTERVAL}`);
   }
+
+  const limits = limitsAt(top.limits, wrong);
 
   if (!Array.isArray(top.projects) || top.projects.length === 0) throw wrong('`projects`', 'has to be a list with at least one project');
   const projects: Project[] = [];
@@ -108,10 +135,36 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
     }
     projects.push({ repo, people: logins });
   });
-  return { projects, trigger: { label, mode }, labels: { approved }, interval };
+  return { projects, trigger: { label, mode }, labels: { approved }, interval, limits };
 }
 
 type Wrong = (where: string, what: string) => ConfigError;
+
+/** `limits`: each one a whole number from 1, missing ones the defaults, and no hour above its day. */
+function limitsAt(value: unknown, wrong: Wrong): Limits {
+  const limits = copyOf(DEFAULT_LIMITS);
+  if (value === undefined) return limits;
+  const top = objectAt(value, '`limits`', wrong);
+  onlyKeys(top, ['runs', 'comments'], '`limits`', wrong);
+  for (const what of ['runs', 'comments'] as const) {
+    if (top[what] === undefined) continue;
+    const where = `\`limits.${what}\``;
+    const given = objectAt(top[what], where, wrong);
+    onlyKeys(given, ['hour', 'day'], where, wrong);
+    for (const per of ['hour', 'day'] as const) {
+      const number = given[per];
+      if (number === undefined) continue;
+      if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1) {
+        throw wrong(`\`limits.${what}.${per}\``, `is ${shown(number)}. It has to be a whole number, at least 1`);
+      }
+      limits[what][per] = number;
+    }
+    if (limits[what].hour > limits[what].day) {
+      throw wrong(`\`limits.${what}.hour\``, `is ${limits[what].hour}, more than the ${limits[what].day} of \`limits.${what}.day\`${given.day === undefined ? ', its default' : ''}. An hour cannot allow more than a day`);
+    }
+  }
+  return limits;
+}
 
 function objectAt(value: unknown, where: string, wrong: Wrong): Record<string, any> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw wrong(where, 'has to be a map of keys and values');

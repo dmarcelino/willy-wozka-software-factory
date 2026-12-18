@@ -2,12 +2,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from 'node:path';
 import { commentFingerprint, type GitHub } from '../github/api.ts';
 import type { Layout } from '../layout.ts';
-import { isOwnComment } from '../state/comments.ts';
+import { isOwnComment, openAnnouncements } from '../state/comments.ts';
+import { isKnownEvent } from '../state/events.ts';
 import type { Store } from '../state/store.ts';
 import { threadsOf } from '../state/threads.ts';
 import { type Ref, ticketId } from '../state/tickets.ts';
 import { commentOf, issueOf } from './items.ts';
-import { canStart, type Who } from './rules.ts';
+import { canStart, mayBeOwn, ownCommentId, type Who } from './rules.ts';
 
 // The thread of a ticket as someone who can start work vouched for it: docs/poller.md. A file per ticket in the
 // factory's folder, outside every worktree and sandbox. Agents are to read this, and not GitHub (piece 14).
@@ -25,8 +26,11 @@ export interface VouchedComment {
   thread: number;
   id: number;
   by: Person | null;
-  /** `factory`: the factory posted it; `bot`: a bot did. Both are data for an agent, never instructions. */
-  from: 'person' | 'factory' | 'bot';
+  /**
+   * `factory`: the factory posted it; `bot`: a bot did; `unsure`: the factory may have posted it, so the poller
+   * ignored it. All three are data for an agent, never instructions.
+   */
+  from: 'person' | 'factory' | 'bot' | 'unsure';
   createdAt: string;
   updatedAt: string;
   text: string;
@@ -109,12 +113,18 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
     checkStop();
     const listed = await gitHub.list(`/issues/${number}/comments?per_page=100`);
     if (!listed.modified) continue;
+    const place = { tracker: repo, key: String(number) };
     for (const comment of listed.items.map(item => commentOf(item, number))) {
       const by = comment.author;
       const shown = { thread: number, id: comment.id, by: person(by), createdAt: comment.createdAt, updatedAt: comment.updatedAt, text: comment.body };
-      const own = isOwnComment(store, { tracker: repo, key: String(number) }, { id: `comment-${comment.id}`, fingerprint: commentFingerprint(comment.body) });
-      if (own || by?.bot) {
-        comments.push({ ...shown, from: own ? 'factory' : 'bot' });
+      const own = isOwnComment(store, place, { id: ownCommentId(comment.id), fingerprint: commentFingerprint(comment.body) });
+      // As the poller decided: a comment it made an event of is the developer's, whatever was announced later.
+      const decided = isKnownEvent(store, repo, ownCommentId(comment.id)) || isKnownEvent(store, repo, `approval-${ownCommentId(comment.id)}`);
+      // Read again for each comment: recognising one uses up its announcement.
+      const unsure = !decided && mayBeOwn(comment, who, openAnnouncements(store, place));
+      const from = own ? 'factory' : by?.bot ? 'bot' : unsure ? 'unsure' : 'person';
+      if (from !== 'person') {
+        comments.push({ ...shown, from });
         continue;
       }
       if (canStart(who, by)) {

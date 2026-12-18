@@ -1,8 +1,13 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { COMMANDS, runCli } from '../src/cli.ts';
 import { type Command, command } from '../src/cli/command.ts';
+import { layoutOf } from '../src/layout.ts';
+import { count, pauseOf } from '../src/state/breaker.ts';
+import { recordEvent } from '../src/state/events.ts';
+import { openStore } from '../src/state/store.ts';
+import { recordTicket, type Ref } from '../src/state/tickets.ts';
 import { exampleManifest, tempDir } from './helpers.ts';
 
 /** Runs a command in this process. `commands` replaces the real ones. */
@@ -160,7 +165,7 @@ describe('the real commands', () => {
     const { code, out } = await wozka([form]);
     expect(code).toBe(0);
     const listed = [...out.matchAll(/^  (\S+) {3,}\S/gm)].map(match => match[1]);
-    expect(listed).toEqual(['version', 'install', 'update', 'shell', 'approve', 'approvals', 'revoke', 'watch', 'help']);
+    expect(listed).toEqual(['version', 'install', 'update', 'shell', 'approve', 'approvals', 'revoke', 'watch', 'resume', 'help']);
   });
 
   test.each([...COMMANDS.map(({ name }) => name), 'help'])('%s explains itself in the same way in both forms', async name => {
@@ -239,5 +244,83 @@ describe('help and wrong usage leave the factory alone', () => {
       expect((await wozka(args, { env: { WOZKA_HOME: home } })).code).toBe(0);
     }
     expect(existsSync(home)).toBe(false);
+  });
+});
+
+describe('wozka resume', () => {
+  const WEBSHOP: Ref = { tracker: 'github.com/acme/webshop', key: '12' };
+  const one = { runs: { hour: 5, day: 20 }, comments: { hour: 1, day: 40 } };
+  /** A factory with ticket 12 of the webshop, paused for comments when asked, and `waiting` new events. */
+  function factory({ paused = true, waiting = 0, more = [] as Ref[] } = {}) {
+    const layout = layoutOf(join(tempDir(), 'factory'));
+    mkdirSync(layout.home);
+    const store = openStore(layout);
+    for (const ticket of [WEBSHOP, ...more]) recordTicket(store, ticket);
+    if (paused) {
+      count(store, WEBSHOP, 'comment', one);
+      expect(() => count(store, WEBSHOP, 'comment', one)).toThrow('paused');
+    }
+    for (let n = 1; n <= waiting; n++) {
+      recordEvent(store, { tracker: WEBSHOP.tracker, key: `comment-${n}`, ticket: WEBSHOP, thread: '12', kind: 'comment', actor: 1, happenedAt: '2026-01-05T08:00:00Z', via: 'comment', comment: `comment-${n}` });
+    }
+    store.close();
+    const pause = () => {
+      const again = openStore(layout);
+      try {
+        return pauseOf(again, WEBSHOP);
+      } finally {
+        again.close();
+      }
+    };
+    return { env: { WOZKA_HOME: layout.home }, pause };
+  }
+
+  test('resumed: the pause ends, and it says that three events wait', async () => {
+    const at = factory({ waiting: 3 });
+    expect(await wozka(['resume', '12'], { env: at.env })).toEqual({ code: 0, out: 'The pause of ticket 12 of github.com/acme/webshop has ended. 3 of its events wait.', err: '' });
+    expect(at.pause()).toBeUndefined();
+  });
+
+  test('a ticket that is not paused: nothing changes, said with code 0', async () => {
+    const at = factory({ paused: false });
+    expect(await wozka(['resume', '12'], { env: at.env })).toEqual({ code: 0, out: 'The factory has not paused ticket 12 of github.com/acme/webshop. Nothing was changed.', err: '' });
+  });
+
+  test('two repos with the same number: refused as unclear, nothing changes, and it shows how to name the ticket', async () => {
+    const at = factory({ more: [{ tracker: 'github.com/acme/backoffice', key: '12' }] });
+    const { code, err } = await wozka(['resume', '12'], { env: at.env });
+    expect(code).toBe(1);
+    expect(err).toContain('There is more than one ticket 12');
+    expect(err).toContain('github.com/acme/webshop/12');
+    expect(at.pause()?.reason).toBe('comments');
+    expect((await wozka(['resume', 'github.com/acme/webshop/12'], { env: at.env })).code).toBe(0);
+    expect(at.pause()).toBeUndefined();
+  });
+
+  test('a ticket the factory does not have, and no factory at all', async () => {
+    const at = factory();
+    expect(await wozka(['resume', '13'], { env: at.env })).toMatchObject({ code: 1, err: expect.stringContaining('no open ticket 13') });
+    expect(await wozka(['resume', '12'], { env: { WOZKA_HOME: join(tempDir(), 'none') } })).toMatchObject({ code: 1, err: expect.stringContaining('There is no factory in') });
+  });
+
+  test('wrong usage ends with code 2, and changes nothing', async () => {
+    const at = factory();
+    for (const args of [['resume'], ['resume', '12', '13'], ['resume', '--all']]) {
+      expect((await wozka(args, { env: at.env })).code).toBe(2);
+    }
+    expect(at.pause()?.reason).toBe('comments');
+  });
+
+  test('wozka help resume shows what the README says of it', async () => {
+    const { out } = await wozka(['help', 'resume']);
+    const readme = readFileSync(join(import.meta.dir, '..', 'README.md'), 'utf8');
+    expect(/### `wozka resume`\n[^#]*?```\n([\s\S]*?)\n```/.exec(readme)?.[1]).toBe(out);
+  });
+
+  test('its help names the ticket and what happens to the events', async () => {
+    const { out } = await wozka(['help', 'resume']);
+    expect(out).toContain('Usage: wozka resume <ticket>');
+    expect(out).toContain('github.com/acme/webshop/12');
+    expect(out).toContain('wait, and are handled afterwards');
   });
 });

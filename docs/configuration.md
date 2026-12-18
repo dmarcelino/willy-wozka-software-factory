@@ -2,7 +2,7 @@
 
 Your own settings for the factory on this machine are in `config.yaml` in the factory's folder (`~/.wozka` by default). You write it; the factory only reads it, and nothing in a repo can change it or add to it. The code is in `src/config/machine.ts`.
 
-For now it holds what `wozka watch` needs: which repos to watch, the labels, and who besides you can start work. Later versions add keys. A key the factory does not know is refused, so a misspelt key never goes unnoticed.
+For now it holds what `wozka watch` needs: which repos to watch, the labels, and who besides you can start work; and the limits of the circuit breaker. Later versions add keys. A key the factory does not know is refused, so a misspelt key never goes unnoticed.
 
 ## Example
 
@@ -27,6 +27,9 @@ trigger:
 labels:
   approved: approved      # the label that approves a spec
 interval: 30              # seconds between two passes, at least 10
+limits:                   # per ticket, before the factory pauses it
+  runs: { hour: 5, day: 20 }
+  comments: { hour: 10, day: 40 }
 ```
 
 ## Keys
@@ -40,13 +43,23 @@ interval: 30              # seconds between two passes, at least 10
 | `trigger.mode` | `label+assignee` | `label+assignee`: the ticket carries the label and is assigned to you, and both were set by someone who can start work. `label`: the label alone, set by such a person |
 | `labels.approved` | `approved` | The approval label. It has to differ from the trigger label |
 | `interval` | `30` | Seconds between two passes. GitHub can ask for more |
+| `limits.runs.hour`, `limits.runs.day` | `5`, `20` | How many runs the factory starts on one ticket within any hour, and within any 24 hours, before it pauses the ticket |
+| `limits.comments.hour`, `limits.comments.day` | `10`, `40` | The same for the comments it posts on one ticket. The notice of a pause does not count |
 
 **You** are the owner of the repos' tokens. All tokens have to belong to the same GitHub account.
 
 **People are GitHub logins.** An email address is refused, because GitHub does not show another user's email unless they made it public. When `wozka watch` starts, it looks each login up and keeps its numeric id. From then on only ids are compared, so a person who renames their account still counts until the next start. A login that GitHub does not know stops the start.
 
+## The limits
+
+The limits are the circuit breaker: a hard stop for a ticket on which the factory runs or comments in a loop, for example when it takes one of its own comments for yours. When a run or a comment would go over a limit, it does not happen and the ticket is paused. Nothing more happens on it until you run `wozka resume <ticket>`; see [poller.md](poller.md#the-circuit-breaker).
+
+They hold for every ticket on this machine. Raise them for long review rounds; there is no value that switches the breaker off. Each limit is a whole number from 1, and an hour cannot allow more than its day: `limits: { comments: { hour: 50 } }` alone is refused, because the day's default is 40.
+
+The factory reads the limits again each time it counts a run or a comment, so a change counts from the next one, without a restart. Without a `config.yaml` the defaults hold. While the file has a mistake, no comment is posted and no run starts, and the error is the one `wozka watch` gives.
+
 ## What is refused
 
-Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, the mode `account` (a dedicated account is not available yet), and an email address in `people`.
+Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a limit that is no whole number from 1 or an hourly limit above its daily one, the mode `account` (a dedicated account is not available yet), and an email address in `people`.
 
 The file is also refused when another account owns it or can change it. Fix the rights with `chmod go-w ~/.wozka/config.yaml`.

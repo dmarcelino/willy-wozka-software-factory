@@ -110,6 +110,40 @@ export const STEPS: readonly string[] = [
      read_at TEXT NOT NULL,
      PRIMARY KEY (tracker, list)
    ) STRICT;`,
+  // The factory's own comments and the circuit breaker: docs/state.md. Events from before get what caused them from
+  // their key, once, here; a trigger from before cannot say whether a label or an assignment came last.
+  `ALTER TABLE thread ADD COLUMN recorded_at TEXT;
+   ALTER TABLE event ADD COLUMN via TEXT;
+   ALTER TABLE event ADD COLUMN comment_id TEXT;
+   UPDATE event SET
+     via = CASE
+       WHEN key LIKE 'comment-%' OR key LIKE 'approval-comment-%' THEN 'comment'
+       WHEN key LIKE 'approval-label-%' THEN 'label'
+       WHEN key LIKE 'review-%' THEN 'review'
+       WHEN key LIKE 'merged-%' THEN 'merge'
+       WHEN key LIKE 'closed-%' OR key LIKE 'ticket-closed-%' THEN 'close'
+     END,
+     comment_id = CASE
+       WHEN key LIKE 'comment-%' THEN key
+       WHEN key LIKE 'approval-comment-%' THEN substr(key, length('approval-') + 1)
+     END;
+   CREATE INDEX event_by_comment ON event (tracker, comment_id) WHERE comment_id IS NOT NULL;
+   CREATE TABLE activity (
+     id INTEGER PRIMARY KEY,
+     ticket_id INTEGER NOT NULL REFERENCES ticket (id),
+     kind TEXT NOT NULL,
+     at TEXT NOT NULL
+   ) STRICT;
+   CREATE INDEX activity_by_ticket ON activity (ticket_id, kind, at);
+   CREATE TABLE pause (
+     ticket_id INTEGER PRIMARY KEY REFERENCES ticket (id),
+     reason TEXT,
+     paused_at TEXT,
+     noticed_at TEXT,
+     resumed_at TEXT
+   ) STRICT;
+   ALTER TABLE own_comment ADD COLUMN unconfirmed_key TEXT;
+   ALTER TABLE own_comment ADD COLUMN unconfirmed_fingerprint TEXT;`,
 ];
 
 export interface StoreOptions {

@@ -2,7 +2,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { Account } from '../src/github/api.ts';
 import type { CommentItem, IssueEventItem, IssueItem, ReviewItem } from '../src/poller/items.ts';
-import { commentDecision, type CommentPlace, type Labels, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from '../src/poller/rules.ts';
+import { commentDecision, type CommentPlace, isApprovalText, type Labels, mayBeOwn, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from '../src/poller/rules.ts';
 
 const ana: Account = { id: 501, login: 'ana', bot: false };
 const rui: Account = { id: 502, login: 'rui-acme', bot: false };
@@ -27,10 +27,10 @@ describe('label plus assignee triggers', () => {
   test('labelled and assigned by the developer, in either order: one trigger with the later of the two', () => {
     const label = labelled();
     const assign = assigned();
-    expect(triggerOf(issue(), [label, assign], who, both)).toEqual({ result: 'event', kind: 'triggered', key: 'trigger-70012', actor: ana, at: assign.at, thread: 12 });
+    expect(triggerOf(issue(), [label, assign], who, both)).toEqual({ result: 'event', kind: 'triggered', key: 'trigger-70012', actor: ana, at: assign.at, thread: 12, via: 'assignment' });
     const first = assigned();
     const then = labelled(rui);
-    expect(triggerOf(issue(), [first, then], who, both)).toMatchObject({ result: 'event', key: 'trigger-70012', actor: rui, at: then.at });
+    expect(triggerOf(issue(), [first, then], who, both)).toMatchObject({ result: 'event', key: 'trigger-70012', actor: rui, at: then.at, via: 'label' });
   });
 
   test('labelled by someone else: ignored, and says whose it was', () => {
@@ -82,7 +82,7 @@ describe('label plus assignee triggers', () => {
 describe('label only triggers', () => {
   test('a label by a person on the list, with nobody assigned', () => {
     const label = labelled(rui);
-    expect(triggerOf(issue({ assignees: [] }), [label], who, labelOnly)).toEqual({ result: 'event', kind: 'triggered', key: 'trigger-70012', actor: rui, at: label.at, thread: 12 });
+    expect(triggerOf(issue({ assignees: [] }), [label], who, labelOnly)).toEqual({ result: 'event', kind: 'triggered', key: 'trigger-70012', actor: rui, at: label.at, thread: 12, via: 'label' });
   });
 
   test('a label by someone else is ignored', () => {
@@ -108,10 +108,10 @@ describe('comments', () => {
   const comment = (body: string, author: Account | null = ana, more: Partial<CommentItem> = {}): CommentItem => ({
     id: 6001, number: 12, author, createdAt: at(20), updatedAt: at(20), body, ...more,
   });
-  const on = (thread: CommentPlace['thread'], more: Partial<CommentPlace> = {}): CommentPlace => ({ thread, own: false, known: false, since, ...more });
+  const on = (thread: CommentPlace['thread'], more: Partial<CommentPlace> = {}): CommentPlace => ({ thread, own: false, unsure: false, known: false, since, ...more });
 
   test('of people who can start work are events with their id and author', () => {
-    expect(commentDecision(comment('Yes, the blue one.'), on('issue'), who)).toEqual({ result: 'event', kind: 'comment', key: 'comment-6001', actor: ana, at: at(20), thread: 12 });
+    expect(commentDecision(comment('Yes, the blue one.'), on('issue'), who)).toEqual({ result: 'event', kind: 'comment', key: 'comment-6001', actor: ana, at: at(20), thread: 12, via: 'comment', comment: 'comment-6001' });
     expect(commentDecision(comment('Yes.', rui), on('pull-request'), who)).toMatchObject({ result: 'event', actor: rui });
   });
 
@@ -141,7 +141,7 @@ describe('comments', () => {
 
   test('exactly approved on a pull request is an approval, and no comment', () => {
     for (const body of ['approved', 'approved\n', '  approved \r\n']) {
-      expect(commentDecision(comment(body), on('pull-request'), who)).toEqual({ result: 'event', kind: 'approval', key: 'approval-comment-6001', actor: ana, at: at(20), thread: 12 });
+      expect(commentDecision(comment(body), on('pull-request'), who)).toEqual({ result: 'event', kind: 'approval', key: 'approval-comment-6001', actor: ana, at: at(20), thread: 12, via: 'comment', comment: 'comment-6001' });
     }
   });
 
@@ -168,7 +168,7 @@ describe('comments', () => {
 describe('approvals, merges and closes', () => {
   test('the approval label by the developer on a pull request', () => {
     const label = event('labeled', { label: 'approved', number: 101, isPull: true });
-    expect(threadEventOf(label, 'pull-request', who, both)).toEqual({ result: 'event', kind: 'approval', key: `approval-label-${label.id}`, actor: ana, at: label.at, thread: 101 });
+    expect(threadEventOf(label, 'pull-request', who, both)).toEqual({ result: 'event', kind: 'approval', key: `approval-label-${label.id}`, actor: ana, at: label.at, thread: 101, via: 'label' });
   });
 
   test('the approval label by someone else is ignored and says whose', () => {
@@ -183,15 +183,15 @@ describe('approvals, merges and closes', () => {
 
   test('a merge is one merge event, whoever did it, and its close is nothing', () => {
     const merged = event('merged', { actor: bob, number: 101, isPull: true, merged: true });
-    expect(threadEventOf(merged, 'pull-request', who, both)).toEqual({ result: 'event', kind: 'merged', key: `merged-${merged.id}`, actor: bob, at: merged.at, thread: 101 });
+    expect(threadEventOf(merged, 'pull-request', who, both)).toEqual({ result: 'event', kind: 'merged', key: `merged-${merged.id}`, actor: bob, at: merged.at, thread: 101, via: 'merge' });
     expect(threadEventOf(event('closed', { actor: bob, number: 101, isPull: true, merged: true }), 'pull-request', who, both)).toEqual({ result: 'none' });
   });
 
   test('closed without a merge, and the issue of a ticket closed', () => {
     const closed = event('closed', { actor: bob, number: 101, isPull: true });
-    expect(threadEventOf(closed, 'pull-request', who, both)).toMatchObject({ result: 'event', kind: 'closed', key: `closed-${closed.id}` });
+    expect(threadEventOf(closed, 'pull-request', who, both)).toMatchObject({ result: 'event', kind: 'closed', key: `closed-${closed.id}`, via: 'close' });
     const done = event('closed', { actor: null });
-    expect(threadEventOf(done, 'issue', who, both)).toMatchObject({ result: 'event', kind: 'ticket-closed', key: `ticket-closed-${done.id}`, actor: null });
+    expect(threadEventOf(done, 'issue', who, both)).toMatchObject({ result: 'event', kind: 'ticket-closed', key: `ticket-closed-${done.id}`, actor: null, via: 'close' });
   });
 });
 
@@ -203,7 +203,7 @@ describe('reviews', () => {
 
   test('of a colleague with write access is an event with the commit and the author', () => {
     expect(reviewNeedsRights(review(bob), who, since)).toBe(true);
-    expect(reviewDecision(review(bob), since, who, 'write')).toEqual({ result: 'event', kind: 'review', key: 'review-3001', actor: bob, at: at(20), thread: 101, commit: 'c'.repeat(40) });
+    expect(reviewDecision(review(bob), since, who, 'write')).toEqual({ result: 'event', kind: 'review', key: 'review-3001', actor: bob, at: at(20), thread: 101, commit: 'c'.repeat(40), via: 'review' });
     expect(reviewDecision(review(bob), since, who, 'admin')).toMatchObject({ result: 'event' });
   });
 
@@ -227,5 +227,54 @@ describe('reviews', () => {
     expect(reviewNeedsRights(review(bob, { state: 'PENDING', submittedAt: undefined }), who, since)).toBe(false);
     expect(reviewDecision(review(bob, { submittedAt: at(5) }), since, who, 'write')).toEqual({ result: 'none' });
     expect(reviewDecision(review(null), since, who, 'write')).toMatchObject({ result: 'ignored' });
+  });
+});
+
+describe('when unsure whose a comment is', () => {
+  const created = '2026-01-05T08:10:00Z';
+  const comment = (author: Account | null = ana, createdAt = created): Pick<CommentItem, 'author' | 'createdAt'> => ({ author, createdAt });
+  const plus = (ms: number) => new Date(Date.parse(created) + ms).toISOString();
+
+  test('a comment of the developer from a minute before to five minutes after an open announcement may be the factory\'s', () => {
+    // The comment was created 5 minutes after the announcement, and 1 minute before it: both ends count.
+    expect(mayBeOwn(comment(), who, [plus(-300_000)])).toBe(true);
+    expect(mayBeOwn(comment(), who, [plus(60_000)])).toBe(true);
+    expect(mayBeOwn(comment(), who, [plus(-300_001)])).toBe(false);
+    expect(mayBeOwn(comment(), who, [plus(60_001)])).toBe(false);
+    expect(mayBeOwn(comment(), who, [])).toBe(false);
+    expect(mayBeOwn(comment(), who, [plus(-3_600_000), plus(-120_000)])).toBe(true);
+  });
+
+  test('a comment of someone else in that time is not, because the factory posts only as the developer', () => {
+    expect(mayBeOwn(comment(rui), who, [plus(-1000)])).toBe(false);
+    expect(mayBeOwn(comment(null), who, [plus(-1000)])).toBe(false);
+  });
+
+  test('is ignored: neither an event nor held back, also when it says approved', () => {
+    const decision = commentDecision({ id: 6001, number: 12, author: ana, createdAt: at(20), updatedAt: at(20), body: 'approved' },
+      { thread: 'pull-request', own: false, unsure: true, known: false, since: at(10) }, who);
+    expect(decision).toEqual({ result: 'ignored', why: "a comment that may be the factory's own", thread: 12, by: ana });
+  });
+});
+
+describe('a thread counts from when it was recorded', () => {
+  test('a comment and a review from before start nothing, and later ones do', () => {
+    const recorded = at(30);
+    const place: CommentPlace = { thread: 'pull-request', own: false, unsure: false, known: false, since: recorded };
+    const before = { id: 6001, number: 101, author: ana, createdAt: at(25), updatedAt: at(25), body: 'Use the blue one' };
+    expect(commentDecision(before, place, who)).toEqual({ result: 'none' });
+    expect(commentDecision({ ...before, createdAt: at(35), updatedAt: at(35) }, place, who)).toMatchObject({ result: 'event', kind: 'comment' });
+    // An edit after it was recorded, by someone who cannot start work, is held back as on the ticket's issue.
+    expect(commentDecision({ ...before, author: bob, updatedAt: at(40) }, place, who)).toMatchObject({ result: 'held' });
+    const review = { id: 3001, number: 101, author: ana, state: 'CHANGES_REQUESTED', commit: 'c'.repeat(40), submittedAt: at(25) };
+    expect(reviewDecision(review, recorded, who, undefined)).toEqual({ result: 'none' });
+    expect(reviewDecision({ ...review, submittedAt: at(35) }, recorded, who, undefined)).toMatchObject({ result: 'event', kind: 'review' });
+  });
+});
+
+describe('the approval text', () => {
+  test('is the word alone, and a zero-width space in it is no approval', () => {
+    for (const body of ['approved', ' approved\r\n', '\tapproved ']) expect(isApprovalText(body)).toBe(true);
+    for (const body of ['Approved', 'approved.', 'appro\u200Bved', 'approved\u200B', 'looks approved']) expect(isApprovalText(body)).toBe(false);
   });
 });

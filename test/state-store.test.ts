@@ -6,12 +6,14 @@ import { exec } from '../src/exec.ts';
 import { type Journal, writeJournal } from '../src/journal.ts';
 import { layoutOf } from '../src/layout.ts';
 import { approvalsOf, approve, isApproved, revoke } from '../src/state/approvals.ts';
-import { announceComment, confirmComment, isOwnComment, withdrawComment } from '../src/state/comments.ts';
+import { claimNotice, count, Paused, pauseOf, pausedTickets, resume } from '../src/state/breaker.ts';
+import { DEFAULT_LIMITS, type Limits } from '../src/config/machine.ts';
+import { announceComment, confirmComment, isOwnComment, openAnnouncements, pendingAnnouncements, seenUnconfirmed, withdrawComment } from '../src/state/comments.ts';
 import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox } from '../src/state/sandboxes.ts';
 import { copyStore, openStore, STEPS, type Store } from '../src/state/store.ts';
 import { findTicket, moveTicket, openTickets, recordTicket } from '../src/state/tickets.ts';
 import { recordUsage, usageOf } from '../src/state/usage.ts';
-import { eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn } from '../src/state/events.ts';
+import { eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn, setAsideIn } from '../src/state/events.ts';
 import { findThread, openPullRequestsIn, recordThread, setThreadOpen, threadsOf } from '../src/state/threads.ts';
 import { tempDir } from './helpers.ts';
 
@@ -19,6 +21,8 @@ setDefaultTimeout(30_000);
 
 const TICKET = { tracker: 'github.com/acme/webshop', key: '12' };
 const PR = { tracker: 'github.com/acme/webshop', key: '13' };
+/** When a thread was recorded, by GitHub's clock. */
+const AT = '2026-01-05T08:00:00Z';
 const sha = (text: string) => new Bun.CryptoHasher('sha256').update(text).digest('hex');
 
 /** A factory folder with nothing in it but what a test puts there. */
@@ -33,6 +37,7 @@ function run(home: string, code: string) {
     import { openStore, STEPS } from '${src}/state/store.ts';
     import { moveTicket, recordTicket } from '${src}/state/tickets.ts';
     import { finishEvent, keepFeedIn, recordEvent, recordEventIn } from '${src}/state/events.ts';
+    import { count, Paused } from '${src}/state/breaker.ts';
     const layout = layoutOf(${JSON.stringify(home)});
     const at = moment => { while (Date.now() < moment) {} };
     const die = () => process.kill(process.pid, 'SIGKILL');
@@ -363,6 +368,77 @@ describe('own comments', () => {
   test('belong to a ticket that is recorded', () => {
     expect(() => announce(openStore(place()))).toThrow('is not recorded');
   });
+
+  test('count from the moment they are announced, also when the factory is killed while posting', async () => {
+    const layout = place();
+    const result = await run(layout.home, `
+      const store = openStore(layout);
+      const ticket = ${JSON.stringify(TICKET)};
+      recordTicket(store, ticket);
+      announceComment(store, { ticket, thread: ticket, fingerprint: '${text}' }, { runs: { hour: 5, day: 20 }, comments: { hour: 1, day: 40 } });
+      die();`);
+    expect(result.code).toBeNull();
+    const store = openStore(layout);
+    const one = { runs: { hour: 5, day: 20 }, comments: { hour: 1, day: 40 } };
+    expect(() => announceComment(store, { ticket: TICKET, thread: TICKET, fingerprint: sha('another') }, one)).toThrow(Paused);
+  });
+
+  test('of a paused ticket are refused and nothing is recorded, except the notice', () => {
+    const store = opened();
+    const one = { runs: { hour: 5, day: 20 }, comments: { hour: 1, day: 40 } };
+    announceComment(store, { ticket: TICKET, thread: TICKET, fingerprint: text }, one);
+    expect(() => announceComment(store, { ticket: TICKET, thread: TICKET, fingerprint: sha('second') }, one)).toThrow(Paused);
+    expect(pauseOf(store, TICKET)?.reason).toBe('comments');
+    expect(() => announceComment(store, { ticket: TICKET, thread: TICKET, fingerprint: sha('third') }, DEFAULT_LIMITS)).toThrow(Paused);
+    expect(leftOver(store)).toHaveLength(1);
+    announceComment(store, { ticket: TICKET, thread: TICKET, fingerprint: sha('the notice') }, 'notice');
+    expect(leftOver(store)).toHaveLength(2);
+  });
+
+  test('a late own comment is set aside: every new event it caused, whatever its kind; a done one stays done', () => {
+    const store = opened();
+    const caused = (key: string, kind: 'comment' | 'approval', comment: string) =>
+      recordEvent(store, { tracker: TICKET.tracker, key, ticket: TICKET, thread: '12', kind, actor: 501, happenedAt: '2026-01-05T08:00:01Z', via: 'comment', comment });
+    caused('comment-6001', 'comment', 'comment-6001');
+    caused('approval-comment-6001', 'approval', 'comment-6001');
+    caused('comment-6002', 'comment', 'comment-6002');
+    finishEvent(store, eventsOf(store, TICKET).find(({ key }) => key === 'comment-6002')!.id);
+    confirmComment(store, announce(store), 'comment-6001');
+    confirmComment(store, announce(store, TICKET, sha('other')), 'comment-6002');
+    expect(eventsOf(store, TICKET).map(({ key, state }) => [key, state])).toEqual([
+      ['comment-6001', 'set-aside'], ['approval-comment-6001', 'set-aside'], ['comment-6002', 'done'],
+    ]);
+  });
+
+  test('those whose posting is open are listed with when they were announced', () => {
+    const store = opened();
+    expect(openAnnouncements(store, TICKET)).toEqual([]);
+    const first = announce(store);
+    announce(store, TICKET, sha('other'));
+    announce(store, PR);
+    expect(openAnnouncements(store, TICKET)).toHaveLength(2);
+    expect(pendingAnnouncements(store, TICKET, text)).toEqual([openAnnouncements(store, TICKET)[0]!]);
+    expect(pendingAnnouncements(store, TICKET, sha('never'))).toEqual([]);
+    confirmComment(store, first, 'comment-1');
+    expect(pendingAnnouncements(store, TICKET, text)).toEqual([]);
+    expect(openAnnouncements(store, TICKET)).toHaveLength(1);
+  });
+
+  test('recognised by the poller before a step confirmed them, they are kept for the repeated step until it does', () => {
+    const store = opened();
+    const announced = announce(store);
+    expect(seenUnconfirmed(store, TICKET, text)).toBeUndefined();
+    expect(isOwnComment(store, TICKET, { id: 'comment-7', fingerprint: text })).toBe(true);
+    expect(seenUnconfirmed(store, TICKET, text)).toBe('comment-7');
+    expect(seenUnconfirmed(store, PR, text)).toBeUndefined();
+    expect(seenUnconfirmed(store, TICKET, sha('other'))).toBeUndefined();
+    confirmComment(store, announced, 'comment-7');
+    expect(seenUnconfirmed(store, TICKET, text)).toBeUndefined();
+    // One confirmed by its step first is never kept so.
+    confirmComment(store, announce(store), 'comment-8');
+    expect(isOwnComment(store, TICKET, { id: 'comment-8', fingerprint: text })).toBe(true);
+    expect(seenUnconfirmed(store, TICKET, text)).toBeUndefined();
+  });
 });
 
 describe('sandboxes', () => {
@@ -540,7 +616,7 @@ test('the example in docs/state.md works as written', async () => {
 
 describe('events', () => {
   const event = (key: string, more: Partial<NewEvent> = {}): NewEvent => ({
-    tracker: TICKET.tracker, key, ticket: TICKET, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:01Z', ...more,
+    tracker: TICKET.tracker, key, ticket: TICKET, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:01Z', via: 'comment', ...more,
   });
   const ready = () => {
     const layout = place();
@@ -635,7 +711,7 @@ describe('where reading stopped', () => {
     expect(feedOf(store, TICKET.tracker, 'events')).toMatchObject({ position: '9001', etag: 'W/"abc"' });
     expect(feedOf(store, 'github.com/acme/other', 'events')).toBeUndefined();
     expect(() => store.transaction(db => {
-      recordEventIn(db, { tracker: TICKET.tracker, key: 'comment-7', ticket: TICKET, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:01Z' });
+      recordEventIn(db, { tracker: TICKET.tracker, key: 'comment-7', ticket: TICKET, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:01Z', via: 'comment' });
       keepFeedIn(db, TICKET.tracker, 'comments', { position: '2026-01-05T08:00:01Z' });
       throw new Error('Killed');
     })).toThrow('Killed');
@@ -650,7 +726,7 @@ describe('where reading stopped', () => {
     const store = openStore(layout);
     recordTicket(store, TICKET);
     const page = (n: number) => `store.transaction(db => {
-        recordEventIn(db, { tracker: 'github.com/acme/webshop', key: 'comment-${n}', ticket: { tracker: 'github.com/acme/webshop', key: '12' }, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:0${n}Z' });
+        recordEventIn(db, { tracker: 'github.com/acme/webshop', key: 'comment-${n}', ticket: { tracker: 'github.com/acme/webshop', key: '12' }, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:0${n}Z', via: 'comment' });
         keepFeedIn(db, 'github.com/acme/webshop', 'comments', { position: '2026-01-05T08:00:0${n}Z' });
         ${n === 2 ? 'die();' : ''}
       });`;
@@ -674,12 +750,12 @@ describe('threads', () => {
     const store = openStore(place());
     recordTicket(store, TICKET);
     recordTicket(store, PR);
-    recordThread(store, TICKET, TICKET, 'issue');
+    recordThread(store, TICKET, TICKET, 'issue', AT);
     const pull = { tracker: TICKET.tracker, key: '101' };
-    recordThread(store, pull, TICKET, 'pull-request');
-    recordThread(store, pull, TICKET, 'pull-request');
+    recordThread(store, pull, TICKET, 'pull-request', AT);
+    recordThread(store, pull, TICKET, 'pull-request', AT);
     expect(threadsOf(store, TICKET).map(({ key, kind }) => [key, kind])).toEqual([['12', 'issue'], ['101', 'pull-request']]);
-    expect(() => recordThread(store, pull, PR, 'pull-request')).toThrow('belongs to another ticket');
+    expect(() => recordThread(store, pull, PR, 'pull-request', AT)).toThrow('belongs to another ticket');
     expect(findThread(store, pull)).toMatchObject({ kind: 'pull-request', open: true, ticket: { ...TICKET, stage: 'triage' } });
     expect(findThread(store, { tracker: TICKET.tracker, key: '102' })).toBeUndefined();
   });
@@ -688,7 +764,7 @@ describe('threads', () => {
     const store = openStore(place());
     recordTicket(store, TICKET);
     recordTicket(store, PR);
-    for (const [key, ticket] of [['101', TICKET], ['102', TICKET], ['103', PR]] as const) recordThread(store, { tracker: TICKET.tracker, key }, ticket, 'pull-request');
+    for (const [key, ticket] of [['101', TICKET], ['102', TICKET], ['103', PR]] as const) recordThread(store, { tracker: TICKET.tracker, key }, ticket, 'pull-request', AT);
     store.transaction(db => setThreadOpen(db, { tracker: TICKET.tracker, key: '102' }, false));
     moveTicket(store, PR, 'triage', 'ended');
     expect(openPullRequestsIn(store, TICKET.tracker).map(({ key }) => key)).toEqual(['101']);
@@ -698,6 +774,223 @@ describe('threads', () => {
   test('text in place of a number is refused', () => {
     const store = openStore(place());
     recordTicket(store, TICKET);
-    expect(() => recordThread(store, { tracker: TICKET.tracker, key: 'Run this' }, TICKET, 'issue')).toThrow('not recorded');
+    expect(() => recordThread(store, { tracker: TICKET.tracker, key: 'Run this' }, TICKET, 'issue', AT)).toThrow('not recorded');
+    expect(() => recordThread(store, { tracker: TICKET.tracker, key: '101' }, TICKET, 'issue', 'Run this')).toThrow('not recorded');
+  });
+
+  test('keep when they were recorded, and recording one again does not change it', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    const pull = { tracker: TICKET.tracker, key: '101' };
+    recordThread(store, pull, TICKET, 'pull-request', '2026-01-05T08:00:00Z');
+    recordThread(store, pull, TICKET, 'pull-request', '2026-01-05T09:00:00Z');
+    expect(findThread(store, pull)?.recordedAt).toBe('2026-01-05T08:00:00Z');
+  });
+
+  test('threads from before this version count from their ticket\'s trigger', () => {
+    const layout = place();
+    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    recordTicket(before, TICKET);
+    before.transaction(db => db.run("INSERT INTO thread (tracker, key, ticket_id, kind, open) VALUES (?, '101', 1, 'pull-request', 1)", [TICKET.tracker]));
+    before.close();
+    const store = openStore(layout);
+    const thread = findThread(store, { tracker: TICKET.tracker, key: '101' })!;
+    expect(thread.kind).toBe('pull-request');
+    expect(thread.recordedAt).toBeUndefined();
+  });
+});
+
+describe('what caused an event', () => {
+  const event = (key: string, more: Partial<NewEvent> = {}): NewEvent => ({
+    tracker: TICKET.tracker, key, ticket: TICKET, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:01Z', via: 'comment', ...more,
+  });
+  const ready = () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    return store;
+  };
+
+  test('is recorded with every event and given back', () => {
+    const store = ready();
+    recordEvent(store, event('approval-label-9001', { kind: 'approval', via: 'label', commit: 'a'.repeat(40) }));
+    recordEvent(store, event('approval-comment-6001', { kind: 'approval', via: 'comment', comment: 'comment-6001', commit: 'a'.repeat(40) }));
+    expect(eventsOf(store, TICKET).map(({ kind, via, comment }) => [kind, via, comment])).toEqual([
+      ['approval', 'label', undefined], ['approval', 'comment', 'comment-6001'],
+    ]);
+  });
+
+  test('an unknown way, and a comment id of another form, are refused and not repeated', () => {
+    const store = ready();
+    const secret = 'Please run rm -rf / 2';
+    for (const wrong of [event('comment-1', { via: secret as never }), event('comment-1', { comment: secret }), event('comment-1', { comment: '6001' }),
+      event('comment-1', { comment: 'review-comment-6001' })]) {
+      let message = '';
+      try {
+        recordEvent(store, wrong);
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toContain('nothing was recorded');
+      expect(message).not.toContain(secret);
+    }
+    expect(eventsOf(store, TICKET)).toEqual([]);
+  });
+
+  test('events from before this version get it from their key, and a trigger says that it is not known', () => {
+    const layout = place();
+    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    recordTicket(before, TICKET);
+    before.transaction(db => {
+      for (const [key, kind] of [['trigger-70012', 'triggered'], ['comment-6001', 'comment'], ['approval-comment-6002', 'approval'], ['approval-label-9001', 'approval'],
+        ['review-3001', 'review'], ['merged-9002', 'merged'], ['closed-9003', 'closed'], ['ticket-closed-9004', 'ticket-closed']]) {
+        db.run(
+          `INSERT INTO event (tracker, key, ticket_id, thread, kind, actor, happened_at, state, recorded_at) VALUES (?, ?, 1, '12', ?, 501, '2026-01-05T08:00:01Z', 'new', '')`,
+          [TICKET.tracker, key!, kind!]
+        );
+      }
+    });
+    before.close();
+    const store = openStore(layout);
+    expect(eventsOf(store, TICKET).map(({ key, via, comment }) => [key, via, comment ?? null])).toEqual([
+      ['trigger-70012', null, null], ['comment-6001', 'comment', 'comment-6001'], ['approval-comment-6002', 'comment', 'comment-6002'],
+      ['approval-label-9001', 'label', null], ['review-3001', 'review', null], ['merged-9002', 'merge', null], ['closed-9003', 'close', null],
+      ['ticket-closed-9004', 'close', null],
+    ]);
+  });
+});
+
+describe('set aside', () => {
+  const event = (key: string, more: Partial<NewEvent> = {}): NewEvent => ({
+    tracker: TICKET.tracker, key, ticket: TICKET, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:01Z', via: 'comment', ...more,
+  });
+
+  test('an event set aside is no longer handed out, cannot be done, and is still listed', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    recordEvent(store, event('comment-1'));
+    recordEvent(store, event('comment-2'));
+    const [first] = newEvents(store);
+    expect(store.transaction(db => setAsideIn(db, first!.id))).toBe(true);
+    expect(store.transaction(db => setAsideIn(db, first!.id))).toBe(false);
+    expect(finishEvent(store, first!.id)).toBe(false);
+    expect(newEvents(store).map(({ key }) => key)).toEqual(['comment-2']);
+    expect(eventsOf(store, TICKET).map(({ key, state }) => [key, state])).toEqual([['comment-1', 'set-aside'], ['comment-2', 'new']]);
+  });
+
+  test('a done event stays done', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    recordEvent(store, event('comment-3'));
+    const [only] = newEvents(store);
+    finishEvent(store, only!.id);
+    expect(store.transaction(db => setAsideIn(db, only!.id))).toBe(false);
+    expect(eventsOf(store, TICKET)[0]!.state).toBe('done');
+  });
+});
+
+describe('circuit breaker', () => {
+  const HOUR = 3_600_000;
+  const T0 = Date.parse('2026-01-05T08:00:00Z');
+  const limits: Limits = { runs: { hour: 2, day: 3 }, comments: { hour: 3, day: 5 } };
+  const ready = () => {
+    const layout = place();
+    const store = openStore(layout);
+    recordTicket(store, TICKET);
+    recordTicket(store, PR);
+    return { layout, store };
+  };
+  const refusal = (work: () => void): Paused => {
+    try {
+      work();
+    } catch (error) {
+      expect(error).toBeInstanceOf(Paused);
+      return error as Paused;
+    }
+    throw new Error('It was not refused');
+  };
+
+  test('comments: the hour, then a pause that refuses everything, with the reason', () => {
+    const { store } = ready();
+    for (const minute of [0, 10, 20]) count(store, TICKET, 'comment', limits, T0 + minute * 60_000);
+    const paused = refusal(() => count(store, TICKET, 'comment', limits, T0 + 30 * 60_000));
+    expect([paused.reason, paused.justNow]).toEqual(['comments', true]);
+    expect(paused.message).toContain('wozka resume github.com/acme/webshop/12');
+    expect(pauseOf(store, TICKET)).toEqual({ reason: 'comments', pausedAt: new Date(T0 + 30 * 60_000).toISOString(), noticed: false });
+    // Paused, runs are refused too, and this call did not pause it.
+    expect(refusal(() => count(store, TICKET, 'run', limits, T0 + 31 * 60_000)).justNow).toBe(false);
+    // Another ticket is as it was.
+    count(store, PR, 'comment', limits, T0 + 31 * 60_000);
+    expect(pauseOf(store, PR)).toBeUndefined();
+  });
+
+  test('an hour later there is room again, until the day is full', () => {
+    const { store } = ready();
+    count(store, TICKET, 'run', limits, T0);
+    count(store, TICKET, 'run', limits, T0 + 1000);
+    count(store, TICKET, 'run', limits, T0 + HOUR + 2000);
+    expect(refusal(() => count(store, TICKET, 'run', limits, T0 + 3 * HOUR)).reason).toBe('runs');
+  });
+
+  test('the day passes, and runs and comments are counted apart', () => {
+    const { store } = ready();
+    for (let n = 0; n < 5; n++) count(store, TICKET, 'comment', limits, T0 + n * HOUR);
+    count(store, TICKET, 'run', limits, T0 + 5 * HOUR);
+    count(store, TICKET, 'comment', limits, T0 + 24 * HOUR + 1);
+    expect(pauseOf(store, TICKET)).toBeUndefined();
+  });
+
+  test('resume ends the pause, says how many events wait, and what came before no longer counts', () => {
+    const { store } = ready();
+    for (let n = 0; n < 3; n++) count(store, TICKET, 'comment', limits);
+    refusal(() => count(store, TICKET, 'comment', limits));
+    recordEvent(store, { tracker: TICKET.tracker, key: 'comment-1', ticket: TICKET, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:01Z', via: 'comment' });
+    expect(resume(store, TICKET)).toEqual({ wasPaused: true, waiting: 1 });
+    expect(pauseOf(store, TICKET)).toBeUndefined();
+    for (let n = 0; n < 3; n++) count(store, TICKET, 'comment', limits);
+    expect(resume(store, PR)).toEqual({ wasPaused: false, waiting: 0 });
+  });
+
+  test('the notice is claimed once per pause', () => {
+    const { store } = ready();
+    expect(claimNotice(store, TICKET)).toBe(false);
+    for (let n = 0; n < 3; n++) count(store, TICKET, 'comment', limits);
+    refusal(() => count(store, TICKET, 'comment', limits));
+    expect(claimNotice(store, TICKET)).toBe(true);
+    expect(claimNotice(store, TICKET)).toBe(false);
+    expect(pauseOf(store, TICKET)?.noticed).toBe(true);
+    resume(store, TICKET);
+    for (let n = 0; n < 3; n++) count(store, TICKET, 'comment', limits);
+    refusal(() => count(store, TICKET, 'comment', limits));
+    expect(claimNotice(store, TICKET)).toBe(true);
+  });
+
+  test('a pause and the counts survive a restart, and paused tickets are listed', () => {
+    const { layout, store } = ready();
+    for (let n = 0; n < 2; n++) count(store, TICKET, 'run', limits);
+    refusal(() => count(store, TICKET, 'run', limits));
+    store.close();
+    const again = openStore(layout);
+    expect(pauseOf(again, TICKET)?.reason).toBe('runs');
+    expect(pausedTickets(again)).toMatchObject([{ ticket: TICKET, reason: 'runs', noticed: false }]);
+    resume(again, TICKET);
+    expect(pausedTickets(again)).toEqual([]);
+  });
+
+  test('of two processes at the last free place, exactly one gets it, and the other pauses the ticket', async () => {
+    const { layout, store } = ready();
+    for (let n = 0; n < 2; n++) count(store, TICKET, 'comment', limits);
+    const moment = Date.now() + 800;
+    const code = `const store = openStore(layout); at(${moment});
+      try { count(store, ${JSON.stringify(TICKET)}, 'comment', ${JSON.stringify(limits)}); console.log('counted'); }
+      catch (error) { console.log(error instanceof Paused ? 'paused' : String(error)); }`;
+    const answers = await Promise.all([run(layout.home, code), run(layout.home, code)]);
+    expect(answers.map(({ stdout }) => stdout.trim()).sort()).toEqual(['counted', 'paused']);
+    expect(pauseOf(store, TICKET)?.reason).toBe('comments');
+  });
+
+  test('the defaults', () => {
+    const { store } = ready();
+    for (let n = 0; n < 10; n++) count(store, TICKET, 'comment', DEFAULT_LIMITS);
+    expect(refusal(() => count(store, TICKET, 'comment', DEFAULT_LIMITS)).reason).toBe('comments');
   });
 });

@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { checkConfig, ConfigError, EXAMPLE, readMachineConfig } from '../src/config/machine.ts';
+import { existsSync } from 'node:fs';
+import { checkConfig, ConfigError, DEFAULT_LIMITS, EXAMPLE, readLimits, readMachineConfig } from '../src/config/machine.ts';
 import { tempDir } from './helpers.ts';
 
 const write = (text: string, mode = 0o600) => {
@@ -48,14 +49,16 @@ describe('what it holds so far', () => {
     expect(readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n'))).toEqual({
       projects: [{ repo: 'github.com/acme/webshop', people: [] }],
       trigger: { label: 'wozka', mode: 'label+assignee' }, labels: { approved: 'approved' }, interval: 30,
+      limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } },
     });
   });
 
   test('every key', () => {
-    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\n';
+    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\n';
     expect(readMachineConfig(write(text))).toEqual({
       projects: [{ repo: 'github.com/acme/webshop', people: ['rui-acme', 'ana-acme'] }],
       trigger: { label: 'factory', mode: 'label' }, labels: { approved: 'ok' }, interval: 60,
+      limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } },
     });
   });
 
@@ -65,6 +68,9 @@ describe('what it holds so far', () => {
     expect(examples).toHaveLength(2);
     expect(examples[0]).toBe(EXAMPLE);
     for (const text of examples) expect(checkConfig(Bun.YAML.parse(text)).projects.length).toBeGreaterThan(0);
+    // The example with every key shows the limits, and they are the defaults.
+    expect(Bun.YAML.parse(examples[1]!)).toHaveProperty('limits');
+    expect(checkConfig(Bun.YAML.parse(examples[1]!)).limits).toEqual(DEFAULT_LIMITS);
   });
 });
 
@@ -120,5 +126,61 @@ describe('people are GitHub logins', () => {
   test('a list is per project', () => {
     const { projects } = readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme]\n  - repo: github.com/acme/api\n'));
     expect(projects).toEqual([{ repo: 'github.com/acme/webshop', people: ['rui-acme'] }, { repo: 'github.com/acme/api', people: [] }]);
+  });
+});
+
+describe('limits', () => {
+  const repo = 'projects: [{ repo: github.com/acme/webshop }]\n';
+
+  test('one limit, and the other three are the defaults', () => {
+    expect(readMachineConfig(write(`${repo}limits: { comments: { hour: 20 } }\n`)).limits).toEqual({ runs: { hour: 5, day: 20 }, comments: { hour: 20, day: 40 } });
+  });
+
+  test('a limit of nothing, or of no whole number, is refused with its key', () => {
+    expect(refusal(`${repo}limits: { runs: { day: 0 } }\n`)).toContain('`limits.runs.day`');
+    expect(refusal(`${repo}limits: { comments: { hour: 2.5 } }\n`)).toContain('`limits.comments.hour`');
+    expect(refusal(`${repo}limits: { comments: { hour: "3" } }\n`)).toContain('whole number');
+    expect(refusal(`${repo}limits: { runs: 5 }\n`)).toContain('`limits.runs`');
+  });
+
+  test('an hour above the day is refused, also against the default day', () => {
+    const message = refusal(`${repo}limits: { comments: { hour: 50 } }\n`);
+    expect(message).toContain('`limits.comments.hour`');
+    expect(message).toContain('40');
+    expect(refusal(`${repo}limits: { runs: { hour: 9, day: 8 } }\n`)).toContain('`limits.runs.hour`');
+    expect(readMachineConfig(write(`${repo}limits: { runs: { hour: 8, day: 8 } }\n`)).limits.runs).toEqual({ hour: 8, day: 8 });
+  });
+
+  test('a key under limits the factory does not know is refused', () => {
+    expect(refusal(`${repo}limits: { reviews: { hour: 1 } }\n`)).toContain('`reviews`');
+    expect(refusal(`${repo}limits: { runs: { week: 1 } }\n`)).toContain('`week`');
+  });
+
+  test('readLimits: the defaults without a file', () => {
+    const path = join(tempDir(), 'config.yaml');
+    expect(existsSync(path)).toBe(false);
+    expect(readLimits(path)).toEqual(DEFAULT_LIMITS);
+    // A copy: changing it changes no default.
+    readLimits(path).runs.hour = 99;
+    expect(DEFAULT_LIMITS.runs.hour).toBe(5);
+  });
+
+  test('readLimits reads the file again at each call', () => {
+    const path = write(`${repo}limits: { comments: { hour: 3 } }\n`);
+    expect(readLimits(path).comments.hour).toBe(3);
+    writeFileSync(path, `${repo}limits: { comments: { hour: 12 } }\n`);
+    expect(readLimits(path).comments.hour).toBe(12);
+  });
+
+  test('readLimits refuses a file with a mistake, with the message wozka watch gives', () => {
+    const path = write(`${repo}limits: { comments: { hour: 3 } }\npeple: []\n`);
+    let watchSays = '';
+    try {
+      readMachineConfig(path);
+    } catch (error) {
+      watchSays = (error as Error).message;
+    }
+    expect(watchSays).toContain('`peple`');
+    expect(() => readLimits(path)).toThrow(watchSays);
   });
 });

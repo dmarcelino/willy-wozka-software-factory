@@ -425,6 +425,8 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
         if (pathname.startsWith('/api/')) {
           const answer = await api(request, pathname.slice('/api'.length), searchParams, text);
           answered.push(`${answer.status} ${request.method} ${pathname}`);
+          // GitHub sends its time with every answer: here the stand-in's clock.
+          if (!answer.headers.has('date')) answer.headers.set('date', new Date(clock).toUTCString());
           return answer;
         }
         const own = `/${name}.git`;

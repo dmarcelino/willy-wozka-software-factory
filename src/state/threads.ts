@@ -14,18 +14,29 @@ export interface Thread extends Ref {
   kind: ThreadKind;
   /** Until the poller sees it merged or closed. */
   open: boolean;
+  /**
+   * From when the factory knows it, by GitHub's clock where GitHub said its time. What happened there before starts
+   * nothing. Unknown for a thread recorded before this was kept: it counts from its ticket's trigger.
+   */
+  recordedAt?: string | undefined;
 }
 
-/** Records a thread of a ticket. Once is enough; a thread of another ticket is refused and nothing changes. */
-export function recordThread(store: Store, thread: Ref, ticket: Ref, kind: ThreadKind): void {
-  store.transaction(db => recordThreadIn(db, thread, ticket, kind));
+const TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/;
+
+/**
+ * Records a thread of a ticket, known from `recordedAt`. Once is enough, and recording it again changes nothing, also
+ * not when it was recorded; a thread of another ticket is refused and nothing changes.
+ */
+export function recordThread(store: Store, thread: Ref, ticket: Ref, kind: ThreadKind, recordedAt: string): void {
+  store.transaction(db => recordThreadIn(db, thread, ticket, kind, recordedAt));
 }
 
-export function recordThreadIn(db: Database, { tracker, key }: Ref, ticket: Ref, kind: ThreadKind): void {
+export function recordThreadIn(db: Database, { tracker, key }: Ref, ticket: Ref, kind: ThreadKind, recordedAt: string): void {
   assertThread({ tracker, key });
   if (!THREAD_KINDS.includes(kind)) throw new Error(`"${kind}" is not a kind of thread`);
+  if (!TIME.test(recordedAt)) throw new Error('This is not a time, so the thread was not recorded');
   const id = ticketId(db, ticket);
-  db.run('INSERT INTO thread (tracker, key, ticket_id, kind, open) VALUES (?, ?, ?, ?, 1) ON CONFLICT DO NOTHING', [tracker, key, id, kind]);
+  db.run('INSERT INTO thread (tracker, key, ticket_id, kind, open, recorded_at) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT DO NOTHING', [tracker, key, id, kind, recordedAt]);
   const owner = db.query<{ ticket_id: number }, [string, string]>('SELECT ticket_id FROM thread WHERE tracker = ? AND key = ?').get(tracker, key)!;
   if (owner.ticket_id !== id) throw new Error(`#${key} of ${tracker} belongs to another ticket, so it was not recorded for ticket ${ticket.key}`);
 }
@@ -37,13 +48,16 @@ export function findThread(store: Store, thread: Ref): Thread | undefined {
 
 export function findThreadIn(db: Database, { tracker, key }: Ref): Thread | undefined {
   const row = db
-    .query<{ tracker: string; key: string; kind: ThreadKind; open: number; ticket_tracker: string; ticket_key: string }, [string, string]>(
-      `SELECT thread.tracker, thread.key, thread.kind, thread.open, ticket.tracker AS ticket_tracker, ticket.key AS ticket_key
+    .query<{ tracker: string; key: string; kind: ThreadKind; open: number; recorded_at: string | null; ticket_tracker: string; ticket_key: string }, [string, string]>(
+      `SELECT thread.tracker, thread.key, thread.kind, thread.open, thread.recorded_at, ticket.tracker AS ticket_tracker, ticket.key AS ticket_key
        FROM thread JOIN ticket ON ticket.id = thread.ticket_id WHERE thread.tracker = ? AND thread.key = ?`
     )
     .get(tracker, key);
   if (row === null) return undefined;
-  return { tracker: row.tracker, key: row.key, kind: row.kind, open: row.open === 1, ticket: findTicketIn(db, { tracker: row.ticket_tracker, key: row.ticket_key })! };
+  return {
+    tracker: row.tracker, key: row.key, kind: row.kind, open: row.open === 1, ticket: findTicketIn(db, { tracker: row.ticket_tracker, key: row.ticket_key })!,
+    ...(row.recorded_at !== null && { recordedAt: row.recorded_at }),
+  };
 }
 
 /** The threads of a ticket, the oldest first. */

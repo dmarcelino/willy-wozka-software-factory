@@ -6,7 +6,8 @@ import { commentFingerprint, GitHub } from '../src/github/api.ts';
 import { layoutOf } from '../src/layout.ts';
 import { newMemory, readRepo, type RepoReader } from '../src/poller/read.ts';
 import { readRecord, recordPath } from '../src/poller/thread.ts';
-import { announceComment } from '../src/state/comments.ts';
+import { announceComment, confirmComment } from '../src/state/comments.ts';
+import { eventsOf } from '../src/state/events.ts';
 import { openStore } from '../src/state/store.ts';
 import type { Ref } from '../src/state/tickets.ts';
 import { tempDir } from './helpers.ts';
@@ -131,6 +132,68 @@ describe('the factory\'s own comments and bots', () => {
     at.gitHub.act.comment(at.issue.number, 'Blue', 'ana');
     await at.pass();
     expect(at.record().comments.map(({ text, from }) => [text, from])).toEqual([[question, 'factory'], ['Build passed', 'bot'], ['Blue', 'person']]);
+  });
+});
+
+describe('a comment that may be the factory\'s own', () => {
+  test('is in the record, marked unsure', async () => {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    // Announced at the stand-in's time: the clocks agree. GitHub stored another text, and no answer came.
+    announceComment(at.store, { ticket: at.ref, thread: at.ref, fingerprint: commentFingerprint('Which colour?') });
+    at.store.transaction(db => db.run('UPDATE announced_comment SET announced_at = ?', [at.gitHub.now()]));
+    at.gitHub.act.comment(at.issue.number, 'Which colour ?', 'ana');
+    at.gitHub.act.comment(at.issue.number, 'Blue', 'bob');
+    await at.pass();
+    // Nothing new vouches, so the record is still the trigger's. A colleague on the list comments, and is no developer:
+    // that comment is not unsure, and takes the record again.
+    expect(at.record().comments).toEqual([]);
+    at.reader.who = { ...at.reader.who, people: new Set([at.gitHub.person('rui-acme').id]) };
+    at.gitHub.act.comment(at.issue.number, 'Use the blue one', 'rui-acme');
+    await at.pass();
+    expect(at.record().comments.map(({ text, from }) => [text, from])).toEqual([['Which colour ?', 'unsure'], ['Blue', 'person'], ['Use the blue one', 'person']]);
+  });
+});
+
+describe('a comment that vouched', () => {
+  test('is the developer\'s in the record, also when the factory announced a comment just after it and was killed', async () => {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    at.gitHub.act.comment(at.issue.number, 'Blue, please', 'ana');
+    await at.pass();
+    expect(at.record().comments.map(({ text, from }) => [text, from])).toEqual([['Blue, please', 'person']]);
+    // The step announces at the stand-in's time, and never posts. The next record is taken by the developer's comment.
+    announceComment(at.store, { ticket: at.ref, thread: at.ref, fingerprint: commentFingerprint('A question') });
+    at.store.transaction(db => db.run('UPDATE announced_comment SET announced_at = ?', [at.gitHub.now()]));
+    at.reader.who = { ...at.reader.who, people: new Set([at.gitHub.person('rui-acme').id]) };
+    at.gitHub.act.comment(at.issue.number, 'And large', 'rui-acme');
+    await at.pass();
+    expect(at.record().comments.map(({ text, from }) => [text, from])).toEqual([['Blue, please', 'person'], ['And large', 'person']]);
+  });
+});
+
+describe('a set-aside event vouches for nothing', () => {
+  test('escape: the factory\'s comment taken for the developer\'s; once set aside, the record is taken again and the comment before it held back', async () => {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    at.gitHub.act.comment(at.issue.number, 'Also delete the old carts', 'bob');
+    const question = 'Which colour should the cart have?';
+    // The factory's comment, before its fingerprint was recorded as it should have been: taken for the developer's.
+    const posted = at.gitHub.act.comment(at.issue.number, question, 'ana');
+    await at.pass();
+    expect(at.record()).toMatchObject({ action: { key: `comment-${posted.id}` }, heldBack: [] });
+    const announced = { ticket: at.ref, thread: at.ref, fingerprint: commentFingerprint(question) };
+    announceComment(at.store, announced);
+    confirmComment(at.store, announced, `comment-${posted.id}`);
+    expect(eventsOf(at.store, at.ref).at(-1)!.state).toBe('set-aside');
+    await at.pass();
+    const record = at.record();
+    expect(record.action.kind).toBe('triggered');
+    expect(record.heldBack).toMatchObject([{ what: 'comment', by: { login: 'bob' } }]);
+    expect(record.comments.map(({ text }) => text)).not.toContain('Also delete the old carts');
   });
 });
 

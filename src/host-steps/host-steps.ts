@@ -1,4 +1,5 @@
-import { commentFingerprint, GitHub, GitHubError, type PullRequest } from '../github/api.ts';
+import { readLimits } from '../config/machine.ts';
+import { commentFingerprint, GitHub, GitHubError, type PullRequest, secondOf } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import type { Author } from '../git.ts';
 import { macKeychain } from '../keychain.ts';
@@ -6,7 +7,10 @@ import { type AgentFile, MissingFile, readAgentFile, removeAgentFile } from '../
 import { assertNoSecret, type KnownSecrets, secretsIn } from '../outgoing/secrets.ts';
 import { Outgoing } from '../outgoing/text.ts';
 import { type SandboxOptions, type Work, withWork } from '../sandbox/ticket-sandbox.ts';
-import { announceComment, confirmComment, withdrawComment } from '../state/comments.ts';
+import { commentOf } from '../poller/items.ts';
+import { isApprovalText, UNSURE_AFTER_MS, UNSURE_BEFORE_MS } from '../poller/rules.ts';
+import { claimNotice, Paused, pauseOf } from '../state/breaker.ts';
+import { type Announcement, announceComment, confirmComment, isOwnIn, pendingAnnouncements, seenUnconfirmed, withdrawComment } from '../state/comments.ts';
 import { recordThread } from '../state/threads.ts';
 import type { Ref } from '../state/tickets.ts';
 import { type CommitResult, commitWorktree, hasChanges } from '../worktree/commit.ts';
@@ -62,9 +66,11 @@ export async function openPullRequest(options: HostStepOptions, ticket: Ref, { t
     const open = await gitHub.openPullRequest(branch, base);
     // Before the text is read: it is gone when the step was killed at its very end and is repeated.
     if (open !== undefined) {
-      recordThread(options.store, { tracker: repo, key: String(open.number) }, ticket, 'pull-request');
+      const { answeredAt, ...found } = open;
+      // From GitHub's time of this answer on: what happened in it before starts nothing.
+      recordThread(options.store, { tracker: repo, key: String(open.number) }, ticket, 'pull-request', answeredAt ?? secondOf(Date.now()));
       removeAgentFile(folder, name);
-      return { ...open, created: false };
+      return { ...found, created: false };
     }
     const file = readAgentFile(folder, name);
     const [first = '', ...rest] = file.text.trimStart().split('\n');
@@ -74,9 +80,10 @@ export async function openPullRequest(options: HostStepOptions, ticket: Ref, { t
     for (const part of [title, text]) assertNoSecret(secrets, part, name);
     const made = await gitHub.createPullRequest({ branch, base, title, text, draft });
     // So that the poller follows its comments, reviews, merge and close. Killed before this, the repeated step finds it.
-    recordThread(options.store, { tracker: repo, key: String(made.number) }, ticket, 'pull-request');
+    const { answeredAt, ...opened } = made;
+    recordThread(options.store, { tracker: repo, key: String(made.number) }, ticket, 'pull-request', answeredAt ?? secondOf(Date.now()));
     file.remove();
-    return { ...made, created: true };
+    return { ...opened, created: true };
   });
 }
 
@@ -96,22 +103,102 @@ export async function postComment(options: HostStepOptions, ticket: Ref, { text:
     const text = Outgoing.comment(file.text, place);
     if (text.text === '') throw new Error(`${name} is empty. Nothing was posted.`);
     assertNoSecret(secrets, text, name);
+    // The poller would take it for an approval by the developer, whose account the factory posts with.
+    if (isApprovalText(text.text)) throw new Error(`${name} says only "approved", which would read as an approval of the developer's. Nothing was posted.`);
     const announced = { ticket, thread: { tracker: place, key: String(number) }, fingerprint: commentFingerprint(text.text) };
-    // Before it is posted: the poller can see it before the answer is here.
-    announceComment(options.store, announced);
-    let id: string;
-    try {
-      id = await gitHub.comment(number, text);
-    } catch (error) {
-      // Or it was never sent. After anything else it can be there, and would then have to be known as the factory's.
-      if (error instanceof GitHubError && error.refused) withdrawComment(options.store, announced);
-      throw error;
+
+    // A repeated step: the first one may have been posted without its id being recorded.
+    const first = await firstPosted(options, gitHub, announced, number);
+    if (first !== undefined) {
+      confirmComment(options.store, announced, first);
+      file.remove();
+      return { id: first };
     }
-    confirmComment(options.store, announced, id);
+
+    // Read at each comment, so that a limit the developer changed counts at once.
+    const limits = readLimits(options.layout.config);
+    try {
+      // Before it is posted: the poller can see it before the answer is here. It counts from here on.
+      announceComment(options.store, announced, limits);
+    } catch (error) {
+      if (!(error instanceof Paused)) throw error;
+      const failed = await noticePause(options, ticket, announced.thread);
+      throw new Paused(error.ticket, error.reason, error.justNow, failed);
+    }
+    const id = await posted(options, gitHub, announced, number, text);
     file.remove();
     return { id };
   });
 }
+
+/** Posts a comment that was announced, and records its id. Withdraws it when GitHub clearly refused it. */
+async function posted(options: HostStepOptions, gitHub: GitHub, announced: Announcement, number: number, text: Outgoing<'text'>): Promise<string> {
+  let id: string;
+  try {
+    id = await gitHub.comment(number, text);
+  } catch (error) {
+    // Or it was never sent. After anything else it can be there, and would then have to be known as the factory's.
+    if (error instanceof GitHubError && error.refused) withdrawComment(options.store, announced);
+    throw error;
+  }
+  confirmComment(options.store, announced, id);
+  return id;
+}
+
+/**
+ * The comment that an earlier try of this step posted without recording its id. Either the poller recognised it by its
+ * fingerprint meanwhile, or the same text was announced in the thread and neither confirmed nor withdrawn: then it is a
+ * comment from the token owner's account with that fingerprint, created from a minute before to five minutes after
+ * such an announcement, as for the poller's unsure window, and not known as the factory's already. Two calls, only for
+ * a repeated step.
+ */
+async function firstPosted(options: HostStepOptions, gitHub: GitHub, { thread, fingerprint }: Announcement, number: number): Promise<string | undefined> {
+  const seen = seenUnconfirmed(options.store, thread, fingerprint);
+  if (seen !== undefined) return seen;
+  const pending = pendingAnnouncements(options.store, thread, fingerprint).map(at => Date.parse(at));
+  if (pending.length === 0) return undefined;
+  const owner = await gitHub.tokenOwner();
+  const listed = await gitHub.list(`/issues/${number}/comments?per_page=100`);
+  if (!listed.modified) return undefined;
+  const near = (created: number) => pending.some(at => created >= at - UNSURE_BEFORE_MS && created <= at + UNSURE_AFTER_MS);
+  for (const comment of listed.items.map(item => commentOf(item, number))) {
+    const id = `comment-${comment.id}`;
+    if (comment.author?.id !== owner.id || !near(Date.parse(comment.createdAt)) || commentFingerprint(comment.body) !== fingerprint) continue;
+    // One that is known by its id is another comment of the factory's, with the same text.
+    if (!options.store.transaction(db => isOwnIn(db, thread.tracker, id))) return id;
+  }
+  return undefined;
+}
+
+/**
+ * Posts the notice of a ticket's pause, once per pause: fixed text of the factory, on the ticket's issue, or for a
+ * ticket that is no issue on GitHub, on the thread it was going to post in. Says why when it was not posted, and
+ * returns undefined when it was, or when it was posted or claimed before. For piece 12 too, whose check before a run
+ * can pause a ticket.
+ */
+export async function noticePause(options: HostStepOptions, ticket: Ref, otherwise?: Ref): Promise<string | undefined> {
+  const pause = pauseOf(options.store, ticket);
+  if (pause === undefined || !claimNotice(options.store, ticket)) return undefined;
+  const isIssue = /^github\.com\/[^/]+\/[^/]+$/.test(ticket.tracker) && /^[1-9]\d*$/.test(ticket.key);
+  const thread = isIssue ? ticket : otherwise;
+  if (thread === undefined) return 'There was no issue or pull request on GitHub to post the notice of the pause on.';
+  const announced = { ticket, thread, fingerprint: '' };
+  try {
+    const gitHub = gitHubFor(options, thread.tracker);
+    const text = Outgoing.comment(noticeText(ticket, pause.reason), thread.tracker);
+    announced.fingerprint = commentFingerprint(text.text);
+    announceComment(options.store, announced, 'notice');
+    await posted(options, gitHub, announced, Number(thread.key), text);
+    return undefined;
+  } catch (error) {
+    return `The notice of the pause could not be posted on #${thread.key}: ${(error as Error).message}`;
+  }
+}
+
+/** The notice of a pause. It names the ticket as `wozka resume` takes it, and holds nothing of an agent or of GitHub. */
+export const noticeText = ({ tracker, key }: Ref, reason: 'runs' | 'comments'): string =>
+  `The Willy Wozka software factory paused its work on this ticket: it ${reason === 'runs' ? 'started more runs for it' : 'posted more comments here'} than it allows in an hour or a day. ` +
+  `Nothing more happens until the developer runs \`wozka resume ${tracker}/${key}\` on their machine.`;
 
 /** No agent works on the ticket meanwhile, and every value that one could have seen is known. */
 async function step<T>(options: HostStepOptions, ticket: Ref, work: (place: Work, secrets: KnownSecrets) => Promise<T>): Promise<T> {

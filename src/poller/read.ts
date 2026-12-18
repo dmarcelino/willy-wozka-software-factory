@@ -1,13 +1,13 @@
 import type { Database } from 'bun:sqlite';
 import { type Account, commentFingerprint, type GitHub, GitHubError, type Listed, type Rights } from '../github/api.ts';
 import type { Layout } from '../layout.ts';
-import { isOwnComment } from '../state/comments.ts';
+import { isOwnComment, openAnnouncements } from '../state/comments.ts';
 import { eventsOf, feedIn, feedOf, isKnownEvent, keepFeedIn, type NewEvent, recordEventIn } from '../state/events.ts';
 import type { Store } from '../state/store.ts';
 import { findThread, findThreadIn, openPullRequestsIn, recordThreadIn, setThreadOpen, type Thread } from '../state/threads.ts';
 import { openTickets, type Ref, recordTicketIn } from '../state/tickets.ts';
 import { type CommentItem, commentOf, headOf, issueEventOf, issueOf, reviewOf } from './items.ts';
-import { commentDecision, type Decision, type Labels, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from './rules.ts';
+import { commentDecision, type Decision, type Labels, mayBeOwn, ownCommentId, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from './rules.ts';
 import { holdBack, readRecord, takeRecord } from './thread.ts';
 
 // One pass over one repo: docs/poller.md. It reads GitHub's lists, records what counts as events, and keeps where it
@@ -79,7 +79,8 @@ export async function readRepo(reader: RepoReader): Promise<Recorded[]> {
 async function vouchFor(pass: Pass): Promise<void> {
   const { reader } = pass;
   for (const ticket of openTickets(reader.store).filter(({ tracker }) => tracker.toLowerCase() === reader.repo.toLowerCase())) {
-    const last = eventsOf(reader.store, ticket).filter(({ kind }) => kind === 'triggered' || kind === 'comment').at(-1);
+    // An event set aside, such as a comment of the factory's own taken for the developer's, vouches for nothing.
+    const last = eventsOf(reader.store, ticket).filter(({ kind, state }) => (kind === 'triggered' || kind === 'comment') && state !== 'set-aside').at(-1);
     if (last === undefined || readRecord(reader, ticket)?.action.key === last.key) continue;
     const by = pass.vouch.get(last.key)?.by ?? (last.actor === null ? null : { id: last.actor, login: undefined });
     await takeRecord(reader, ticket, { key: last.key, kind: last.kind === 'triggered' ? 'triggered' : 'comment', by, at: last.happenedAt });
@@ -132,6 +133,15 @@ function ticketSince(store: Store, ticket: Thread['ticket']): string {
   return trigger?.happenedAt ?? new Date(ticket.createdAt).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
+/**
+ * GitHub's time from which one thread is the factory's: the later of its ticket's start and when the thread was
+ * recorded. What happened in a thread before the factory knew it starts nothing.
+ */
+export function threadSince(store: Store, thread: Thread): string {
+  const ticket = ticketSince(store, thread.ticket);
+  return thread.recordedAt !== undefined && thread.recordedAt > ticket ? thread.recordedAt : ticket;
+}
+
 async function headOfPull(pass: Pass, number: number): Promise<string> {
   const known = pass.heads.get(number);
   if (known !== undefined) return known;
@@ -145,6 +155,7 @@ function toEvent(pass: Pass, decision: Extract<Decision, { result: 'event' }>, t
   return {
     tracker: pass.reader.repo, key: decision.key, ticket, thread: String(decision.thread), kind: decision.kind,
     actor: decision.actor?.id ?? null, happenedAt: decision.at, ...(commit !== undefined && { commit }),
+    via: decision.via, ...(decision.comment !== undefined && { comment: decision.comment }),
   };
 }
 
@@ -158,7 +169,8 @@ function record(pass: Pass, found: Found, keep: (db: Database) => void): void {
       if (ticket !== undefined) {
         // A ticket is triggered once, also one that has ended.
         if (!recordTicketIn(db, event.ticket).created) continue;
-        recordThreadIn(db, ticket.thread, event.ticket, ticket.kind);
+        // The ticket's own issue is the factory's from its trigger.
+        recordThreadIn(db, ticket.thread, event.ticket, ticket.kind, event.happenedAt);
       }
       if (findThreadIn(db, { tracker: event.tracker, key: event.thread }) === undefined && ticket === undefined) continue;
       if (recordEventIn(db, event)) fresh.push({ repo: reader.repo, thread: Number(event.thread), kind: event.kind, key: event.key, by, ticket: event.ticket });
@@ -297,9 +309,10 @@ async function decideComment(pass: Pass, comment: CommentItem): Promise<{ decisi
   const ref = { tracker: repo, key: String(comment.number) };
   const thread = findThread(store, ref);
   if (thread === undefined) return undefined;
-  const own = isOwnComment(store, ref, { id: `comment-${comment.id}`, fingerprint: commentFingerprint(comment.body) });
+  const own = isOwnComment(store, ref, { id: ownCommentId(comment.id), fingerprint: commentFingerprint(comment.body) });
+  const unsure = !own && mayBeOwn(comment, who, openAnnouncements(store, ref));
   const known = isKnownEvent(store, repo, `comment-${comment.id}`) || isKnownEvent(store, repo, `approval-comment-${comment.id}`);
-  const decision = commentDecision(comment, { thread: thread.kind, own, known, since: ticketSince(store, thread.ticket) }, who);
+  const decision = commentDecision(comment, { thread: thread.kind, own, unsure, known, since: threadSince(store, thread) }, who);
   if (decision.result !== 'event') return { decision, ticket: thread.ticket };
   const commit = decision.kind === 'approval' ? await headOfPull(pass, comment.number) : undefined;
   return { decision, event: toEvent(pass, decision, thread.ticket, commit), ticket: thread.ticket };
@@ -317,7 +330,7 @@ async function readReviews(pass: Pass): Promise<void> {
     if (!answer.modified) continue;
     const position = Number(feed?.position ?? 0);
     const reviews = answer.items.map(item => reviewOf(item, number)).filter(({ id }) => id > position);
-    const since = ticketSince(store, thread.ticket);
+    const since = threadSince(store, thread);
     const found: Found = { events: [], open: [] };
     let highest = position;
     for (const review of reviews) {

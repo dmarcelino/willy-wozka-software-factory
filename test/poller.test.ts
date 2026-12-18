@@ -58,13 +58,110 @@ async function place({ labels = BOTH }: { labels?: Labels } = {}) {
     const branch = `wozka/${ref.key}-cart`;
     await gitHub.git.text(['update-ref', `refs/heads/${branch}`, 'refs/heads/main']);
     const pull = gitHub.act.pull({ head: branch, draft: true });
-    recordThread(store, { tracker: REPO, key: String(pull.number) }, ref, 'pull-request');
+    recordThread(store, { tracker: REPO, key: String(pull.number) }, ref, 'pull-request', pull.created_at);
     return pull;
   };
   return { gitHub, layout, store, reader, said, pass, kinds, ticket, pullOf, advance: (ms: number) => void (clock += ms) };
 }
 
 const lastEvent = (store: Store, ref: Ref) => eventsOf(store, ref).at(-1)!;
+
+/**
+ * Announces a comment as the host step does, at a time of the stand-in's clock: the clocks of this machine and of
+ * GitHub agree, as the docs ask. `minutesAgo` moves the announcement back.
+ */
+function announceAt(store: Store, gitHub: StandInGitHub, ref: Ref, thread: Ref, text: string, minutesAgo = 0): void {
+  announceComment(store, { ticket: ref, thread, fingerprint: commentFingerprint(text) });
+  const at = new Date(Date.parse(gitHub.now()) - minutesAgo * 60_000).toISOString();
+  store.transaction(db => db.run('UPDATE announced_comment SET announced_at = ? WHERE id = (SELECT max(id) FROM announced_comment)', [at]));
+}
+
+describe('when unsure whose a comment is, it is ignored', () => {
+  test('escape: the factory\'s comment changed by GitHub, while the factory had no answer, starts nothing', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    announceAt(at.store, at.gitHub, ref, ref, 'Which colour should the cart have?');
+    // GitHub stores it with another text, so its fingerprint does not match; the factory was killed before the id came.
+    const posted = at.gitHub.act.comment(Number(ref.key), 'Which colour should the cart have ?', 'ana');
+    expect(await at.kinds()).toEqual([]);
+    expect(at.said).toContain(`${REPO} #${ref.key}: ignored a comment that may be the factory's own (comment ${posted.id})`);
+    expect(at.said.join('\n')).not.toContain('colour');
+    expect(readRecord(at, ref)!.heldBack).toEqual([]);
+  });
+
+  test('control: the developer comments 10 minutes after that announcement', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    announceAt(at.store, at.gitHub, ref, ref, 'Which colour should the cart have?', 10);
+    at.gitHub.act.comment(Number(ref.key), 'Blue', 'ana');
+    expect(await at.kinds()).toEqual([`comment #${ref.key} by ana`]);
+  });
+
+  test('someone on the list who is not the developer, in that time, is not taken for the factory', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    announceAt(at.store, at.gitHub, ref, ref, 'Which colour should the cart have?');
+    at.gitHub.act.comment(Number(ref.key), 'Blue', 'rui-acme');
+    expect(await at.kinds()).toEqual([`comment #${ref.key} by rui-acme`]);
+  });
+
+  test('an announcement in another thread does not count', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    const pull = await at.pullOf(ref);
+    announceAt(at.store, at.gitHub, ref, { tracker: REPO, key: String(pull.number) }, 'Done, have a look');
+    at.gitHub.act.comment(Number(ref.key), 'Blue', 'ana');
+    expect(await at.kinds()).toEqual([`comment #${ref.key} by ana`]);
+  });
+});
+
+describe('a thread counts from when it was recorded', () => {
+  test('a pull request recorded late, found already open: what came before it was recorded starts nothing', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    const branch = `wozka/${ref.key}-cart`;
+    await at.gitHub.git.text(['update-ref', `refs/heads/${branch}`, 'refs/heads/main']);
+    const pull = at.gitHub.act.pull({ head: branch, draft: true });
+    at.gitHub.act.comment(pull.number, 'Use the blue one', 'ana');
+    await at.gitHub.act.review(pull.number, 'ana', 'COMMENTED');
+    // The host step finds it, and records it with GitHub's time of that answer.
+    recordThread(at.store, { tracker: REPO, key: String(pull.number) }, ref, 'pull-request', at.gitHub.now());
+    expect(await at.kinds()).toEqual([]);
+    at.gitHub.act.comment(pull.number, 'Now the green one', 'ana');
+    expect(await at.kinds()).toEqual([`comment #${pull.number} by ana`]);
+  });
+
+  test('a pull request the factory opens: the developer\'s comment a moment later is an event', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    const pull = await at.pullOf(ref);
+    at.gitHub.act.comment(pull.number, 'Looks good', 'ana');
+    expect(await at.kinds()).toEqual([`comment #${pull.number} by ana`]);
+  });
+});
+
+describe('an event says what caused it', () => {
+  test('two approvals: one by a label, one by a comment that it names', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    const pull = await at.pullOf(ref);
+    at.gitHub.act.label(pull.number, 'approved', 'ana');
+    const word = at.gitHub.act.comment(pull.number, 'approved', 'ana');
+    await at.pass();
+    expect(eventsOf(at.store, ref).filter(({ kind }) => kind === 'approval').map(({ via, comment }) => [via, comment])).toEqual([
+      ['label', undefined], ['comment', `comment-${word.id}`],
+    ]);
+  });
+
+  test('a trigger by the developer assigning it to themself after the label was added', async () => {
+    const at = await place();
+    const issue = at.gitHub.act.issue({ by: 'bob' });
+    at.gitHub.act.label(issue.number, 'wozka', 'ana');
+    at.gitHub.act.assign(issue.number, 'ana', 'ana');
+    await at.pass();
+    expect(eventsOf(at.store, { tracker: REPO, key: String(issue.number) })[0]).toMatchObject({ kind: 'triggered', via: 'assignment' });
+  });
+});
 
 describe('the poller is the only source of events, and only reads', () => {
   test('a pass with news records events and makes no call that writes', async () => {

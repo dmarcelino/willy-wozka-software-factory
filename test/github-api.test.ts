@@ -137,6 +137,19 @@ describe('calls', () => {
     expect(await as().openPullRequest('mine', 'main')).toBeUndefined();
   });
 
+  test('a pull request comes with GitHub\'s time of the answer, to the second, and without it when GitHub sends none', async () => {
+    const pull = { number: 7, html_url: 'x', head: { ref: 'mine', repo: { full_name: 'acme/webshop' } }, base: { ref: 'main' } };
+    answerWith(200, [pull], { date: 'Mon, 05 Jan 2026 08:00:07 GMT' });
+    expect(await as().openPullRequest('mine', 'main')).toMatchObject({ number: 7, answeredAt: '2026-01-05T08:00:07Z' });
+    answerWith(201, pull, { date: 'Mon, 05 Jan 2026 08:00:09 GMT' });
+    const made = await as().createPullRequest({ branch: 'mine', base: 'main', title: Outgoing.title('t'), text: text('x'), draft: false });
+    expect(made.answeredAt).toBe('2026-01-05T08:00:09Z');
+    for (const date of ['', 'not a date']) {
+      answerWith(200, [pull], { date });
+      expect((await as().openPullRequest('mine', 'main'))!.answeredAt).toBeUndefined();
+    }
+  });
+
   test('a comment has the same fingerprint when it comes back with other line breaks', () => {
     expect(commentFingerprint('a\r\nb\n\n')).toBe(commentFingerprint('a\nb'));
     expect(commentFingerprint('a\nb')).not.toBe(commentFingerprint('a b'));

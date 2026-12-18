@@ -31,6 +31,8 @@ export class GitHubError extends Error {
 export interface PullRequest {
   number: number;
   url: string;
+  /** GitHub's time of the answer that found or made it, to the second, when GitHub said it. */
+  answeredAt?: string | undefined;
 }
 
 /** A person or a bot on GitHub. The id stays when the login changes. */
@@ -124,19 +126,19 @@ export class GitHub {
   /** The open pull request from a branch of the repo, if there is one. */
   async openPullRequest(branch: string, base: string): Promise<PullRequest | undefined> {
     const query = new URLSearchParams({ state: 'open', head: `${this.owner}:${branch}`, base });
-    const { answer } = await this.call('GET', `/pulls?${query}`, { what: `Looking for a pull request of ${visible(branch)}`, right: 'Pull requests: read' });
+    const { answer, headers } = await this.call('GET', `/pulls?${query}`, { what: `Looking for a pull request of ${visible(branch)}`, right: 'Pull requests: read' });
     if (!Array.isArray(answer)) throw unreadable('Looking for a pull request');
     // GitHub leaves out a filter that it does not understand, and then shows all of them.
     const own = (answer as Record<string, any>[]).find(({ head, base: to }) => head?.ref === branch && to?.ref === base && head?.repo?.full_name?.toLowerCase() === this.fullName);
-    return own && pullRequestOf(own);
+    return own && { ...pullRequestOf(own), ...answered(headers) };
   }
 
   async createPullRequest({ branch, base, title, text, draft }: { branch: string; base: string; title: Outgoing<'title'>; text: Outgoing<'text'>; draft: boolean }): Promise<PullRequest> {
-    const { answer } = await this.call('POST', '/pulls', {
+    const { answer, headers } = await this.call('POST', '/pulls', {
       what: `Opening a pull request from ${visible(branch)} to ${visible(base)}`, right: 'Pull requests: write',
       body: { title: title.text, head: branch, base, body: text.text, draft, maintainer_can_modify: false },
     });
-    return pullRequestOf(answer);
+    return { ...pullRequestOf(answer), ...answered(headers) };
   }
 
   /** Posts a comment on an issue or a pull request, and returns its id. */
@@ -303,6 +305,15 @@ function dateOf(headers: Headers): number | undefined {
   const date = Date.parse(headers.get('date') ?? '');
   return Number.isFinite(date) ? date : undefined;
 }
+
+/** GitHub's time of an answer in the form of its own times, which have no fractions of a second. */
+function answered(headers: Headers): { answeredAt?: string } {
+  const date = dateOf(headers);
+  return date === undefined ? {} : { answeredAt: secondOf(date) };
+}
+
+/** A time in the form GitHub gives them, so that two can be compared as text. */
+export const secondOf = (ms: number): string => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 /** The address of the next page in a `Link` header. */
 function nextPage(link: string | null): string | undefined {

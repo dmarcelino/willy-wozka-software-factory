@@ -53,6 +53,24 @@ Options:
   -h, --help   Show this help
 ```
 
+### `wozka resume`
+
+The factory pauses a ticket when it starts more runs or posts more comments on it than the limits of your machine configuration allow, and says so on the ticket and in `wozka watch`. Only you end the pause, with `wozka resume 12`. Why, and the limits: "The circuit breaker" in [docs/poller.md](docs/poller.md).
+
+```
+Let the factory go on with a ticket that it paused
+
+The factory pauses a ticket when it starts more runs or posts more comments on it than the limits allow. Its runs and comments from before no longer count. The events of the ticket that came during the pause wait, and are handled afterwards. More: docs/poller.md.
+
+Usage: wozka resume <ticket> [options]
+
+Arguments:
+  ticket   Its key, such as 12. When two repos have that one: github.com/acme/webshop/12
+
+Options:
+  -h, --help   Show this help
+```
+
 ## Update
 
 ```bash

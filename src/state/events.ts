@@ -3,10 +3,22 @@ import { now, type Store } from './store.ts';
 import { type Ref, ticketId } from './tickets.ts';
 
 // What the poller found: docs/poller.md. An event is recorded once, by a key made of GitHub's own ids, and stays new
-// until whoever acts on it marks it done. The store holds no text: keys, ids, numbers, times, commits and tags.
+// until whoever acts on it marks it done or sets it aside. The store holds no text: keys, ids, numbers, times, commits
+// and tags.
 
 export const EVENT_KINDS = ['triggered', 'comment', 'approval', 'review', 'merged', 'closed', 'ticket-closed'] as const;
 export type EventKind = (typeof EVENT_KINDS)[number];
+
+/**
+ * How an event came. `kind` says what it means, `via` where it came from, and `comment` which comment caused it. Code
+ * that acts on events reads these, never the key.
+ */
+export const VIAS = ['label', 'assignment', 'comment', 'review', 'merge', 'close'] as const;
+export type Via = (typeof VIAS)[number];
+
+/** `new` until it is done, or set aside: then it starts nothing. */
+export type EventState = 'new' | 'done' | 'set-aside';
+const STATES: readonly EventState[] = ['new', 'done', 'set-aside'];
 
 export interface NewEvent {
   /** Such as `github.com/acme/webshop`. */
@@ -23,18 +35,25 @@ export interface NewEvent {
   happenedAt: string;
   /** For an approval or a review: the commit it is for. */
   commit?: string | undefined;
+  via: Via;
+  /** The comment that caused it, in the form the factory knows its own comments by: `comment-1234`. */
+  comment?: string | undefined;
 }
 
-export interface RecordedEvent extends NewEvent {
+export interface RecordedEvent extends Omit<NewEvent, 'via'> {
   id: number;
-  state: 'new' | 'done';
+  state: EventState;
   recordedAt: string;
+  /** Null only for a trigger recorded before events said how they came. */
+  via: Via | null;
 }
 
 const KEY = /^[a-z]+(?:-[a-z]+)*-[1-9]\d{0,18}$/;
 const THREAD = /^[1-9]\d{0,9}$/;
 const TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/;
 const COMMIT = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+/** The form of `own_comment`. Review comments (piece 16) get theirs here and there together. */
+const COMMENT = /^comment-[1-9]\d{0,18}$/;
 const LIST = /^(?:events|comments|reviews-[1-9]\d{0,9})$/;
 const POSITION = /^(?:0|[1-9]\d{0,18}|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z)$/;
 const ETAG = /^(?:W\/)?"[\x21\x23-\x7e]{0,200}"$/;
@@ -42,11 +61,11 @@ const ETAG = /^(?:W\/)?"[\x21\x23-\x7e]{0,200}"$/;
 /** Records an event within a transaction. Returns false, and changes nothing, when its key is known. */
 export function recordEventIn(db: Database, event: NewEvent): boolean {
   assertEvent(event);
-  const { tracker, key, ticket, thread, kind, actor, happenedAt, commit } = event;
+  const { tracker, key, ticket, thread, kind, actor, happenedAt, commit, via, comment } = event;
   const { changes } = db.run(
-    `INSERT INTO event (tracker, key, ticket_id, thread, kind, actor, happened_at, commit_id, state, recorded_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?) ON CONFLICT DO NOTHING`,
-    [tracker, key, ticketId(db, ticket), thread, kind, actor, happenedAt, commit ?? null, now()]
+    `INSERT INTO event (tracker, key, ticket_id, thread, kind, actor, happened_at, commit_id, state, recorded_at, via, comment_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?) ON CONFLICT DO NOTHING`,
+    [tracker, key, ticketId(db, ticket), thread, kind, actor, happenedAt, commit ?? null, now(), via, comment ?? null]
   );
   return changes === 1;
 }
@@ -79,6 +98,21 @@ export function finishEvent(store: Store, id: number): boolean {
   return store.transaction(db => finishEventIn(db, id));
 }
 
+/** Sets an event aside, within a transaction: it starts nothing and is not handed out. Only a new one. */
+export function setAsideIn(db: Database, id: number): boolean {
+  return db.run("UPDATE event SET state = 'set-aside' WHERE id = ? AND state = 'new'", [id]).changes === 1;
+}
+
+/** Sets aside the new events that a comment caused, whatever their kind. Returns how many. */
+export function setAsideCausedBy(db: Database, tracker: string, comment: string): number {
+  return db.run("UPDATE event SET state = 'set-aside' WHERE tracker = ? AND comment_id = ? AND state = 'new'", [tracker, comment]).changes;
+}
+
+/** An event by its id, within a transaction. */
+export function eventIn(db: Database, id: number): RecordedEvent | undefined {
+  return select(db, 'WHERE event.id = ?', [id])[0];
+}
+
 /** Where reading a list of GitHub stopped, and GitHub's tag of its last answer. */
 export interface Feed {
   position: string;
@@ -106,28 +140,32 @@ export function keepFeedIn(db: Database, tracker: string, list: string, { positi
 }
 
 /** Refuses anything that could be text of a ticket. Does not repeat what it got. */
-function assertEvent({ key, thread, kind, actor, happenedAt, commit }: NewEvent): void {
+function assertEvent({ key, thread, kind, actor, happenedAt, commit, via, comment }: NewEvent): void {
   if (!KEY.test(key)) throw new Error('This is not the key of an event, so nothing was recorded');
   if (!THREAD.test(thread)) throw new Error('This is not the number of an issue or a pull request, so nothing was recorded');
   if (!EVENT_KINDS.includes(kind)) throw new Error('This is not a kind of event, so nothing was recorded');
   if (actor !== null && (!Number.isSafeInteger(actor) || actor < 1)) throw new Error('This is not the id of a person, so nothing was recorded');
   if (!TIME.test(happenedAt)) throw new Error('This is not a time of GitHub, so nothing was recorded');
   if (commit !== undefined && !COMMIT.test(commit)) throw new Error('This is not a commit, so nothing was recorded');
+  if (!VIAS.includes(via)) throw new Error('This is not how an event comes, so nothing was recorded');
+  if (comment !== undefined && !COMMENT.test(comment)) throw new Error('This is not the id of a comment, so nothing was recorded');
 }
 
 function select(db: Database, where: string, values: (string | number)[]): RecordedEvent[] {
   const rows = db
     .query<Record<string, any>, (string | number)[]>(
       `SELECT event.id, event.tracker, event.key, ticket.tracker AS ticket_tracker, ticket.key AS ticket_key, event.thread, event.kind, event.actor,
-              event.happened_at, event.commit_id, event.state, event.recorded_at
+              event.happened_at, event.commit_id, event.state, event.recorded_at, event.via, event.comment_id
        FROM event JOIN ticket ON ticket.id = event.ticket_id ${where}`
     )
     .all(...values);
   return rows.map(row => {
     if (!EVENT_KINDS.includes(row.kind)) throw new Error(`Event ${row.key} of ${row.tracker} is of a kind this version does not know: ${row.kind}`);
+    if (!STATES.includes(row.state) || (row.via !== null && !VIAS.includes(row.via))) throw new Error(`Event ${row.key} of ${row.tracker} is in a state this version does not know`);
     return {
       id: row.id, tracker: row.tracker, key: row.key, ticket: { tracker: row.ticket_tracker, key: row.ticket_key }, thread: row.thread, kind: row.kind,
       actor: row.actor, happenedAt: row.happened_at, ...(row.commit_id !== null && { commit: row.commit_id }), state: row.state, recordedAt: row.recorded_at,
+      via: row.via, ...(row.comment_id !== null && { comment: row.comment_id }),
     };
   });
 }

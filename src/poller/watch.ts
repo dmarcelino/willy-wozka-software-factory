@@ -4,6 +4,7 @@ import type { Layout } from '../layout.ts';
 import { tryLock } from '../lock.ts';
 import type { Swept } from '../sandbox/ticket-sandbox.ts';
 import type { Store } from '../state/store.ts';
+import { pausedTickets } from '../state/breaker.ts';
 import { newMemory, type ReaderMemory, type Recorded, readRepo } from './read.ts';
 import type { Labels, Who } from './rules.ts';
 
@@ -137,6 +138,8 @@ async function passes(options: WatchOptions, store: Store, config: MachineConfig
   };
   /** When GitHub said to wait, per repo. */
   const waits = new Map<string, number>();
+  /** The pauses that were said, by ticket and moment: a new pause of the same ticket is said again. */
+  const paused = new Set<string>();
   const printed: Recorded[] = [];
   const print = (events: Recorded[]) => {
     if (json) printed.push(...events);
@@ -161,6 +164,7 @@ async function passes(options: WatchOptions, store: Store, config: MachineConfig
           }
         }
       }
+      if (!signal.aborted) for (const line of pausedLines(store, watched, paused)) err(line);
       if (once) break;
       await sleep(Math.max(0, started + config.interval * 1000 - now()), signal);
     }
@@ -171,6 +175,22 @@ async function passes(options: WatchOptions, store: Store, config: MachineConfig
   }
   if (json) out(JSON.stringify({ events: printed.map(jsonOf) }));
   return 0;
+}
+
+/** A line for each paused ticket of a watched repo that was not said yet. Never a text of GitHub. */
+function pausedLines(store: Store, watched: Watched[], said: Set<string>): string[] {
+  const repos = new Set(watched.map(({ repo }) => repo.toLowerCase()));
+  const lines: string[] = [];
+  for (const { id, ticket, reason, pausedAt } of pausedTickets(store)) {
+    const key = `${id} ${pausedAt}`;
+    if (!repos.has(ticket.tracker.toLowerCase()) || said.has(key)) continue;
+    said.add(key);
+    lines.push(
+      `${ticket.tracker} #${ticket.key}: paused, because the factory ${reason === 'runs' ? 'started more runs' : 'posted more comments'} on it than the limits allow. ` +
+        `Nothing more happens on it until you run: wozka resume ${ticket.tracker}/${ticket.key}`
+    );
+  }
+  return lines;
 }
 
 /** One line per event: never a text of GitHub but the login. */

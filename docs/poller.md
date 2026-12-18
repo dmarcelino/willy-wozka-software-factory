@@ -22,6 +22,8 @@ A failed call ends that repo's pass: the error names the repo, what was recorded
 
 Standard output gets one line per recorded event, standard error one per ignored or held-back action and per problem. A line names the repo, the issue or pull request, what happened and the login of who did it, never the text of a comment or ticket.
 
+A ticket of a watched repo that the [circuit breaker](#the-circuit-breaker) paused is named on standard error after the pass that sees it: whether runs or comments went over a limit, and the command that ends the pause. Once per pause while `wozka watch` runs; a pause from before its start is named at its first pass (`test/watch.test.ts`, "a paused ticket is named").
+
 ## What is read
 
 | List | How |
@@ -50,16 +52,29 @@ Each rule is in `src/poller/rules.ts`, tested on plain data in `test/poller-rule
 | **Trigger, label and assignee** (the default): the trigger label added by someone who can start work, and the issue assigned to the developer by someone who can start work, in either order. The issue then becomes a ticket in triage, and is followed as its thread | "label plus assignee triggers", with the escapes of a label and an assignment by someone else |
 | **Trigger, label only**: the trigger label added by someone who can start work, whoever is assigned | "label only triggers" |
 | **Once per ticket**: a ticket is triggered once. Adding the label again starts nothing, also when the ticket has ended, and this is said | "a ticket is triggered once" |
-| **Comments** on a ticket's issue or pull request, by someone who can start work, are events. Those of others are held back. The factory's own comments, comments of bots and edits are not events | "comments", with the escape of a comment by someone else |
+| **Comments** on a ticket's issue or pull request, by someone who can start work, are events. Those of others are held back. The [factory's own comments](#the-factorys-own-comments), comments of bots and edits are not events | "comments", with the escape of a comment by someone else |
+| **A thread counts from when it was recorded**: a comment or review in a pull request from before the factory recorded it starts nothing, nor does its edit later. The time is GitHub's, of the answer to the call that opened or found the pull request | "a thread counts from when it was recorded" |
 | **Approval**: the approval label added to a ticket's pull request, or a comment there that is exactly `approved`, by someone who can start work. It records the commit it approves, the head of the pull request when it was read. A label and a comment are two approvals | "the approval rule", with the escape of a label by someone else |
 | **Reviews** of a ticket's pull request count when their author has write or admin rights on the repo, or can start work. When GitHub does not tell the rights, the review does not count. A pending review counts once it is submitted | "reviews", with the escape of a review by someone with read access |
 | **Merges and closes** of a ticket's issue or pull request always count, by whoever did them | "merges and closes" |
+
+Each event says what caused it: `via` is `label`, `assignment`, `comment`, `review`, `merge` or `close`, and an event a comment caused names it as `comment-<id>`. Code that acts on an event reads these, never its key ("an event says what caused it").
+
+## The factory's own comments
+
+The factory posts as the developer, so their account alone does not tell whose a comment is. Before posting, a host step records the comment's fingerprint, and after it the id ([github.md](github.md)). The poller takes a comment for the factory's when its id is known, or when its fingerprint matches an announcement in its thread: then it is no event (`test/poller.test.ts`, "the factory's own comment starts nothing").
+
+- **Recognised late.** When GitHub stored a comment with another text than was sent, the poller may have made an event of it before the host step had its id. Recording the id then sets aside, in the same transaction, every event the comment caused, whatever its kind; one that a run took already stays done. A set-aside event starts nothing and vouches for nothing ([state.md](state.md); `test/own-comments.test.ts`, "recognised after the poller saw it" and "a comment that caused another kind of event").
+- **When unsure.** A comment from the developer's account that is not known as the factory's, written from 1 minute before to 5 minutes after an announcement in its thread that was neither confirmed nor withdrawn, may be the factory's: the factory was killed while posting, or got no answer. It is ignored, neither an event nor held back, and named on standard error by its id. Someone else's comment in that time is not, because the factory posts only as the developer (`test/poller.test.ts`, "when unsure whose a comment is, it is ignored"). This compares the computer's clock with GitHub's: set it automatically.
+- **The check before a run.** Whatever starts a run for an event asks the state store first (`admitRun`), which checks again whose the comment that caused it is ([state.md](state.md); `test/run-admission.test.ts`).
 
 ## The vouched thread
 
 An agent is to read a ticket's thread as someone who can start work vouched for it, and not GitHub as it is now. At each trigger and each comment of someone who can start work, the poller writes the thread as it stands to `tickets/<number>/thread.json` in the factory's folder: outside every worktree and sandbox, the folder readable by the developer only, the file `0600`. It is written beside the old one and then put in its place, so a kill leaves the old one or the new one, whole (`test/vouched-thread.test.ts`, "killed while a new one is written").
 
-It holds the action that vouched for it, the issue's title and text, and the comments of all of the ticket's threads. Each comment is marked `person`, `factory` for the factory's own, or `bot`; the last two are data for an agent, never instructions. The tests are in `test/vouched-thread.test.ts`.
+It holds the action that vouched for it, the issue's title and text, and the comments of all of the ticket's threads. Each comment is marked `person`, `factory` for the factory's own, `bot`, or `unsure` for one that [may be the factory's](#the-factorys-own-comments); the last three are data for an agent, never instructions. The tests are in `test/vouched-thread.test.ts`.
+
+The record is taken for the last trigger or comment event of the ticket that is not set aside. When the one it was taken for is set aside, the next pass takes it again for the action before, and what came after that is held back again ("a set-aside event vouches for nothing").
 
 ### What is held back
 
@@ -75,8 +90,15 @@ The next action of someone who can start work vouches for the thread as it then 
 
 GitHub's REST API does not say who changed an issue's text or when. The first record, at the trigger, takes the title and text as read just after it, and says so in `textNote`: a change between the trigger and that reading cannot be seen ("the first record takes the text as read"). Later records see that the issue changed after the action, though not by whom, and keep the text from before.
 
+## The circuit breaker
+
+The factory counts, per ticket, the runs it starts and the comments it posts. With more than 5 runs in an hour or 20 in a day, or more than 10 comments in an hour or 40 in a day, the ticket is paused; the limits are settings ([configuration.md](configuration.md#the-limits)). A comment counts from the moment it is recorded before posting, also when GitHub then refuses it or the factory is killed. The notice of a pause does not count.
+
+A paused ticket gets no run and no comment. Its events wait, and are handled after the pause ends. The factory posts one notice on the ticket, for the other people on it, and `wozka watch` names the ticket on standard error. Only the developer ends a pause, with `wozka resume <ticket>` on their machine: the ticket's key, or `github.com/acme/webshop/12` when two repos have that one. It says how many of the ticket's events wait, also changes nothing and says so for a ticket that is not paused, and does not call GitHub. What was counted before no longer counts. A comment such as `resume` on the ticket does not end a pause (`test/cli.test.ts`, "wozka resume") (`test/circuit-breaker.test.ts`; `test/run-admission.test.ts`, "a paused ticket admits nothing").
+
 ## Known limits
 
 - **GitHub does not document the order of the repo's events.** In another order than newest first nothing is missed while fewer than 1,000 events happen between two passes, but each pass reads all of up to 10 pages (`test/poller.test.ts`, "were GitHub to list the events oldest first"). A contract test against the real GitHub checks the order: [testing.md](testing.md).
+- **An announcement that stays open** (the factory got no answer, and the comment never arrived) recognises, by its fingerprint, the next comment with that text in its thread as the factory's, whenever it comes and from whichever account. A comment of yours with exactly that text starts nothing then.
 - **Ctrl-C during a pass** keeps what was recorded, but a line may not have been printed for it. The events are in the state store either way.
 - **Two machines of one developer** that watch the same repo each record the same trigger, and would each take the ticket. The factory does not prevent this yet; watch a repo on one machine only.

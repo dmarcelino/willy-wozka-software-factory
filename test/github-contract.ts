@@ -1,7 +1,7 @@
 // What the factory takes for granted about GitHub. `github-api.test.ts` tries it with the stand-in, and `github/contract.test.ts` with GitHub itself.
 import { expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
-import { GitHub, type GitHubError } from '../src/github/api.ts';
+import { commentFingerprint, GitHub, type GitHubError } from '../src/github/api.ts';
 import type { Tokens } from '../src/github/token.ts';
 import { Git, initRepo } from '../src/git.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
@@ -138,6 +138,25 @@ export function describeGitHub(place: () => GitHubPlace): void {
       const first = await gitHub().list('/issues/events?per_page=100', { pages: 1 });
       if (!first.modified) throw new Error('A first call is never "not modified"');
       expect(await gitHub().list('/issues/events?per_page=100', { pages: 1, etag: first.etag })).toMatchObject({ modified: false });
+    } finally {
+      await acts.close(number);
+    }
+  });
+
+  test('POST and GET: a comment comes back with its fingerprint, from the owner of the token', async () => {
+    const { acts, repo } = place();
+    const number = await acts.issue('Contract: a comment of the factory');
+    try {
+      // Windows line breaks and white space at the ends of lines, which the factory cleans before it sends, and the
+      // zero-width space that it puts into a mention, which it sends.
+      const text = Outgoing.comment('Which colour, @ana?  \r\nBlue or green.\r\n\r\n  \n', repo);
+      expect(text.text).toBe('Which colour, @\u200Bana?\nBlue or green.');
+      const id = await gitHub().comment(number, text);
+      const items = await waitForList(gitHub(), `/issues/${number}/comments?per_page=100`, items => items.some(item => `comment-${item.id}` === id));
+      const back = items.find(item => `comment-${item.id}` === id)!;
+      expect(commentFingerprint(String(back.body))).toBe(commentFingerprint(text.text));
+      expect(String(back.body)).toContain('@\u200Bana');
+      expect(back.user.id).toBe((await gitHub().tokenOwner()).id);
     } finally {
       await acts.close(number);
     }

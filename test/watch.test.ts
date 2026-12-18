@@ -12,6 +12,7 @@ import { tryLock } from '../src/lock.ts';
 import { watch, type WatchOptions } from '../src/poller/watch.ts';
 import type { SandboxDriver } from '../src/sandbox/driver.ts';
 import { sweep } from '../src/sandbox/ticket-sandbox.ts';
+import { count, resume } from '../src/state/breaker.ts';
 import { eventsOf } from '../src/state/events.ts';
 import { recordSandbox } from '../src/state/sandboxes.ts';
 import { openStore } from '../src/state/store.ts';
@@ -56,7 +57,7 @@ async function factory(config = `projects:\n  - repo: ${REPO}\n    people: [rui-
     });
     return { code, out: lines.out.join('\n'), err: lines.err.join('\n') };
   };
-  return { gitHub, layout, wozka, run, store: () => openStore(layout) };
+  return { gitHub, layout, wozka, run, lines, store: () => openStore(layout) };
 }
 
 /** A ticket triggered by the developer, once the first pass has set where reading starts. */
@@ -295,6 +296,71 @@ describe('passes until it is stopped', () => {
     expect(code).toBe(1);
     expect(err).toContain('was changed by a newer version of the factory');
     expect(err).toContain('Start it again');
+  });
+});
+
+describe('a paused ticket is named once per pause', () => {
+  const one = { runs: { hour: 5, day: 20 }, comments: { hour: 1, day: 40 } };
+  /** Pauses a ticket for comments at a moment, as a host step would. */
+  function pause(at: Awaited<ReturnType<typeof factory>>, ticket: { tracker: string; key: string }, when = Date.now()) {
+    const store = at.store();
+    count(store, ticket, 'comment', one, when);
+    expect(() => count(store, ticket, 'comment', one, when + 1)).toThrow('paused');
+    store.close();
+  }
+  const line = (number: number) =>
+    `${REPO} #${number}: paused, because the factory posted more comments on it than the limits allow. Nothing more happens on it until you run: wozka resume ${REPO}/${number}`;
+  const pausedIn = (err: string) => err.split('\n').filter(said => said.includes('paused'));
+
+  test('paused during a pass: said in the next pass and not again; a new pause after a resume is said again', async () => {
+    const at = await factory();
+    const issue = await triggered(at);
+    const ticket = { tracker: REPO, key: String(issue.number) };
+    const stopping = new AbortController();
+    const perPass: number[] = [];
+    let pass = 0;
+    const result = await at.run({
+      once: false, signal: stopping.signal,
+      sleep: async () => {
+        pass++;
+        perPass.push(pausedIn(at.lines.err.join('\n')).length);
+        if (pass === 1) pause(at, ticket);
+        if (pass === 3) {
+          const store = at.store();
+          resume(store, ticket);
+          store.close();
+          pause(at, ticket, Date.now() + 60_000);
+        }
+        if (pass === 5) stopping.abort();
+      },
+    });
+    expect(result.code).toBe(0);
+    // After passes 1 to 5: nothing, then the first pause, the same, then the second pause, the same.
+    expect(perPass).toEqual([0, 1, 1, 2, 2]);
+    expect(pausedIn(result.err)).toEqual([line(issue.number), line(issue.number)]);
+  });
+
+  test('paused before the start: said at the first pass, without text of GitHub', async () => {
+    const at = await factory();
+    const issue = await triggered(at);
+    at.gitHub.act.editIssue(issue.number, { title: 'Secret title' });
+    // A first watch records the ticket and ends; the ticket is paused while no watch runs.
+    expect(pausedIn((await at.wozka('--once')).err)).toEqual([]);
+    pause(at, { tracker: REPO, key: String(issue.number) });
+    const { err } = await at.wozka('--once');
+    expect(pausedIn(err)).toEqual([line(issue.number)]);
+    expect(err).not.toContain('Secret title');
+  });
+
+  test('a paused ticket of a repo that is not watched is not named', async () => {
+    const at = await factory();
+    await triggered(at);
+    const other = { tracker: OTHER, key: '7' };
+    const store = at.store();
+    recordTicket(store, other);
+    store.close();
+    pause(at, other);
+    expect(pausedIn((await at.wozka('--once')).err)).toEqual([]);
   });
 });
 

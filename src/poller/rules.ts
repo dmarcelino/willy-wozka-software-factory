@@ -1,6 +1,6 @@
 import type { TriggerMode } from '../config/machine.ts';
 import type { Account, Rights } from '../github/api.ts';
-import type { EventKind } from '../state/events.ts';
+import type { EventKind, Via } from '../state/events.ts';
 import type { ThreadKind } from '../state/threads.ts';
 import type { CommentItem, IssueEventItem, IssueItem, ReviewItem } from './items.ts';
 
@@ -27,7 +27,11 @@ export function canStart(who: Who, account: Account | null | undefined): boolean
 }
 
 export type Decision =
-  | { result: 'event'; kind: EventKind; key: string; actor: Account | null; at: string; thread: number; commit?: string | undefined }
+  | {
+      result: 'event'; kind: EventKind; key: string; actor: Account | null; at: string; thread: number; commit?: string | undefined;
+      /** How it came, and the comment that caused it, in the form of the factory's own comments. */
+      via: Via; comment?: string | undefined;
+    }
   /** Nothing for the factory, and said why. */
   | { result: 'ignored'; why: string; thread: number; by?: Account | null | undefined }
   /** Text of someone who cannot start work, kept from agents until someone who can acts again. */
@@ -59,6 +63,7 @@ export function triggerOf(issue: IssueItem, events: readonly IssueEventItem[], w
   }
   let at = labelled.at;
   let actor = labelled.actor;
+  let via: Via = 'label';
   if (labels.mode === 'label+assignee') {
     if (!issue.assignees.includes(who.developer)) return NONE;
     const assigned = last(ordered.filter(event => event.event === 'assigned' && event.assignee?.id === who.developer));
@@ -67,9 +72,9 @@ export function triggerOf(issue: IssueItem, events: readonly IssueEventItem[], w
     if (!canStart(who, assigner)) {
       return { result: 'ignored', why: `it was assigned to the developer by ${loginOf(assigner)}, who cannot start work`, thread: issue.number, by: assigner };
     }
-    if (assigned.id > labelled.id) [at, actor] = [assigned.at, assigner];
+    if (assigned.id > labelled.id) [at, actor, via] = [assigned.at, assigner, 'assignment'];
   }
-  return { result: 'event', kind: 'triggered', key: `trigger-${issue.id}`, actor, at, thread: issue.number };
+  return { result: 'event', kind: 'triggered', key: `trigger-${issue.id}`, actor, at, thread: issue.number, via };
 }
 
 /** What an event of the repo's list means for a thread of a ticket: an approval, a merge or a close. */
@@ -79,13 +84,13 @@ export function threadEventOf(event: IssueEventItem, thread: ThreadKind, who: Wh
     if (!canStart(who, event.actor)) {
       return { result: 'ignored', why: `the approval label was added by ${loginOf(event.actor)}, who cannot start work`, thread: event.number, by: event.actor };
     }
-    return { result: 'event', kind: 'approval', key: `approval-label-${event.id}`, ...base };
+    return { result: 'event', kind: 'approval', key: `approval-label-${event.id}`, ...base, via: 'label' };
   }
-  if (event.event === 'merged' && thread === 'pull-request') return { result: 'event', kind: 'merged', key: `merged-${event.id}`, ...base };
+  if (event.event === 'merged' && thread === 'pull-request') return { result: 'event', kind: 'merged', key: `merged-${event.id}`, ...base, via: 'merge' };
   if (event.event === 'closed') {
     // A merge comes with a close; the merge says it all.
-    if (thread === 'pull-request') return event.merged ? NONE : { result: 'event', kind: 'closed', key: `closed-${event.id}`, ...base };
-    return { result: 'event', kind: 'ticket-closed', key: `ticket-closed-${event.id}`, ...base };
+    if (thread === 'pull-request') return event.merged ? NONE : { result: 'event', kind: 'closed', key: `closed-${event.id}`, ...base, via: 'close' };
+    return { result: 'event', kind: 'ticket-closed', key: `ticket-closed-${event.id}`, ...base, via: 'close' };
   }
   return NONE;
 }
@@ -94,29 +99,57 @@ export interface CommentPlace {
   thread: ThreadKind;
   /** The factory posted it. */
   own: boolean;
+  /** The factory may have posted it: see `mayBeOwn`. */
+  unsure: boolean;
   /** An event is recorded for it: this is an edit. */
   known: boolean;
-  /** GitHub's time from which the thread is the factory's: the trigger, or the start of the ticket. */
+  /**
+   * GitHub's time from which the thread is the factory's: the later of the ticket's trigger and when the thread was
+   * recorded.
+   */
   since: string;
 }
 
+/** How far around an announcement a comment of the developer may be the factory's: the clocks, and a call's minute. */
+export const UNSURE_BEFORE_MS = 60_000;
+export const UNSURE_AFTER_MS = 300_000;
+
+/**
+ * Whether the factory may have written a comment that it does not know as its own: it is from the developer's
+ * account, the only one the factory posts with, and was created from a minute before to five minutes after an
+ * announcement in its thread that nobody resolved. `announcedAt` are those times, by this machine's clock.
+ */
+export function mayBeOwn(comment: Pick<CommentItem, 'author' | 'createdAt'>, who: Who, announcedAt: readonly string[]): boolean {
+  if (comment.author?.id !== who.developer) return false;
+  const created = Date.parse(comment.createdAt);
+  return announcedAt.some(at => {
+    const announced = Date.parse(at);
+    return created >= announced - UNSURE_BEFORE_MS && created <= announced + UNSURE_AFTER_MS;
+  });
+}
+
+/** A comment that approves: exactly the word, apart from white space at its ends. GitHub sends no other change of it. */
+export const isApprovalText = (body: string): boolean => body.trim() === 'approved';
+
 /** A comment on a thread of a ticket. */
 export function commentDecision(comment: CommentItem, place: CommentPlace, who: Who): Decision {
-  const { own, known, since, thread } = place;
+  const { own, unsure, known, since, thread } = place;
   if (own) return NONE;
   const by = comment.author;
   if (by?.bot) return { result: 'ignored', why: `${by.login} is a bot`, thread: comment.number, by };
   // An edit is never an event. One of someone who cannot start work is held back.
   if (known) return NONE;
+  // When unsure whose it is, ignore it: neither an event nor held back.
+  if (unsure) return { result: 'ignored', why: "a comment that may be the factory's own", thread: comment.number, by };
   if (comment.createdAt <= since) {
     return comment.updatedAt > since && !canStart(who, by) ? { result: 'held', why: 'an edit by someone who cannot start work', thread: comment.number, by } : NONE;
   }
   if (!canStart(who, by)) return { result: 'held', why: `a comment by ${loginOf(by)}, who cannot start work`, thread: comment.number, by };
-  // Exactly the word, apart from white space at its ends. GitHub sends no other change of it.
-  if (thread === 'pull-request' && comment.body.trim() === 'approved') {
-    return { result: 'event', kind: 'approval', key: `approval-comment-${comment.id}`, actor: by, at: comment.createdAt, thread: comment.number };
+  const caused = { via: 'comment' as const, comment: ownCommentId(comment.id) };
+  if (thread === 'pull-request' && isApprovalText(comment.body)) {
+    return { result: 'event', kind: 'approval', key: `approval-comment-${comment.id}`, actor: by, at: comment.createdAt, thread: comment.number, ...caused };
   }
-  return { result: 'event', kind: 'comment', key: `comment-${comment.id}`, actor: by, at: comment.createdAt, thread: comment.number };
+  return { result: 'event', kind: 'comment', key: `comment-${comment.id}`, actor: by, at: comment.createdAt, thread: comment.number, ...caused };
 }
 
 /** Whether the rights of the review's author have to be asked for. */
@@ -131,7 +164,7 @@ export function reviewNeedsRights(review: ReviewItem, who: Who, since: string): 
 export function reviewDecision(review: ReviewItem, since: string, who: Who, rights: Rights | { failed: string } | undefined): Decision {
   if (review.submittedAt === undefined || review.state === 'PENDING' || review.submittedAt <= since) return NONE;
   const by = review.author;
-  const event: Decision = { result: 'event', kind: 'review', key: `review-${review.id}`, actor: by, at: review.submittedAt, thread: review.number, commit: review.commit };
+  const event: Decision = { result: 'event', kind: 'review', key: `review-${review.id}`, actor: by, at: review.submittedAt, thread: review.number, commit: review.commit, via: 'review' };
   if (canStart(who, by)) return event;
   if (by === null) return { result: 'ignored', why: 'a review by a person GitHub does not name', thread: review.number, by };
   if (rights === 'admin' || rights === 'write') return event;
@@ -140,3 +173,6 @@ export function reviewDecision(review: ReviewItem, since: string, who: Who, righ
   }
   return { result: 'ignored', why: `a review by ${by.login}, who has ${rights === 'none' ? 'no' : 'only read'} access`, thread: review.number, by };
 }
+
+/** The id by which the factory knows a comment of GitHub's issues and pull requests as its own, and as a cause. */
+export const ownCommentId = (id: number): string => `comment-${id}`;
