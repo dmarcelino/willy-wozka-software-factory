@@ -1,4 +1,4 @@
-import { readLimits } from '../config/machine.ts';
+import { type Moment, readLimits, readStatusNames } from '../config/machine.ts';
 import { commentFingerprint, GitHub, GitHubError, type PullRequest, secondOf } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import type { Author } from '../git.ts';
@@ -11,10 +11,12 @@ import { commentOf } from '../poller/items.ts';
 import { isApprovalText, UNSURE_AFTER_MS, UNSURE_BEFORE_MS } from '../poller/rules.ts';
 import { claimNotice, Paused, pauseOf } from '../state/breaker.ts';
 import { type Announcement, announceComment, confirmComment, isOwnIn, pendingAnnouncements, seenUnconfirmed, withdrawComment } from '../state/comments.ts';
-import { recordThread } from '../state/threads.ts';
+import { findThread, recordThread } from '../state/threads.ts';
 import type { Ref } from '../state/tickets.ts';
 import { type CommitResult, commitWorktree, hasChanges } from '../worktree/commit.ts';
 import { type PushResult, pushWorktree } from '../worktree/push.ts';
+import { visible } from '../visible.ts';
+import { decide, type ProjectResult, type StatusResult } from './status.ts';
 
 // The only ways in which the work of an agent leaves this machine: docs/github.md. Each step is for a ticket. Where it
 // goes comes from the factory's records, and text only from a file that the workflow names.
@@ -168,6 +170,53 @@ async function firstPosted(options: HostStepOptions, gitHub: GitHub, { thread, f
     if (!options.store.transaction(db => isOwnIn(db, thread.tracker, id))) return id;
   }
   return undefined;
+}
+
+/**
+ * Moves the Status of the ticket's issue on each GitHub Project it is on to the names of the moment, never backwards.
+ * Which issue comes from the factory's records, and the names from the machine configuration: nothing of the worktree
+ * or of an agent. Posts no comment. Throws when a call fails; what was moved before stays moved.
+ */
+export async function moveStatus(options: HostStepOptions, ticket: Ref, moment: Moment): Promise<StatusResult> {
+  return await step(options, ticket, async () => {
+    // A pull request handed to the factory is a ticket with the same kind of key; the poller records which it is.
+    const issue = /^github\.com\/[^/]+\/[^/]+$/.test(ticket.tracker) && /^[1-9]\d*$/.test(ticket.key) && findThread(options.store, ticket)?.kind !== 'pull-request';
+    const result: StatusResult = { moment, ticket: `${ticket.tracker}#${ticket.key}`, looked: [], projects: [], unseen: 0, more: false };
+    if (!issue) return { ...result, nothing: 'not-an-issue' };
+    // Read at each move, so that a change counts from the next one. A mistake in the file throws before anything is sent.
+    const looked = readStatusNames(options.layout.config, ticket.tracker)[moment];
+    if (looked.length === 0) return { ...result, nothing: 'off' };
+    const gitHub = gitHubFor(options, ticket.tracker);
+    await gitHub.checkToken();
+    const number = Number(ticket.key);
+    const own = ticket.tracker.slice('github.com/'.length).toLowerCase();
+    const found = await gitHub.issueProjects(number);
+    if (found === undefined) return { ...result, looked, nothing: 'not-an-issue' };
+    const { items, unseen, more, refused } = found;
+    const projects: ProjectResult[] = [];
+    for (const item of items) {
+      const shown = { title: visible(item.project.title), url: visible(item.project.url) };
+      // Only the ticket's own issue, whatever GitHub's answer holds.
+      if (item.content?.number !== number || item.content.repo.toLowerCase() !== own) {
+        projects.push({ ...shown, result: 'other-issue' });
+        continue;
+      }
+      const decision = decide(item.field, item.current, looked);
+      if (decision.result !== 'move') {
+        projects.push({ ...shown, result: decision.result, ...('from' in decision && { from: visible(decision.from) }) });
+        continue;
+      }
+      try {
+        await gitHub.moveItem({ project: item.project.id, item: item.id, field: item.field!.id, option: decision.to.id });
+      } catch (error) {
+        // The same error, so that what it says of a refusal or a wait stays.
+        if (error instanceof Error) error.message = `On the Project ${shown.title} (${shown.url}): ${error.message}`;
+        throw error;
+      }
+      projects.push({ ...shown, result: 'moved', ...(decision.from !== undefined && { from: visible(decision.from) }), to: visible(decision.to.name) });
+    }
+    return { ...result, looked, projects, unseen, more, ...(refused !== undefined && { refused }), ...(projects.length === 0 && { nothing: 'no-project' as const }) };
+  });
 }
 
 /**

@@ -2,11 +2,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaul
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
-import { commentFingerprint, GitHub, type GitHubError } from '../src/github/api.ts';
+import { commentFingerprint, GitHub, type GitHubError, MAX_PROJECT_ITEMS } from '../src/github/api.ts';
 import { Git } from '../src/git.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { newUpstream } from './git-repos.ts';
-import { describeGitHub } from './github-contract.ts';
+import { describeGitHub, describeGitHubProjects } from './github-contract.ts';
 import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 
 setDefaultTimeout(60_000);
@@ -42,6 +42,18 @@ describe('the stand-in for GitHub', () => {
       close: async number => gitHub.act.close(number, 'ana'),
     },
   }));
+
+  describeGitHubProjects(() => {
+    const issue = gitHub.act.issue({ title: 'On a board' }).number;
+    const board = gitHub.board('Team board', ['Todo', 'In Progress', 'In Review', 'Done']);
+    gitHub.addToBoard(board, issue, 'Todo');
+    return { repo: REPO, tokens: async () => TOKEN, address: gitHub.address, issue };
+  });
+
+  test('a GraphQL operation it does not know fails with its name', async () => {
+    const answer = await fetch(`${gitHub.address}/graphql`, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}` }, body: JSON.stringify({ operationName: 'Other', query: 'query Other { viewer { login } }' }) });
+    expect(await answer.json()).toEqual({ message: 'The stand-in for GitHub has no answer for the GraphQL operation Other' });
+  });
 
   test('a call it does not know fails with its name', async () => {
     const answer = await fetch(`${gitHub.address}/repos/acme/webshop/labels`, { headers: { authorization: `Bearer ${TOKEN}` } });
@@ -153,6 +165,100 @@ describe('calls', () => {
   test('a comment has the same fingerprint when it comes back with other line breaks', () => {
     expect(commentFingerprint('a\r\nb\n\n')).toBe(commentFingerprint('a\nb'));
     expect(commentFingerprint('a\nb')).not.toBe(commentFingerprint('a b'));
+  });
+});
+
+describe('Projects, by GraphQL', () => {
+  let gitHub: StandInGitHub;
+  beforeEach(async () => void (gitHub = await withMain()));
+  afterEach(() => gitHub.stop());
+  const as = () => new GitHub({ repo: REPO, tokens: async () => TOKEN, address: gitHub.address });
+  const refusal = (call: Promise<unknown>): Promise<GitHubError> => call.then(() => { throw new Error('It was not refused'); }, (error: GitHubError) => error);
+  let sent: { operationName: string; variables: unknown; query: string }[] = [];
+  const graphql = (answer: unknown, status = 200, headers: Record<string, string> = {}) => {
+    sent = [];
+    gitHub.intercept = (request, body) => {
+      if (new URL(request.url).pathname !== '/api/graphql') return undefined;
+      sent.push(JSON.parse(body));
+      return Response.json(answer, { status, headers });
+    };
+  };
+  const node = (id: string, number = 12, option?: string) => ({
+    id, content: { __typename: 'Issue', number, repository: { nameWithOwner: 'acme/webshop' } },
+    project: { id: `P-${id}`, title: `Board ${id}`, url: `https://github.example/p/${id}`, field: { __typename: 'ProjectV2SingleSelectField', id: `F-${id}`, options: [{ id: 'o1', name: 'Todo' }, { id: 'o2', name: 'In Progress' }] } },
+    fieldValueByName: option === undefined ? null : { __typename: 'ProjectV2ItemFieldSingleSelectValue', optionId: option },
+  });
+  const items = (nodes: unknown[], totalCount = nodes.length, errors?: unknown[]) => ({ data: { repository: { issue: { projectItems: { totalCount, nodes } } } }, ...(errors && { errors }) });
+
+  test('an answer with items: the field, its options in order, and the current option', async () => {
+    graphql(items([node('a', 12, 'o1'), { ...node('b'), project: { ...node('b').project, field: { __typename: 'ProjectV2Field', id: 'F' } } }]));
+    expect(await as().issueProjects(12)).toEqual({
+      items: [
+        { id: 'a', project: { id: 'P-a', title: 'Board a', url: 'https://github.example/p/a' }, content: { repo: 'acme/webshop', number: 12 }, field: { id: 'F-a', options: [{ id: 'o1', name: 'Todo' }, { id: 'o2', name: 'In Progress' }] }, current: 'o1' },
+        { id: 'b', project: { id: 'P-b', title: 'Board b', url: 'https://github.example/p/b' }, content: { repo: 'acme/webshop', number: 12 }, field: undefined, current: undefined },
+      ],
+      unseen: 0, more: false,
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.operationName).toBe('IssueProjects');
+    expect(sent[0]!.variables).toEqual({ owner: 'acme', name: 'webshop', number: 12 });
+    expect(sent[0]!.query).toContain('includeArchived: false');
+  });
+
+  test('items GitHub does not show are counted as unseen, and an error of one item does not fail', async () => {
+    graphql(items([node('a'), null], 3, [{ type: 'FORBIDDEN', message: 'Resource not accessible by personal access token', path: ['repository', 'issue', 'projectItems', 'nodes', 1, 'project'] }]));
+    expect(await as().issueProjects(12)).toMatchObject({ items: [{ id: 'a' }], unseen: 1, more: true });
+  });
+
+  test('a refusal of the whole list is an answer, with GitHub\'s message', async () => {
+    graphql({ data: { repository: { issue: { projectItems: null } } }, errors: [{ type: 'INSUFFICIENT_SCOPES', message: 'Your token has not been granted the required scopes', path: ['repository', 'issue', 'projectItems'] }] });
+    expect(await as().issueProjects(12)).toEqual({ items: [], unseen: 0, more: false, refused: 'Your token has not been granted the required scopes' });
+  });
+
+  test('a number that is no issue gives undefined', async () => {
+    graphql({ data: { repository: { issue: null } }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an Issue with the number of 7.', path: ['repository', 'issue'] }] });
+    expect(await as().issueProjects(7)).toBeUndefined();
+  });
+
+  test('more items than are read is named', async () => {
+    graphql(items(Array.from({ length: MAX_PROJECT_ITEMS }, (_, index) => node(`n${index}`)), 25));
+    expect(await as().issueProjects(12)).toMatchObject({ more: true });
+  });
+
+  test('errors of type FORBIDDEN and NOT_FOUND are refusals, with the right named', async () => {
+    for (const type of ['FORBIDDEN', 'NOT_FOUND']) {
+      graphql({ data: { repository: null }, errors: [{ type, message: 'Could not resolve', path: ['repository'] }] });
+      const error = await refusal(as().issueProjects(12));
+      expect(error.refused).toBe(true);
+      expect(error.message).toContain(`(${type}), "Could not resolve"`);
+      expect(error.message).toContain('The token may lack the right');
+    }
+  });
+
+  test('an answer without data fails, and one that cannot be read too', async () => {
+    graphql({ errors: [{ message: 'Something went wrong' }] });
+    expect((await refusal(as().issueProjects(12))).message).toContain('"Something went wrong"');
+    graphql({ data: { repository: { issue: { projectItems: 'x' } } } });
+    expect((await refusal(as().issueProjects(12))).message).toContain('cannot be read');
+    graphql({});
+    expect((await refusal(as().issueProjects(12))).message).toContain('cannot be read');
+  });
+
+  test('a rate limit in the answer says until when', async () => {
+    graphql({ errors: [{ type: 'RATE_LIMITED', message: 'API rate limit exceeded' }] }, 200, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '4102444800' });
+    const error = await refusal(as().issueProjects(12));
+    expect(error.waitUntil).toBe(4102444800 * 1000);
+    expect(error.message).toContain('too many requests');
+  });
+
+  test('moving an item sends the ids, and a refusal in the answer fails', async () => {
+    graphql({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'a' } } } });
+    await as().moveItem({ project: 'P', item: 'a', field: 'F', option: 'o2' });
+    expect(sent[0]).toMatchObject({ operationName: 'MoveItem', variables: { project: 'P', item: 'a', field: 'F', option: 'o2' } });
+    graphql({ data: { updateProjectV2ItemFieldValue: null }, errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by personal access token' }] });
+    const error = await refusal(as().moveItem({ project: 'P', item: 'a', field: 'F', option: 'o2' }));
+    expect(error.refused).toBe(true);
+    expect(error.message).toContain('"Projects: write"');
   });
 });
 

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import { checkConfig, ConfigError, DEFAULT_LIMITS, EXAMPLE, readLimits, readMachineConfig, readRunSettings } from '../src/config/machine.ts';
+import { checkConfig, ConfigError, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readLimits, readMachineConfig, readRunSettings, readStatusNames } from '../src/config/machine.ts';
 import { tempDir } from './helpers.ts';
 
 const write = (text: string, mode = 0o600) => {
@@ -11,6 +11,8 @@ const write = (text: string, mode = 0o600) => {
   chmodSync(path, mode);
   return path;
 };
+/** The statuses of a project that names none. */
+const STATUS = { started: ['In Progress'], review: ['In Review', 'Review', 'Code Review'] };
 const refusal = (text: string): string => {
   try {
     readMachineConfig(write(text));
@@ -47,16 +49,16 @@ describe('one file, owned by the developer', () => {
 describe('what it holds so far', () => {
   test('only a repo gives the defaults, and nobody but the developer', () => {
     expect(readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n'))).toEqual({
-      projects: [{ repo: 'github.com/acme/webshop', people: [] }],
+      projects: [{ repo: 'github.com/acme/webshop', people: [], status: STATUS }],
       trigger: { label: 'wozka', mode: 'label+assignee' }, labels: { approved: 'approved' }, interval: 30,
       limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } }, parallel: 5, author: undefined,
     });
   });
 
   test('every key', () => {
-    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nauthor: { name: Ana Lima, email: ana@acme.example }\n';
+    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\n    status: { started: Doing, review: [Code Review] }\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nauthor: { name: Ana Lima, email: ana@acme.example }\n';
     expect(readMachineConfig(write(text))).toEqual({
-      projects: [{ repo: 'github.com/acme/webshop', people: ['rui-acme', 'ana-acme'] }],
+      projects: [{ repo: 'github.com/acme/webshop', people: ['rui-acme', 'ana-acme'], status: { started: ['Doing'], review: ['Code Review'] } }],
       trigger: { label: 'factory', mode: 'label' }, labels: { approved: 'ok' }, interval: 60,
       limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' },
     });
@@ -73,6 +75,9 @@ describe('what it holds so far', () => {
     expect(checkConfig(Bun.YAML.parse(examples[1]!)).limits).toEqual(DEFAULT_LIMITS);
     // And `parallel` with its default, and an author.
     expect(checkConfig(Bun.YAML.parse(examples[1]!))).toMatchObject({ parallel: 5, author: { name: 'Ana Lima', email: 'ana@acme.example' } });
+    // And a project's statuses, which are the defaults.
+    expect((Bun.YAML.parse(examples[1]!) as { projects: unknown[] }).projects[0]).toHaveProperty('status');
+    expect(checkConfig(Bun.YAML.parse(examples[1]!)).projects[0]!.status).toEqual(STATUS);
   });
 });
 
@@ -127,7 +132,7 @@ describe('people are GitHub logins', () => {
 
   test('a list is per project', () => {
     const { projects } = readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme]\n  - repo: github.com/acme/api\n'));
-    expect(projects).toEqual([{ repo: 'github.com/acme/webshop', people: ['rui-acme'] }, { repo: 'github.com/acme/api', people: [] }]);
+    expect(projects).toEqual([{ repo: 'github.com/acme/webshop', people: ['rui-acme'], status: STATUS }, { repo: 'github.com/acme/api', people: [], status: STATUS }]);
   });
 });
 
@@ -239,5 +244,64 @@ describe('parallel and author', () => {
     }
     expect(watchSays).toContain('`parallel`');
     expect(() => readRunSettings(path)).toThrow(watchSays);
+  });
+});
+
+describe('ticket statuses', () => {
+  const project = (status: string) => `projects:\n  - repo: github.com/acme/webshop\n    status: ${status}\n`;
+  const statusOf = (status: string) => readMachineConfig(write(project(status))).projects[0]!.status;
+
+  test('the defaults', () => {
+    expect(DEFAULT_STATUS).toEqual(STATUS);
+    expect(readMachineConfig(write('projects: [{ repo: github.com/acme/webshop }]\n')).projects[0]!.status).toEqual(STATUS);
+  });
+
+  test('statuses of a project: one moment named, the other the default', () => {
+    expect(statusOf('{ review: Code Review }')).toEqual({ started: ['In Progress'], review: ['Code Review'] });
+  });
+
+  test('a list of names keeps its order', () => {
+    expect(statusOf('{ started: [Doing, In Progress] }')).toEqual({ started: ['Doing', 'In Progress'], review: STATUS.review });
+  });
+
+  test('a moment switched off', () => {
+    expect(statusOf('{ started: [] }')).toEqual({ started: [], review: STATUS.review });
+  });
+
+  test('a moment the factory does not know is refused with the key and the repo', () => {
+    const message = refusal(project('{ done: Done }'));
+    expect(message).toContain('`status.done`');
+    expect(message).toContain('github.com/acme/webshop');
+  });
+
+  test('an empty name, one of 101 characters, one with a line break, or no text is refused with the key and the repo', () => {
+    for (const status of ['{ review: [""] }', '{ review: "  " }', `{ started: ${'x'.repeat(101)} }`, '{ started: "In\\nProgress" }', '{ started: 7 }', '{ review: [[Review]] }']) {
+      const message = refusal(project(status));
+      expect(message).toMatch(/`status\.(started|review)`/);
+      expect(message).toContain('github.com/acme/webshop');
+    }
+    expect(statusOf(`{ started: ${'x'.repeat(100)} }`).started).toEqual(['x'.repeat(100)]);
+    expect(refusal(project('Done'))).toContain('`status`');
+  });
+
+  test('readStatusNames: the defaults without a file, and for a repo that is no project', () => {
+    expect(readStatusNames(join(tempDir(), 'config.yaml'), 'github.com/acme/webshop')).toEqual(STATUS);
+    expect(readStatusNames(write(project('{ started: Doing }')), 'github.com/acme/api')).toEqual(STATUS);
+  });
+
+  test('readStatusNames finds the project without regard to case', () => {
+    expect(readStatusNames(write(project('{ started: Doing }')), 'github.com/Acme/WebShop').started).toEqual(['Doing']);
+  });
+
+  test('readStatusNames reads the file again at each call', () => {
+    const path = write(project('{ review: In Review }'));
+    expect(readStatusNames(path, 'github.com/acme/webshop').review).toEqual(['In Review']);
+    writeFileSync(path, project('{ review: Code Review }'));
+    expect(readStatusNames(path, 'github.com/acme/webshop').review).toEqual(['Code Review']);
+  });
+
+  test('readStatusNames refuses a file with a mistake, with the message wozka watch gives', () => {
+    const path = write(project('{ started: 7 }'));
+    expect(() => readStatusNames(path, 'github.com/acme/webshop')).toThrow('`status.started`');
   });
 });

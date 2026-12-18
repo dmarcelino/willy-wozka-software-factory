@@ -60,6 +60,78 @@ export type Listed =
       pollAfterMs?: number | undefined;
     };
 
+/** The single-select field `Status` of a Project, with its options in the order of the board. */
+export interface StatusField {
+  id: string;
+  options: { id: string; name: string }[];
+}
+
+/** An item of a Project that holds an issue, as GitHub gives it. */
+export interface ProjectItem {
+  id: string;
+  project: { id: string; title: string; url: string };
+  /** The issue the item holds, by the repo's `owner/name` and number. Undefined when it holds something else. */
+  content?: { repo: string; number: number } | undefined;
+  /** Undefined when the Project has no single-select field named `Status`. */
+  field?: StatusField | undefined;
+  /** The id of the item's current option, or undefined when its Status is empty. */
+  current?: string | undefined;
+}
+
+/** The Projects an issue is on, as far as the token can see them. */
+export interface IssueProjects {
+  items: ProjectItem[];
+  /** Items that GitHub counted but did not show, as when the token may not see their Project. */
+  unseen: number;
+  /** There were more items than were read. */
+  more: boolean;
+  /** GitHub refused to list the issue's Projects at all, as it may for a token without the Projects right: its message. */
+  refused?: string | undefined;
+}
+
+/** At most this many Projects of one issue are read. */
+export const MAX_PROJECT_ITEMS = 20;
+
+// Two operations, by name, so that the stand-in for GitHub answers them. Archived items are left out.
+const ISSUE_PROJECTS = `query IssueProjects($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      projectItems(first: ${MAX_PROJECT_ITEMS}, includeArchived: false) {
+        totalCount
+        nodes {
+          id
+          content { __typename ... on Issue { number repository { nameWithOwner } } }
+          project { id title url field(name: "Status") { __typename ... on ProjectV2SingleSelectField { id options { id name } } } }
+          fieldValueByName(name: "Status") { __typename ... on ProjectV2ItemFieldSingleSelectValue { optionId } }
+        }
+      }
+    }
+  }
+}`;
+
+const MOVE_ITEM = `mutation MoveItem($project: ID!, $item: ID!, $field: ID!, $option: String!) {
+  updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) {
+    projectV2Item { id }
+  }
+}`;
+
+/** An error in the list of a GraphQL answer. */
+interface GraphQLError {
+  type?: string;
+  message?: string;
+  path?: (string | number)[];
+}
+
+/** The types of GraphQL errors that mean the token may not. */
+const REFUSALS: readonly string[] = ['FORBIDDEN', 'INSUFFICIENT_SCOPES'];
+
+/** GitHub refused a GraphQL operation in its answer, so it certainly did not do it. */
+export class GraphQLRefused extends GitHubError {
+  override get refused(): boolean {
+    return true;
+  }
+}
+
 export interface ListOptions {
   /** The tag of the last answer: an unchanged list is then answered with "not modified", which costs nothing. */
   etag?: string | undefined;
@@ -148,6 +220,68 @@ export class GitHub {
     if (typeof id !== 'number') throw unreadable('Posting a comment');
     // GitHub numbers the comments of reviews on their own.
     return `comment-${id}`;
+  }
+
+  /**
+   * The items of the issue on Projects, with the field `Status` of each Project and the item's current option. Items that
+   * GitHub counts but does not show, or shows with an error that it may not, are counted as unseen.
+   */
+  async issueProjects(number: number): Promise<IssueProjects | undefined> {
+    const what = `Reading the Projects of #${number} of ${this.options.repo}`;
+    const [owner, name] = this.fullName.split('/') as [string, string];
+    const { data, errors } = await this.graphql('IssueProjects', ISSUE_PROJECTS, { owner, name, number: positive(number) }, what);
+    // An error for one item, such as a Project the token may not see, leaves that item out. A refusal of the whole list
+    // is the answer for a token without the right. Which of the two GitHub gives is to be tried (task 2.1 of ticket-status).
+    const at = (error: GraphQLError, ...path: string[]) => path.every((part, index) => error.path?.[index] === part);
+    const ofItem = (error: GraphQLError) => at(error, 'repository', 'issue', 'projectItems', 'nodes') && typeof error.path?.[4] === 'number';
+    const ofList = (error: GraphQLError) => at(error, 'repository', 'issue', 'projectItems') && error.path?.length === 3 && REFUSALS.includes(error.type ?? '');
+    const repository = (data as any)?.repository;
+    // No issue of that number: a pull request has the same numbers.
+    if (repository !== null && repository?.issue === null && errors.some(error => at(error, 'repository', 'issue') && error.path?.length === 2 && error.type === 'NOT_FOUND')) return undefined;
+    const other = errors.find(error => !ofItem(error) && !ofList(error));
+    if (other !== undefined) throw graphQLError(what, other, 'Projects: read');
+    const list = errors.find(ofList);
+    if (list !== undefined && (repository?.issue?.projectItems ?? null) === null) {
+      return { items: [], unseen: 0, more: false, refused: visible(shorten(list.message ?? list.type ?? '', 500)) };
+    }
+    const connection = repository?.issue?.projectItems;
+    if (typeof connection !== 'object' || connection === null || !Array.isArray(connection.nodes) || typeof connection.totalCount !== 'number') throw unreadable(what);
+    const items: ProjectItem[] = [];
+    let unseen = 0;
+    for (const node of connection.nodes as unknown[]) {
+      const item = projectItemOf(node);
+      if (item === undefined) unseen++;
+      else items.push(item);
+    }
+    const shown = connection.nodes.length as number;
+    return { items, unseen, more: connection.totalCount > shown };
+  }
+
+  /** Sets the field `Status` of one item of a Project to one of its options. */
+  async moveItem({ project, item, field, option }: { project: string; item: string; field: string; option: string }): Promise<void> {
+    const what = `Setting the Status of an item of a Project of ${this.options.repo}`;
+    const { data, errors } = await this.graphql('MoveItem', MOVE_ITEM, { project, item, field, option }, what);
+    if (errors.length > 0) throw graphQLError(what, errors[0]!, 'Projects: write');
+    if (typeof (data as any)?.updateProjectV2ItemFieldValue?.projectV2Item?.id !== 'string') throw unreadable(what);
+  }
+
+  /** One GraphQL operation. GitHub answers most refusals with 200 and a list of errors, which is returned. */
+  private async graphql(operation: string, query: string, variables: Record<string, unknown>, what: string): Promise<{ data: unknown; errors: GraphQLError[] }> {
+    const { answer, headers } = await this.call('POST', '/graphql', { what, right: 'Projects: read', outside: true, body: { query, variables, operationName: operation } });
+    const { data, errors = [] } = objectOf(answer, what) as { data?: unknown; errors?: unknown };
+    if (!Array.isArray(errors)) throw unreadable(what);
+    const listed = errors.map(error => (typeof error === 'object' && error !== null ? error : { message: String(error) }) as GraphQLError);
+    const limited = listed.find(error => error.type === 'RATE_LIMITED');
+    if (limited !== undefined) {
+      const reset = Number(headers.get('x-ratelimit-reset') ?? NaN);
+      const wait = headers.get('x-ratelimit-remaining') === '0' && Number.isFinite(reset) ? reset * 1000 : Date.now() + 60_000;
+      throw new GitHubError(`${what} failed: GitHub got too many requests. Try again after ${new Date(wait).toISOString()}.`, undefined, true, wait);
+    }
+    if (data === undefined || data === null) {
+      if (listed.length > 0) throw graphQLError(what, listed[0]!, 'Projects: read');
+      throw unreadable(what);
+    }
+    return { data, errors: listed };
   }
 
   /** The owner of the token. */
@@ -355,6 +489,38 @@ function pullRequestOf(answer: unknown): PullRequest {
   const { number, html_url: url } = (answer ?? {}) as { number?: unknown; html_url?: unknown };
   if (typeof number !== 'number' || typeof url !== 'string') throw unreadable('A call about a pull request');
   return { number, url };
+}
+
+/** An item as GitHub gives it, or undefined when it is not shown. */
+function projectItemOf(node: unknown): ProjectItem | undefined {
+  if (typeof node !== 'object' || node === null) return undefined;
+  const { id, content, project, fieldValueByName: value } = node as Record<string, any>;
+  if (typeof id !== 'string' || typeof project !== 'object' || project === null) return undefined;
+  const { id: projectId, title, url, field } = project as Record<string, unknown>;
+  if (typeof projectId !== 'string' || typeof title !== 'string' || typeof url !== 'string') return undefined;
+  const repo = content?.__typename === 'Issue' ? content.repository?.nameWithOwner : undefined;
+  const number = content?.__typename === 'Issue' ? content.number : undefined;
+  return {
+    id, project: { id: projectId, title, url },
+    content: typeof repo === 'string' && typeof number === 'number' ? { repo, number } : undefined,
+    field: statusFieldOf(field),
+    current: value?.__typename === 'ProjectV2ItemFieldSingleSelectValue' && typeof value.optionId === 'string' ? value.optionId : undefined,
+  };
+}
+
+function statusFieldOf(field: unknown): StatusField | undefined {
+  const { __typename: kind, id, options } = (field ?? {}) as Record<string, unknown>;
+  if (kind !== 'ProjectV2SingleSelectField' || typeof id !== 'string' || !Array.isArray(options)) return undefined;
+  const read = options.filter((option): option is { id: string; name: string } => typeof option?.id === 'string' && typeof option?.name === 'string');
+  return { id, options: read.map(({ id: option, name }) => ({ id: option, name })) };
+}
+
+/** An error of a GraphQL answer as a refusal, with GitHub's message. */
+function graphQLError(what: string, error: GraphQLError, right: string): GitHubError {
+  const said = visible(shorten(error.message ?? error.type ?? '', 500));
+  const kind = error.type === undefined ? '' : ` (${visible(error.type)})`;
+  const hinted = error.type === 'FORBIDDEN' || error.type === 'NOT_FOUND' || error.type === 'INSUFFICIENT_SCOPES' ? ` The token may lack the right "${right}".` : '';
+  return new GraphQLRefused(`${what} failed: GitHub refused it${kind}${said === '' ? '' : `, "${said}"`}.${hinted}`);
 }
 
 const unreadable = (what: string): GitHubError => new GitHubError(`${what}: GitHub gave an answer that cannot be read`);

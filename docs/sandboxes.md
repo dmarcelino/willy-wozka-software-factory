@@ -165,7 +165,7 @@ A secret for a site needs a name in upper case and at least 8 characters. It wor
 
 ## Steps for GitHub
 
-A workflow commits, pushes, opens the pull request and comments with the factory's own program. It finds the ticket by the folder it runs in. An agent writes the texts, and never the command:
+A workflow commits, pushes, opens the pull request, comments and moves the ticket's status with the factory's own program. It finds the ticket by the folder it runs in. An agent writes the texts, and never the command:
 
 ```yaml
 name: example
@@ -194,6 +194,7 @@ nodes:
 | `push` | `result`: `pushed`, `current` or `moved`, and `commit` |
 | `pull-request --text <file> [--draft]` | `number`, `url`, and `created`: false when there was an open one already. That one is not changed |
 | `comment --text <file> [--pull-request]` | `id`. On the issue of the ticket, or on its pull request |
+| `status --to started\|review` | `moment`, `looked` (the status names), and per Project of the issue `title`, `url`, `result` and the statuses `from` and `to`; or `nothing` with why. Call it with `started` when the workflow starts executing the spec, and with `review` once it opened the code pull request: [github.md](github.md#ticket-statuses) |
 
 - A step that is refused ends with exit code 1 and says why, and so does a push with `moved`. Archon then does not run the steps that depend on it.
 - A text has to be directly in `.wozka/out/`, as a plain file in UTF-8 of at most 10 MB. A link is refused. The file is removed once its step has succeeded, so that no later step posts it again.

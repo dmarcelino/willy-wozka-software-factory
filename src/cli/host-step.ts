@@ -1,5 +1,6 @@
 import { realpathSync } from 'node:fs';
-import { commitWork, type HostStepOptions, openPullRequest, postComment, pushWork } from '../host-steps/host-steps.ts';
+import { MOMENTS, type Moment } from '../config/machine.ts';
+import { commitWork, type HostStepOptions, moveStatus, openPullRequest, postComment, pushWork } from '../host-steps/host-steps.ts';
 import { OUT } from '../outgoing/agent-file.ts';
 import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { findPlace } from '../sandbox/ticket-sandbox.ts';
@@ -16,12 +17,13 @@ const STEPS: Record<string, { text: boolean; options: readonly string[] }> = {
   push: { text: false, options: [] },
   'pull-request': { text: true, options: ['text', 'draft'] },
   comment: { text: true, options: ['text', 'pull-request'] },
+  status: { text: false, options: ['to'] },
 };
 
 /** Only tests take a repo from elsewhere than GitHub. */
 export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tokens' | 'address'> = {}): Command => command({
   name: NAME,
-  summary: 'Commit, push, open the pull request or comment, for the ticket whose folder this is started in',
+  summary: 'Commit, push, open the pull request, comment or move the status, for the ticket whose folder this is started in',
   details: `The steps are ${Object.keys(STEPS).join(', ')}. Each prints its result as JSON, and fails with exit code 1 when it was refused. Workflows call it: docs/sandboxes.md.`,
   internal: true,
   arguments: [{ name: 'step', help: Object.keys(STEPS).join(', ') }],
@@ -29,6 +31,7 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
     text: { type: 'string', value: 'file', help: `The text that an agent wrote, directly in ${OUT}/. The first line is the subject of the commit, or the title of the pull request` },
     draft: { type: 'boolean', help: 'Open the pull request as a draft' },
     'pull-request': { type: 'boolean', help: 'Comment on the pull request and not on the issue' },
+    to: { type: 'string', value: 'moment', help: `For status: ${MOMENTS.join(' or ')}. The names of the statuses come from the machine configuration` },
   },
   async run({ values, args: [step], context: { env, out } }) {
     const known = Object.hasOwn(STEPS, step!) ? STEPS[step!]! : undefined;
@@ -36,6 +39,8 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
     const other = Object.keys(values).find(name => !known.options.includes(name));
     if (other !== undefined) throw new UsageError(`The step ${step} has no option --${other}`, NAME);
     if (known.text && values.text === undefined) throw new UsageError(`The step ${step} needs --text`, NAME);
+    // A fixed word: nothing else names where a ticket goes.
+    if (step === 'status' && !(MOMENTS as readonly string[]).includes(values.to ?? '')) throw new UsageError(`The step status needs --to ${MOMENTS.join(' or ')}`, NAME);
 
     const layout = factoryIn(env);
     const store = openStore(layout);
@@ -67,10 +72,11 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
 
 export const hostStep = hostStepCommand();
 
-async function run(step: string, options: HostStepOptions, ticket: Ref, values: { text?: string; draft?: boolean; 'pull-request'?: boolean }, author: { name: string; email: string }) {
+async function run(step: string, options: HostStepOptions, ticket: Ref, values: { text?: string; draft?: boolean; 'pull-request'?: boolean; to?: string }, author: { name: string; email: string }) {
   const text = values.text ?? '';
   if (step === 'commit') return await commitWork(options, ticket, { author, text });
   if (step === 'push') return await pushWork(options, ticket);
   if (step === 'pull-request') return await openPullRequest(options, ticket, { text, draft: values.draft });
+  if (step === 'status') return await moveStatus(options, ticket, values.to as Moment);
   return await postComment(options, ticket, { text, on: values['pull-request'] ? 'pull request' : 'issue' });
 }

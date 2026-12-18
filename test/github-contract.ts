@@ -182,3 +182,34 @@ export function describeGitHub(place: () => GitHubPlace): void {
     }
   });
 }
+
+/** An issue of the place's repo that is on a Project whose field `Status` has at least two options, and has one of them. */
+export interface ProjectPlace {
+  repo: string;
+  tokens: Tokens;
+  address?: string | undefined;
+  issue: number;
+}
+
+/** The two GraphQL operations for ticket statuses. The Status of the item is put back at the end. */
+export function describeGitHubProjects(place: () => ProjectPlace): void {
+  test('GraphQL IssueProjects and MoveItem: the issue is found on its Project, with the options in order, and its Status moves', async () => {
+    const { repo, tokens, address, issue } = place();
+    const gitHub = new GitHub({ repo, tokens, address });
+    await gitHub.checkToken();
+    const before = await gitHub.issueProjects(issue);
+    if (before === undefined) throw new Error(`#${issue} of ${repo} is no issue`);
+    const item = before.items.find(one => (one.field?.options.length ?? 0) >= 2 && one.current !== undefined);
+    if (item === undefined) throw new Error(`Issue ${issue} of ${repo} is on no Project the token can see whose Status has two options and is set: ${JSON.stringify(before)}`);
+    expect(item.content).toEqual({ repo: repo.slice('github.com/'.length), number: issue });
+    const [field, current, project] = [item.field!, item.current!, item.project];
+    const target = field.options.find(option => option.id !== current)!;
+    try {
+      await gitHub.moveItem({ project: project.id, item: item.id, field: field.id, option: target.id });
+      const after = await gitHub.issueProjects(issue);
+      expect(after?.items.find(one => one.id === item.id)?.current).toBe(target.id);
+    } finally {
+      await gitHub.moveItem({ project: project.id, item: item.id, field: field.id, option: current });
+    }
+  });
+}

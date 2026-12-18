@@ -1,6 +1,6 @@
 # GitHub
 
-The factory reads your repos and writes to them with a token that you store per repo. Four steps write, and nothing else does: commit, push, open a pull request, comment. They are in `src/host-steps/host-steps.ts`. Agents cannot reach GitHub or the token.
+The factory reads your repos and writes to them with a token that you store per repo. Five steps write, and nothing else does: commit, push, open a pull request, comment, and move the status of the ticket's issue on its Projects. They are in `src/host-steps/host-steps.ts`. Agents cannot reach GitHub or the token.
 
 Everything appears under your account, because the token is yours.
 
@@ -11,6 +11,7 @@ A public repo can be read without one. Everything else needs a token for exactly
 1. On GitHub, open Settings, Developer settings, Personal access tokens, Fine-grained tokens, and generate one.
 2. Choose "Only select repositories", and only this repo.
 3. Under the permissions of the repository, give "Read and write" to **Contents**, **Pull requests** and **Issues**, and nothing more. GitHub adds reading "Metadata" by itself.
+   Only for [ticket statuses](#ticket-statuses), and optional: under the permissions of the organization that owns your Projects, "Read and write" to **Projects**. GitHub grants it for every Project of that organization, not for one repo or one Project. Without it, everything else works, and the factory moves no status.
 4. Choose a date on which it expires. The factory does not see that date. Once it has passed, every fetch and push with the token fails, and the error says how to replace it.
 5. Store it in the keychain of macOS. The command asks for the token, so it does not end up in the history of your shell:
 
@@ -53,6 +54,13 @@ A token in your shell (`GITHUB_TOKEN`), of `gh` or in your git settings is not u
 | `GET /repos/{repo}/pulls/{number}` | The head commit of a pull request when it is approved |
 | `GET /repos/{repo}/collaborators/{login}/permission` | Whether the author of a review has write access |
 
+The step `status` also reads, and writes only the Status of the ticket's own issue on a Project. Both calls are `POST /graphql`, because GitHub's REST API has no call that lists the Projects an issue is on:
+
+| Operation | For |
+|---|---|
+| `IssueProjects` | The items of the issue on Projects, up to 20 and without archived ones: per item its Project, the Project's single-select field `Status` with its options in the order of the board, and the item's option |
+| `MoveItem` (`updateProjectV2ItemFieldValue`) | Sets the Status of one item to one option |
+
 **What it costs.** A conditional call that GitHub answers with "not modified" does not count against its limit of 5,000 calls an hour per token. A pass without news costs nothing then. The calls are made one after another, and a list is read no more often than GitHub asks in `x-poll-interval`. When GitHub says to wait, the repo is not read again until the time it names.
 
 **Not documented by GitHub, and tried in the tests with GitHub:** the order of the repo's list of events and how far back it reaches, whether `assigner` and `actor` of an assignment can differ, and whether the call for a person's rights works with a fine-grained token. The poller does not rely on the order for what it records, only for what it costs: on a list that is newest first it stops at the page that reaches events it has seen, and asks for the first page conditionally. In any other order it reads every page, up to 10, in each pass.
@@ -79,6 +87,7 @@ A token in your shell (`GITHUB_TOKEN`), of `gh` or in your git settings is not u
 | `pushWork` | Pushes the ticket's branch | `pushed`, `current` or `moved` |
 | `openPullRequest` | Opens a pull request from the ticket's branch to its base branch. When there is an open one, returns that one as it is | `number`, `url`, `created` |
 | `postComment` | Comments on the issue of the ticket, or on its open pull request | `id` |
+| `moveStatus` | Moves the Status of the ticket's issue on its Projects: [ticket statuses](#ticket-statuses) | per Project, `result` |
 
 Workflows call them as a command: [sandboxes.md](sandboxes.md#steps-for-github). From code:
 
@@ -106,7 +115,22 @@ export async function deliver(options: HostStepOptions, ticket: Ref, author: Aut
 - **The notice.** When a ticket is paused, the step posts one comment on the ticket's issue for the other people on it: fixed text that says that the factory paused its work on the ticket, why, and the command that ends the pause. It names nothing of an agent or of GitHub, does not count, and is known as the factory's. It is posted once per pause, also when the step is repeated; when GitHub refuses it, the ticket stays paused and the step's error says so. A ticket that is no issue on GitHub gets the notice on the pull request the comment was for. `noticePause` posts it for a pause of runs.
 - `openPullRequest` records the pull request for its ticket with GitHub's time of the answer (its `Date` header), and the poller counts what happens there from then on: [poller.md](poller.md#the-rules).
 - Set the computer's clock to be set automatically. The factory compares its own time with GitHub's to tell whether a comment from your account may be its own, and to find the first comment of a repeated step.
-- The factory adds below each description that it opened the pull request, and `Closes #12`. GitHub then closes the issue when the pull request is merged into the default branch. For a ticket in Jira it names the ticket.
+- The factory adds below each description that it opened the pull request, and `Closes #12`. GitHub then closes the issue when the pull request is merged into the default branch. A pull request into another branch, such as a base branch named in the [machine configuration](configuration.md), leaves the issue open. For a ticket in Jira it names the ticket.
+
+## Ticket statuses
+
+A workflow calls `wozka host-step status --to started` when it starts executing the spec, and `--to review` once it has opened the code pull request ([sandboxes.md](sandboxes.md#steps-for-github)). For a ticket that is an issue on GitHub, the factory then sets, on each Project the issue is on, the single-select field `Status` to the first of the [configured names](configuration.md#ticket-statuses) that the field has. By default "In Progress" for `started`, and "In Review", "Review" or "Code Review" for `review`. It is in `moveStatus` in `src/host-steps/host-steps.ts`, with its rule in `src/host-steps/status.ts`; the tests are in `test/ticket-status.test.ts`.
+
+- **Never backwards.** An item moves only when its Status is empty, or is an option before the target in the order of the board's columns. A ticket that someone moved further, to "Done" for example, stays there, and asking again changes nothing. There is no moment for "Done": GitHub closes the issue when its pull request is merged.
+- **Each Project on its own.** An issue on two Projects is moved on both, by the same rules.
+- **When nothing fits** (the issue is on no Project, a Project has no single-select field `Status`, or none of the names) nothing changes there, nothing is posted, and the step succeeds. Its result names each Project, what happened there and the names looked for.
+- **Only the ticket's own issue.** The issue comes from the factory's records, and the names from your machine configuration. Nothing in the worktree, the repo or what an agent wrote chooses the issue, the Project or the status. An item in GitHub's answer that holds another issue is left alone and named (`other-issue`).
+- **When a call fails**, the step fails and names the Project. What was moved before stays moved; repeat the step for the rest.
+- Only tickets that are GitHub issues. For a pull request handed to the factory as its ticket, and for a ticket in Jira, the step sends nothing and says `not-an-issue`; Jira comes later.
+
+**The right "Projects: Read and write"** is the token's only right that reaches beyond the repo: GitHub grants it per organization, so the token can then change every Project of that organization that your account can change. Add it only if you want statuses moved. Without it, GitHub is expected not to show the token the issue's Projects, either by leaving them out or by refusing the whole list; the step then says that the issue is on no Project the token can see, with what GitHub said (`refused`), moves nothing, and succeeds. **(unverified)** What GitHub answers then exactly, and whether a fine-grained token can change a Project of a personal account at all: GitHub's documentation points to classic tokens for those, which the factory refuses. The [tests with GitHub](testing.md#the-tests-with-github) try it when you name an issue on a Project.
+
+A Project's own workflows react to a change by the factory as to one of yours, for example "Item closed" or "Status changed" automations of the board.
 
 ## What happens to a text
 

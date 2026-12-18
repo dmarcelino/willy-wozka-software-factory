@@ -68,6 +68,14 @@ security add-generic-password -s wozka-github-test-second -a github.com/acme/fac
 
 GitHub's lists can take minutes to show an action, so these tests take a while. On a repo of a personal account every collaborator has write access, and the review then counts: the escape test of a review by someone with read access needs a repo of an organization.
 
+For the two calls of [ticket statuses](github.md#ticket-statuses), name also an issue of that repo that is on a Project of yours, whose Status field has at least two options and is set to one of them. The token needs "Projects: Read and write" for that Project. The test moves the issue to another option and back:
+
+```bash
+WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_PROJECT_ISSUE=3 bun run test:github
+```
+
+Without `WOZKA_TEST_GITHUB_PROJECT_ISSUE` that test is reported as skipped.
+
 `github/contract.test.ts` runs the same tests as `test/github-api.test.ts` does with the stand-in. A test that fails with GitHub alone means that the stand-in is wrong, and perhaps the factory too.
 
 ## Stand-ins
@@ -75,6 +83,8 @@ GitHub's lists can take minutes to show an action, so these tests take a while. 
 The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `test/stand-in-sbx.ts`, which also takes the place of `curl` and `ssh-add` inside its sandboxes, and `test/stand-in-claude.py`. `test/stand-ins.ts` sets them up. A stand-in imitates only the calls the factory makes, and fails with the name of any other. There is none for git: the tests use the real one, with repos on this machine in the place of GitHub (`test/git-repos.ts`) and a small LFS server (`test/lfs-server.ts`).
 
 `test/stand-in-github.ts` is a server in the place of GitHub, for git, Git LFS and the API. It asks for a token as GitHub does. It shows no page, so it cannot tell whether GitHub loads an image, notifies somebody or closes an issue. When the factory starts to use another call, add it to `test/github-contract.ts` first, and run the tests with GitHub.
+
+For ticket statuses it keeps Projects: `gitHub.board('Team board', ['Todo', 'In Progress'])` adds one with a Status field of those options, and `gitHub.addToBoard(board, 12, 'Todo')` puts issue 12 on it. It answers GraphQL only for the factory's two operations, by their name. How GitHub answers a token without the Projects right is **(unverified)**, so it can give both forms: a Project with `hidden: true` has its item left out with an error of type `FORBIDDEN`, and `gitHub.refuseProjects = true` refuses the whole list. The number of a pull request is answered as no issue.
 
 For the poller it also keeps made-up people (`ana` holds the token and is the developer, `bob` has write access, `eve` read access, `ci-bot[bot]` is a bot), issues, their events, comments and reviews. A test acts as any of them with `gitHub.act`, for example `gitHub.act.label(12, 'wozka', 'bob')`. Its lists have pages, tags and "not modified" answers as GitHub's do, and its clock moves one second per action, so times never tie.
 

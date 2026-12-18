@@ -14,7 +14,20 @@ export interface Project {
   repo: string;
   /** GitHub logins of the people who can start work, besides the developer. */
   people: string[];
+  /** Per moment, the status names to look for, the first that fits winning. An empty list: that moment is off. */
+  status: StatusNames;
 }
+
+/** The factory's two moments of a ticket: it starts executing the spec, and it opened the code pull request. No "Done". */
+export const MOMENTS = ['started', 'review'] as const;
+export type Moment = (typeof MOMENTS)[number];
+export type StatusNames = Record<Moment, string[]>;
+export const DEFAULT_STATUS: Readonly<Record<Moment, readonly string[]>> = Object.freeze({
+  started: Object.freeze(['In Progress']),
+  review: Object.freeze(['In Review', 'Review', 'Code Review']),
+});
+/** Longer names are refused, so that a mistake in the file shows. */
+const MAX_STATUS = 100;
 
 /** How many of something a ticket may have within an hour, and within 24 hours. */
 export interface Limit {
@@ -100,6 +113,18 @@ export function readRunSettings(path: string): RunSettings {
   return { limits, parallel, author };
 }
 
+/**
+ * The status names of the project of a repo, read again at each call so that a change counts from the next move.
+ * Without a file, or for a repo that is no project of the file, the defaults. A file with a mistake throws, as for `wozka watch`.
+ */
+export function readStatusNames(path: string, repo: string): StatusNames {
+  if (!existsSync(path)) return defaultStatus();
+  const project = readMachineConfig(path).projects.find(other => other.repo.toLowerCase() === repo.toLowerCase());
+  return project?.status ?? defaultStatus();
+}
+
+const defaultStatus = (): StatusNames => ({ started: [...DEFAULT_STATUS.started], review: [...DEFAULT_STATUS.review] });
+
 const copyOf = ({ runs, comments }: Limits): Limits => ({ runs: { ...runs }, comments: { ...comments } });
 
 /** The same check for content that was read already. */
@@ -140,7 +165,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
     const project = objectAt(entry, `Project ${index + 1}`, wrong);
     const repoText = project.repo;
     const where = typeof repoText === 'string' ? `The project ${visible(repoText)}` : `Project ${index + 1}`;
-    onlyKeys(project, ['repo', 'people'], where, wrong);
+    onlyKeys(project, ['repo', 'people', 'status'], where, wrong);
     if (typeof repoText !== 'string') throw wrong(where, 'has no `repo`, such as github.com/acme/webshop');
     let repo: string;
     try {
@@ -159,7 +184,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
       if (typeof person !== 'string' || !LOGIN.test(person)) throw wrong(`${where}:`, `\`people\` holds ${shown(person)}, which is no GitHub login`);
       if (!logins.some(other => other.toLowerCase() === person.toLowerCase())) logins.push(person);
     }
-    projects.push({ repo, people: logins });
+    projects.push({ repo, people: logins, status: statusAt(project.status, where, wrong) });
   });
   return { projects, trigger: { label, mode }, labels: { approved }, interval, limits, parallel, author };
 }
@@ -190,6 +215,30 @@ function limitsAt(value: unknown, wrong: Wrong): Limits {
     }
   }
   return limits;
+}
+
+/** `status` of a project: per moment a name or a list of names, a missing one the default, an empty list off. */
+function statusAt(value: unknown, where: string, wrong: Wrong): StatusNames {
+  const status = defaultStatus();
+  if (value === undefined) return status;
+  const top = objectAt(value, `${where}: \`status\``, wrong);
+  const other = Object.keys(top).find(key => !(MOMENTS as readonly string[]).includes(key));
+  if (other !== undefined) {
+    throw wrong(`${where}:`, `\`status.${visible(other)}\` is no moment the factory knows. It knows: ${MOMENTS.map(moment => `\`${moment}\``).join(', ')}, and never moves a ticket to "Done"`);
+  }
+  for (const moment of MOMENTS) {
+    const given = top[moment];
+    if (given === undefined) continue;
+    const names = Array.isArray(given) ? given : [given];
+    status[moment] = names.map(name => {
+      // A control character could start another line in a message, and no board shows one.
+      if (typeof name !== 'string' || name.trim() === '' || name.length > MAX_STATUS || /\p{Cc}/u.test(name)) {
+        throw wrong(`${where}:`, `\`status.${moment}\` holds ${shown(name)}. It has to be the name of a status, or a list of them, each on one line and at most ${MAX_STATUS} characters`);
+      }
+      return name;
+    });
+  }
+  return status;
 }
 
 /** `author`: a name and an email address, each on one line, as git takes them. */

@@ -98,6 +98,29 @@ export interface Acts {
   pull(fields: { head: string; base?: string; by?: string; title?: string; draft?: boolean }): Pull;
 }
 
+/** A Project of GitHub's current kind. Its field `Status`, when it has one, has its options in the order of the board. */
+export interface Board {
+  id: string;
+  title: string;
+  url: string;
+  field?: { id: string; options: { id: string; name: string }[] } | undefined;
+  items: BoardItem[];
+  /** Shown as GitHub shows a Project the token may not see: its item is null, with an error of type FORBIDDEN. */
+  hidden?: boolean;
+}
+
+/** An item of a Project that holds an issue. `repo` is `owner/name`, the stand-in's own repo by default. */
+export interface BoardItem {
+  id: string;
+  issue: number;
+  repo?: string;
+  /** The id of its current option. */
+  option?: string | undefined;
+  archived?: boolean;
+  /** Listed for `issue`, but shown as holding this issue: an answer of GitHub's that the factory must not trust. */
+  shownAs?: number;
+}
+
 export interface StandInGitHub {
   /** The folder with the repo that git gets. Bare, with `main` as the default branch. */
   dir: string;
@@ -124,6 +147,14 @@ export interface StandInGitHub {
   oldestFirst: boolean;
   /** The LFS files that were uploaded, by their SHA-256. */
   files: Map<string, Uint8Array<ArrayBuffer>>;
+  /** Projects. A test adds them with `board`, or changes them directly. */
+  boards: Board[];
+  /** Adds a Project with a field `Status` that has these options, in this order, or without the field when there are none. */
+  board(title: string, options?: string[]): Board;
+  /** Adds an issue to a Project, with the option of this name, and returns the item. */
+  addToBoard(board: Board, issue: number, option?: string, repo?: string): BoardItem;
+  /** Answers the list of an issue's Projects with one refusal for the whole list, as GitHub may for a token without the right. */
+  refuseProjects: boolean;
   /** Every request, like `POST /api/repos/acme/webshop/pulls`. */
   requests: string[];
   /** The status of each answer of the API, like `304 GET /api/repos/acme/webshop/issues/events`. */
@@ -144,6 +175,25 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
 
   const [pulls, comments, files, requests, answered]: [Pull[], Posted[], StandInGitHub['files'], string[], string[]] = [[], [], new Map(), [], []];
   const [issues, events, reviews]: [Issue[], IssueEvent[], Review[]] = [[], [], []];
+  const boards: Board[] = [];
+  let boardId = 0;
+  const board = (title: string, options: string[] = []): Board => {
+    const id = ++boardId;
+    const made: Board = {
+      id: `PVT_${id}`, title, url: `https://github.example/orgs/acme/projects/${id}`, items: [],
+      field: options.length === 0 ? undefined : { id: `PVTSSF_${id}`, options: options.map((option, index) => ({ id: `opt_${id}_${index}`, name: option })) },
+    };
+    boards.push(made);
+    return made;
+  };
+  let itemId = 0;
+  const addToBoard = (on: Board, issue: number, option?: string, repo?: string): BoardItem => {
+    const chosen = option === undefined ? undefined : on.field?.options.find(other => other.name === option)?.id;
+    if (option !== undefined && chosen === undefined) throw new Error(`${on.title} has no option ${option}`);
+    const item: BoardItem = { id: `PVTI_${++itemId}`, issue, option: chosen, ...(repo !== undefined && { repo }) };
+    on.items.push(item);
+    return item;
+  };
   let [number, id, issueId, eventId, reviewId, personId] = [100, 5000, 70_000, 9000, 3000, 500];
   let clock = Date.parse('2026-01-05T08:00:00Z');
   const tick = () => new Date((clock += 1000)).toISOString().replace('.000Z', 'Z');
@@ -320,6 +370,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     const body = text === '' ? {} : (JSON.parse(text) as Record<string, any>);
     if (!signedIn(request)) return refusal(401, 'Bad credentials');
     if (request.method === 'GET' && path === '/user') return Response.json(userOf(developer));
+    if (request.method === 'POST' && path === '/graphql') return graphql(body);
     const user = /^\/users\/([^/]+)$/.exec(path);
     if (request.method === 'GET' && user !== null) {
       const found = people.get(decodeURIComponent(user[1]!).toLowerCase());
@@ -355,6 +406,50 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       return Response.json(shownComment(posted), { status: 201 });
     }
     throw new Error(`The stand-in for GitHub has no answer for ${call}`);
+  }
+
+  // GraphQL: only the factory's two operations, by name, and what of them the factory reads.
+  function graphql({ operationName: operation, variables: given = {} }: Record<string, any>): Response {
+    const error = (type: string, message: string, path: (string | number)[]) => ({ type, message, path, locations: [] });
+    if (operation === 'IssueProjects') {
+      if (`${given.owner}/${given.name}`.toLowerCase() !== name.toLowerCase()) {
+        return Response.json({ data: { repository: null }, errors: [error('NOT_FOUND', `Could not resolve to a Repository with the name '${given.owner}/${given.name}'.`, ['repository'])] });
+      }
+      if (pulls.some(pull => pull.number === given.number)) {
+        return Response.json({ data: { repository: { issue: null } }, errors: [error('NOT_FOUND', `Could not resolve to an Issue with the number of ${given.number}.`, ['repository', 'issue'])] });
+      }
+      if (made.refuseProjects) {
+        return Response.json({ data: { repository: { issue: { projectItems: null } } }, errors: [error('FORBIDDEN', 'Resource not accessible by personal access token', ['repository', 'issue', 'projectItems'])] });
+      }
+      const found = boards.flatMap(board => board.items.filter(item => item.issue === given.number && (item.repo ?? name).toLowerCase() === name.toLowerCase() && !item.archived).map(item => ({ board, item })));
+      const errors: unknown[] = [];
+      const nodes = found.slice(0, 20).map(({ board, item }, index) => {
+        if (board.hidden) {
+          errors.push(error('FORBIDDEN', 'Resource not accessible by personal access token', ['repository', 'issue', 'projectItems', 'nodes', index]));
+          return null;
+        }
+        return {
+          id: item.id,
+          content: { __typename: 'Issue', number: item.shownAs ?? item.issue, repository: { nameWithOwner: item.repo ?? name } },
+          project: { id: board.id, title: board.title, url: board.url, field: board.field === undefined ? null : { __typename: 'ProjectV2SingleSelectField', id: board.field.id, options: board.field.options } },
+          fieldValueByName: item.option === undefined ? null : { __typename: 'ProjectV2ItemFieldSingleSelectValue', optionId: item.option },
+        };
+      });
+      return Response.json({ data: { repository: { issue: { projectItems: { totalCount: found.length, nodes } } } }, ...(errors.length > 0 && { errors }) });
+    }
+    if (operation === 'MoveItem') {
+      const board = boards.find(other => other.id === given.project && !other.hidden);
+      const item = board?.items.find(other => other.id === given.item);
+      const field = board?.field?.id === given.field ? board?.field : undefined;
+      const option = field?.options.find(other => other.id === given.option);
+      if (board === undefined || item === undefined || option === undefined) {
+        return Response.json({ data: { updateProjectV2ItemFieldValue: null }, errors: [error('NOT_FOUND', 'Could not resolve to a node with the global id.', ['updateProjectV2ItemFieldValue'])] });
+      }
+      item.option = option.id;
+      tick();
+      return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: item.id } } } });
+    }
+    throw new Error(`The stand-in for GitHub has no answer for the GraphQL operation ${String(operation)}`);
   }
 
   async function lfs(request: Request, path: string, text: string): Promise<Response> {
@@ -440,7 +535,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   });
   const origin = `http://127.0.0.1:${server.port}`;
   const made: StandInGitHub = {
-    dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, issues, comments, events, reviews, people, person, act,
+    dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, issues, comments, events, reviews, people, person, act, boards, board, addToBoard,
     now: () => new Date(clock).toISOString().replace('.000Z', 'Z'),
     get pollInterval() {
       return pollInterval;
@@ -454,7 +549,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     set oldestFirst(value) {
       oldestFirst = value;
     },
-    files, requests, answered, intercept: undefined,
+    files, requests, answered, intercept: undefined, refuseProjects: false,
     stop: async () => {
       await Promise.all([server.stop(true), store.stop(true)]);
     },

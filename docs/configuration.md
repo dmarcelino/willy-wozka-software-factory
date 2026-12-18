@@ -20,6 +20,9 @@ With every key:
 projects:
   - repo: github.com/acme/webshop
     people: [rui-acme, ana-acme]
+    status:               # the Status of the ticket's issue on its GitHub Projects
+      started: In Progress
+      review: [In Review, Review, Code Review]
   - repo: github.com/acme/api
 trigger:
   label: wozka            # the label that hands a ticket or pull request to the factory
@@ -40,9 +43,11 @@ author:                   # whose name the factory's commits get; without it, no
 
 | Key | Default | Means |
 |---|---|---|
-| `projects` | | A list of at least one project. Each has a `repo` and optionally `people` |
+| `projects` | | A list of at least one project. Each has a `repo` and optionally `people` and `status` |
 | `projects[].repo` | | The repo on GitHub, such as `github.com/acme/webshop`. Each repo needs [a token](github.md#the-token) |
 | `projects[].people` | none | GitHub logins of the people who can start work on this project besides you: trigger a ticket, comment so that the factory acts, approve. Only on this project |
+| `projects[].status.started` | `In Progress` | The status a ticket gets when the factory starts executing its spec. A name, or a list of names of which the first that the Project has wins. An empty list switches this moment off. See [ticket statuses](#ticket-statuses) |
+| `projects[].status.review` | `In Review`, `Review`, `Code Review` | The same for when the factory has opened the code pull request |
 | `trigger.label` | `wozka` | The trigger label |
 | `trigger.mode` | `label+assignee` | `label+assignee`: the ticket carries the label and is assigned to you, and both were set by someone who can start work. `label`: the label alone, set by such a person |
 | `labels.approved` | `approved` | The approval label. It has to differ from the trigger label |
@@ -72,8 +77,16 @@ The factory reads the limits again each time it counts a run or a comment, so a 
 
 The factory reads both again at the start of each run, so a change counts from the next run, without a restart.
 
+## Ticket statuses
+
+The factory moves the Status of a ticket's issue on the GitHub Projects it is on, at two moments: `started`, when it starts executing the spec, and `review`, when it has opened the code pull request. There is no moment for "Done", and it never moves a ticket back. How and with which right of the token: [github.md](github.md#ticket-statuses).
+
+Per project you name the statuses to look for, as the columns of your board are called. Names are compared without regard to case or white space at their ends. A Project that has none of them is left as it is. `status: { started: [] }` switches the move to `started` off for that project.
+
+The factory reads them again at each move, so a change counts from the next one, without a restart. Without a `config.yaml`, and for a repo that is no project of the file, the defaults hold.
+
 ## What is refused
 
-Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, an `author` without both a name and an email address on one line, the mode `account` (a dedicated account is not available yet), and an email address in `people`.
+Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, an `author` without both a name and an email address on one line, a moment under `status` other than `started` and `review`, a status name that is empty, longer than 100 characters or not on one line, the mode `account` (a dedicated account is not available yet), and an email address in `people`.
 
 The file is also refused when another account owns it or can change it. Fix the rights with `chmod go-w ~/.wozka/config.yaml`.

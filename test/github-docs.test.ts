@@ -45,3 +45,10 @@ test('the example works as written', async () => {
     await made.gitHub.stop();
   }
 });
+
+test('it names the right for ticket statuses, that it is optional, and what it reaches', () => {
+  expect(doc).toContain('"Read and write" to **Projects**');
+  expect(doc).toContain('GitHub grants it for every Project of that organization, not for one repo or one Project');
+  expect(doc).toContain('Without it, everything else works');
+  expect(doc).toMatch(/\*\*\(unverified\)\*\* What GitHub answers then exactly, and whether a fine-grained token can change a Project of a personal account/);
+});
