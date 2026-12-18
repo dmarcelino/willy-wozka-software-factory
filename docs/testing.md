@@ -9,6 +9,8 @@ There are four suites. They differ in what they need.
 | `bun run test:sandbox` | `sandbox/` | sbx ready, and the files of a release | No |
 | `bun run test:github` | `github/` | A repo on GitHub made for tests, and a token for it. Skipped unless you name the repo | No |
 
+`bun run test` runs four test files at a time, each in a process of its own (`--parallel=4`), because most of its time goes to waiting for programs to end. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders.
+
 A suite that cannot run fails and says what is missing. Some tests can be skipped, and are then reported:
 
 - The tests of Git LFS, when there is no `git-lfs` on your `PATH`: those in `test/git.test.ts`, `test/clone.test.ts`, `test/worktree.test.ts`, `test/github-token.test.ts`, `test/commit-push.test.ts` and `test/smoke-test.test.ts` under a name with "LFS". In CI they fail instead.
