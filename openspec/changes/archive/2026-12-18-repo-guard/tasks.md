@@ -38,7 +38,8 @@ Decisions are those in `design.md`. Every escape test has a control that shows t
 
 ## 6. Integration check
 
-- [ ] 6.1 Run the type check, the unit tests, the end-to-end tests and the sandbox suite on a compiled build. Done when all pass, or when the summary says what did not run and why
+- [x] 6.1 Run the type check, the unit tests, the end-to-end tests and the sandbox suite on a compiled build. Done when all pass, or when the summary says what did not run and why
+  - Ran on 18 December 2026, on a build that holds this change and the later `github-poller`: type check passes; unit tests 1,506 pass; end-to-end tests 56 pass, `e2e/repo-guard.test.ts` among them; sandbox suite 40 pass and 2 skipped by its own conditions.
 - [x] 6.2 Try it by hand with a compiled build and a small public repo made for it: a refusal, `wozka approve`, a change on the base branch, the diff, and `wozka revoke`. Done when each step did what the docs say
 - [x] 6.3 Check each row under "Requirements and findings covered" in `proposal.md`. Done when every row names its test, or says what is not covered
 - [x] 6.4 Add to `docs/testing.md` what to look for in Archon's changes when it is pinned again (the risk about new files in `design.md`). Done when the list there names each file of decision 1 and its test

@@ -87,7 +87,7 @@ The factory SHALL be able to record the fingerprint of a comment before it is po
 - **THEN** a later comment with that fingerprint is not recognised
 
 ### Requirement: An approval is for exactly one content
-The factory SHALL keep which content of a repo the developer approved and when. Content that differs in any way from what was approved SHALL NOT count as approved.
+The factory SHALL keep which content of a repo the developer approved, of which kind it is, and when. Content that differs in any way from what was approved, or is of another kind, SHALL NOT count as approved. An approval SHALL count until it is taken back.
 
 #### Scenario: Approved content
 - **WHEN** the developer approved a content of a repo
@@ -101,6 +101,17 @@ The factory SHALL keep which content of a repo the developer approved and when. 
 - **WHEN** the developer approves a new content while a ticket still has the previously approved one in its worktree
 - **THEN** both count as approved
 
+#### Scenario: Another kind
+- **WHEN** a content was approved as a repo's `.wozka/sandbox.yaml`
+- **THEN** the same fingerprint does not count as approved for its `.archon/` folder
+
+#### Scenario: Taken back
+- **WHEN** the approvals of a repo are taken back
+- **THEN** none of its contents counts as approved, and those of other repos still do
+
+#### Scenario: Approved with an older version
+- **WHEN** a newer factory opens a state in which a `.wozka/sandbox.yaml` was approved by an older version
+- **THEN** that content still counts as approved
 ### Requirement: Usage is kept per ticket
 The factory SHALL keep the tokens each ticket used, per model: input, output, read from the cache and written to the cache. A measurement that is reported again SHALL replace the earlier one.
 

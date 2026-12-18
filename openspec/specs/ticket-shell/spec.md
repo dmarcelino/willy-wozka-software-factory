@@ -49,11 +49,19 @@ With `--port`, the command SHALL make the named ports of the sandbox reachable o
 - **THEN** the command is refused as wrong usage
 
 ### Requirement: A run goes first
-While an agent step runs in the sandbox, the command SHALL refuse to open a shell. When a step starts, the factory SHALL close an open shell, and the command SHALL say why it ended.
+While a run of the ticket is active, also between two of its steps, or an agent step runs in the sandbox, the command SHALL refuse to open a shell. When a run or a step starts, the factory SHALL close an open shell, and the command SHALL say why it ended.
 
 #### Scenario: An agent is at work
 - **WHEN** the developer runs `wozka shell 12` during an agent step of ticket 12
 - **THEN** the command fails and says that an agent is working, and the step goes on
+
+#### Scenario: Between two steps
+- **WHEN** the developer runs `wozka shell 12` while a run of ticket 12 is at a step on the host
+- **THEN** the command fails and says that a run is active, and the run goes on
+
+#### Scenario: After the run
+- **WHEN** the run has ended, for example because it waits for an answer from the developer
+- **THEN** a shell opens
 
 #### Scenario: A step starts
 - **WHEN** an agent step of the ticket starts while a shell is open

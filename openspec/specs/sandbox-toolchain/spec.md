@@ -78,7 +78,7 @@ The factory SHALL NOT make or start a sandbox for a repo with a `.wozka/sandbox.
 
 #### Scenario: Not approved
 - **WHEN** the base branch holds the file and it was not approved
-- **THEN** no sandbox starts, and the error shows the sites and tools it asks for
+- **THEN** no sandbox starts, and the error shows the sites and tools it asks for and the command that approves them
 
 #### Scenario: Changed since the approval
 - **WHEN** the file on the base branch has changed since it was approved
