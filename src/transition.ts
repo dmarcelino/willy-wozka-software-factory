@@ -11,7 +11,9 @@ import { type Manifest, parseManifest } from './manifest.ts';
 import { CHECKSUMS_FILE, FACTORY_FILE, fetchVerified, parseChecksums, type ReleaseSource, verify } from './release.ts';
 import { findSbx } from './sbx.ts';
 import type { SmokeReport } from './smoke-test.ts';
-import { copyStore } from './state/store.ts';
+import { SandboxLocks } from './sandbox/locks.ts';
+import { runningRuns } from './state/runs.ts';
+import { copyStore, openStore, type Store, StoreUnusable } from './state/store.ts';
 
 /** How the factory recognizes its own hold, also after a crash. Keep it stable between versions. */
 export const HOLD_REASON = 'wozka update in progress (lifted by wozka update)';
@@ -60,6 +62,27 @@ export async function transition(
   /** The program to install, when it is already here. Downloaded otherwise. */
   program?: string
 ): Promise<{ manifest: Manifest }> {
+  const { layout } = options;
+  // Before the journal is written: with it, the store would not be brought to this version's form. A store this
+  // version cannot open, newer or damaged, holds no run of this version, and the new version's test looks at it.
+  let store: Store | undefined;
+  try {
+    store = from !== null && existsSync(layout.state) ? openStore(layout) : undefined;
+  } catch (error) {
+    // Any other error, such as a store that another process keeps busy, could hide a run.
+    if (!(error instanceof StoreUnusable)) {
+      throw new Error(`Cannot find out whether a run is active, so nothing was updated. ${(error as Error).message}`);
+    }
+    store = undefined;
+  }
+  try {
+    return await transitionWith(options, from, to, program, store);
+  } finally {
+    store?.close();
+  }
+}
+
+async function transitionWith(options: TransitionOptions, from: string | null, to: string, program: string | undefined, store: Store | undefined): Promise<{ manifest: Manifest }> {
   const { layout, log, onStep, stop } = options;
   const journal: Journal = { step: 'preparing', from, to };
   const checkpoint = (step: Step) => {
@@ -81,6 +104,7 @@ export async function transition(
       await archon.setHold(HOLD_REASON);
       checkpoint('held');
       await assertNoActiveRuns(archon);
+      if (store !== undefined) await assertNoHeldRuns(layout, store);
       checkpoint('quiet');
       log("Copying Archon's data");
       journal.backup = await archon.backup(layout.backups);
@@ -187,6 +211,19 @@ async function assertNoActiveRuns(archon: Archon): Promise<void> {
   }
   if (runs.length > 0) {
     const list = runs.map(run => `  ${run.id}  ${run.workflow}  ${run.status}`).join('\n');
+    throw new Error(`These runs are active. Update when they have ended:\n${list}`);
+  }
+}
+
+/**
+ * Refuses while a run of the engine is held by a process, also one that has not reached Archon yet, such as while its
+ * sandbox is made. A run recorded as running whose lock nobody holds was left behind: the next start ends it.
+ */
+async function assertNoHeldRuns(layout: Layout, store: Store): Promise<void> {
+  const held = [];
+  for (const run of runningRuns(store)) if (await new SandboxLocks(layout, run.ticket, 'work').isActive()) held.push(run);
+  if (held.length > 0) {
+    const list = held.map(run => `  ${run.ticket.tracker}/${run.ticket.key}  ${run.workflow}  ${run.engineId ?? 'starting'}`).join('\n');
     throw new Error(`These runs are active. Update when they have ended:\n${list}`);
   }
 }

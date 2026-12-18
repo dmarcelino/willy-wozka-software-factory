@@ -8,6 +8,8 @@ import { exec } from '../src/exec.ts';
 import { takeLock } from '../src/lock.ts';
 import { layoutOf } from '../src/layout.ts';
 import { runSbx } from '../src/sbx.ts';
+import { SandboxLocks } from '../src/sandbox/locks.ts';
+import { recordRunIn } from '../src/state/runs.ts';
 import { openStore, STEPS } from '../src/state/store.ts';
 import { openTickets, recordTicket } from '../src/state/tickets.ts';
 import { HOLD_REASON } from '../src/transition.ts';
@@ -294,6 +296,39 @@ describe('wozka update', () => {
     expect(result.code).toBe(1);
     expect(result.stderr).toContain(`42  example  ${status}`);
     expect(stateOf(home)).toEqual(before);
+  });
+
+  test('refuses while a run of the engine is held, also before it has reached Archon', async () => {
+    const { user, home } = userWithV1();
+    const ticket = { tracker: 'github.com/acme/webshop', key: '12' };
+    const store = openStore(layoutOf(home));
+    recordTicket(store, ticket);
+    store.transaction(db => recordRunIn(db, ticket, null, 'build'));
+    store.close();
+    // As the engine holds it while it makes the sandbox.
+    const end = (await new SandboxLocks(layoutOf(home), ticket, 'work').tryRun())!;
+    try {
+      const before = stateOf(home);
+      const result = await updateTo(user, 'v2');
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain('These runs are active');
+      expect(result.stderr).toContain('github.com/acme/webshop/12  build  starting');
+      expect(stateOf(home)).toEqual(before);
+    } finally {
+      end();
+    }
+  });
+
+  test('goes on past a run that was left behind: recorded as running, but no process holds it', async () => {
+    const { user, home } = userWithV1();
+    const ticket = { tracker: 'github.com/acme/webshop', key: '12' };
+    const store = openStore(layoutOf(home));
+    recordTicket(store, ticket);
+    store.transaction(db => recordRunIn(db, ticket, null, 'build'));
+    store.close();
+    const result = await updateTo(user, 'v2');
+    expect(result.stderr).not.toContain('Error');
+    expect(result.code).toBe(0);
   });
 
   test('refuses when it cannot find out whether a run is active', async () => {

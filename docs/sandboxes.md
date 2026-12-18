@@ -2,7 +2,7 @@
 
 Each ticket gets its own sandbox next to its [worktree](worktrees.md). Agents, builds and tests of a ticket run in it, and Archon stays on your Mac. The code is in `src/sandbox/`. sbx is the only thing that can isolate them today, and only `src/sandbox/sbx-driver.ts` knows about it.
 
-Of the commands, `wozka shell` and `wozka approve` use them. No command starts a run yet: that is for the parts of the factory that come later. What leaves your Mac for GitHub is described in [github.md](github.md).
+Of the commands, `wozka shell` and `wozka approve` use them. Runs use them through the [engine](engine.md), which no command uses yet. What leaves your Mac for GitHub is described in [github.md](github.md).
 
 ## The life of a sandbox
 
@@ -18,32 +18,12 @@ Of the commands, `wozka shell` and `wozka approve` use them. No command starts a
 
 Between two steps the sandbox is stopped. A step starts it, tests it, runs, and stops it again. What was installed and the conversations of Claude Code stay. The sandbox is made again when the repo asks for other tools, when a secret for a site is dropped, and when an agent changed the `.git` file.
 
-For example, one run of a ticket:
-
-```ts
-import type { Archon } from '../src/archon.ts';
-import type { Author } from '../src/git.ts';
-import { duringRun, type SandboxOptions, updateTicket } from '../src/sandbox/ticket-sandbox.ts';
-import type { Ref } from '../src/state/tickets.ts';
-
-/** Runs a workflow of the factory on a ticket and brings its branch up to date. Returns whether the tests have to run again. */
-export async function runOn(options: SandboxOptions, archon: Archon, ticket: Ref, title: string, workflow: string, workflows: string, author: Author) {
-  const run = await duringRun(options, ticket, { repo: 'github.com/acme/webshop', title }, ({ folder }) =>
-    archon.run(['workflow', 'run', workflow, '--cwd', folder, '--no-worktree', '--workflow-source', workflows], 60 * 60_000)
-  );
-  if (run.code !== 0) throw new Error(`${workflow} failed: ${run.stderr}`);
-  const update = await updateTicket(options, ticket, author);
-  if (update.result === 'conflict') throw new Error(`Conflict with the base branch in ${update.files.join(', ')}`);
-  return update.result === 'updated';
-}
-```
+Runs start only through the [engine](engine.md), which runs Archon in `duringRun`. It also says how a run ends and what a workflow may use.
 
 What a caller has to do:
 
 - **No host step beside an agent step.** A host step after an agent step finds the sandbox stopped and the `.git` file checked. One that runs at the same time does not. The factory's own [steps for GitHub](#steps-for-github) wait for an agent step, but a workflow should not count on that.
-- **Run Archon inside `duringRun`, with** `--cwd <folder> --no-worktree`, with the folder it gives you. In any other folder an agent step fails. A triage needs no `duringRun`: use the folder of `openTriage`, which an agent can only read.
-- **Always name the workflows with `--workflow-source`.** Otherwise Archon takes them from the worktree, also from places that nobody approved. Never use `--detach`: Archon then reads `.env` files in the worktree.
-- **No child workflow beside an agent step, and none that runs whatever came before it** (`trigger_rule: all_done`). It would read what an agent wrote in `.archon/` before the check, or in spite of it.
+- **Start runs through the engine.** It runs Archon inside `duringRun` with `--cwd <folder> --no-worktree` and the folder `duringRun` gives, names the workflows with `--workflow-source`, never uses `--detach`, and checks every workflow: [engine.md](engine.md#what-a-workflow-may-use). A triage needs no `duringRun`: use the folder of `openTriage`, which an agent can only read.
 - **Show a `NotApproved` to the developer.** Its text says what to do. `JSON.stringify` gives the same as data. After `updateTicket` it does not undo the merge, so run the tests again.
 - **Do not count on an earlier conversation.** It is gone when the sandbox was made again. Keep what matters in files.
 - **Commit before `updateTicket`**, as for `updateWorktree`.

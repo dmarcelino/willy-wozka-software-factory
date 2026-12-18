@@ -473,7 +473,9 @@ describe('the command', () => {
   test('ends with 1 when it was refused, or when the branch has moved', async () => {
     const made = await pushed();
     made.write({ 'b.txt': 'b' });
-    expect(await run(made, ['commit', '--text', made.text('commit.md', 'x')], { env: { WOZKA_AUTHOR_NAME: '' } })).toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('needs a name and an email address') });
+    // Without an author in the machine configuration, the engine passes none: the message names the key.
+    expect(await run(made, ['commit', '--text', made.text('commit.md', 'x')], { env: { WOZKA_AUTHOR_NAME: '' } })).toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('`author`') });
+    expect(await run(made, ['commit', '--text', made.text('commit.md', 'x')], { env: { WOZKA_AUTHOR_EMAIL: '' } })).toMatchObject({ code: 1, stderr: expect.stringContaining('config.yaml') });
     expect(await run(made, ['comment', '--text', '.wozka/out/none.md'])).toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('.wozka/out/none.md is not there') });
     await commit(made, '.wozka/out/commit.md');
     await made.gitHub.git.text(['update-ref', `refs/heads/${made.branch}`, (await made.gitHub.git.text(['commit-tree', 'refs/heads/main^{tree}', '-m', 'theirs'], { author: AUTHOR })).trim()]);

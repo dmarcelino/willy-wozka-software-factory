@@ -144,6 +144,21 @@ export const STEPS: readonly string[] = [
    ) STRICT;
    ALTER TABLE own_comment ADD COLUMN unconfirmed_key TEXT;
    ALTER TABLE own_comment ADD COLUMN unconfirmed_fingerprint TEXT;`,
+  // The runs of the engine: docs/state.md. No text but the name of a workflow, which is a plain name.
+  `CREATE TABLE run (
+     id INTEGER PRIMARY KEY,
+     ticket_id INTEGER NOT NULL REFERENCES ticket (id),
+     event_id INTEGER REFERENCES event (id),
+     workflow TEXT NOT NULL,
+     engine_id TEXT,
+     state TEXT NOT NULL,
+     reason TEXT,
+     cancel_asked_at TEXT,
+     started_at TEXT NOT NULL,
+     ended_at TEXT
+   ) STRICT;
+   CREATE INDEX run_by_state ON run (state);
+   CREATE INDEX run_by_ticket ON run (ticket_id, id);`,
 ];
 
 export interface StoreOptions {
@@ -248,8 +263,11 @@ function versionOf(db: Database): number {
   return db.query<{ user_version: number }, []>('PRAGMA user_version').get()!.user_version;
 }
 
+/** A store this version cannot use at all: written by a newer version, or damaged. */
+export class StoreUnusable extends Error {}
+
 function newer(path: string): Error {
-  return new Error(`${path} was changed by a newer version of the factory. This version cannot use it and changed nothing.`);
+  return new StoreUnusable(`${path} was changed by a newer version of the factory. This version cannot use it and changed nothing.`);
 }
 
 /** Runs `work` and turns what SQLite says into what the user can do. */
@@ -262,7 +280,7 @@ function explained<T>(path: string, work: () => T): T {
       throw new Error(`Another process of the factory is using ${path}. Nothing was changed.`);
     }
     if (code.startsWith('SQLITE_NOTADB') || code.startsWith('SQLITE_CORRUPT')) {
-      throw new Error(
+      throw new StoreUnusable(
         `${path} is damaged, and there is no backup. Move it away to start with an empty state: the factory then no longer knows its tickets, its own comments and your approvals.`
       );
     }

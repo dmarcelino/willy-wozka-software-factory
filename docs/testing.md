@@ -106,7 +106,16 @@ Archon reads files of the repo it works in, on your Mac. The [check of `.archon/
 | `.gitattributes`, `.lfsconfig` | The settings of the factory's git | `test/worktree.test.ts` and `test/git.test.ts`, the tests that name them |
 | Version files and `package.json` | Read as data, in a fixed form | `test/ticket-sandbox.test.ts`, "text that is no version: no sandbox" |
 
-Not in the table, because no test exists for it: an `mcp:` file that a workflow names is read from the folder of the run, according to Archon's source. The factory's workflows must not name one there.
+Not in the table, because no test exists for it: an `mcp:` file that a workflow names is read from the folder of the run, according to Archon's source. The factory's workflows must not name one there, and [the check of a workflow](engine.md#what-a-workflow-may-use) refuses `mcp`.
+
+## Look at Archon's workflow format
+
+The check of a workflow before every run allows only a list of what Archon's format offers, and refuses the rest. The lists of the format itself are in `src/engine/workflows.ts`, with the commit they were read from (`FORMAT_COMMIT`). Whenever `pins.json` gets another commit of Archon:
+
+1. Read `packages/workflows/src/schemas/` of the new commit: `dag-node.ts` for the kinds of step, `dag-node-base.ts` for the keys every step has and `trigger_rule`, `exec-node.ts` and `workflow-node.ts` for the keys of one kind, `workflow.ts` for the keys of a whole workflow.
+2. Bring `ARCHON_STEP_KINDS`, `ARCHON_STEP_KEYS`, `ARCHON_KIND_KEYS`, `ARCHON_WORKFLOW_KEYS` and `TRIGGER_RULES` up to date, and `FORMAT_COMMIT`. A new key is refused anyway; the lists only make the message say whether it is Archon's.
+3. Look at what changed in a key that is allowed (`ALLOWED_STEP_KEYS` and the others). A key that now starts a program, reads a file of the folder of a run, or waits, comes off the list, with a test.
+4. Check that Archon still reads the source's `.archon/config.yaml` for `defaults`, so that its bundled workflows stay out: `e2e/engine.test.ts`, "a workflow bundled with Archon".
 
 ## Add an escape test
 

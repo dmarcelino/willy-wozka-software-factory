@@ -30,6 +30,10 @@ interval: 30              # seconds between two passes, at least 10
 limits:                   # per ticket, before the factory pauses it
   runs: { hour: 5, day: 20 }
   comments: { hour: 10, day: 40 }
+parallel: 5               # runs at a time on this machine, for all tickets together
+author:                   # whose name the factory's commits get; without it, nothing is committed
+  name: Ana Lima
+  email: ana@acme.example
 ```
 
 ## Keys
@@ -45,6 +49,8 @@ limits:                   # per ticket, before the factory pauses it
 | `interval` | `30` | Seconds between two passes. GitHub can ask for more |
 | `limits.runs.hour`, `limits.runs.day` | `5`, `20` | How many runs the factory starts on one ticket within any hour, and within any 24 hours, before it pauses the ticket |
 | `limits.comments.hour`, `limits.comments.day` | `10`, `40` | The same for the comments it posts on one ticket. The notice of a pause does not count |
+| `parallel` | `5` | How many runs may be active at a time on this machine, for all tickets together. A ticket that waits, for example for a review, does not count |
+| `author.name`, `author.email` | none | Whose name the commits of the factory's runs get, as author and as committer. Without it, runs start, and every step that commits fails and names this key |
 
 **You** are the owner of the repos' tokens. All tokens have to belong to the same GitHub account.
 
@@ -58,8 +64,16 @@ They hold for every ticket on this machine. Raise them for long review rounds; t
 
 The factory reads the limits again each time it counts a run or a comment, so a change counts from the next one, without a restart. Without a `config.yaml` the defaults hold. While the file has a mistake, no comment is posted and no run starts, and the error is the one `wozka watch` gives.
 
+## Runs: parallel and author
+
+`parallel` keeps the factory from using more of your Mac and your Claude subscription than you want: a run that would be one too many does not start, and its event waits for the next try. See [engine.md](engine.md).
+
+`author` decides whose name and email address the factory's commits carry. There is no default: who the author of the factory's commits should be is still open, so the factory commits nothing until you name one. It can be you, or a name that tells the factory's commits from yours. Commits are not signed.
+
+The factory reads both again at the start of each run, so a change counts from the next run, without a restart.
+
 ## What is refused
 
-Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a limit that is no whole number from 1 or an hourly limit above its daily one, the mode `account` (a dedicated account is not available yet), and an email address in `people`.
+Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, an `author` without both a name and an email address on one line, the mode `account` (a dedicated account is not available yet), and an email address in `people`.
 
 The file is also refused when another account owns it or can change it. Fix the rights with `chmod go-w ~/.wozka/config.yaml`.

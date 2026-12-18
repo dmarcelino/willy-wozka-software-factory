@@ -17,6 +17,9 @@ import { TOKEN } from './stand-in-github.ts';
 import { ticketAtGitHub } from './ticket-at-github.ts';
 import { OTHER, REPO, TICKET, writeFiles } from './ticket-factory.ts';
 
+/** What a run admitted here would be. */
+const RUN = { workflow: 'bugfix', parallel: 5 };
+
 setDefaultTimeout(120_000);
 
 const stops: (() => Promise<void>)[] = [];
@@ -91,8 +94,8 @@ describe('limits per ticket', () => {
   test('a slow loop: 20 runs in a day, never more than 5 in an hour, and the 21st is not started', async () => {
     const made = await place();
     ranAt(made, ...Array.from({ length: 19 }, (_, i) => 1 + i));
-    expect(admitRun(made.store, comes(made, 'comment-1'), DEFAULT_LIMITS).admitted).toBe(true);
-    expect(admitRun(made.store, comes(made, 'comment-2'), DEFAULT_LIMITS)).toMatchObject({ admitted: false, why: 'paused' });
+    expect(admitRun(made.store, comes(made, 'comment-1'), DEFAULT_LIMITS, RUN).admitted).toBe(true);
+    expect(admitRun(made.store, comes(made, 'comment-2'), DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: false, why: 'paused' });
     expect(pauseOf(made.store, TICKET)?.reason).toBe('runs');
   });
 
@@ -169,7 +172,7 @@ describe('a paused ticket is left alone', () => {
     await made.pass();
     const [event] = made.events();
     expect(event).toMatchObject({ kind: 'comment', state: 'new' });
-    expect(admitRun(made.store, event!.id, DEFAULT_LIMITS)).toMatchObject({ admitted: false, why: 'paused' });
+    expect(admitRun(made.store, event!.id, DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: false, why: 'paused' });
     expect(made.events()[0]!.state).toBe('new');
   });
 
@@ -255,7 +258,7 @@ describe('the pause is told once', () => {
   test('for a pause of runs, the check before a run leaves the notice to noticePause', async () => {
     const made = await place();
     ranAt(made, 0.1, 0.2, 0.3, 0.4, 0.5);
-    expect(admitRun(made.store, comes(made, 'comment-1'), DEFAULT_LIMITS)).toMatchObject({ why: 'paused' });
+    expect(admitRun(made.store, comes(made, 'comment-1'), DEFAULT_LIMITS, RUN)).toMatchObject({ why: 'paused' });
     expect(await noticePause(made.options, TICKET)).toBeUndefined();
     expect(made.notices().map(({ body }) => body)).toEqual([noticeText(TICKET, 'runs')]);
   });

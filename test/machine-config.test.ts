@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import { checkConfig, ConfigError, DEFAULT_LIMITS, EXAMPLE, readLimits, readMachineConfig } from '../src/config/machine.ts';
+import { checkConfig, ConfigError, DEFAULT_LIMITS, EXAMPLE, readLimits, readMachineConfig, readRunSettings } from '../src/config/machine.ts';
 import { tempDir } from './helpers.ts';
 
 const write = (text: string, mode = 0o600) => {
@@ -49,16 +49,16 @@ describe('what it holds so far', () => {
     expect(readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n'))).toEqual({
       projects: [{ repo: 'github.com/acme/webshop', people: [] }],
       trigger: { label: 'wozka', mode: 'label+assignee' }, labels: { approved: 'approved' }, interval: 30,
-      limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } },
+      limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } }, parallel: 5, author: undefined,
     });
   });
 
   test('every key', () => {
-    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\n';
+    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nauthor: { name: Ana Lima, email: ana@acme.example }\n';
     expect(readMachineConfig(write(text))).toEqual({
       projects: [{ repo: 'github.com/acme/webshop', people: ['rui-acme', 'ana-acme'] }],
       trigger: { label: 'factory', mode: 'label' }, labels: { approved: 'ok' }, interval: 60,
-      limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } },
+      limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' },
     });
   });
 
@@ -71,6 +71,8 @@ describe('what it holds so far', () => {
     // The example with every key shows the limits, and they are the defaults.
     expect(Bun.YAML.parse(examples[1]!)).toHaveProperty('limits');
     expect(checkConfig(Bun.YAML.parse(examples[1]!)).limits).toEqual(DEFAULT_LIMITS);
+    // And `parallel` with its default, and an author.
+    expect(checkConfig(Bun.YAML.parse(examples[1]!))).toMatchObject({ parallel: 5, author: { name: 'Ana Lima', email: 'ana@acme.example' } });
   });
 });
 
@@ -182,5 +184,60 @@ describe('limits', () => {
     }
     expect(watchSays).toContain('`peple`');
     expect(() => readLimits(path)).toThrow(watchSays);
+  });
+});
+
+describe('parallel and author', () => {
+  const repo = 'projects: [{ repo: github.com/acme/webshop }]\n';
+
+  test('an author', () => {
+    expect(readMachineConfig(write(`${repo}author: { name: Ana Lima, email: ana@acme.example }\n`)).author).toEqual({ name: 'Ana Lima', email: 'ana@acme.example' });
+  });
+
+  test('no runs at a time, or no whole number, is refused with its key', () => {
+    for (const value of ['0', '-1', '1.5', '"3"', '[2]']) expect(refusal(`${repo}parallel: ${value}\n`)).toContain('`parallel`');
+    expect(readMachineConfig(write(`${repo}parallel: 1\n`)).parallel).toBe(1);
+  });
+
+  test('an author without an email address, or without a name, is refused with the key', () => {
+    expect(refusal(`${repo}author: { name: Ana Lima }\n`)).toContain('`author.email`');
+    expect(refusal(`${repo}author: { email: ana@acme.example }\n`)).toContain('`author.name`');
+    expect(refusal(`${repo}author: Ana Lima\n`)).toContain('`author`');
+  });
+
+  test('an author with another key is refused', () => {
+    expect(refusal(`${repo}author: { name: Ana Lima, email: ana@acme.example, signing: true }\n`)).toContain('`signing`');
+  });
+
+  test('a name or email with a line break, < or >, or white space at its ends is refused', () => {
+    expect(refusal(`${repo}author: { name: "Ana\\nLima", email: ana@acme.example }\n`)).toContain('`author.name`');
+    expect(refusal(`${repo}author: { name: Ana Lima, email: "ana@acme.example\\nX-Other: 1" }\n`)).toContain('`author.email`');
+    expect(refusal(`${repo}author: { name: "Ana <ana@acme.example>", email: ana@acme.example }\n`)).toContain('`author.name`');
+    expect(refusal(`${repo}author: { name: " Ana", email: ana@acme.example }\n`)).toContain('`author.name`');
+    expect(refusal(`${repo}author: { name: Ana Lima, email: ana }\n`)).toContain('no email address');
+  });
+
+  test('readRunSettings: the defaults without a file, and no author', () => {
+    const path = join(tempDir(), 'config.yaml');
+    expect(readRunSettings(path)).toEqual({ limits: DEFAULT_LIMITS, parallel: 5, author: undefined });
+  });
+
+  test('readRunSettings reads the file again at each call', () => {
+    const path = write(`${repo}parallel: 2\n`);
+    expect(readRunSettings(path)).toMatchObject({ parallel: 2, author: undefined });
+    writeFileSync(path, `${repo}parallel: 3\nauthor: { name: Ana Lima, email: ana@acme.example }\n`);
+    expect(readRunSettings(path)).toMatchObject({ parallel: 3, author: { name: 'Ana Lima', email: 'ana@acme.example' } });
+  });
+
+  test('readRunSettings refuses a file with a mistake, with the message wozka watch gives', () => {
+    const path = write(`${repo}parallel: 0\n`);
+    let watchSays = '';
+    try {
+      readMachineConfig(path);
+    } catch (error) {
+      watchSays = (error as Error).message;
+    }
+    expect(watchSays).toContain('`parallel`');
+    expect(() => readRunSettings(path)).toThrow(watchSays);
   });
 });

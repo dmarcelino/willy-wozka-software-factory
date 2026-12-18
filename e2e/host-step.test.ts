@@ -152,7 +152,7 @@ describe('the compiled program', () => {
     const { workflow, said, log } = await factory({ bin: 'release', author: { name: '', email: '' } });
     const result = await workflow(agent('work', `echo one > cart.ts; ${WRITE('commit.md', 'x')}`) + step('commit', 'commit --text .wozka/out/commit.md 2> why.json', 'work')).catch(() => ({ code: 1 }));
     expect(result.code).not.toBe(0);
-    expect(said('why.json')).toContain('needs a name and an email address');
+    expect(said('why.json')).toContain('has no author for its commits');
     expect(await log()).toHaveLength(1);
   });
 });

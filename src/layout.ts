@@ -28,6 +28,11 @@ export interface Layout {
   tickets: string;
   /** Held while `wozka watch` runs. */
   watchLock: string;
+  /** The developer's own workflows and commands: docs/engine.md. */
+  workflows: string;
+  commands: string;
+  /** A folder per active run, with the workflows it uses. */
+  runs: string;
 }
 
 export function layoutOf(home: string): Layout {
@@ -49,6 +54,9 @@ export function layoutOf(home: string): Layout {
     config: join(home, 'config.yaml'),
     tickets: join(home, 'tickets'),
     watchLock: join(home, 'watch.lock'),
+    workflows: join(home, 'workflows'),
+    commands: join(home, 'commands'),
+    runs: join(home, 'runs'),
   };
 }
 

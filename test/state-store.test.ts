@@ -13,6 +13,7 @@ import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox 
 import { copyStore, openStore, STEPS, type Store } from '../src/state/store.ts';
 import { findTicket, moveTicket, openTickets, recordTicket } from '../src/state/tickets.ts';
 import { recordUsage, usageOf } from '../src/state/usage.ts';
+import { askCancel, endRun, latestRun, recordRunIn, runOf, runningRuns, setEngineId } from '../src/state/runs.ts';
 import { eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn, setAsideIn } from '../src/state/events.ts';
 import { findThread, openPullRequestsIn, recordThread, setThreadOpen, threadsOf } from '../src/state/threads.ts';
 import { tempDir } from './helpers.ts';
@@ -38,6 +39,7 @@ function run(home: string, code: string) {
     import { moveTicket, recordTicket } from '${src}/state/tickets.ts';
     import { finishEvent, keepFeedIn, recordEvent, recordEventIn } from '${src}/state/events.ts';
     import { count, Paused } from '${src}/state/breaker.ts';
+    import { askCancel, endRun, runOf } from '${src}/state/runs.ts';
     const layout = layoutOf(${JSON.stringify(home)});
     const at = moment => { while (Date.now() < moment) {} };
     const die = () => process.kill(process.pid, 'SIGKILL');
@@ -789,7 +791,7 @@ describe('threads', () => {
 
   test('threads from before this version count from their ticket\'s trigger', () => {
     const layout = place();
-    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    const before = openStore(layout, { steps: STEPS.slice(0, 5) });
     recordTicket(before, TICKET);
     before.transaction(db => db.run("INSERT INTO thread (tracker, key, ticket_id, kind, open) VALUES (?, '101', 1, 'pull-request', 1)", [TICKET.tracker]));
     before.close();
@@ -838,7 +840,7 @@ describe('what caused an event', () => {
 
   test('events from before this version get it from their key, and a trigger says that it is not known', () => {
     const layout = place();
-    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    const before = openStore(layout, { steps: STEPS.slice(0, 5) });
     recordTicket(before, TICKET);
     before.transaction(db => {
       for (const [key, kind] of [['trigger-70012', 'triggered'], ['comment-6001', 'comment'], ['approval-comment-6002', 'approval'], ['approval-label-9001', 'approval'],
@@ -992,5 +994,94 @@ describe('circuit breaker', () => {
     const { store } = ready();
     for (let n = 0; n < 10; n++) count(store, TICKET, 'comment', DEFAULT_LIMITS);
     expect(refusal(() => count(store, TICKET, 'comment', DEFAULT_LIMITS)).reason).toBe('comments');
+  });
+});
+
+describe('runs', () => {
+  const started = (store: Store, workflow = 'bugfix') => {
+    recordTicket(store, TICKET);
+    return store.transaction(db => recordRunIn(db, TICKET, null, workflow));
+  };
+
+  test('a store of the previous form keeps what it holds, and can then hold runs', () => {
+    const layout = place();
+    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    recordTicket(before, TICKET);
+    before.close();
+    const store = openStore(layout);
+    expect(findTicket(store, TICKET)).toBeDefined();
+    expect(latestRun(store, TICKET)).toBeUndefined();
+    expect(runOf(store, started(store))?.state).toBe('running');
+  });
+
+  test('a run that ended holds both times and its outcome', () => {
+    const store = openStore(place());
+    const id = started(store);
+    setEngineId(store, id, 'd6098ea3-6e90-4b94-860a-40a51ead6f32');
+    expect(runningRuns(store).map(run => run.id)).toEqual([id]);
+    expect(endRun(store, id, 'succeeded')).toBe(true);
+    const run = runOf(store, id)!;
+    expect(run).toMatchObject({ ticket: TICKET, event: null, workflow: 'bugfix', engineId: 'd6098ea3-6e90-4b94-860a-40a51ead6f32', state: 'succeeded', reason: null, cancelAsked: false });
+    expect(Date.parse(run.endedAt!)).toBeGreaterThanOrEqual(Date.parse(run.startedAt));
+    expect(runningRuns(store)).toEqual([]);
+  });
+
+  test('ended twice: the first stays, and the second is told', () => {
+    const store = openStore(place());
+    const id = started(store);
+    expect(endRun(store, id, 'cancelled', 'stopped')).toBe(true);
+    expect(endRun(store, id, 'failed')).toBe(false);
+    expect(runOf(store, id)).toMatchObject({ state: 'cancelled', reason: 'stopped' });
+  });
+
+  test('two processes end the same run: one of them does', async () => {
+    const layout = place();
+    const store = openStore(layout);
+    const id = started(store);
+    const moment = Date.now() + 1500;
+    const code = (outcome: string) => `const store = openStore(layout); at(${moment}); console.log(endRun(store, ${id}, '${outcome}'));`;
+    const results = await Promise.all([run(layout.home, code('cancelled')), run(layout.home, code('failed'))]);
+    expect(results.map(result => result.stderr)).toEqual(['', '']);
+    expect(results.map(result => result.stdout.trim()).sort()).toEqual(['false', 'true']);
+    expect(['cancelled', 'failed']).toContain(runOf(store, id)!.state);
+  });
+
+  test('a cancel asked by another process can be read by the one that holds the run', async () => {
+    const layout = place();
+    const store = openStore(layout);
+    const id = started(store);
+    const result = await run(layout.home, `console.log(askCancel(openStore(layout), ${JSON.stringify(TICKET)})?.id);`);
+    expect(result.stdout.trim()).toBe(String(id));
+    expect(runOf(store, id)!.cancelAsked).toBe(true);
+    endRun(store, id, 'cancelled');
+    expect(askCancel(store, TICKET)).toBeUndefined();
+  });
+
+  test('a reason off the list, an outcome that is none, a workflow that is no plain name and an id that is not Archon\'s are refused', () => {
+    const store = openStore(place());
+    const id = started(store);
+    expect(() => endRun(store, id, 'refused', 'GitHub said no' as never)).toThrow('no reason on the list');
+    expect(() => endRun(store, id, 'running' as never)).toThrow('no outcome');
+    expect(() => store.transaction(db => recordRunIn(db, TICKET, null, '../bugfix'))).toThrow('not a plain name');
+    expect(() => store.transaction(db => recordRunIn(db, TICKET, null, 'bug fix'))).toThrow('not a plain name');
+    expect(() => setEngineId(store, id, 'see https://acme.example')).toThrow("not an id of Archon's");
+    expect(runOf(store, id)).toMatchObject({ state: 'running', engineId: null });
+  });
+
+  test('the latest run of a ticket, and none for a ticket that never had one', () => {
+    const store = openStore(place());
+    expect(latestRun(store, TICKET)).toBeUndefined();
+    const first = started(store);
+    endRun(store, first, 'failed');
+    const second = started(store, 'story');
+    expect(latestRun(store, TICKET)).toMatchObject({ id: second, workflow: 'story', state: 'running' });
+    expect(latestRun(store, PR)).toBeUndefined();
+  });
+
+  test('a state this version does not know is named, not guessed', () => {
+    const store = openStore(place());
+    const id = started(store);
+    store.transaction(db => db.run("UPDATE run SET state = 'paused' WHERE id = ?", [id]));
+    expect(() => runOf(store, id)).toThrow('a state this version does not know: paused');
   });
 });

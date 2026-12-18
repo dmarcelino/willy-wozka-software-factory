@@ -49,7 +49,12 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
       const options: HostStepOptions = {
         ...elsewhere, layout, store, signal: stopping.signal, driver: new SbxDriver({ program: env.WOZKA_SBX || undefined }), gitLfs: env.WOZKA_GIT_LFS || undefined,
       };
-      const result = await run(step!, options, place.ticket, values, { name: env.WOZKA_AUTHOR_NAME ?? '', email: env.WOZKA_AUTHOR_EMAIL ?? '' });
+      const author = { name: env.WOZKA_AUTHOR_NAME ?? '', email: env.WOZKA_AUTHOR_EMAIL ?? '' };
+      // The engine passes the author of the machine configuration: docs/engine.md.
+      if (step === 'commit' && (author.name === '' || author.email === '')) {
+        throw new Error('The factory has no author for its commits. Name one with `author` (a name and an email address) in ~/.wozka/config.yaml: docs/configuration.md. Nothing was committed.');
+      }
+      const result = await run(step!, options, place.ticket, values, author);
       out(JSON.stringify(result));
       if (!('result' in result) || result.result !== 'moved') return 0;
       throw new Error("The ticket's branch on GitHub has commits that are not in its worktree. Nothing was pushed.");

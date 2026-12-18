@@ -1,9 +1,10 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import type { Author } from '../git.ts';
 import { visible } from '../visible.ts';
 import { checkedRepo } from '../worktree/names.ts';
 
 // The developer's own settings on this machine: docs/configuration.md. The factory only reads the file. A repo has no
-// say in it. What the poller needs, and the limits of the circuit breaker. Another key is refused, so that a later
+// say in it. What the poller needs, the limits of the circuit breaker, and what runs get. Another key is refused, so that a later
 // version can add one without an old file meaning something else.
 
 export type TriggerMode = 'label+assignee' | 'label';
@@ -34,10 +35,22 @@ export interface MachineConfig {
   /** Seconds between two passes. */
   interval: number;
   limits: Limits;
+  /** How many runs may be active at a time on this machine, for all tickets together. */
+  parallel: number;
+  /** Whose name the commits of runs get. Without one, no step commits. */
+  author: Author | undefined;
+}
+
+/** What a run reads from the file at its start. */
+export interface RunSettings {
+  limits: Limits;
+  parallel: number;
+  author: Author | undefined;
 }
 
 export const DEFAULTS = { label: 'wozka', mode: 'label+assignee' as TriggerMode, approved: 'approved', interval: 30 };
 export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({ runs: Object.freeze({ hour: 5, day: 20 }), comments: Object.freeze({ hour: 10, day: 40 }) });
+export const DEFAULT_PARALLEL = 5;
 const MIN_INTERVAL = 10;
 /** GitHub allows no longer name for a label. */
 const MAX_LABEL = 50;
@@ -80,13 +93,20 @@ export function readLimits(path: string): Limits {
   return readMachineConfig(path).limits;
 }
 
+/** The same for the start of a run: the limits, `parallel` and `author`, read again at each call. */
+export function readRunSettings(path: string): RunSettings {
+  if (!existsSync(path)) return { limits: copyOf(DEFAULT_LIMITS), parallel: DEFAULT_PARALLEL, author: undefined };
+  const { limits, parallel, author } = readMachineConfig(path);
+  return { limits, parallel, author };
+}
+
 const copyOf = ({ runs, comments }: Limits): Limits => ({ runs: { ...runs }, comments: { ...comments } });
 
 /** The same check for content that was read already. */
 export function checkConfig(content: unknown, path = 'The machine configuration'): MachineConfig {
   const wrong = (where: string, what: string) => new ConfigError(`${path}: ${where} ${what}`);
   const top = objectAt(content, 'The file', wrong);
-  onlyKeys(top, ['projects', 'trigger', 'labels', 'interval', 'limits'], 'The file', wrong);
+  onlyKeys(top, ['projects', 'trigger', 'labels', 'interval', 'limits', 'parallel', 'author'], 'The file', wrong);
 
   const trigger = top.trigger === undefined ? {} : objectAt(top.trigger, '`trigger`', wrong);
   onlyKeys(trigger, ['label', 'mode'], '`trigger`', wrong);
@@ -107,6 +127,12 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
   }
 
   const limits = limitsAt(top.limits, wrong);
+
+  const parallel = top.parallel ?? DEFAULT_PARALLEL;
+  if (typeof parallel !== 'number' || !Number.isSafeInteger(parallel) || parallel < 1) {
+    throw wrong('`parallel`', `is ${shown(parallel)}. It has to be a whole number of runs, at least 1`);
+  }
+  const author = authorAt(top.author, wrong);
 
   if (!Array.isArray(top.projects) || top.projects.length === 0) throw wrong('`projects`', 'has to be a list with at least one project');
   const projects: Project[] = [];
@@ -135,7 +161,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
     }
     projects.push({ repo, people: logins });
   });
-  return { projects, trigger: { label, mode }, labels: { approved }, interval, limits };
+  return { projects, trigger: { label, mode }, labels: { approved }, interval, limits, parallel, author };
 }
 
 type Wrong = (where: string, what: string) => ConfigError;
@@ -164,6 +190,26 @@ function limitsAt(value: unknown, wrong: Wrong): Limits {
     }
   }
   return limits;
+}
+
+/** `author`: a name and an email address, each on one line, as git takes them. */
+function authorAt(value: unknown, wrong: Wrong): Author | undefined {
+  if (value === undefined) return undefined;
+  const top = objectAt(value, '`author`', wrong);
+  onlyKeys(top, ['name', 'email'], '`author`', wrong);
+  const text = (key: 'name' | 'email'): string => {
+    const given = top[key];
+    if (given === undefined) throw wrong(`\`author.${key}\``, `is missing. The author needs a name and an email address`);
+    // Git ends a name at < and >, and a line break would start another header of the commit.
+    if (typeof given !== 'string' || given.trim() === '' || given !== given.trim() || /[<>\p{C}]/u.test(given) || given.length > 200) {
+      throw wrong(`\`author.${key}\``, `is ${shown(given)}. It has to be text on one line, without < or >, and without white space at its ends`);
+    }
+    return given;
+  };
+  const name = text('name');
+  const email = text('email');
+  if (!/^[^@\s]+@[^@\s]+$/.test(email)) throw wrong('`author.email`', `is ${shown(email)}, which is no email address`);
+  return { name, email };
 }
 
 function objectAt(value: unknown, where: string, wrong: Wrong): Record<string, any> {

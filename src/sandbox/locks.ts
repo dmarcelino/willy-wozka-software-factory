@@ -99,6 +99,11 @@ export class SandboxLocks {
     return (await this.ahead()) ?? tryLock(this.sandbox) ?? 'shell';
   }
 
+  /** Whether a run of the ticket is active: some process holds its `active` lock. */
+  async isActive(): Promise<boolean> {
+    return await isHeld(this.active);
+  }
+
   /** Who goes before a shell, if there is anybody. */
   async ahead(): Promise<Ahead | undefined> {
     if (await isHeld(this.run)) return 'step';

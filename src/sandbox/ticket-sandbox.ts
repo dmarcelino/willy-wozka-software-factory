@@ -70,39 +70,68 @@ export interface Place {
   work?: { repo: string; base: string; branch: string };
 }
 
+/** Another run of the ticket is active. Nothing was started. */
+export class TicketBusy extends Error {
+  constructor(readonly ticket: Ref) {
+    super(`A run of ticket ${ticket.key} of ${ticket.tracker} is active already. Nothing was started.`);
+  }
+}
+
+/** What the engine does while it holds the run: docs/engine.md. */
+export interface RunHooks<T> {
+  /** Once no other run can begin, before the ticket is opened. What it throws, `duringRun` throws, and opens nothing. */
+  begin?: () => void | Promise<void>;
+  /** With how the run ended, the check after it included, while still no other run can begin. */
+  end?: (ended: { value: T; error?: undefined } | { error: Error }) => void;
+}
+
 /**
  * Opens the ticket, and lets `work` run Archon in its worktree. Until that has ended, there is no other run of the
  * ticket and no shell, so nothing but the steps of this run changes what the developer approved. Throws what
- * `openTicket` throws, also when the run itself left files that have to be approved, and when another run is active.
+ * `openTicket` throws, also when the run itself left files that have to be approved, and a `TicketBusy` when another
+ * run is active.
  */
-export async function duringRun<T>(options: SandboxOptions, ticket: Ref, wanted: TicketWish, work: (worktree: Worktree) => Promise<T>): Promise<T> {
+export async function duringRun<T>(options: SandboxOptions, ticket: Ref, wanted: TicketWish, work: (worktree: Worktree) => Promise<T>, hooks: RunHooks<T> = {}): Promise<T> {
   // Before a lock is made for a ticket that is not recorded.
   findSandbox(options.store, ticket, 'work');
   const end = await new SandboxLocks(options.layout, ticket, 'work').tryRun();
-  if (end === undefined) throw new Error(`A run of ticket ${ticket.key} of ${ticket.tracker} is active already. Nothing was started.`);
+  if (end === undefined) throw new TicketBusy(ticket);
   try {
-    const worktree = await openTicket(options, ticket, wanted);
-    let failure: Error | undefined;
-    let result: T | undefined;
+    await hooks.begin?.();
+    let ended: { value: T; error?: undefined } | { error: Error };
     try {
-      result = await work(worktree);
+      ended = { value: await openAndRun(options, ticket, wanted, work) };
     } catch (error) {
-      failure = error as Error;
+      ended = { error: error as Error };
     }
-    const before = failure === undefined ? '' : `\n${failure.message}`;
-    // Archon does not pass on why a step failed, so without this nobody would see what has to be approved.
-    await exclusively(options, ticket, 'work', async () => {
-      if (findWorktree(options.store, ticket) === undefined) return;
-      if (await settle(options, ticket, 'work')) throw new Error(gitFileChanged(ticket));
-      await assertWorktree(options, ticket, `The run does not count as done. Its files stay in the worktree.${before}`);
-    }).catch((error: Error) => {
-      throw error instanceof NotApproved ? error : new Error(`${error.message}${before}`);
-    });
-    if (failure !== undefined) throw failure;
-    return result as T;
+    hooks.end?.(ended);
+    if (ended.error !== undefined) throw ended.error;
+    return ended.value;
   } finally {
     end();
   }
+}
+
+async function openAndRun<T>(options: SandboxOptions, ticket: Ref, wanted: TicketWish, work: (worktree: Worktree) => Promise<T>): Promise<T> {
+  const worktree = await openTicket(options, ticket, wanted);
+  let failure: Error | undefined;
+  let result: T | undefined;
+  try {
+    result = await work(worktree);
+  } catch (error) {
+    failure = error as Error;
+  }
+  const before = failure === undefined ? '' : `\n${failure.message}`;
+  // Archon does not pass on why a step failed, so without this nobody would see what has to be approved.
+  await exclusively(options, ticket, 'work', async () => {
+    if (findWorktree(options.store, ticket) === undefined) return;
+    if (await settle(options, ticket, 'work')) throw new Error(gitFileChanged(ticket));
+    await assertWorktree(options, ticket, `The run does not count as done. Its files stay in the worktree.${before}`);
+  }).catch((error: Error) => {
+    throw error instanceof NotApproved ? error : new Error(`${error.message}${before}`);
+  });
+  if (failure !== undefined) throw failure;
+  return result as T;
 }
 
 /**

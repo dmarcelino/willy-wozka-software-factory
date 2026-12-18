@@ -1,13 +1,26 @@
 #!/bin/bash
 # Stands in for Archon in the tests. Understands only what the factory uses. The @...@ parts are
 # filled in by test/stand-ins.ts. The "database" is a text file with the lines
-#   schema=<number>   hold=<reason>   run=<id>|<workflow>|<status>
+#   schema=<number>   hold=<reason>   run=<id>|<workflow>|<status>|<folder>|<pid>
+# A run with --workflow-source runs in the foreground, as the engine starts it: it runs $ARCHON_HOME/steps/<workflow>
+# in the folder, when there is one, and ends with the status in $ARCHON_HOME/final-status, when there is one. With
+# $ARCHON_HOME/delay, it waits that many seconds before it lists the run, and says so with $ARCHON_HOME/started.
 set -u
 VERSION="@VERSION@"; COMMIT="@COMMIT@"; SCHEMA="@SCHEMA@"; TELEMETRY="@TELEMETRY@"; BREAK="@BREAK@"
 db="$ARCHON_HOME/archon.db"
 args=" $* "
 
 fail() { printf '{"ok": false, "error": "%s"}\n' "$1"; exit 1; }
+
+# Several runs write the database at the same time.
+locked() {
+  until mkdir "$db.lock" 2>/dev/null; do sleep 0.05; done
+  "$@"; local code=$?
+  rmdir "$db.lock"; return $code
+}
+add_run() { echo "run=$1|$2|$3|$4|$5" >> "$db"; }
+set_status() { sed -i '' "s/^run=$1|\([^|]*\)|[^|]*|/run=$1|\1|$2|/" "$db"; }
+field() { sed -n "s/^run=$1|//p" "$db" | cut -d'|' -f"$2"; }
 
 open_data() {
   mkdir -p "$ARCHON_HOME"
@@ -41,15 +54,36 @@ case "$1 ${2:-}" in
     [ ! -f "$ARCHON_HOME/unreadable-runs" ] || { echo "Something else entirely"; exit 0; }
     status=""; [ "${4:-}" = "--status" ] && status="$5"
     list=""; count=0
-    while IFS='|' read -r id name state; do
+    while IFS='|' read -r id name state folder pid; do
       [ -n "$id" ] || continue
       [ -z "$status" ] || [ "$status" = "$state" ] || continue
-      list="$list${list:+, }{\"id\": \"$id\", \"workflow_name\": \"$name\", \"status\": \"$state\"}"; count=$((count + 1))
+      owner="${pid:-null}"
+      list="$list${list:+, }{\"id\": \"$id\", \"workflow_name\": \"$name\", \"status\": \"$state\", \"working_path\": \"$folder\", \"metadata\": {\"execution_owner\": {\"pid\": $owner}}}"; count=$((count + 1))
     done <<< "$(sed -n 's/^run=//p' "$db")"
     printf '{"runs": [%s], "counts": {"%s": %d}}\n' "$list" "${status:-all}" "$count" ;;
   "workflow run")
     repo="$5"
-    if [[ "$args" == *" --dry-run "* ]]; then
+    if [[ "$args" == *" --workflow-source "* ]]; then
+      open_data
+      reason="$(sed -n 's/^hold=//p' "$db")"
+      [ -z "$reason" ] || { echo "Archon is held for an update: $reason"; exit 1; }
+      [ -f "$8/.archon/workflows/$3.yaml" ] || { echo "There is no workflow $3"; exit 1; }
+      id=""
+      # Ended by a signal, Archon records the run as failed, and its steps end too.
+      trap 'trap - INT TERM; [ -z "$id" ] || locked set_status "$id" failed; kill -KILL -- -$$' INT TERM
+      # Archon takes a moment before the run is listed.
+      if [ -f "$ARCHON_HOME/delay" ]; then touch "$ARCHON_HOME/started"; sleep "$(cat "$ARCHON_HOME/delay")"; fi
+      id="$(uuidgen | tr 'A-Z' 'a-z')"
+      locked add_run "$id" "$3" running "$repo" "$$"
+      code=0
+      if [ -f "$ARCHON_HOME/steps/$3" ]; then
+        (cd "$repo" && bash "$ARCHON_HOME/steps/$3") & wait $!; code=$?
+      fi
+      final=completed; [ "$code" = 0 ] || final=failed
+      [ ! -f "$ARCHON_HOME/final-status" ] || final="$(cat "$ARCHON_HOME/final-status")"
+      locked set_status "$id" "$final"
+      echo "The run ended: $final"; exit "$code"
+    elif [[ "$args" == *" --dry-run "* ]]; then
       provider="$(cat "$ARCHON_HOME/plugins/provider-version" 2>/dev/null)"
       [ "$provider" = "$VERSION" ] || fail "Provider 'claude' is installed at ${provider:-nothing} but this CLI is $VERSION"
       echo '{"outcome": "completed"}'
@@ -58,6 +92,27 @@ case "$1 ${2:-}" in
       [ "$BREAK" != "step" ] || { echo "run=1|$3|failed" >> "$db"; echo "the step failed"; exit 1; }
       echo "done" > "$repo/wozka-host-step.txt"; echo "run=1|$3|completed" >> "$db"
     fi ;;
+  "workflow get")
+    open_data
+    status="$(field "$3" 2)"
+    [ -n "$status" ] || { printf '{"ok": false, "runId": "%s", "error": "not_found"}\n' "$3"; exit 1; }
+    printf '{"id": "%s", "workflow_name": "%s", "status": "%s", "working_path": "%s"}\n' "$3" "$(field "$3" 1)" "$status" "$(field "$3" 3)" ;;
+  "workflow cancel")
+    # As Archon does for a run in the foreground of another process.
+    printf '{"ok": false, "refusal": {"code": "foreground_owner", "message": "Run %s is executing in another live Archon process that cannot be stopped from here"}}\n' "$4"; exit 2 ;;
+  "workflow abandon")
+    open_data
+    status="$(field "$3" 2)"
+    case "$status" in
+      running|pending) ;;
+      *) printf '{"ok": false, "error": "The run is %s"}\n' "${status:-unknown}"; exit 1 ;;
+    esac
+    pid="$(field "$3" 4)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      printf '{"ok": false, "error": "Run %s is executing in another live Archon process"}\n' "$3"; exit 1
+    fi
+    locked set_status "$3" cancelled
+    printf '{"ok": true, "runId": "%s", "status": "cancelled"}\n' "$3" ;;
   "home backup")
     [ -f "$db" ] || fail "There is no database"
     to="$4/backup-$$-$RANDOM"; mkdir -p "$to/files"

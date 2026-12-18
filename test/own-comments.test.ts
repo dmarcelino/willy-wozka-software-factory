@@ -17,6 +17,9 @@ import { ticketAtGitHub, type TicketAtGitHub } from './ticket-at-github.ts';
 import { AUTHOR } from './git-repos.ts';
 import { REPO, TICKET } from './ticket-factory.ts';
 
+/** What a run admitted here would be. */
+const RUN = { workflow: 'bugfix', parallel: 5 };
+
 setDefaultTimeout(90_000);
 
 const stops: (() => Promise<void>)[] = [];
@@ -233,7 +236,7 @@ describe('recognised late', () => {
     expect(recorded).toHaveLength(1);
     const [event] = made.events();
     expect(event).toMatchObject({ key: `comment-${id}`, state: 'set-aside' });
-    expect(admitRun(made.store, event!.id, DEFAULT_LIMITS)).toMatchObject({ admitted: false, why: 'handled' });
+    expect(admitRun(made.store, event!.id, DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: false, why: 'handled' });
     // Read again, it is no new event.
     await made.pass();
     expect(made.events()).toHaveLength(1);
@@ -252,7 +255,7 @@ describe('recognised late', () => {
     await made.post('Looks good');
     const [approval] = made.events();
     expect(approval).toMatchObject({ kind: 'approval', state: 'set-aside' });
-    expect(admitRun(made.store, approval!.id, DEFAULT_LIMITS)).toMatchObject({ admitted: false, why: 'handled' });
+    expect(admitRun(made.store, approval!.id, DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: false, why: 'handled' });
   });
 
   test('control: the developer\'s own comment stays an event and is admitted', async () => {
@@ -261,7 +264,7 @@ describe('recognised late', () => {
     await made.pass();
     const [event] = made.events();
     expect(event).toMatchObject({ kind: 'comment', via: 'comment', state: 'new' });
-    expect(admitRun(made.store, event!.id, DEFAULT_LIMITS).admitted).toBe(true);
+    expect(admitRun(made.store, event!.id, DEFAULT_LIMITS, RUN).admitted).toBe(true);
   });
 });
 

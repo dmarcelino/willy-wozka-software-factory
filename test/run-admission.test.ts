@@ -10,7 +10,11 @@ import { announceComment, confirmComment } from '../src/state/comments.ts';
 import { eventsOf, type NewEvent, newEvents, recordEvent } from '../src/state/events.ts';
 import { openStore, type Store } from '../src/state/store.ts';
 import { recordTicket } from '../src/state/tickets.ts';
+import { endRun, latestRun, runningRuns, runOf } from '../src/state/runs.ts';
 import { tempDir } from './helpers.ts';
+
+/** What a run admitted here would be. */
+const RUN = { workflow: 'bugfix', parallel: 5 };
 
 setDefaultTimeout(30_000);
 
@@ -35,8 +39,8 @@ describe('an event starts at most one run', () => {
     const { store } = ready();
     recordEvent(store, event('comment-6001', { comment: 'comment-6001' }));
     const id = idOf(store, 'comment-6001');
-    expect(admitRun(store, id, DEFAULT_LIMITS)).toMatchObject({ admitted: true, event: { state: 'done' } });
-    expect(admitRun(store, id, DEFAULT_LIMITS)).toMatchObject({ admitted: false, why: 'handled' });
+    expect(admitRun(store, id, DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: true, event: { state: 'done' } });
+    expect(admitRun(store, id, DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: false, why: 'handled' });
     expect(newEvents(store)).toEqual([]);
   });
 
@@ -53,7 +57,7 @@ describe('an event starts at most one run', () => {
       import { DEFAULT_LIMITS } from '${src}/config/machine.ts';
       const store = openStore(layoutOf(${JSON.stringify(home)}));
       while (Date.now() < ${moment}) {}
-      const result = admitRun(store, ${id}, DEFAULT_LIMITS);
+      const result = admitRun(store, ${id}, DEFAULT_LIMITS, { workflow: 'bugfix', parallel: 5 });
       console.log(result.admitted ? 'admitted' : result.why);`;
     const answers = await Promise.all([0, 1].map(() => exec(process.execPath, ['--no-env-file', '-e', script], { cwd: '/', env: {}, timeoutMs: 20_000 })));
     expect(answers.map(({ stdout }) => stdout.trim()).sort()).toEqual(['admitted', 'handled']);
@@ -61,7 +65,7 @@ describe('an event starts at most one run', () => {
 
   test('an event that is not recorded is an error', () => {
     const { store } = ready();
-    expect(() => admitRun(store, 999, DEFAULT_LIMITS)).toThrow('no event 999');
+    expect(() => admitRun(store, 999, DEFAULT_LIMITS, RUN)).toThrow('no event 999');
   });
 });
 
@@ -73,7 +77,7 @@ describe('whose a comment is, checked before the run', () => {
     announceComment(store, announced);
     // Recognised by the confirm, which also sets the event aside: the check finds it handled.
     confirmComment(store, announced, 'comment-6001');
-    expect(admitRun(store, idOf(store, 'comment-6001'), DEFAULT_LIMITS)).toMatchObject({ admitted: false, why: 'handled', event: { state: 'set-aside' } });
+    expect(admitRun(store, idOf(store, 'comment-6001'), DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: false, why: 'handled', event: { state: 'set-aside' } });
   });
 
   test('a comment known as own whose event is still new: the check itself refuses it and sets it aside', () => {
@@ -83,7 +87,7 @@ describe('whose a comment is, checked before the run', () => {
     confirmComment(store, announced, 'comment-6001');
     // An event recorded after the confirm, as a poller of another version or a mistake might.
     recordEvent(store, event('comment-6001', { comment: 'comment-6001' }));
-    expect(admitRun(store, idOf(store, 'comment-6001'), DEFAULT_LIMITS)).toMatchObject({ admitted: false, why: 'own', event: { state: 'set-aside' } });
+    expect(admitRun(store, idOf(store, 'comment-6001'), DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: false, why: 'own', event: { state: 'set-aside' } });
     expect(eventsOf(store, TICKET)[0]!.state).toBe('set-aside');
   });
 
@@ -93,13 +97,13 @@ describe('whose a comment is, checked before the run', () => {
     announceComment(store, announced);
     confirmComment(store, announced, 'comment-6002');
     recordEvent(store, event('approval-comment-6002', { kind: 'approval', comment: 'comment-6002', commit: 'a'.repeat(40) }));
-    expect(admitRun(store, idOf(store, 'approval-comment-6002'), DEFAULT_LIMITS)).toMatchObject({ admitted: false, why: 'own' });
+    expect(admitRun(store, idOf(store, 'approval-comment-6002'), DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: false, why: 'own' });
   });
 
   test('control: a comment of the developer is admitted', () => {
     const { store } = ready();
     recordEvent(store, event('comment-6003', { comment: 'comment-6003' }));
-    expect(admitRun(store, idOf(store, 'comment-6003'), DEFAULT_LIMITS).admitted).toBe(true);
+    expect(admitRun(store, idOf(store, 'comment-6003'), DEFAULT_LIMITS, RUN).admitted).toBe(true);
   });
 });
 
@@ -110,21 +114,102 @@ describe('a paused ticket admits nothing', () => {
     const { store } = ready();
     recordEvent(store, event('comment-1', { comment: 'comment-1' }));
     recordEvent(store, event('comment-2', { comment: 'comment-2' }));
-    expect(admitRun(store, idOf(store, 'comment-1'), limits).admitted).toBe(true);
-    const second = admitRun(store, idOf(store, 'comment-2'), limits);
+    expect(admitRun(store, idOf(store, 'comment-1'), limits, RUN).admitted).toBe(true);
+    const second = admitRun(store, idOf(store, 'comment-2'), limits, RUN);
     expect(second).toMatchObject({ admitted: false, why: 'paused', event: { state: 'new' } });
     expect(pauseOf(store, TICKET)?.reason).toBe('runs');
     // Paused, nothing is admitted, and the event waits.
-    expect(admitRun(store, idOf(store, 'comment-2'), limits)).toMatchObject({ admitted: false, why: 'paused' });
+    expect(admitRun(store, idOf(store, 'comment-2'), limits, RUN)).toMatchObject({ admitted: false, why: 'paused' });
     expect(resume(store, TICKET)).toEqual({ wasPaused: true, waiting: 1 });
     expect(newEvents(store).map(({ key }) => key)).toEqual(['comment-2']);
-    expect(admitRun(store, idOf(store, 'comment-2'), limits).admitted).toBe(true);
+    expect(admitRun(store, idOf(store, 'comment-2'), limits, RUN).admitted).toBe(true);
   });
 
   test('the defaults: five runs an hour', () => {
     const { store } = ready();
     for (let n = 1; n <= 6; n++) recordEvent(store, event(`comment-${n}`, { comment: `comment-${n}` }));
-    const results = newEvents(store).map(({ id }) => admitRun(store, id, DEFAULT_LIMITS).admitted);
+    const results = newEvents(store).map(({ id }) => admitRun(store, id, DEFAULT_LIMITS, RUN).admitted);
     expect(results).toEqual([true, true, true, true, true, false]);
+  });
+});
+
+const OTHER = { tracker: 'github.com/acme/webshop', key: '14' };
+
+describe('the run is recorded with the admission', () => {
+  test('an admitted event has its run, running, with its workflow and event', () => {
+    const { store } = ready();
+    recordEvent(store, event('comment-6001', { comment: 'comment-6001' }));
+    const id = idOf(store, 'comment-6001');
+    const admission = admitRun(store, id, DEFAULT_LIMITS, { workflow: 'story', parallel: 5 });
+    if (!admission.admitted) throw new Error('not admitted');
+    expect(runOf(store, admission.run)).toMatchObject({ ticket: TICKET, event: id, workflow: 'story', state: 'running' });
+  });
+
+  test('a refused event records no run', () => {
+    const { store } = ready();
+    recordEvent(store, event('comment-6001', { comment: 'comment-6001' }));
+    const id = idOf(store, 'comment-6001');
+    admitRun(store, id, DEFAULT_LIMITS, RUN);
+    expect(admitRun(store, id, DEFAULT_LIMITS, RUN)).toMatchObject({ why: 'handled' });
+    expect(runningRuns(store)).toHaveLength(1);
+  });
+
+  test('killed right after the admission: the run is in the state', async () => {
+    const { home, store } = ready();
+    recordEvent(store, event('comment-6001', { comment: 'comment-6001' }));
+    const id = idOf(store, 'comment-6001');
+    const src = join(import.meta.dir, '..', 'src');
+    const script = `
+      import { layoutOf } from '${src}/layout.ts';
+      import { openStore } from '${src}/state/store.ts';
+      import { admitRun } from '${src}/state/admission.ts';
+      import { DEFAULT_LIMITS } from '${src}/config/machine.ts';
+      admitRun(openStore(layoutOf(${JSON.stringify(home)})), ${id}, DEFAULT_LIMITS, { workflow: 'bugfix', parallel: 5 });
+      process.kill(process.pid, 'SIGKILL');`;
+    const result = await exec(process.execPath, ['--no-env-file', '-e', script], { cwd: '/', env: {}, timeoutMs: 20_000 });
+    expect(result.code).not.toBe(0);
+    expect(latestRun(store, TICKET)).toMatchObject({ event: id, state: 'running' });
+  });
+});
+
+describe('the parallel limit is part of the admission', () => {
+  test('full: not admitted, the event is still new, and nothing is counted', () => {
+    const { store } = ready();
+    recordTicket(store, OTHER);
+    recordEvent(store, event('comment-6001', { comment: 'comment-6001' }));
+    recordEvent(store, event('comment-6002', { comment: 'comment-6002', ticket: OTHER, thread: '14' }));
+    // One hour allows one run: a counted refusal would pause the other ticket.
+    const limits: Limits = { runs: { hour: 1, day: 1 }, comments: DEFAULT_LIMITS.comments };
+    expect(admitRun(store, idOf(store, 'comment-6001'), limits, { workflow: 'bugfix', parallel: 1 }).admitted).toBe(true);
+    const other = eventsOf(store, OTHER)[0]!.id;
+    expect(admitRun(store, other, limits, { workflow: 'bugfix', parallel: 1 })).toMatchObject({ admitted: false, why: 'full', parallel: 1, event: { state: 'new' } });
+    expect(newEvents(store).map(({ id }) => id)).toEqual([other]);
+    expect(pauseOf(store, OTHER)).toBeUndefined();
+    expect(latestRun(store, OTHER)).toBeUndefined();
+    // Once the first run ended, the place is free, and the event was not counted before.
+    endRun(store, runningRuns(store)[0]!.id, 'succeeded');
+    expect(admitRun(store, other, limits, { workflow: 'bugfix', parallel: 1 }).admitted).toBe(true);
+  });
+
+  test('two processes at the last free place: one run, and one full', async () => {
+    const { home, store } = ready();
+    recordTicket(store, OTHER);
+    recordEvent(store, event('comment-6001', { comment: 'comment-6001' }));
+    recordEvent(store, event('comment-6002', { comment: 'comment-6002', ticket: OTHER, thread: '14' }));
+    const ids = [idOf(store, 'comment-6001'), eventsOf(store, OTHER)[0]!.id];
+    const src = join(import.meta.dir, '..', 'src');
+    const moment = Date.now() + 800;
+    const script = (id: number) => `
+      import { layoutOf } from '${src}/layout.ts';
+      import { openStore } from '${src}/state/store.ts';
+      import { admitRun } from '${src}/state/admission.ts';
+      import { DEFAULT_LIMITS } from '${src}/config/machine.ts';
+      const store = openStore(layoutOf(${JSON.stringify(home)}));
+      while (Date.now() < ${moment}) {}
+      const result = admitRun(store, ${id}, DEFAULT_LIMITS, { workflow: 'bugfix', parallel: 1 });
+      console.log(result.admitted ? 'admitted' : result.why);`;
+    const answers = await Promise.all(ids.map(id => exec(process.execPath, ['--no-env-file', '-e', script(id)], { cwd: '/', env: {}, timeoutMs: 20_000 })));
+    expect(answers.map(({ stdout }) => stdout.trim()).sort()).toEqual(['admitted', 'full']);
+    expect(runningRuns(store)).toHaveLength(1);
   });
 });

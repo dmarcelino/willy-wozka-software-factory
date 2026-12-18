@@ -105,6 +105,8 @@ export interface Flow {
   signal(name: NodeJS.Signals): void;
   /** Its exit code, once it has ended and all output was handled. Null when a signal ended it. */
   ended: Promise<number | null>;
+  /** Its process id, which is also the id of its process group. */
+  pid: number | undefined;
 }
 
 /** Starts a program with its arguments as a list, and lets its input and output flow while it runs. There is no time limit. */
@@ -139,6 +141,7 @@ export function flow(program: string, args: readonly string[], { cwd, env, onOut
       }
     },
     ended,
+    pid: child.pid,
   };
 }
 

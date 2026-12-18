@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
-import { exec, type ExecResult, SYSTEM_PATH } from './exec.ts';
+import { exec, type ExecResult, flow, SYSTEM_PATH } from './exec.ts';
 import { type Author, gitEnvironment } from './git.ts';
 
 export interface ArchonPlace {
@@ -36,6 +36,19 @@ export interface ActiveRun {
 export interface Hold {
   reason: string | null;
 }
+
+/** Archon, started and still running in the foreground. */
+export interface RunningArchon {
+  /** Its process, the one Archon records as the owner of the run. */
+  pid: number;
+  /** Sends a signal to it and everything in its process group. */
+  signal(name: NodeJS.Signals): void;
+  /** Its exit code, null when a signal ended it, and the end of what it wrote. */
+  ended: Promise<{ code: number | null; output: string }>;
+}
+
+/** How much of what a run writes is kept, from its end. */
+const OUTPUT_KEPT = 64_000;
 
 /**
  * The only way the factory starts Archon. Archon gets an environment built from nothing and a
@@ -75,6 +88,13 @@ export class Archon {
     };
   }
 
+  private assertLaunch(): void {
+    const unexpected = readdirSync(this.place.launch).filter(name => name !== '.git' && name !== '.DS_Store');
+    if (unexpected.length > 0) {
+      throw new Error(`${this.place.launch} must stay empty but holds ${unexpected.join(', ')}. Archon was not started.`);
+    }
+  }
+
   /** Throws when the settings file in Archon's data sets something of the factory, because Archon would follow that file. */
   checkSettings(): void {
     const settings = join(this.place.home, '.env');
@@ -86,10 +106,7 @@ export class Archon {
   }
 
   async run(args: readonly string[], timeoutMs = 60_000): Promise<ExecResult> {
-    const unexpected = readdirSync(this.place.launch).filter(name => name !== '.git' && name !== '.DS_Store');
-    if (unexpected.length > 0) {
-      throw new Error(`${this.place.launch} must stay empty but holds ${unexpected.join(', ')}. Archon was not started.`);
-    }
+    this.assertLaunch();
     this.checkSettings();
     return await exec(this.place.program, args, {
       cwd: this.place.launch,
@@ -97,6 +114,27 @@ export class Archon {
       timeoutMs,
       signal: this.signal,
     });
+  }
+
+  /**
+   * Starts a command that runs until it ends, such as a run of a workflow, and does not wait for it. Archon gets its
+   * own process group, as with `run`. Only the engine starts runs: docs/engine.md.
+   */
+  start(args: readonly string[]): RunningArchon {
+    this.assertLaunch();
+    this.checkSettings();
+    let output = '';
+    const keep = (chunk: Buffer) => {
+      output = (output + chunk.toString()).slice(-OUTPUT_KEPT);
+    };
+    const running = flow(this.place.program, args, { cwd: this.place.launch, env: this.environment(), onOutput: keep, onError: keep });
+    running.end();
+    if (running.pid === undefined) {
+      // Its error ends `ended` too, and nobody waits for it.
+      running.ended.catch(() => undefined);
+      throw new Error('Archon could not be started.');
+    }
+    return { pid: running.pid, signal: running.signal, ended: running.ended.then(code => ({ code, output })) };
   }
 
   /** Runs a command that answers in JSON, and throws unless it succeeds with a JSON object. */
