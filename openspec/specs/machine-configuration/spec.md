@@ -18,7 +18,7 @@ The machine configuration SHALL be the file `config.yaml` in the factory's folde
 - **THEN** it is refused, and the message names the command that fixes the rights
 
 ### Requirement: What it holds so far
-The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>` and an optional list `people`. It MAY hold `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, and `author` with `name` and `email`. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, and no author.
+The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, an optional list `people`, and an optional `status` with `started` and `review`. It MAY hold `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, and `author` with `name` and `email`. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, no author, and the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`.
 
 #### Scenario: Only a repo
 - **WHEN** the file names one project with `repo: github.com/acme/webshop` and nothing else
@@ -32,8 +32,20 @@ The file SHALL hold a list `projects`, each with one `repo` of the form `github.
 - **WHEN** the file holds `author: { name: Ana Lima, email: ana@acme.example }`
 - **THEN** the commits of runs have that name and email
 
+#### Scenario: Statuses of a project
+- **WHEN** a project holds `status: { review: Code Review }`
+- **THEN** `review` looks for "Code Review" only, and `started` for the default "In Progress"
+
+#### Scenario: A list of names
+- **WHEN** a project holds `status: { started: [Doing, In Progress] }`
+- **THEN** `started` looks for "Doing" first and then "In Progress"
+
+#### Scenario: A moment switched off
+- **WHEN** a project holds `status: { started: [] }`
+- **THEN** no status is moved for `started` in that project
+
 ### Requirement: Mistakes are refused, not guessed
-A key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a mode other than `label+assignee` and `label`, a limit that is not a whole number of at least 1, an hourly limit above the daily one, a `parallel` that is not a whole number of at least 1, or an `author` without both a name and an email address on one line each SHALL be refused with the key and where it is, such as the project's repo. Nothing SHALL be watched then.
+A key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a mode other than `label+assignee` and `label`, a limit that is not a whole number of at least 1, an hourly limit above the daily one, a `parallel` that is not a whole number of at least 1, an `author` without both a name and an email address on one line each, or a status name that is empty, longer than 100 characters or holds a line break SHALL be refused with the key and where it is, such as the project's repo. Nothing SHALL be watched then.
 
 #### Scenario: A misspelt key
 - **WHEN** a project holds `peple` in place of `people`
@@ -58,6 +70,14 @@ A key the factory does not know, a value of the wrong kind, a repo named twice, 
 #### Scenario: An author without an email address
 - **WHEN** the file holds `author: { name: Ana Lima }`
 - **THEN** the file is refused, and the message names `author.email`
+
+#### Scenario: A moment the factory does not know
+- **WHEN** a project holds `status: { done: Done }`
+- **THEN** the file is refused, and the message names `status.done` and the project's repo
+
+#### Scenario: An empty status name
+- **WHEN** a project holds `status: { review: [""] }`
+- **THEN** the file is refused, and the message names `status.review` and the project's repo
 
 ### Requirement: People are GitHub logins
 Each entry of `people` SHALL be a GitHub login. An email address SHALL be refused with a message that GitHub cannot look it up. The people on a project's list SHALL be able to start work on that project only.
@@ -94,3 +114,14 @@ The factory SHALL read `parallel` and `author` from the machine configuration at
 #### Scenario: The limit is raised
 - **WHEN** two runs are active under `parallel: 2`, and the developer saves the file with `parallel: 3`
 - **THEN** the next start for another ticket is not refused for the limit
+
+### Requirement: Statuses are read at each move
+The factory SHALL read a project's `status` from the machine configuration at each move, so that a change counts from the next move without a restart. Without a file, the defaults SHALL hold. When the file has a mistake, no status SHALL be moved, and the error SHALL name the mistake as when `wozka watch` starts.
+
+#### Scenario: Changed between two moves
+- **WHEN** the developer changes `review` to "Code Review" after a ticket was moved to `started`
+- **THEN** the move to `review` of that ticket looks for "Code Review"
+
+#### Scenario: A mistake in the file
+- **WHEN** the file holds `status: { started: 7 }` and a move is asked for
+- **THEN** the step fails with the message that names `status.started`, and nothing is sent to GitHub
