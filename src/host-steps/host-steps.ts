@@ -7,6 +7,7 @@ import { assertNoSecret, type KnownSecrets, secretsIn } from '../outgoing/secret
 import { Outgoing } from '../outgoing/text.ts';
 import { type SandboxOptions, type Work, withWork } from '../sandbox/ticket-sandbox.ts';
 import { announceComment, confirmComment, withdrawComment } from '../state/comments.ts';
+import { recordThread } from '../state/threads.ts';
 import type { Ref } from '../state/tickets.ts';
 import { type CommitResult, commitWorktree, hasChanges } from '../worktree/commit.ts';
 import { type PushResult, pushWorktree } from '../worktree/push.ts';
@@ -61,6 +62,7 @@ export async function openPullRequest(options: HostStepOptions, ticket: Ref, { t
     const open = await gitHub.openPullRequest(branch, base);
     // Before the text is read: it is gone when the step was killed at its very end and is repeated.
     if (open !== undefined) {
+      recordThread(options.store, { tracker: repo, key: String(open.number) }, ticket, 'pull-request');
       removeAgentFile(folder, name);
       return { ...open, created: false };
     }
@@ -71,6 +73,8 @@ export async function openPullRequest(options: HostStepOptions, ticket: Ref, { t
     const text = Outgoing.pullRequest(rest.join('\n'), repo, ticket);
     for (const part of [title, text]) assertNoSecret(secrets, part, name);
     const made = await gitHub.createPullRequest({ branch, base, title, text, draft });
+    // So that the poller follows its comments, reviews, merge and close. Killed before this, the repeated step finds it.
+    recordThread(options.store, { tracker: repo, key: String(made.number) }, ticket, 'pull-request');
     file.remove();
     return { ...made, created: true };
   });

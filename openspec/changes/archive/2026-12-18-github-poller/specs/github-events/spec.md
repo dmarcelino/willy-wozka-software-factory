@@ -1,0 +1,184 @@
+# Spec Delta
+
+## Purpose
+
+Defines what the factory reads from GitHub, which events it makes of it, and whose actions count, so that only people the developer chose can make the factory work.
+
+## ADDED Requirements
+
+### Requirement: The poller is the only source of events
+Every event that can make the factory work SHALL come from the factory's poller. Archon's own triggers and waits SHALL NOT be used. The poller SHALL only read from GitHub and SHALL NOT post, label or change anything there.
+
+#### Scenario: A pass with news
+- **WHEN** the poller reads a repo in which a ticket was labelled and commented on
+- **THEN** it records events in the state store and makes no call that writes to GitHub
+
+### Requirement: An event is recorded once
+Each event SHALL carry a key made of GitHub's own ids. An event with a key that is already recorded SHALL NOT be recorded again, also after a restart, when a page is read twice, or when two passes overlap.
+
+#### Scenario: Restarted after reading
+- **WHEN** the poller is killed after recording an event and before keeping where it stopped, and starts again
+- **THEN** it reads the same comment again and records no second event
+
+#### Scenario: Label and comment approve the same pull request
+- **WHEN** someone who can start work sets the approval label and also comments `approved`
+- **THEN** two approval events are recorded, each with its own key, and both name the same pull request and its head commit
+
+### Requirement: Label plus assignee triggers
+In the mode label plus assignee, a ticket or pull request SHALL be triggered when it carries the trigger label and is assigned to the developer, and both the label and that assignment were set by someone who can start work. The event SHALL be recorded when the later of the two is seen.
+
+#### Scenario: Labelled and assigned by the developer
+- **WHEN** the developer adds the trigger label to issue 12 and assigns it to themselves
+- **THEN** one trigger event is recorded for issue 12, and the ticket is recorded in the stage `triage`
+
+#### Scenario: Labelled by someone else
+- **WHEN** a person who is not on the list adds the trigger label to an issue assigned to the developer
+- **THEN** no event is recorded, and the poller logs that it ignored the label and whose it was
+
+#### Scenario: Assigned by someone else
+- **WHEN** the developer adds the trigger label and a person who is not on the list assigns the issue to the developer
+- **THEN** no event is recorded
+
+#### Scenario: Assigned to another person
+- **WHEN** the developer adds the trigger label to an issue assigned only to a colleague
+- **THEN** no event is recorded
+
+#### Scenario: A pull request
+- **WHEN** the developer adds the trigger label to a pull request the factory did not open, and assigns it to themselves
+- **THEN** one trigger event is recorded for that pull request
+
+### Requirement: Label only triggers
+In the mode label only, a ticket or pull request SHALL be triggered when someone who can start work adds the trigger label. The assignee SHALL NOT matter.
+
+#### Scenario: Labelled by a person on the list
+- **WHEN** a person on the project's list adds the trigger label to an issue assigned to nobody
+- **THEN** one trigger event is recorded
+
+### Requirement: A ticket is triggered once
+A ticket or pull request that is already recorded SHALL NOT be triggered again, also when it has ended. Removing the trigger label SHALL NOT be an event.
+
+#### Scenario: Label removed and added again
+- **WHEN** the developer removes the trigger label from a ticket in the stage `build` and adds it again
+- **THEN** no event is recorded
+
+#### Scenario: An ended ticket
+- **WHEN** the developer adds the trigger label again to an issue whose ticket has ended
+- **THEN** no event is recorded, and the poller logs that the ticket has ended
+
+### Requirement: Comments of people who can start work
+A comment on a thread of a recorded ticket SHALL be recorded as an event only when its author can start work. A thread of a ticket is its issue and every pull request recorded for it. An edit of a comment SHALL NOT be an event.
+
+#### Scenario: The developer answers
+- **WHEN** the developer comments on a ticket that waits for answers
+- **THEN** one comment event is recorded with the comment's id and author
+
+#### Scenario: Someone else answers
+- **WHEN** a person who is not on the list comments on that ticket
+- **THEN** no event is recorded, and the comment is listed as held back in the ticket's vouched thread
+
+#### Scenario: A thread that is not a ticket's
+- **WHEN** the developer comments on an issue the factory has not recorded
+- **THEN** no event is recorded
+
+### Requirement: The factory's own comments start nothing
+A comment that the state store knows as the factory's own SHALL NOT be an event and SHALL NOT be held back. A comment whose author GitHub marks as a bot SHALL NOT be an event.
+
+#### Scenario: The factory's question
+- **WHEN** the poller reads a comment the factory posted under the developer's account
+- **THEN** no event is recorded for it
+
+#### Scenario: A bot comments
+- **WHEN** a bot comments on a ticket's pull request
+- **THEN** no event is recorded
+
+### Requirement: The approval rule
+An approval event SHALL be recorded for a pull request of a recorded ticket when someone who can start work adds the approval label to it, or writes a comment on it that is exactly `approved`, apart from white space at its start and end. The event SHALL name the pull request's head commit at the time it is read.
+
+#### Scenario: The approval label by the developer
+- **WHEN** the developer adds the label `approved` to a ticket's draft pull request
+- **THEN** one approval event is recorded with the head commit of that pull request
+
+#### Scenario: The approval label by someone else
+- **WHEN** a person who is not on the list adds the approval label
+- **THEN** no approval event is recorded, and the poller logs that it ignored it
+
+#### Scenario: The word in a sentence
+- **WHEN** the developer comments "looks approved to me"
+- **THEN** a comment event is recorded and no approval event
+
+#### Scenario: The exact word
+- **WHEN** the developer comments `approved` followed by a line break
+- **THEN** one approval event is recorded, and no comment event for the same comment
+
+### Requirement: Reviews from people with write access
+A submitted review on a pull request of a recorded ticket SHALL be recorded as an event when GitHub says its author has write or admin rights on the repo, or the author can start work. A review that is pending SHALL NOT be an event. The event SHALL name the review's commit and state.
+
+#### Scenario: A colleague with write access
+- **WHEN** a colleague who is not on the list and has write access submits a review with comments
+- **THEN** one review event is recorded with that colleague as its author
+
+#### Scenario: Someone with read access
+- **WHEN** a person with read or triage rights submits a review
+- **THEN** no event is recorded
+
+#### Scenario: GitHub does not say
+- **WHEN** GitHub refuses to say what rights the author has
+- **THEN** no event is recorded, and the poller logs why
+
+### Requirement: Merges and closes
+The poller SHALL record an event when a pull request of a recorded ticket is merged, when it is closed without a merge, and when the issue of a recorded ticket is closed. Whoever did it SHALL NOT matter.
+
+#### Scenario: The code pull request is merged
+- **WHEN** a person merges a ticket's pull request
+- **THEN** one merge event is recorded for that ticket and pull request
+
+#### Scenario: Closed without a merge
+- **WHEN** a person closes a ticket's pull request without merging it
+- **THEN** one close event is recorded, and no merge event
+
+### Requirement: Whose action it is, by id
+Who did something SHALL be decided by GitHub's numeric user id, compared with the ids of the developer and of the people on the project's list. A login SHALL never be compared. An action whose author or actor GitHub does not give SHALL be ignored.
+
+#### Scenario: A person renamed their account
+- **WHEN** a person on the list changed their login after `wozka watch` started
+- **THEN** their actions still count
+
+#### Scenario: A deleted account
+- **WHEN** GitHub gives no actor for a label
+- **THEN** the label does not count
+
+### Requirement: Nothing from before
+A repo that is read for the first time SHALL be read from that moment on. Events from before SHALL NOT be recorded.
+
+#### Scenario: A ticket labelled before
+- **WHEN** a repo is added to the configuration and one of its issues was labelled and assigned to the developer the day before
+- **THEN** no event is recorded for it until the label is removed and added again
+
+### Requirement: Nothing is missed between two runs
+Where reading stopped SHALL be kept per repo in the state store, so that what happened while `wozka watch` was not running is read at its next start. When GitHub's lists no longer reach back to where reading stopped, the poller SHALL say so, name the repo and the time since which events may be missing, and go on.
+
+#### Scenario: Stopped overnight
+- **WHEN** `wozka watch` was stopped, the developer labelled and assigned a ticket, and `wozka watch` starts again
+- **THEN** the trigger event is recorded
+
+#### Scenario: Too much happened
+- **WHEN** more happened in a repo than the poller reads back in one pass
+- **THEN** it records what it read, and says since when events may be missing
+
+### Requirement: Few calls, and GitHub's limits respected
+A pass over a repo SHALL make a fixed number of calls plus one per open pull request of a recorded ticket, and the calls SHALL be conditional where GitHub allows it. When GitHub asks to wait, the poller SHALL make no call to that repo's token until the time GitHub named.
+
+#### Scenario: Nothing new
+- **WHEN** nothing happened in a repo since the last pass
+- **THEN** GitHub answers every call of the pass with "not modified"
+
+#### Scenario: Too many requests
+- **WHEN** GitHub answers that the limit is reached and names a time
+- **THEN** the poller reads that repo again only after that time, and says so once
+
+### Requirement: No text of GitHub decides anything but its own rules
+Of what GitHub sends, only ids, numbers, times, label names, review states and the exact text `approved` SHALL decide what the poller does. Events SHALL hold no text of tickets or comments.
+
+#### Scenario: A comment with commands
+- **WHEN** a comment from someone who can start work holds text that looks like a command or a label name
+- **THEN** one comment event is recorded, with its id and author only

@@ -17,6 +17,19 @@ export interface GitHubPlace {
   protocol?: 'http';
   /** Removes the branches that a test made, with their pull requests. Throws with the name of what is left. */
   clean: (branches: readonly string[]) => Promise<void>;
+  /** What the owner of the token does on issues, for the facts about the poller's lists. */
+  acts: IssueActs;
+}
+
+/** Actions of the owner of the token. On GitHub they are calls that the factory itself never makes. */
+export interface IssueActs {
+  issue(title: string): Promise<number>;
+  label(number: number, label: string): Promise<void>;
+  assign(number: number, login: string): Promise<void>;
+  comment(number: number, body: string): Promise<number>;
+  edit(commentId: number, body: string): Promise<void>;
+  /** Closes the issue, which is all a token can do to remove it. */
+  close(number: number): Promise<void>;
 }
 
 /** A call of the factory's own git on a repo with one new commit on the default branch of the place. */
@@ -30,6 +43,17 @@ async function cloned({ url, repo, tokens, protocol }: GitHubPlace) {
   await git.text(['fetch', '--quiet', '--no-tags', url, `+refs/heads/${main}:refs/heads/start`], { network: true });
   const commit = async (parent: string, message: string) => (await git.text(['commit-tree', `${parent}^{tree}`, '-p', parent, '-m', message], { author: AUTHOR })).trim();
   return { git, main, commit, push: (commit: string, branch: string) => git.run(['push', '--porcelain', url, `${commit}:refs/heads/${branch}`], { network: true, accept: [0, 1] }) };
+}
+
+/** Reads a list until `found` says it has what it waits for. GitHub can show an action a few seconds late. */
+async function waitForList(gitHub: GitHub, path: string, found: (items: Record<string, any>[]) => boolean): Promise<Record<string, any>[]> {
+  const until = Date.now() + 60_000;
+  for (;;) {
+    const listed = await gitHub.list(path, { pages: 1 });
+    const items = (listed.modified ? listed.items : []) as Record<string, any>[];
+    if (found(items) || Date.now() > until) return items;
+    await Bun.sleep(2000);
+  }
 }
 
 export function describeGitHub(place: () => GitHubPlace): void {
@@ -77,4 +101,65 @@ export function describeGitHub(place: () => GitHubPlace): void {
     expect(again!.message).toContain('already exists');
     expect(await gitHub().comment(made.number, Outgoing.comment('A comment for a test.', place().repo))).toMatch(/^comment-\d+$/);
   }));
+
+  test('GET /user, /users and the rights: the owner of the token is found by login with the same id', async () => {
+    const owner = await gitHub().tokenOwner();
+    expect(owner.bot).toBe(false);
+    expect(await gitHub().account(owner.login)).toEqual(owner);
+    expect(['admin', 'write']).toContain(await gitHub().rightsOf(owner.login));
+  });
+
+  test('GET /users of a bot: GitHub marks it as one', async () => {
+    expect(await gitHub().account('dependabot[bot]')).toMatchObject({ login: 'dependabot[bot]', bot: true });
+  });
+
+  test('GET /issues/events: newest first, ids that grow, and who labelled and who assigned; the list of one issue does not name it', async () => {
+    const { acts } = place();
+    const owner = await gitHub().tokenOwner();
+    const number = await acts.issue('Contract: events');
+    try {
+      await acts.label(number, 'wozka-contract');
+      await acts.assign(number, owner.login);
+      const items = await waitForList(gitHub(), '/issues/events?per_page=100', items => items.filter(item => item.issue?.number === number).length >= 2);
+      const ids = items.map(({ id }) => id as number);
+      expect(ids).toEqual([...ids].sort((a, b) => b - a));
+      const ours = items.filter(item => item.issue?.number === number);
+      expect(ours.map(({ event }) => event)).toEqual(['assigned', 'labeled']);
+      const [assigned, labeled] = ours as [Record<string, any>, Record<string, any>];
+      expect(labeled).toMatchObject({ actor: { id: owner.id }, label: { name: 'wozka-contract' } });
+      expect(assigned).toMatchObject({ actor: { id: owner.id }, assignee: { id: owner.id } });
+      // Where both are there, they name the same person.
+      if (assigned.assigner != null) expect(assigned.assigner.id).toBe(assigned.actor.id);
+      expect(typeof assigned.issue.id).toBe('number');
+      // The list of the issue itself has the same events, but they do not name their issue.
+      const own = await waitForList(gitHub(), `/issues/${number}/events?per_page=100`, items => items.length >= 2);
+      expect(own.map(({ id, event }) => [id, event])).toEqual(expect.arrayContaining([[labeled.id, 'labeled'], [assigned.id, 'assigned']]));
+      expect(own.filter(item => 'issue' in item)).toEqual([]);
+      const first = await gitHub().list('/issues/events?per_page=100', { pages: 1 });
+      if (!first.modified) throw new Error('A first call is never "not modified"');
+      expect(await gitHub().list('/issues/events?per_page=100', { pages: 1, etag: first.etag })).toMatchObject({ modified: false });
+    } finally {
+      await acts.close(number);
+    }
+  });
+
+  test('GET /issues/comments with since: what was updated after it, in the order of the update', async () => {
+    const { acts } = place();
+    const number = await acts.issue('Contract: comments');
+    try {
+      const one = await acts.comment(number, 'One');
+      const two = await acts.comment(number, 'Two');
+      await acts.edit(one, 'One, edited');
+      const issue = await gitHub().issue(number);
+      const since = String(issue.created_at);
+      const items = await waitForList(gitHub(), `/issues/comments?since=${since}&sort=updated&direction=asc&per_page=100`, items => items.some(item => item.id === one && item.body === 'One, edited'));
+      const ours = items.filter(item => item.id === one || item.id === two);
+      expect(ours.map(({ id }) => id)).toEqual([two, one]);
+      expect(ours[1]).toMatchObject({ body: 'One, edited', user: { id: (await gitHub().tokenOwner()).id } });
+      expect(ours[1]!.updated_at >= ours[1]!.created_at).toBe(true);
+      for (const item of items) expect(item.updated_at >= since).toBe(true);
+    } finally {
+      await acts.close(number);
+    }
+  });
 }

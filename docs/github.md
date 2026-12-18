@@ -38,6 +38,39 @@ A token in your shell (`GITHUB_TOKEN`), of `gh` or in your git settings is not u
 
 **Where the token goes:** it is read from the keychain for each call that connects. Git and git-lfs get it through their environment, only for the address of that repo, and only while they run. It is in no argument, file, message or record of the factory, not in Archon's environment and not in a sandbox. A redirect is not followed with it, and the server where GitHub keeps LFS files does not get it. A program that runs as you, outside a sandbox, can read the keychain and the environment of your programs. The factory cannot prevent that.
 
+## What the poller reads
+
+`wozka watch` only reads, with the same token, and needs no other right: reading is part of the rights above. The calls are in `src/github/api.ts`, and what is made of them in [poller.md](poller.md).
+
+| Call | For |
+|---|---|
+| `GET /user` | Whose token it is: that account is "the developer" |
+| `GET /users/{login}` | The numeric id of each person in the [configuration](configuration.md). Only ids are compared |
+| `GET /repos/{repo}/issues/events` | Labels, assignments, merges and closes of the whole repo, conditionally, page by page up to 10 pages |
+| `GET /repos/{repo}/issues/comments?since=…&sort=updated&direction=asc` | Comments of the whole repo since the last one read, also on pull requests, conditionally |
+| `GET /repos/{repo}/pulls/{number}/reviews` | Reviews of each open pull request of a ticket, conditionally |
+| `GET /repos/{repo}/issues/{number}`, `…/events`, `…/comments` | Only when something new concerns a ticket: for the trigger rule and the [vouched thread](poller.md#the-vouched-thread) |
+| `GET /repos/{repo}/pulls/{number}` | The head commit of a pull request when it is approved |
+| `GET /repos/{repo}/collaborators/{login}/permission` | Whether the author of a review has write access |
+
+**What it costs.** A conditional call that GitHub answers with "not modified" does not count against its limit of 5,000 calls an hour per token. A pass without news costs nothing then. The calls are made one after another, and a list is read no more often than GitHub asks in `x-poll-interval`. When GitHub says to wait, the repo is not read again until the time it names.
+
+**Not documented by GitHub, and tried in the tests with GitHub:** the order of the repo's list of events and how far back it reaches, whether `assigner` and `actor` of an assignment can differ, and whether the call for a person's rights works with a fine-grained token. The poller does not rely on the order for what it records, only for what it costs: on a list that is newest first it stops at the page that reaches events it has seen, and asks for the first page conditionally. In any other order it reads every page, up to 10, in each pass.
+
+**What the tests with GitHub showed** (18 December 2026, `github/contract.test.ts` and `github/poller.test.ts`):
+
+| Fact | Found |
+|---|---|
+| Order of the repo's list of events | Newest first, with ids that grow |
+| How far back the list reaches | Not tried |
+| An event in the list of one issue (`…/issues/{number}/events`) | Has no `issue` field, unlike the same event in the repo's list. The poller takes the issue from the call |
+| `assigner` and `actor` of an assignment | The same person, where both were given. Whether they can differ was not seen |
+| `type` of a bot's account | `Bot` |
+| A conditional call with the tag of the last answer | Answered "not modified" |
+| The rights of a person, with a fine-grained token | Answered: a collaborator of a personal account's repo has `write`, and the review counted |
+| `x-poll-interval` | Not tried |
+| A pull request whose branch is deleted | Closed by GitHub a few seconds later, not at once |
+
 ## The steps
 
 | Function | Does | Result |

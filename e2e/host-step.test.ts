@@ -111,7 +111,8 @@ describe('a workflow', () => {
 
   test('Archon shows the reason of a refused step', async () => {
     const { workflow } = await factory();
-    const result = await workflow(host('commit', '"$WOZKA_BIN/wozka" host-step commit --text .wozka/out/none.md')).catch((error: Error) => ({ code: 1, said: error.message }));
+    // With a change to commit: without one, a missing text is taken for a step that is repeated after it committed.
+    const result = await workflow(host('work', 'echo one > cart.ts') + host('commit', '"$WOZKA_BIN/wozka" host-step commit --text .wozka/out/none.md', 'work')).catch((error: Error) => ({ code: 1, said: error.message }));
     expect(result.said).toContain('.wozka/out/none.md is not there');
   });
 

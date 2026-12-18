@@ -1,0 +1,58 @@
+# Spec Delta
+
+## Purpose
+
+Keeps a record of a ticket's text and comments as they stood when someone who can start work acted on it, so that agents later read what that person vouched for and not what others wrote or changed afterwards.
+
+## ADDED Requirements
+
+### Requirement: The thread is recorded at each authorized action
+When the poller records a trigger event or a comment event, it SHALL record the ticket's title, text and comments, with their authors and times, as it reads them then. The record SHALL say whose action it was and when it happened.
+
+#### Scenario: Triggered
+- **WHEN** the developer triggers issue 12, which has a text and two comments
+- **THEN** the record of the ticket holds the title, the text and both comments, and names the developer's trigger
+
+### Requirement: Later text of others is held back
+A comment written or edited after the authorized action by someone who cannot start work SHALL NOT be in the record's vouched part. It SHALL be listed as held back, with its id, author and time, until someone who can start work acts again.
+
+#### Scenario: A comment after the trigger
+- **WHEN** a colleague who is not on the list comments after the developer triggered the ticket
+- **THEN** that comment is listed as held back and not as vouched
+
+#### Scenario: The developer answers later
+- **WHEN** the developer then comments
+- **THEN** the new record holds the colleague's comment as vouched, and nothing is held back
+
+#### Scenario: An old comment edited
+- **WHEN** a colleague edits a comment of theirs that was vouched, after the developer's last action
+- **THEN** the vouched part keeps the earlier text, and the edit is listed as held back
+
+### Requirement: A changed ticket text is not taken without a sign
+When the ticket's text differs from the last record, the new text SHALL be taken as vouched only when GitHub shows no change to the ticket after the authorized action. Otherwise the earlier text SHALL stay vouched and the new one SHALL be listed as held back.
+
+#### Scenario: The text was changed after the comment
+- **WHEN** a person changes the ticket's text after the developer's comment and before the poller reads it
+- **THEN** the record keeps the text from before, and the change is held back
+
+#### Scenario: The first record
+- **WHEN** there is no record yet and the text was changed between the trigger and the read
+- **THEN** the text as read is taken, and the record says that a change within that time cannot be seen
+
+### Requirement: The factory's own comments are marked
+Comments that the state store knows as the factory's own SHALL be in the record and marked as the factory's. Comments of bots SHALL be in the record and marked as from a bot.
+
+#### Scenario: A question of the factory
+- **WHEN** the record is taken on a ticket where the factory asked questions
+- **THEN** the questions are in it, marked as the factory's
+
+### Requirement: Where the record is kept
+The record SHALL be a file in the ticket's own folder within the factory's folder, readable by the developer's account only. It SHALL NOT be in the state store and SHALL NOT be inside a worktree or a sandbox. A new record SHALL replace the old one only once it is written in full.
+
+#### Scenario: Killed while writing
+- **WHEN** the poller is killed while it writes a new record
+- **THEN** the previous record is still there and whole
+
+#### Scenario: The worktree
+- **WHEN** an agent works in the ticket's worktree
+- **THEN** it cannot see or change the record

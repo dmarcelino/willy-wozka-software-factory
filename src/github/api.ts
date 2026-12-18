@@ -12,7 +12,13 @@ const LIMIT_MS = 60_000;
 
 /** A call failed. Without a `status` there was no answer. Unless it was never `sent`, nobody knows then whether it was carried out. */
 export class GitHubError extends Error {
-  constructor(message: string, readonly status?: number | undefined, readonly sent = true) {
+  constructor(
+    message: string,
+    readonly status?: number | undefined,
+    readonly sent = true,
+    /** When GitHub asked to wait, until when, in milliseconds since 1970. */
+    readonly waitUntil?: number | undefined
+  ) {
     super(message);
   }
 
@@ -27,6 +33,41 @@ export interface PullRequest {
   url: string;
 }
 
+/** A person or a bot on GitHub. The id stays when the login changes. */
+export interface Account {
+  id: number;
+  login: string;
+  bot: boolean;
+}
+
+/** What GitHub says of a person's rights on the repo. Maintain counts as write, triage as read. */
+export type Rights = 'admin' | 'write' | 'read' | 'none';
+
+/** A list read with `list`. */
+export type Listed =
+  | { modified: false; pollAfterMs?: number | undefined }
+  | {
+      modified: true;
+      items: unknown[];
+      /** GitHub's tag of the first page, for the next conditional call. */
+      etag?: string | undefined;
+      /** There were more pages than were read. */
+      more: boolean;
+      /** GitHub's time of the answer, in milliseconds since 1970. */
+      date?: number | undefined;
+      pollAfterMs?: number | undefined;
+    };
+
+export interface ListOptions {
+  /** The tag of the last answer: an unchanged list is then answered with "not modified", which costs nothing. */
+  etag?: string | undefined;
+  /** At most this many pages. */
+  pages?: number;
+  /** Stops after the page for which it says so. */
+  enough?: (page: unknown[]) => boolean;
+}
+
+const MAX_PAGES = 10;
 export interface GitHubOptions {
   repo: string;
   tokens: Tokens;
@@ -43,6 +84,15 @@ interface Call {
   body?: Record<string, unknown>;
   /** The refusals that are an answer. */
   accept?: readonly number[];
+  /** Not below the repo, such as `/user`. */
+  outside?: boolean;
+  headers?: Record<string, string>;
+}
+
+interface Answer {
+  status: number;
+  answer: unknown;
+  headers: Headers;
 }
 
 /** GitHub, for one repo. Every call reads the token again. */
@@ -98,12 +148,86 @@ export class GitHub {
     return `comment-${id}`;
   }
 
+  /** The owner of the token. */
+  async tokenOwner(): Promise<Account> {
+    const { answer } = await this.call('GET', '/user', { what: 'Asking GitHub whose token it is', right: '', outside: true });
+    return accountOf(answer, 'Asking GitHub whose token it is');
+  }
+
+  /** The account with this login, or undefined when there is none. */
+  async account(login: string): Promise<Account | undefined> {
+    if (!LOGIN.test(login)) throw new Error(`"${visible(login)}" is not a GitHub login`);
+    const what = `Looking up ${login} on GitHub`;
+    const found = await this.call('GET', `/users/${login}`, { what, right: '', outside: true, accept: [404] });
+    return found.status === 404 ? undefined : accountOf(found.answer, what);
+  }
+
+  /** What GitHub says of the rights of a person on the repo. */
+  async rightsOf(login: string): Promise<Rights> {
+    if (!LOGIN.test(login)) throw new Error(`"${visible(login)}" is not a GitHub login`);
+    const what = `Asking GitHub for the rights of ${login} on ${this.options.repo}`;
+    const { answer } = await this.call('GET', `/collaborators/${login}/permission`, { what, right: 'Metadata: read' });
+    const { permission } = (answer ?? {}) as { permission?: unknown };
+    if (permission !== 'admin' && permission !== 'write' && permission !== 'read' && permission !== 'none') throw unreadable(what);
+    return permission;
+  }
+
+  /** An issue or a pull request as an issue, as GitHub gives it. */
+  async issue(number: number): Promise<Record<string, unknown>> {
+    const what = `Reading #${number} of ${this.options.repo}`;
+    const { answer } = await this.call('GET', `/issues/${positive(number)}`, { what, right: 'Issues: read' });
+    return objectOf(answer, what);
+  }
+
+  /** A pull request, as GitHub gives it. */
+  async pullRequest(number: number): Promise<Record<string, unknown>> {
+    const what = `Reading pull request #${number} of ${this.options.repo}`;
+    const { answer } = await this.call('GET', `/pulls/${positive(number)}`, { what, right: 'Pull requests: read' });
+    return objectOf(answer, what);
+  }
+
+  /**
+   * Reads a list of the repo, such as `/issues/events?per_page=100`, page by page. Only the first page is asked for
+   * conditionally. Follows a next page only on GitHub's own address and below the repo.
+   */
+  async list(path: string, { etag, pages = MAX_PAGES, enough }: ListOptions = {}): Promise<Listed> {
+    const what = `Reading ${path.split('?')[0]} of ${this.options.repo}`;
+    const right = path.startsWith('/pulls') ? 'Pull requests: read' : 'Issues: read';
+    const first = await this.call('GET', path, { what, right, accept: [304], ...(etag !== undefined && { headers: { 'if-none-match': etag } }) });
+    const pollAfterMs = pollAfter(first.headers);
+    if (first.status === 304) return { modified: false, pollAfterMs };
+    const items: unknown[] = [];
+    let answer = first;
+    for (let page = 1; ; page++) {
+      if (!Array.isArray(answer.answer)) throw unreadable(what);
+      items.push(...answer.answer);
+      const next = nextPage(answer.headers.get('link'));
+      if (next === undefined || enough?.(answer.answer)) return { modified: true, items, etag: first.headers.get('etag') ?? undefined, more: false, date: dateOf(first.headers), pollAfterMs };
+      if (page >= pages) return { modified: true, items, etag: first.headers.get('etag') ?? undefined, more: true, date: dateOf(first.headers), pollAfterMs };
+      answer = await this.call('GET', this.below(next, what), { what, right });
+    }
+  }
+
+  /** The part of a next page's address below the repo. Refuses any other place: the token goes along. */
+  private below(next: string, what: string): string {
+    const { address = ADDRESS } = this.options;
+    const base = new URL(`${address}${this.path}`);
+    let url: URL;
+    try {
+      url = new URL(next);
+    } catch {
+      throw unreadable(what);
+    }
+    if (url.origin !== base.origin || !url.pathname.startsWith(`${base.pathname}/`)) throw new GitHubError(`${what}: GitHub named a next page elsewhere, so it was not read`);
+    return `${url.pathname.slice(base.pathname.length)}${url.search}`;
+  }
+
   private get fullName(): string {
     return this.path.slice('/repos/'.length).toLowerCase();
   }
 
   /** Never repeats a call by itself: one that writes could be carried out twice. */
-  private async call(method: 'GET' | 'POST', path: string, { what, right, body, accept = [] }: Call): Promise<{ status: number; answer: unknown }> {
+  private async call(method: 'GET' | 'POST', path: string, { what, right, body, accept = [], outside = false, headers: more = {} }: Call): Promise<Answer> {
     const { repo, tokens, signal, address = ADDRESS } = this.options;
     let token: string | undefined;
     try {
@@ -116,11 +240,12 @@ export class GitHub {
     let text: string;
     const limit = AbortSignal.timeout(LIMIT_MS);
     try {
-      response = await fetch(`${address}${this.path}${path}`, {
+      response = await fetch(`${address}${outside ? '' : this.path}${path}`, {
         method,
         headers: {
           accept: 'application/vnd.github+json', authorization: `Bearer ${token}`, 'x-github-api-version': '2022-11-28', 'user-agent': 'willy-wozka-software-factory',
           ...(body && { 'content-type': 'application/json' }),
+          ...more,
         },
         ...(body && { body: JSON.stringify(body) }),
         // Another server must not get the token.
@@ -139,12 +264,12 @@ export class GitHub {
       answer = undefined;
     }
     const wait = waitUntil(status, headers, messageOf(answer));
-    if (wait !== undefined) throw new GitHubError(`${what} failed: GitHub got too many requests (${status}). Try again after ${wait}.`, status);
+    if (wait !== undefined) throw new GitHubError(`${what} failed: GitHub got too many requests (${status}). Try again after ${new Date(wait).toISOString()}.`, status, true, wait);
     if (status >= 200 && status < 300) {
       if (answer === undefined) throw unreadable(what);
-      return { status, answer };
+      return { status, answer, headers };
     }
-    if (accept.includes(status)) return { status, answer };
+    if (accept.includes(status)) return { status, answer, headers };
     const said = withoutToken(visible(shorten(messageOf(answer) ?? text, 500)), token);
     throw new GitHubError(`${what} failed: GitHub answered ${status}${said === '' ? '' : `, "${said}"`}.${hint(status, repo, right)}`, status);
   }
@@ -158,14 +283,53 @@ function hint(status: number, repo: string, right: string): string {
   return '';
 }
 
-/** When GitHub asks to wait, the moment until which. A 403 can mean that too. */
-function waitUntil(status: number, headers: Headers, said = ''): string | undefined {
+/** When GitHub asks to wait, the moment until which, in milliseconds. A 403 can mean that too. */
+function waitUntil(status: number, headers: Headers, said = ''): number | undefined {
   if (status !== 403 && status !== 429) return undefined;
   const [after, reset] = [Number(headers.get('retry-after') ?? NaN), Number(headers.get('x-ratelimit-reset') ?? NaN)];
-  if (Number.isFinite(after)) return new Date(Date.now() + after * 1000).toISOString();
-  if (headers.get('x-ratelimit-remaining') === '0' && Number.isFinite(reset)) return new Date(reset * 1000).toISOString();
+  if (Number.isFinite(after)) return Date.now() + after * 1000;
+  if (headers.get('x-ratelimit-remaining') === '0' && Number.isFinite(reset)) return reset * 1000;
   // Its second limit can come with nothing but a message. GitHub then asks to wait for at least a minute.
-  return status === 429 || /rate limit|abuse detection/i.test(said) ? new Date(Date.now() + 60_000).toISOString() : undefined;
+  return status === 429 || /rate limit|abuse detection/i.test(said) ? Date.now() + 60_000 : undefined;
+}
+
+/** How long GitHub asks to wait before the same list is read again. */
+function pollAfter(headers: Headers): number | undefined {
+  const seconds = Number(headers.get('x-poll-interval') ?? NaN);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 3600) * 1000 : undefined;
+}
+
+function dateOf(headers: Headers): number | undefined {
+  const date = Date.parse(headers.get('date') ?? '');
+  return Number.isFinite(date) ? date : undefined;
+}
+
+/** The address of the next page in a `Link` header. */
+function nextPage(link: string | null): string | undefined {
+  for (const part of (link ?? '').split(',')) {
+    const found = /^\s*<([^>]*)>\s*;\s*rel="next"\s*$/.exec(part);
+    if (found !== null) return found[1];
+  }
+  return undefined;
+}
+
+/** What GitHub allows in a login. */
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\[bot\])?$/;
+
+function accountOf(answer: unknown, what: string): Account {
+  const { id, login, type } = (answer ?? {}) as { id?: unknown; login?: unknown; type?: unknown };
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || typeof login !== 'string') throw unreadable(what);
+  return { id, login, bot: type === 'Bot' };
+}
+
+function objectOf(answer: unknown, what: string): Record<string, unknown> {
+  if (typeof answer !== 'object' || answer === null || Array.isArray(answer)) throw unreadable(what);
+  return answer as Record<string, unknown>;
+}
+
+function positive(number: number): number {
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error(`${number} is not the number of an issue or a pull request`);
+  return number;
 }
 
 /** GitHub says what is wrong in a message, and often more in a list. */

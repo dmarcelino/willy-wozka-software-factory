@@ -33,6 +33,14 @@ describe('the stand-in for GitHub', () => {
         for (const pull of gitHub.pulls) if (pull.head === branch) pull.state = 'closed';
       }
     },
+    acts: {
+      issue: async title => gitHub.act.issue({ title }).number,
+      label: async (number, label) => gitHub.act.label(number, label, 'ana'),
+      assign: async (number, login) => gitHub.act.assign(number, login, 'ana'),
+      comment: async (number, body) => gitHub.act.comment(number, body, 'ana').id,
+      edit: async (id, body) => gitHub.act.edit(id, body),
+      close: async number => gitHub.act.close(number, 'ana'),
+    },
   }));
 
   test('a call it does not know fails with its name', async () => {

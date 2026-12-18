@@ -4,6 +4,10 @@
 //
 // What it does not do: it shows no page. Whether GitHub loads an image, notifies somebody, runs a command or closes an issue
 // for a text cannot be seen here. It knows no right but to read administration settings, unless a test answers a call itself with `intercept`.
+//
+// For the poller it keeps people, issues, their events, comments and reviews. A test acts as any person with `act`. Its
+// clock is its own: it moves one second per action, so that times only grow and never tie. The order of the list of a
+// repo's events, newest first, is what the factory expects of GitHub; `github-contract.ts` tries it there.
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { Git, initRepo } from '../src/git.ts';
@@ -11,19 +15,87 @@ import { tempDir } from './helpers.ts';
 
 export const TOKEN = 'github_pat_made_up_for_tests';
 
+/** Made-up people. The holder of `TOKEN` is `ana`, the developer. */
+export interface Person {
+  id: number;
+  login: string;
+  type: 'User' | 'Bot';
+  /** What GitHub says of their rights on the repo. */
+  permission: 'admin' | 'write' | 'read' | 'none';
+}
+
 export interface Posted {
   number: number;
   id: number;
   body: string;
+  /** Who wrote it. Comments posted through the API are by the holder of the token. */
+  user: Person;
+  created_at: string;
+  updated_at: string;
 }
 export interface Pull {
   number: number;
+  /** GitHub's id of the pull request as an issue. */
+  id: number;
   title: string;
   body: string;
   head: string;
   base: string;
   draft: boolean;
   state: 'open' | 'closed';
+  merged: boolean;
+  labels: string[];
+  assignees: Person[];
+  user: Person;
+  created_at: string;
+  updated_at: string;
+}
+export interface Issue {
+  number: number;
+  id: number;
+  title: string;
+  body: string;
+  state: 'open' | 'closed';
+  labels: string[];
+  assignees: Person[];
+  user: Person;
+  created_at: string;
+  updated_at: string;
+}
+export interface IssueEvent {
+  id: number;
+  event: 'labeled' | 'unlabeled' | 'assigned' | 'unassigned' | 'closed' | 'reopened' | 'merged';
+  actor: Person | null;
+  number: number;
+  label?: string;
+  assignee?: Person;
+  created_at: string;
+}
+export interface Review {
+  id: number;
+  number: number;
+  user: Person;
+  state: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | 'DISMISSED' | 'PENDING';
+  commit_id: string;
+  submitted_at?: string;
+}
+
+/** What a test does on GitHub, as a person given by login. */
+export interface Acts {
+  issue(fields: { title?: string; body?: string; by?: string; number?: number }): Issue;
+  label(number: number, label: string, by: string): void;
+  unlabel(number: number, label: string, by: string): void;
+  /** `actorOnly` leaves out `assigner`, as GitHub may. */
+  assign(number: number, login: string, by: string | null, actorOnly?: boolean): void;
+  comment(number: number, body: string, by: string): Posted;
+  edit(commentId: number, body: string): void;
+  editIssue(number: number, fields: { title?: string; body?: string }): void;
+  review(number: number, by: string, state?: Review['state']): Promise<Review>;
+  merge(number: number, by: string): void;
+  close(number: number, by: string): void;
+  reopen(number: number, by: string): void;
+  /** A pull request from a branch that is there, as the factory would open it, without the checks of `POST /pulls`. */
+  pull(fields: { head: string; base?: string; by?: string; title?: string; draft?: boolean }): Pull;
 }
 
 export interface StandInGitHub {
@@ -35,11 +107,27 @@ export interface StandInGitHub {
   /** In the place of https://api.github.com. */
   address: string;
   pulls: Pull[];
+  issues: Issue[];
   comments: Posted[];
+  events: IssueEvent[];
+  reviews: Review[];
+  /** By login. `ana` holds `TOKEN`, `bob` is a colleague with write access, `eve` someone with read access, `ci-bot[bot]` a bot. */
+  people: Map<string, Person>;
+  /** Adds a person, or changes one. */
+  person(login: string, fields?: Partial<Omit<Person, 'login'>>): Person;
+  act: Acts;
+  /** The time of the stand-in's clock, which an action moves on by a second. */
+  now(): string;
+  /** Sent as `x-poll-interval` with the lists, when set. */
+  pollInterval: number | undefined;
+  /** Lists the repo's events oldest first, as GitHub does not promise it will not. */
+  oldestFirst: boolean;
   /** The LFS files that were uploaded, by their SHA-256. */
   files: Map<string, Uint8Array<ArrayBuffer>>;
   /** Every request, like `POST /api/repos/acme/webshop/pulls`. */
   requests: string[];
+  /** The status of each answer of the API, like `304 GET /api/repos/acme/webshop/issues/events`. */
+  answered: string[];
   /** Answers this request in another way, until it is undefined again. Undefined as its result leaves the request alone. */
   intercept: ((request: Request, body: string) => Response | undefined | Promise<Response | undefined>) | undefined;
   stop(): Promise<void>;
@@ -54,41 +142,217 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   await git.text(['config', 'http.receivepack', 'true']);
   const commitOf = async (ref: string) => (await git.run(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { accept: [0, 1] })).stdout.trim();
 
-  const [pulls, comments, files, requests]: [Pull[], Posted[], StandInGitHub['files'], string[]] = [[], [], new Map(), []];
-  let [number, id] = [100, 5000];
+  const [pulls, comments, files, requests, answered]: [Pull[], Posted[], StandInGitHub['files'], string[], string[]] = [[], [], new Map(), [], []];
+  const [issues, events, reviews]: [Issue[], IssueEvent[], Review[]] = [[], [], []];
+  let [number, id, issueId, eventId, reviewId, personId] = [100, 5000, 70_000, 9000, 3000, 500];
+  let clock = Date.parse('2026-01-05T08:00:00Z');
+  const tick = () => new Date((clock += 1000)).toISOString().replace('.000Z', 'Z');
+  const people = new Map<string, Person>();
+  const person = (login: string, fields: Partial<Omit<Person, 'login'>> = {}): Person => {
+    const known = people.get(login.toLowerCase());
+    const made = { id: known?.id ?? ++personId, login, type: 'User' as const, permission: 'write' as const, ...known, ...fields };
+    people.set(login.toLowerCase(), made);
+    return made;
+  };
+  const developer = person('ana', { permission: 'admin' });
+  person('bob');
+  person('eve', { permission: 'read' });
+  person('ci-bot[bot]', { type: 'Bot', permission: 'none' });
+  person('dependabot[bot]', { type: 'Bot', permission: 'none' });
+  const who = (login: string) => people.get(login.toLowerCase()) ?? person(login);
+  const userOf = ({ id, login, type }: Person) => ({ id, login, type });
+  const thread = (n: number): Issue | Pull => {
+    const found = issues.find(issue => issue.number === n) ?? pulls.find(pull => pull.number === n);
+    if (found === undefined) throw new Error(`The stand-in for GitHub has no issue or pull request ${n}`);
+    return found;
+  };
+  const happen = (n: number, event: IssueEvent['event'], actor: Person | null, more: Partial<IssueEvent> = {}) => {
+    const at = tick();
+    events.push({ id: ++eventId, event, actor, number: n, created_at: at, ...more });
+    thread(n).updated_at = at;
+  };
+  const headOf = (pull: Pull) => commitOf(`refs/heads/${pull.head}`);
+  const shownIssue = (item: Issue | Pull) => ({
+    id: item.id, number: item.number, title: item.title, body: item.body, state: item.state, user: userOf(item.user),
+    labels: item.labels.map(name => ({ name })), assignees: item.assignees.map(userOf), created_at: item.created_at, updated_at: item.updated_at,
+    ...('head' in item && { pull_request: { merged_at: item.merged ? item.updated_at : null } }),
+  });
+  // As on GitHub, an event in the list of one issue does not name its issue; one in the repo's list does.
+  const shownEvent = (event: IssueEvent, ofRepo = true) => ({
+    id: event.id, event: event.event, actor: event.actor && userOf(event.actor), created_at: event.created_at, ...(ofRepo && { issue: shownIssue(thread(event.number)) }),
+    ...(event.label !== undefined && { label: { name: event.label, color: 'ededed' } }),
+    ...(event.assignee !== undefined && { assignee: userOf(event.assignee), ...(event.actor !== null && !(event as { actorOnly?: boolean }).actorOnly && { assigner: userOf(event.actor) }) }),
+  });
+  const shownComment = (comment: Posted) => ({
+    id: comment.id, body: comment.body, user: userOf(comment.user), created_at: comment.created_at, updated_at: comment.updated_at,
+    issue_url: `https://api.github.com/repos/${name}/issues/${comment.number}`, author_association: comment.user.permission === 'none' ? 'NONE' : 'MEMBER',
+  });
+  let pollInterval: number | undefined;
+  let oldestFirst = false;
+  /** A list with pages, a tag, and "not modified" when the tag is the same. */
+  const listed = (request: Request, path: string, query: URLSearchParams, items: unknown[]): Response => {
+    const size = Math.min(Number(query.get('per_page') ?? 30) || 30, 100);
+    const page = Number(query.get('page') ?? 1) || 1;
+    const body = JSON.stringify(items.slice((page - 1) * size, page * size));
+    const etag = `W/"${new Bun.CryptoHasher('sha1').update(`${path}?${query}`).update(body).digest('hex')}"`;
+    const headers: Record<string, string> = { etag, date: new Date(clock).toUTCString() };
+    if (pollInterval !== undefined) headers['x-poll-interval'] = String(pollInterval);
+    if (page * size < items.length) {
+      const next = new URLSearchParams(query);
+      next.set('page', String(page + 1));
+      headers.link = `<${new URL(request.url).origin}/api${path}?${next}>; rel="next"`;
+    }
+    if (request.headers.get('if-none-match') === etag) return new Response(null, { status: 304, headers });
+    return new Response(body, { headers: { ...headers, 'content-type': 'application/json' } });
+  };
+  const act: Acts = {
+    issue({ title = 'An issue', body = 'Something to do.', by = 'ana', number: wanted }) {
+      const at = tick();
+      const issue: Issue = { number: wanted ?? ++number, id: ++issueId, title, body, state: 'open', labels: [], assignees: [], user: who(by), created_at: at, updated_at: at };
+      issues.push(issue);
+      return issue;
+    },
+    label(n, label, by) {
+      const item = thread(n);
+      if (!item.labels.includes(label)) item.labels.push(label);
+      happen(n, 'labeled', who(by), { label });
+    },
+    unlabel(n, label, by) {
+      const item = thread(n);
+      item.labels = item.labels.filter(other => other !== label);
+      happen(n, 'unlabeled', who(by), { label });
+    },
+    assign(n, login, by, actorOnly) {
+      const item = thread(n);
+      const assignee = who(login);
+      if (!item.assignees.some(other => other.id === assignee.id)) item.assignees.push(assignee);
+      happen(n, 'assigned', by === null ? null : who(by), { assignee, ...(actorOnly && { actorOnly }) } as Partial<IssueEvent>);
+    },
+    comment(n, body, by) {
+      const at = tick();
+      const posted = { number: n, id: ++id, body, user: who(by), created_at: at, updated_at: at };
+      comments.push(posted);
+      if (issues.some(issue => issue.number === n) || pulls.some(pull => pull.number === n)) thread(n).updated_at = at;
+      return posted;
+    },
+    edit(commentId, body) {
+      const comment = comments.find(comment => comment.id === commentId)!;
+      comment.body = body;
+      comment.updated_at = tick();
+    },
+    editIssue(n, fields) {
+      Object.assign(thread(n), fields, { updated_at: tick() });
+    },
+    async review(n, by, state = 'COMMENTED') {
+      const pull = pulls.find(pull => pull.number === n)!;
+      const made: Review = { id: ++reviewId, number: n, user: who(by), state, commit_id: await headOf(pull), ...(state !== 'PENDING' && { submitted_at: tick() }) };
+      reviews.push(made);
+      return made;
+    },
+    merge(n, by) {
+      const pull = pulls.find(pull => pull.number === n)!;
+      Object.assign(pull, { state: 'closed', merged: true });
+      happen(n, 'merged', who(by));
+      happen(n, 'closed', who(by));
+    },
+    close(n, by) {
+      thread(n).state = 'closed';
+      happen(n, 'closed', who(by));
+    },
+    reopen(n, by) {
+      thread(n).state = 'open';
+      happen(n, 'reopened', who(by));
+    },
+    pull({ head, base = 'main', by = 'ana', title = 'A pull request', draft = false }) {
+      const at = tick();
+      const pull: Pull = {
+        number: ++number, id: ++issueId, title, body: '', head, base, draft, state: 'open', merged: false, labels: [], assignees: [], user: who(by), created_at: at, updated_at: at,
+      };
+      pulls.push(pull);
+      return pull;
+    },
+  };
   const refusal = (status: number, message: string, more = {}) => Response.json({ message, ...more }, { status });
   const signedIn = (request: Request) => [`Bearer ${TOKEN}`, `Basic ${Buffer.from(`x-access-token:${TOKEN}`).toString('base64')}`].includes(request.headers.get('authorization') ?? '');
-  const shown = (pull: Pull) => ({
-    number: pull.number, html_url: `https://github.com/${name}/pull/${pull.number}`, state: pull.state, draft: pull.draft, title: pull.title, body: pull.body,
-    head: { ref: pull.head, repo: { full_name: name } }, base: { ref: pull.base },
+  const shown = (pull: Pull, sha = '') => ({
+    id: pull.id, number: pull.number, html_url: `https://github.com/${name}/pull/${pull.number}`, state: pull.state, draft: pull.draft, title: pull.title, body: pull.body,
+    merged: pull.merged, head: { ref: pull.head, sha, repo: { full_name: name } }, base: { ref: pull.base },
   });
+
+  /** The calls that only read, or undefined for another. */
+  async function read(request: Request, path: string, call: string, query: URLSearchParams): Promise<Response | undefined> {
+    if (request.method !== 'GET') return undefined;
+    const sub = call.slice('GET '.length);
+    if (sub === '/issues/events') return listed(request, path, query, [...events].sort((a, b) => (oldestFirst ? a.id - b.id : b.id - a.id)).map(event => shownEvent(event)));
+    if (sub === '/issues/comments') {
+      // GitHub gives those "last updated after the given time".
+      const since = query.get('since');
+      const after = since === null ? [] : comments.filter(comment => comment.updated_at > since);
+      const order = query.get('sort') === 'updated' ? (a: Posted, b: Posted) => a.updated_at.localeCompare(b.updated_at) || a.id - b.id : (a: Posted, b: Posted) => a.id - b.id;
+      return listed(request, path, query, (since === null ? [...comments] : after).sort(order).map(shownComment));
+    }
+    const issue = /^\/issues\/(\d+)(\/events|\/comments)?$/.exec(sub);
+    if (issue !== null) {
+      const n = Number(issue[1]);
+      if (!issues.some(item => item.number === n) && !pulls.some(item => item.number === n)) return refusal(404, 'Not Found');
+      if (issue[2] === '/events') return listed(request, path, query, events.filter(event => event.number === n).map(event => shownEvent(event, false)));
+      if (issue[2] === '/comments') return listed(request, path, query, comments.filter(comment => comment.number === n).map(shownComment));
+      return Response.json(shownIssue(thread(n)));
+    }
+    const pull = /^\/pulls\/(\d+)(\/reviews)?$/.exec(sub);
+    if (pull !== null) {
+      const found = pulls.find(item => item.number === Number(pull[1]));
+      if (found === undefined) return refusal(404, 'Not Found');
+      if (pull[2] === undefined) return Response.json(shown(found, await headOf(found)));
+      const shownReview = ({ id, user, state, commit_id, submitted_at }: Review) => ({ id, user: userOf(user), state, commit_id, ...(submitted_at !== undefined && { submitted_at }) });
+      return listed(request, path, query, reviews.filter(review => review.number === found.number).map(shownReview));
+    }
+    const rights = /^\/collaborators\/([^/]+)\/permission$/.exec(sub);
+    if (rights !== null) {
+      const found = people.get(decodeURIComponent(rights[1]!).toLowerCase());
+      if (found === undefined) return refusal(404, 'Not Found');
+      return Response.json({ permission: found.permission, role_name: found.permission, user: userOf(found) });
+    }
+    return undefined;
+  }
 
   async function api(request: Request, path: string, query: URLSearchParams, text: string): Promise<Response> {
     const body = text === '' ? {} : (JSON.parse(text) as Record<string, any>);
     if (!signedIn(request)) return refusal(401, 'Bad credentials');
+    if (request.method === 'GET' && path === '/user') return Response.json(userOf(developer));
+    const user = /^\/users\/([^/]+)$/.exec(path);
+    if (request.method === 'GET' && user !== null) {
+      const found = people.get(decodeURIComponent(user[1]!).toLowerCase());
+      return found === undefined ? refusal(404, 'Not Found') : Response.json(userOf(found));
+    }
     const own = `/repos/${name}`;
     if (!path.startsWith(own)) return refusal(404, 'Not Found');
     const call = `${request.method} ${path.slice(own.length)}`;
     const comment = /^POST \/issues\/(\d+)\/comments$/.exec(call);
+    const reading = await read(request, path, call, query);
+    if (reading !== undefined) return reading;
     if (call === 'GET ') return Response.json({ full_name: name, default_branch: (await git.text(['symbolic-ref', '--short', 'HEAD'])).trim() });
     if (call === 'GET /actions/permissions') return isAdmin ? Response.json({ enabled: true }) : refusal(403, 'Resource not accessible by personal access token');
     if (call === 'GET /pulls') {
       const [owner, head] = (query.get('head') ?? '').split(/:(.*)/);
-      return Response.json(pulls.filter(pull => pull.state === query.get('state') && owner === name.split('/')[0] && pull.head === head && pull.base === query.get('base')).map(shown));
+      return Response.json(pulls.filter(pull => pull.state === query.get('state') && owner === name.split('/')[0] && pull.head === head && pull.base === query.get('base')).map(pull => shown(pull)));
     }
     if (call === 'POST /pulls') {
       const invalid = (error: object) => refusal(422, 'Validation Failed', { errors: [{ resource: 'PullRequest', ...error }] });
       for (const field of ['head', 'base']) if ((await commitOf(`refs/heads/${body[field]}`)) === '') return invalid({ field, code: 'invalid' });
       if (pulls.some(pull => pull.state === 'open' && pull.head === body.head && pull.base === body.base)) return invalid({ code: 'custom', message: `A pull request already exists for ${name.split('/')[0]}:${body.head}.` });
       if ((await commitOf(`refs/heads/${body.head}`)) === (await commitOf(`refs/heads/${body.base}`))) return invalid({ code: 'custom', message: `No commits between ${body.base} and ${body.head}` });
-      const pull: Pull = { number: ++number, title: body.title, body: body.body, head: body.head, base: body.base, draft: body.draft, state: 'open' };
+      const at = tick();
+      const pull: Pull = {
+        number: ++number, id: ++issueId, title: body.title, body: body.body, head: body.head, base: body.base, draft: body.draft, state: 'open', merged: false,
+        labels: [], assignees: [], user: developer, created_at: at, updated_at: at,
+      };
       pulls.push(pull);
       return Response.json(shown(pull), { status: 201 });
     }
     if (comment !== null) {
-      const posted = { number: Number(comment[1]), id: ++id, body: String(body.body) };
-      comments.push(posted);
-      return Response.json({ id: posted.id, body: posted.body }, { status: 201 });
+      const posted = act.comment(Number(comment[1]), String(body.body), developer.login);
+      return Response.json(shownComment(posted), { status: 201 });
     }
     throw new Error(`The stand-in for GitHub has no answer for ${call}`);
   }
@@ -158,7 +422,11 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       const other = await made.intercept?.(request, text);
       if (other !== undefined) return other;
       try {
-        if (pathname.startsWith('/api/')) return await api(request, pathname.slice('/api'.length), searchParams, text);
+        if (pathname.startsWith('/api/')) {
+          const answer = await api(request, pathname.slice('/api'.length), searchParams, text);
+          answered.push(`${answer.status} ${request.method} ${pathname}`);
+          return answer;
+        }
         const own = `/${name}.git`;
         if (pathname.startsWith(`${own}/info/lfs`)) return await lfs(request, pathname.slice(`${own}/info/lfs`.length), text);
         if (pathname.startsWith(`${own}/`)) return await overHttp(request, pathname.slice(own.length), search.slice(1), body);
@@ -170,7 +438,21 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   });
   const origin = `http://127.0.0.1:${server.port}`;
   const made: StandInGitHub = {
-    dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, comments, files, requests, intercept: undefined,
+    dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, issues, comments, events, reviews, people, person, act,
+    now: () => new Date(clock).toISOString().replace('.000Z', 'Z'),
+    get pollInterval() {
+      return pollInterval;
+    },
+    set pollInterval(value) {
+      pollInterval = value;
+    },
+    get oldestFirst() {
+      return oldestFirst;
+    },
+    set oldestFirst(value) {
+      oldestFirst = value;
+    },
+    files, requests, answered, intercept: undefined,
     stop: async () => {
       await Promise.all([server.stop(true), store.stop(true)]);
     },

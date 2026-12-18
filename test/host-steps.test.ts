@@ -8,7 +8,10 @@ import { commitWork, type HostStepOptions, openPullRequest, postComment, pushWor
 import { readAgentFile } from '../src/outgoing/agent-file.ts';
 import { endTicket, openTriage, withWork } from '../src/sandbox/ticket-sandbox.ts';
 import { isOwnComment } from '../src/state/comments.ts';
+import { findThread, threadsOf } from '../src/state/threads.ts';
 import { moveTicket, recordTicket } from '../src/state/tickets.ts';
+import { GitHub } from '../src/github/api.ts';
+import { Outgoing } from '../src/outgoing/text.ts';
 import { AUTHOR } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 import { TOKEN } from './stand-in-github.ts';
@@ -253,7 +256,7 @@ describe('a pull request', () => {
     const made = await pushed();
     const name = made.text('pull-request.md', 'Add a cart\n\n## What\n\nIt *works*.\n');
     expect(await open(made, name, true)).toEqual({ number: 101, url: `https://${REPO}/pull/101`, created: true });
-    expect(made.gitHub.pulls).toEqual([{
+    expect(made.gitHub.pulls).toMatchObject([{
       number: 101, title: 'Add a cart', head: made.branch, base: 'main', draft: true, state: 'open',
       body: '## What\n\nIt *works*.\n\n---\n\nThis pull request was opened by the Willy Wozka software factory.\n\nCloses #12',
     }]);
@@ -271,6 +274,23 @@ describe('a pull request', () => {
     // A closed one is not it.
     made.gitHub.pulls[0]!.state = 'closed';
     expect(await open(made, made.text('pull-request.md', 'Three'))).toMatchObject({ number: 102, created: true });
+  });
+
+  test('is recorded for its ticket, so that the poller follows it', async () => {
+    const made = await pushed();
+    await open(made, made.text('pull-request.md', 'One'));
+    expect(findThread(made.options.store, { tracker: REPO, key: '101' })).toMatchObject({ kind: 'pull-request', open: true, ticket: { ...TICKET } });
+  });
+
+  test('killed after GitHub opened it and before it was recorded: the repeated step finds it and records it', async () => {
+    const made = await pushed();
+    // What the step would have sent, without the record after it.
+    await new GitHub({ repo: REPO, tokens: async () => TOKEN, address: made.gitHub.address })
+      .createPullRequest({ branch: made.branch, base: 'main', title: Outgoing.title('One'), text: Outgoing.pullRequest('Text', REPO, TICKET), draft: false });
+    expect(threadsOf(made.options.store, TICKET).filter(({ kind }) => kind === 'pull-request')).toEqual([]);
+    expect(await open(made, made.text('pull-request.md', 'One'))).toMatchObject({ number: 101, created: false });
+    expect(made.gitHub.pulls).toHaveLength(1);
+    expect(findThread(made.options.store, { tracker: REPO, key: '101' })).toMatchObject({ kind: 'pull-request', ticket: { ...TICKET } });
   });
 
   test('before the branch was pushed: fails with what GitHub says', async () => {

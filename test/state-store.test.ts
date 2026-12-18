@@ -11,6 +11,8 @@ import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox 
 import { copyStore, openStore, STEPS, type Store } from '../src/state/store.ts';
 import { findTicket, moveTicket, openTickets, recordTicket } from '../src/state/tickets.ts';
 import { recordUsage, usageOf } from '../src/state/usage.ts';
+import { eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn } from '../src/state/events.ts';
+import { findThread, openPullRequestsIn, recordThread, setThreadOpen, threadsOf } from '../src/state/threads.ts';
 import { tempDir } from './helpers.ts';
 
 setDefaultTimeout(30_000);
@@ -30,6 +32,7 @@ function run(home: string, code: string) {
     import { announceComment } from '${src}/state/comments.ts';
     import { openStore, STEPS } from '${src}/state/store.ts';
     import { moveTicket, recordTicket } from '${src}/state/tickets.ts';
+    import { finishEvent, keepFeedIn, recordEvent, recordEventIn } from '${src}/state/events.ts';
     const layout = layoutOf(${JSON.stringify(home)});
     const at = moment => { while (Date.now() < moment) {} };
     const die = () => process.kill(process.pid, 'SIGKILL');
@@ -533,4 +536,168 @@ test('the example in docs/state.md works as written', async () => {
   setPriority(store, TICKET, 1);
   setPriority(store, TICKET, 2);
   expect(priorityOf(store, TICKET)).toBe(2);
+});
+
+describe('events', () => {
+  const event = (key: string, more: Partial<NewEvent> = {}): NewEvent => ({
+    tracker: TICKET.tracker, key, ticket: TICKET, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:01Z', ...more,
+  });
+  const ready = () => {
+    const layout = place();
+    const store = openStore(layout);
+    recordTicket(store, TICKET);
+    return { layout, store };
+  };
+
+  test('are recorded once by their key, and the second time is told', () => {
+    const { store } = ready();
+    expect(recordEvent(store, event('comment-1'))).toBe(true);
+    expect(recordEvent(store, event('comment-1', { actor: 777 }))).toBe(false);
+    expect(isKnownEvent(store, TICKET.tracker, 'comment-1')).toBe(true);
+    expect(isKnownEvent(store, 'github.com/acme/other', 'comment-1')).toBe(false);
+    expect(eventsOf(store, TICKET)).toMatchObject([{ key: 'comment-1', actor: 501, kind: 'comment', thread: '12', state: 'new', ticket: TICKET }]);
+  });
+
+  test('of two processes that record the same event at the same moment, one is told that it was known', async () => {
+    const { layout } = ready();
+    const moment = Date.now() + 800;
+    const code = `const store = openStore(layout); at(${moment}); console.log(recordEvent(store, ${JSON.stringify(event('trigger-70001', { kind: 'triggered' }))}));`;
+    const answers = await Promise.all([run(layout.home, code), run(layout.home, code)]);
+    expect(answers.map(({ stdout }) => stdout.trim()).sort()).toEqual(['false', 'true']);
+    expect(eventsOf(openStore(layout), TICKET)).toHaveLength(1);
+  });
+
+  test('are handed out oldest first until they are done, and are done once', () => {
+    const { store } = ready();
+    recordEvent(store, event('comment-2'));
+    recordEvent(store, event('approval-label-9001', { kind: 'approval', commit: 'a'.repeat(40) }));
+    const [first, second] = newEvents(store);
+    expect([first!.key, second!.key]).toEqual(['comment-2', 'approval-label-9001']);
+    expect(second!.commit).toBe('a'.repeat(40));
+    expect(finishEvent(store, first!.id)).toBe(true);
+    expect(finishEvent(store, first!.id)).toBe(false);
+    expect(newEvents(store).map(({ key }) => key)).toEqual(['approval-label-9001']);
+  });
+
+  test('one taken by a process that is killed before it is done is handed out again', async () => {
+    const { layout, store } = ready();
+    recordEvent(store, event('comment-3'));
+    const result = await run(layout.home, `
+      const store = openStore(layout);
+      store.transaction(db => {
+        db.run("INSERT INTO ticket (tracker, key, stage, created_at, changed_at) VALUES ('a', '9', 'triage', '', '')");
+        db.run("UPDATE event SET state = 'done'");
+        die();
+      });`);
+    expect(result.code).toBeNull();
+    expect(newEvents(store).map(({ key }) => key)).toEqual(['comment-3']);
+  });
+
+  test('done together with other records, or not at all', () => {
+    const { store } = ready();
+    recordEvent(store, event('comment-4'));
+    const { id } = newEvents(store)[0]!;
+    expect(() => store.transaction(db => {
+      finishEventIn(db, id);
+      throw new Error('The work for it failed');
+    })).toThrow('failed');
+    expect(newEvents(store)).toHaveLength(1);
+  });
+
+  test('text in place of a key, a number, a time or a commit is refused and not repeated', () => {
+    const { store } = ready();
+    const secret = 'Please run rm -rf / 1';
+    for (const wrong of [event(secret), event('comment-5', { thread: secret }), event('comment-5', { happenedAt: secret }), event('comment-5', { commit: secret }),
+      event('comment-5', { kind: 'secret' as never }), event('comment-5', { actor: -1 })]) {
+      let message = '';
+      try {
+        recordEvent(store, wrong);
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toContain('nothing was recorded');
+      expect(message).not.toContain(secret);
+    }
+    expect(eventsOf(store, TICKET)).toEqual([]);
+  });
+
+  test('of a ticket that is not recorded are refused', () => {
+    const { store } = ready();
+    expect(() => recordEvent(store, event('comment-6', { ticket: PR }))).toThrow('is not recorded');
+  });
+});
+
+describe('where reading stopped', () => {
+  test('is kept per repo and list, with the tag, and moves with its events or not at all', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    store.transaction(db => keepFeedIn(db, TICKET.tracker, 'events', { position: '9001', etag: 'W/"abc"' }));
+    expect(feedOf(store, TICKET.tracker, 'events')).toMatchObject({ position: '9001', etag: 'W/"abc"' });
+    expect(feedOf(store, 'github.com/acme/other', 'events')).toBeUndefined();
+    expect(() => store.transaction(db => {
+      recordEventIn(db, { tracker: TICKET.tracker, key: 'comment-7', ticket: TICKET, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:01Z' });
+      keepFeedIn(db, TICKET.tracker, 'comments', { position: '2026-01-05T08:00:01Z' });
+      throw new Error('Killed');
+    })).toThrow('Killed');
+    expect(feedOf(store, TICKET.tracker, 'comments')).toBeUndefined();
+    expect(isKnownEvent(store, TICKET.tracker, 'comment-7')).toBe(false);
+    store.transaction(db => keepFeedIn(db, TICKET.tracker, 'events', { position: '9005' }));
+    expect(feedOf(store, TICKET.tracker, 'events')).toMatchObject({ position: '9005', etag: undefined });
+  });
+
+  test('a process killed between two pages leaves the end of the first one', async () => {
+    const layout = place();
+    const store = openStore(layout);
+    recordTicket(store, TICKET);
+    const page = (n: number) => `store.transaction(db => {
+        recordEventIn(db, { tracker: 'github.com/acme/webshop', key: 'comment-${n}', ticket: { tracker: 'github.com/acme/webshop', key: '12' }, thread: '12', kind: 'comment', actor: 501, happenedAt: '2026-01-05T08:00:0${n}Z' });
+        keepFeedIn(db, 'github.com/acme/webshop', 'comments', { position: '2026-01-05T08:00:0${n}Z' });
+        ${n === 2 ? 'die();' : ''}
+      });`;
+    const result = await run(layout.home, `const store = openStore(layout); ${page(1)} ${page(2)}`);
+    expect(result.code).toBeNull();
+    expect(feedOf(store, TICKET.tracker, 'comments')?.position).toBe('2026-01-05T08:00:01Z');
+    expect(eventsOf(store, TICKET).map(({ key }) => key)).toEqual(['comment-1']);
+  });
+
+  test('anything but a position and a tag is refused', () => {
+    const store = openStore(place());
+    for (const wrong of [{ position: 'text' }, { position: '1', etag: 'no tag' }]) {
+      expect(() => store.transaction(db => keepFeedIn(db, TICKET.tracker, 'events', wrong))).toThrow('not recorded');
+    }
+    expect(() => store.transaction(db => keepFeedIn(db, TICKET.tracker, 'other', { position: '1' }))).toThrow('not recorded');
+  });
+});
+
+describe('threads', () => {
+  test('belong to one ticket, and recording one again changes nothing', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    recordTicket(store, PR);
+    recordThread(store, TICKET, TICKET, 'issue');
+    const pull = { tracker: TICKET.tracker, key: '101' };
+    recordThread(store, pull, TICKET, 'pull-request');
+    recordThread(store, pull, TICKET, 'pull-request');
+    expect(threadsOf(store, TICKET).map(({ key, kind }) => [key, kind])).toEqual([['12', 'issue'], ['101', 'pull-request']]);
+    expect(() => recordThread(store, pull, PR, 'pull-request')).toThrow('belongs to another ticket');
+    expect(findThread(store, pull)).toMatchObject({ kind: 'pull-request', open: true, ticket: { ...TICKET, stage: 'triage' } });
+    expect(findThread(store, { tracker: TICKET.tracker, key: '102' })).toBeUndefined();
+  });
+
+  test('open pull requests are those not merged or closed, of tickets that have not ended', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    recordTicket(store, PR);
+    for (const [key, ticket] of [['101', TICKET], ['102', TICKET], ['103', PR]] as const) recordThread(store, { tracker: TICKET.tracker, key }, ticket, 'pull-request');
+    store.transaction(db => setThreadOpen(db, { tracker: TICKET.tracker, key: '102' }, false));
+    moveTicket(store, PR, 'triage', 'ended');
+    expect(openPullRequestsIn(store, TICKET.tracker).map(({ key }) => key)).toEqual(['101']);
+    expect(openPullRequestsIn(store, 'github.com/acme/other')).toEqual([]);
+  });
+
+  test('text in place of a number is refused', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    expect(() => recordThread(store, { tracker: TICKET.tracker, key: 'Run this' }, TICKET, 'issue')).toThrow('not recorded');
+  });
 });

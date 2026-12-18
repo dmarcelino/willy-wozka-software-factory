@@ -79,6 +79,37 @@ export const STEPS: readonly string[] = [
    ) STRICT;
    INSERT INTO repo_approval SELECT repo, 'sandbox', content, approved_at FROM approval;
    DROP TABLE approval;`,
+  // The poller: docs/poller.md.
+  `CREATE TABLE thread (
+     tracker TEXT NOT NULL COLLATE NOCASE,
+     key TEXT NOT NULL COLLATE NOCASE,
+     ticket_id INTEGER NOT NULL REFERENCES ticket (id),
+     kind TEXT NOT NULL,
+     open INTEGER NOT NULL,
+     PRIMARY KEY (tracker, key)
+   ) STRICT;
+   CREATE TABLE event (
+     id INTEGER PRIMARY KEY,
+     tracker TEXT NOT NULL COLLATE NOCASE,
+     key TEXT NOT NULL,
+     ticket_id INTEGER NOT NULL REFERENCES ticket (id),
+     thread TEXT NOT NULL,
+     kind TEXT NOT NULL,
+     actor INTEGER,
+     happened_at TEXT NOT NULL,
+     commit_id TEXT,
+     state TEXT NOT NULL,
+     recorded_at TEXT NOT NULL,
+     UNIQUE (tracker, key)
+   ) STRICT;
+   CREATE TABLE feed (
+     tracker TEXT NOT NULL COLLATE NOCASE,
+     list TEXT NOT NULL,
+     position TEXT NOT NULL,
+     etag TEXT,
+     read_at TEXT NOT NULL,
+     PRIMARY KEY (tracker, list)
+   ) STRICT;`,
 ];
 
 export interface StoreOptions {

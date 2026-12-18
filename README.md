@@ -36,6 +36,23 @@ A repo can have files that start programs on your Mac, or ask for more than a sa
 
 Read before you type `yes`: what is in `.archon/` can run with your rights, outside the sandbox. More in [docs/sandboxes.md](docs/sandboxes.md#what-a-repo-may-do-on-your-mac).
 
+### `wozka watch`
+
+`wozka watch` listens to GitHub for the repos of your machine configuration, `~/.wozka/config.yaml` ([docs/configuration.md](docs/configuration.md)). It records what it sees as events; nothing acts on them yet. Who counts, and what is held back: [docs/poller.md](docs/poller.md).
+
+```
+Listen to GitHub for work, in this terminal, until Ctrl-C
+
+Reads the repos of the machine configuration every 30 seconds, or at its interval, and records what counts as an event: a ticket labelled and assigned to you, comments, approvals, reviews, merges and closes, each only from people who can start work. Each event is a line on standard output; what was ignored or held back is a line on standard error, never with its text. It only reads GitHub. Only one runs per factory folder. More: docs/poller.md.
+
+Usage: wozka watch [options]
+
+Options:
+  --once       Read each repo once, then end
+  --json       With --once: print the events as one JSON document
+  -h, --help   Show this help
+```
+
 ## Update
 
 ```bash

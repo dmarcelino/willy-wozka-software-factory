@@ -19,12 +19,20 @@ export interface Ticket extends Ref {
 }
 
 /** Records a ticket in the stage `triage`. One that is already there stays as it is. */
-export function recordTicket(store: Store, { tracker, key }: Ref): Ticket {
-  return store.transaction(db => {
-    const at = now();
-    db.run("INSERT INTO ticket (tracker, key, stage, created_at, changed_at) VALUES (?, ?, 'triage', ?, ?) ON CONFLICT DO NOTHING", [tracker, key, at, at]);
-    return select(db, 'WHERE tracker = ? AND key = ?', [tracker, key])[0]!;
-  });
+export function recordTicket(store: Store, ticket: Ref): Ticket {
+  return store.transaction(db => recordTicketIn(db, ticket).ticket);
+}
+
+/** The same within a transaction. Says whether the ticket is new. */
+export function recordTicketIn(db: Database, { tracker, key }: Ref): { ticket: Ticket; created: boolean } {
+  const at = now();
+  const { changes } = db.run("INSERT INTO ticket (tracker, key, stage, created_at, changed_at) VALUES (?, ?, 'triage', ?, ?) ON CONFLICT DO NOTHING", [tracker, key, at, at]);
+  return { ticket: select(db, 'WHERE tracker = ? AND key = ?', [tracker, key])[0]!, created: changes === 1 };
+}
+
+/** The same as `findTicket`, within a transaction. */
+export function findTicketIn(db: Database, { tracker, key }: Ref): Ticket | undefined {
+  return select(db, 'WHERE tracker = ? AND key = ?', [tracker, key])[0];
 }
 
 export function findTicket(store: Store, { tracker, key }: Ref): Ticket | undefined {

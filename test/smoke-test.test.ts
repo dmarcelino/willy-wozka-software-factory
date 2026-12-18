@@ -137,7 +137,7 @@ async function checkWith(name: string, changes: Record<string, [search: string, 
 }
 const FOLLOW_THE_WORKTREE: [string, string] = ['return [`--git-dir=${this.dir}`, ...(worktree', "if (worktree !== undefined) return ['-C', worktree];\n    return [`--git-dir=${this.dir}`, ...(worktree"];
 const ADD = "['--literal-pathspecs', 'add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul']";
-const REFUSE = 'await assertAllowed(worktree, folder, names);';
+const REFUSE = 'await assertAllowed(worktree, folder, changes.map(({ name }) => name));';
 
 describe('the check of git', () => {
   test('passes, also in a folder with a space and a quote in its name', async () => {
@@ -157,7 +157,7 @@ describe('the check of git', () => {
   test('fails when a commit takes everything, also without the refusal before it', async () => {
     const all = "['add', '--all']";
     expect((await checkWith('host git', { 'worktree/commit.ts': [ADD, all] }))[0]).toMatchObject({ ok: false, output: expect.stringContaining('A commit should hold new.txt. It holds:\n.wozka/out/text.md') });
-    const [check] = await checkWith('host git', { 'worktree/commit.ts': [REFUSE, `if (names.length === 0) await worktree.text(${all});`] });
+    const [check] = await checkWith('host git', { 'worktree/commit.ts': [REFUSE, `if (changes.length === 0) await worktree.text(${all});`] });
     expect(check).toMatchObject({ ok: false, output: expect.stringContaining('the git of the factory ran what was planted: submodule filter') });
   });
 

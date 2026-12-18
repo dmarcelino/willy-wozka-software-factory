@@ -56,7 +56,15 @@ They write to GitHub, so they only run when you name a repo, and are reported as
 WOZKA_TEST_GITHUB=github.com/acme/factory-tests bun run test:github
 ```
 
-They push branches named `wozka/contract-...`, open pull requests and comment on them. Afterwards they delete the branches, which closes the pull requests. When that fails, the error names what is left.
+They push branches named `wozka/contract-...`, open pull requests and comment on them. Afterwards they delete the branches, which closes the pull requests. When that fails, the error names what is left. For the facts the poller relies on, they also open issues titled `Contract: ...`, label them `wozka-contract`, assign them to you and comment on them. A token cannot delete an issue, so they are closed afterwards.
+
+`github/poller.test.ts` runs `wozka watch --once` from source on that repo, in a factory folder of its own. It labels, assigns, comments on and merges a pull request of its own as you, and needs a second GitHub account that is not you, with access to the repo, for the escape tests: a label, an assignment, a comment, an approval label and a review by that account. Put a token of that account in the keychain for these tests alone. GitHub lists, among the limits of fine-grained tokens, that they cannot contribute to a repo where their owner is only a collaborator. So unless the repo belongs to an organization the second account is a member of, it has to be a classic token with the `repo` scope; give it a short expiry:
+
+```bash
+security add-generic-password -s wozka-github-test-second -a github.com/acme/factory-tests -w
+```
+
+GitHub's lists can take minutes to show an action, so these tests take a while. On a repo of a personal account every collaborator has write access, and the review then counts: the escape test of a review by someone with read access needs a repo of an organization.
 
 `github/contract.test.ts` runs the same tests as `test/github-api.test.ts` does with the stand-in. A test that fails with GitHub alone means that the stand-in is wrong, and perhaps the factory too.
 
@@ -65,6 +73,8 @@ They push branches named `wozka/contract-...`, open pull requests and comment on
 The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `test/stand-in-sbx.ts`, which also takes the place of `curl` and `ssh-add` inside its sandboxes, and `test/stand-in-claude.py`. `test/stand-ins.ts` sets them up. A stand-in imitates only the calls the factory makes, and fails with the name of any other. There is none for git: the tests use the real one, with repos on this machine in the place of GitHub (`test/git-repos.ts`) and a small LFS server (`test/lfs-server.ts`).
 
 `test/stand-in-github.ts` is a server in the place of GitHub, for git, Git LFS and the API. It asks for a token as GitHub does. It shows no page, so it cannot tell whether GitHub loads an image, notifies somebody or closes an issue. When the factory starts to use another call, add it to `test/github-contract.ts` first, and run the tests with GitHub.
+
+For the poller it also keeps made-up people (`ana` holds the token and is the developer, `bob` has write access, `eve` read access, `ci-bot[bot]` is a bot), issues, their events, comments and reviews. A test acts as any of them with `gitHub.act`, for example `gitHub.act.label(12, 'wozka', 'bob')`. Its lists have pages, tags and "not modified" answers as GitHub's do, and its clock moves one second per action, so times never tie.
 
 When the factory starts to use something new of sbx:
 

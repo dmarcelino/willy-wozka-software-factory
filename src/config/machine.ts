@@ -1,0 +1,137 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { visible } from '../visible.ts';
+import { checkedRepo } from '../worktree/names.ts';
+
+// The developer's own settings on this machine: docs/configuration.md. The factory only reads the file. A repo has no
+// say in it. Only what the poller needs is here so far; another key is refused, so that a later version can add one
+// without an old file meaning something else.
+
+export type TriggerMode = 'label+assignee' | 'label';
+
+export interface Project {
+  /** Such as `github.com/acme/webshop`. */
+  repo: string;
+  /** GitHub logins of the people who can start work, besides the developer. */
+  people: string[];
+}
+
+export interface MachineConfig {
+  projects: Project[];
+  trigger: { label: string; mode: TriggerMode };
+  labels: { approved: string };
+  /** Seconds between two passes. */
+  interval: number;
+}
+
+export const DEFAULTS = { label: 'wozka', mode: 'label+assignee' as TriggerMode, approved: 'approved', interval: 30 };
+const MIN_INTERVAL = 10;
+/** GitHub allows no longer name for a label. */
+const MAX_LABEL = 50;
+
+/** The smallest file that works, with made-up values. docs/configuration.md shows the same. */
+export const EXAMPLE = `projects:
+  - repo: github.com/acme/webshop
+    people: [rui-acme]   # optional: who else can start work there, by GitHub login
+`;
+
+/** A mistake in the file. The message names the key and where it is. */
+export class ConfigError extends Error {}
+
+/** What GitHub allows in a login. */
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+
+/** Reads and checks the file. Throws a `ConfigError` for anything it does not know, and refuses a file others can change. */
+export function readMachineConfig(path: string): MachineConfig {
+  if (!existsSync(path)) {
+    throw new ConfigError(`There is no machine configuration. Write ${path}, for example:\n\n${EXAMPLE}\nSee docs/configuration.md.`);
+  }
+  const { mode, uid } = statSync(path);
+  if (typeof process.getuid === 'function' && uid !== process.getuid()) throw new ConfigError(`${path} belongs to another account, so it was not read`);
+  if ((mode & 0o022) !== 0) throw new ConfigError(`${path} can be changed by other accounts, so it was not read. Fix it with: chmod go-w ${path}`);
+  let content: unknown;
+  try {
+    content = Bun.YAML.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    throw new ConfigError(`${path} is no YAML that can be read: ${visible((error as Error).message)}`);
+  }
+  return checkConfig(content, path);
+}
+
+/** The same check for content that was read already. */
+export function checkConfig(content: unknown, path = 'The machine configuration'): MachineConfig {
+  const wrong = (where: string, what: string) => new ConfigError(`${path}: ${where} ${what}`);
+  const top = objectAt(content, 'The file', wrong);
+  onlyKeys(top, ['projects', 'trigger', 'labels', 'interval'], 'The file', wrong);
+
+  const trigger = top.trigger === undefined ? {} : objectAt(top.trigger, '`trigger`', wrong);
+  onlyKeys(trigger, ['label', 'mode'], '`trigger`', wrong);
+  const label = labelAt(trigger.label, '`trigger.label`', DEFAULTS.label, wrong);
+  const mode = trigger.mode ?? DEFAULTS.mode;
+  if (mode === 'account') throw wrong('`trigger.mode`', 'is `account`. The mode with a dedicated account is not available yet: use `label+assignee` or `label`');
+  if (mode !== 'label+assignee' && mode !== 'label') throw wrong('`trigger.mode`', `is ${shown(mode)}. It has to be \`label+assignee\` or \`label\``);
+
+  const labels = top.labels === undefined ? {} : objectAt(top.labels, '`labels`', wrong);
+  onlyKeys(labels, ['approved'], '`labels`', wrong);
+  const approved = labelAt(labels.approved, '`labels.approved`', DEFAULTS.approved, wrong);
+  // GitHub sees no difference of case in the names of labels.
+  if (approved.toLowerCase() === label.toLowerCase()) throw wrong('`labels.approved`', 'is the trigger label. The two have to differ');
+
+  const interval = top.interval ?? DEFAULTS.interval;
+  if (typeof interval !== 'number' || !Number.isInteger(interval) || interval < MIN_INTERVAL) {
+    throw wrong('`interval`', `is ${shown(interval)}. It has to be a whole number of seconds, at least ${MIN_INTERVAL}`);
+  }
+
+  if (!Array.isArray(top.projects) || top.projects.length === 0) throw wrong('`projects`', 'has to be a list with at least one project');
+  const projects: Project[] = [];
+  top.projects.forEach((entry: unknown, index: number) => {
+    const project = objectAt(entry, `Project ${index + 1}`, wrong);
+    const repoText = project.repo;
+    const where = typeof repoText === 'string' ? `The project ${visible(repoText)}` : `Project ${index + 1}`;
+    onlyKeys(project, ['repo', 'people'], where, wrong);
+    if (typeof repoText !== 'string') throw wrong(where, 'has no `repo`, such as github.com/acme/webshop');
+    let repo: string;
+    try {
+      repo = checkedRepo(repoText);
+    } catch (error) {
+      throw wrong(`${where}:`, (error as Error).message);
+    }
+    if (projects.some(other => other.repo.toLowerCase() === repo.toLowerCase())) throw wrong(where, 'is there twice');
+    const people = project.people ?? [];
+    if (!Array.isArray(people)) throw wrong(`${where}:`, '`people` has to be a list of GitHub logins');
+    const logins: string[] = [];
+    for (const person of people) {
+      if (typeof person === 'string' && person.includes('@')) {
+        throw wrong(`${where}:`, `\`people\` holds ${shown(person)}. GitHub cannot look up an email address: write that person's GitHub login`);
+      }
+      if (typeof person !== 'string' || !LOGIN.test(person)) throw wrong(`${where}:`, `\`people\` holds ${shown(person)}, which is no GitHub login`);
+      if (!logins.some(other => other.toLowerCase() === person.toLowerCase())) logins.push(person);
+    }
+    projects.push({ repo, people: logins });
+  });
+  return { projects, trigger: { label, mode }, labels: { approved }, interval };
+}
+
+type Wrong = (where: string, what: string) => ConfigError;
+
+function objectAt(value: unknown, where: string, wrong: Wrong): Record<string, any> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw wrong(where, 'has to be a map of keys and values');
+  return value as Record<string, any>;
+}
+
+function onlyKeys(value: Record<string, unknown>, known: readonly string[], where: string, wrong: Wrong): void {
+  const other = Object.keys(value).find(key => !known.includes(key));
+  if (other !== undefined) throw wrong(where, `has the key ${shown(other)}, which the factory does not know. It knows: ${known.map(key => `\`${key}\``).join(', ')}`);
+}
+
+function labelAt(value: unknown, where: string, fallback: string, wrong: Wrong): string {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'string' || value.trim() === '' || value.length > MAX_LABEL || value !== value.trim()) {
+    throw wrong(where, `is ${shown(value)}. It has to be the name of a label, at most ${MAX_LABEL} characters, without white space at its ends`);
+  }
+  return value;
+}
+
+/** A value from the file in a message, made safe to show. */
+function shown(value: unknown): string {
+  return `\`${visible(typeof value === 'string' ? value : JSON.stringify(value) ?? String(value))}\``;
+}

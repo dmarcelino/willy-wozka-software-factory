@@ -4,11 +4,11 @@ import { GitHub } from '../src/github/api.ts';
 import { keychainTokens, noToken } from '../src/github/token.ts';
 import { Git, initRepo } from '../src/git.ts';
 import { onGitHub } from '../src/worktree/clone.ts';
-import type { GitHubPlace } from '../test/github-contract.ts';
+import type { GitHubPlace, IssueActs } from '../test/github-contract.ts';
 import { tempDir } from '../test/helpers.ts';
 
-const named = process.env.WOZKA_TEST_GITHUB ?? '';
-const tokens = keychainTokens();
+export const named = process.env.WOZKA_TEST_GITHUB ?? '';
+export const tokens = keychainTokens();
 
 /** Reported as skipped unless the developer names a repo made for tests. */
 export function describeReal(name: string, tests: () => void): void {
@@ -21,10 +21,37 @@ export function describeReal(name: string, tests: () => void): void {
   });
 }
 
+/** A call that the factory never makes, for the tests alone. */
+async function asOwner(method: string, path: string, body: Record<string, unknown>): Promise<Record<string, any>> {
+  return await asHolder((await tokens(named))!, method, path, body);
+}
+
+/** A call with another token, such as that of the second account. */
+export async function asHolder(token: string, method: string, path: string, body?: Record<string, unknown>): Promise<Record<string, any>> {
+  const answer = await fetch(`https://api.github.com/repos/${named.slice('github.com/'.length)}${path}`, {
+    method, redirect: 'manual',
+    headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${token}`, 'x-github-api-version': '2022-11-28', 'content-type': 'application/json', 'user-agent': 'willy-wozka-software-factory-tests' },
+    ...(body !== undefined && { body: JSON.stringify(body) }),
+  });
+  if (!answer.ok) throw new Error(`${method} ${path} failed: GitHub answered ${answer.status}`);
+  return answer.status === 204 ? {} : ((await answer.json()) as Record<string, any>);
+}
+
+export const asDeveloper = async (method: string, path: string, body?: Record<string, unknown>) => await asHolder((await tokens(named))!, method, path, body);
+
+const acts: IssueActs = {
+  issue: async title => (await asOwner('POST', '/issues', { title, body: 'Made by the tests of the factory. It can be closed.' })).number,
+  label: async (number, label) => void (await asOwner('POST', `/issues/${number}/labels`, { labels: [label] })),
+  assign: async (number, login) => void (await asOwner('POST', `/issues/${number}/assignees`, { assignees: [login] })),
+  comment: async (number, body) => (await asOwner('POST', `/issues/${number}/comments`, { body })).id,
+  edit: async (id, body) => void (await asOwner('PATCH', `/issues/comments/${id}`, { body })),
+  close: async number => void (await asOwner('PATCH', `/issues/${number}`, { state: 'closed' })),
+};
+
 export function realGitHub(): GitHubPlace {
   const { url } = onGitHub(named);
   return {
-    repo: named, tokens, url,
+    repo: named, tokens, url, acts,
     async clean(branches) {
       const dir = `${tempDir()}/clean.git`;
       await initRepo(dir, { bare: true });
@@ -35,9 +62,13 @@ export function realGitHub(): GitHubPlace {
         try {
           if ((await git.text(['ls-remote', url, ref], { network: true })) === '') continue;
           const main = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(await git.text(['ls-remote', '--symref', url, 'HEAD'], { network: true }))![1]!;
-          // GitHub closes the pull requests of a branch with it.
+          // GitHub closes the pull requests of a branch with it, a few seconds later.
           await git.text(['push', url, `:${ref}`], { network: true });
-          const open = await new GitHub({ repo: named, tokens }).openPullRequest(branch, main);
+          let open = await new GitHub({ repo: named, tokens }).openPullRequest(branch, main);
+          for (const until = Date.now() + 60_000; open !== undefined && Date.now() < until; ) {
+            await Bun.sleep(3000);
+            open = await new GitHub({ repo: named, tokens }).openPullRequest(branch, main);
+          }
           if (open !== undefined) left.push(open.url);
         } catch (error) {
           left.push(`the branch ${branch} (${(error as Error).message})`);

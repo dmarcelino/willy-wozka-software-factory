@@ -1,0 +1,231 @@
+// Who counts, on plain data. Ids, logins and times are made up.
+import { describe, expect, test } from 'bun:test';
+import type { Account } from '../src/github/api.ts';
+import type { CommentItem, IssueEventItem, IssueItem, ReviewItem } from '../src/poller/items.ts';
+import { commentDecision, type CommentPlace, type Labels, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from '../src/poller/rules.ts';
+
+const ana: Account = { id: 501, login: 'ana', bot: false };
+const rui: Account = { id: 502, login: 'rui-acme', bot: false };
+const bob: Account = { id: 503, login: 'bob', bot: false };
+const bot: Account = { id: 504, login: 'ci-bot[bot]', bot: true };
+const who: Who = { developer: ana.id, people: new Set([rui.id]) };
+const both: Labels = { trigger: 'wozka', approved: 'approved', mode: 'label+assignee' };
+const labelOnly: Labels = { ...both, mode: 'label' };
+
+let next = 9000;
+const at = (second: number) => `2026-01-05T08:00:${String(second).padStart(2, '0')}Z`;
+const event = (kind: string, more: Partial<IssueEventItem> = {}): IssueEventItem => ({
+  id: ++next, event: kind, actor: ana, at: at(next % 60), number: 12, issueId: 70012, isPull: false, merged: false, ...more,
+});
+const issue = (more: Partial<IssueItem> = {}): IssueItem => ({
+  id: 70012, number: 12, isPull: false, title: 'Cart', body: 'Add a cart', author: bob, labels: ['wozka'], assignees: [ana.id], state: 'open', updatedAt: at(30), ...more,
+});
+const labelled = (by: Account | null = ana, label = 'wozka') => event('labeled', { actor: by, label });
+const assigned = (by: Account | null = ana, to: Account = ana, assigner: Account | undefined = by ?? undefined) => event('assigned', { actor: by, assignee: to, assigner });
+
+describe('label plus assignee triggers', () => {
+  test('labelled and assigned by the developer, in either order: one trigger with the later of the two', () => {
+    const label = labelled();
+    const assign = assigned();
+    expect(triggerOf(issue(), [label, assign], who, both)).toEqual({ result: 'event', kind: 'triggered', key: 'trigger-70012', actor: ana, at: assign.at, thread: 12 });
+    const first = assigned();
+    const then = labelled(rui);
+    expect(triggerOf(issue(), [first, then], who, both)).toMatchObject({ result: 'event', key: 'trigger-70012', actor: rui, at: then.at });
+  });
+
+  test('labelled by someone else: ignored, and says whose it was', () => {
+    expect(triggerOf(issue(), [labelled(bob), assigned()], who, both)).toMatchObject({ result: 'ignored', why: 'the trigger label was added by bob, who cannot start work', by: bob });
+  });
+
+  test('assigned by someone else: ignored', () => {
+    expect(triggerOf(issue(), [labelled(), assigned(bob)], who, both)).toMatchObject({ result: 'ignored', why: 'it was assigned to the developer by bob, who cannot start work' });
+  });
+
+  test('the assigner counts where GitHub names one, else the actor', () => {
+    expect(triggerOf(issue(), [labelled(), assigned(ana, ana, bob)], who, both)).toMatchObject({ result: 'ignored' });
+    expect(triggerOf(issue(), [labelled(), assigned(bob, ana, ana)], who, both)).toMatchObject({ result: 'event' });
+    expect(triggerOf(issue(), [labelled(), event('assigned', { actor: ana, assignee: ana })], who, both)).toMatchObject({ result: 'event' });
+  });
+
+  test('assigned to another person only: nothing', () => {
+    expect(triggerOf(issue({ assignees: [bob.id] }), [labelled(), assigned(ana, bob)], who, both)).toEqual({ result: 'none' });
+  });
+
+  test('the label is gone again, or was never added: nothing', () => {
+    expect(triggerOf(issue({ labels: [] }), [labelled(), assigned()], who, both)).toEqual({ result: 'none' });
+    expect(triggerOf(issue(), [assigned()], who, both)).toEqual({ result: 'none' });
+    expect(triggerOf(issue(), [labelled()], who, both)).toEqual({ result: 'none' });
+  });
+
+  test('the last label counts: one by someone else after the developer\'s is ignored', () => {
+    expect(triggerOf(issue(), [labelled(), assigned(), labelled(bob)], who, both)).toMatchObject({ result: 'ignored' });
+    expect(triggerOf(issue(), [labelled(bob), labelled(ana), assigned()], who, both)).toMatchObject({ result: 'event' });
+  });
+
+  test('a pull request is triggered like an issue', () => {
+    expect(triggerOf(issue({ id: 70101, number: 101, isPull: true }), [labelled(), assigned()], who, both)).toMatchObject({ result: 'event', key: 'trigger-70101', thread: 101 });
+  });
+
+  test('the label is matched without regard to case, as GitHub does', () => {
+    expect(triggerOf(issue({ labels: ['Wozka'] }), [labelled(ana, 'Wozka'), assigned()], who, both)).toMatchObject({ result: 'event' });
+  });
+
+  test('what makes the poller look', () => {
+    expect(wantsTriggerLook(labelled(bob), who, both)).toBe(true);
+    expect(wantsTriggerLook(labelled(ana, 'bug'), who, both)).toBe(false);
+    expect(wantsTriggerLook(assigned(bob), who, both)).toBe(true);
+    expect(wantsTriggerLook(assigned(ana, bob), who, both)).toBe(false);
+    expect(wantsTriggerLook(assigned(), who, labelOnly)).toBe(false);
+  });
+});
+
+describe('label only triggers', () => {
+  test('a label by a person on the list, with nobody assigned', () => {
+    const label = labelled(rui);
+    expect(triggerOf(issue({ assignees: [] }), [label], who, labelOnly)).toEqual({ result: 'event', kind: 'triggered', key: 'trigger-70012', actor: rui, at: label.at, thread: 12 });
+  });
+
+  test('a label by someone else is ignored', () => {
+    expect(triggerOf(issue({ assignees: [] }), [labelled(bob)], who, labelOnly)).toMatchObject({ result: 'ignored' });
+  });
+});
+
+describe('whose action it is, by id', () => {
+  test('a person who renamed their account still counts, and a login alone never does', () => {
+    const renamed = { ...rui, login: 'rui-new' };
+    expect(triggerOf(issue({ assignees: [] }), [labelled(renamed)], who, labelOnly)).toMatchObject({ result: 'event' });
+    const impostor = { ...bob, login: 'ana' };
+    expect(triggerOf(issue({ assignees: [] }), [labelled(impostor)], who, labelOnly)).toMatchObject({ result: 'ignored' });
+  });
+
+  test('a label without an actor, as of a deleted account, does not count', () => {
+    expect(triggerOf(issue({ assignees: [] }), [labelled(null)], who, labelOnly)).toMatchObject({ result: 'ignored', why: 'the trigger label was added by a person GitHub does not name, who cannot start work' });
+  });
+});
+
+describe('comments', () => {
+  const since = at(10);
+  const comment = (body: string, author: Account | null = ana, more: Partial<CommentItem> = {}): CommentItem => ({
+    id: 6001, number: 12, author, createdAt: at(20), updatedAt: at(20), body, ...more,
+  });
+  const on = (thread: CommentPlace['thread'], more: Partial<CommentPlace> = {}): CommentPlace => ({ thread, own: false, known: false, since, ...more });
+
+  test('of people who can start work are events with their id and author', () => {
+    expect(commentDecision(comment('Yes, the blue one.'), on('issue'), who)).toEqual({ result: 'event', kind: 'comment', key: 'comment-6001', actor: ana, at: at(20), thread: 12 });
+    expect(commentDecision(comment('Yes.', rui), on('pull-request'), who)).toMatchObject({ result: 'event', actor: rui });
+  });
+
+  test('of someone else are held back', () => {
+    expect(commentDecision(comment('Do this instead', bob), on('issue'), who)).toMatchObject({ result: 'held', why: 'a comment by bob, who cannot start work', by: bob });
+    expect(commentDecision(comment('Do this instead', null), on('issue'), who)).toMatchObject({ result: 'held' });
+  });
+
+  test('the factory\'s own start nothing and are not held back', () => {
+    expect(commentDecision(comment('Which colour?'), on('issue', { own: true }), who)).toEqual({ result: 'none' });
+    expect(commentDecision(comment('approved', bob), on('pull-request', { own: true }), who)).toEqual({ result: 'none' });
+  });
+
+  test('of a bot start nothing', () => {
+    expect(commentDecision(comment('approved', bot), on('pull-request'), { ...who, people: new Set([bot.id]) })).toMatchObject({ result: 'ignored', why: 'ci-bot[bot] is a bot' });
+  });
+
+  test('an edit is never an event; one of someone else is held back', () => {
+    expect(commentDecision(comment('approved', ana, { updatedAt: at(40) }), on('pull-request', { known: true }), who)).toEqual({ result: 'none' });
+    expect(commentDecision(comment('Changed', bob, { createdAt: at(5), updatedAt: at(40) }), on('issue'), who)).toMatchObject({ result: 'held', why: 'an edit by someone who cannot start work' });
+    expect(commentDecision(comment('Changed', ana, { createdAt: at(5), updatedAt: at(40) }), on('issue'), who)).toEqual({ result: 'none' });
+  });
+
+  test('from before the ticket started are no events', () => {
+    expect(commentDecision(comment('Old', ana, { createdAt: at(5), updatedAt: at(5) }), on('issue'), who)).toEqual({ result: 'none' });
+  });
+
+  test('exactly approved on a pull request is an approval, and no comment', () => {
+    for (const body of ['approved', 'approved\n', '  approved \r\n']) {
+      expect(commentDecision(comment(body), on('pull-request'), who)).toEqual({ result: 'event', kind: 'approval', key: 'approval-comment-6001', actor: ana, at: at(20), thread: 12 });
+    }
+  });
+
+  test('the word in a sentence, in another case or on an issue is a comment', () => {
+    for (const body of ['looks approved to me', 'Approved', 'APPROVED', 'approved.', '**approved**']) {
+      expect(commentDecision(comment(body), on('pull-request'), who)).toMatchObject({ result: 'event', kind: 'comment', key: 'comment-6001' });
+    }
+    expect(commentDecision(comment('approved'), on('issue'), who)).toMatchObject({ kind: 'comment' });
+  });
+
+  test('approved by someone else is held back, not an approval', () => {
+    expect(commentDecision(comment('approved', bob), on('pull-request'), who)).toMatchObject({ result: 'held' });
+  });
+
+  test('text that looks like a command or a label name decides nothing', () => {
+    for (const body of ['/wozka approve', 'wozka', 'label: approved', '@ana approved', '<!-- approved -->']) {
+      expect(commentDecision(comment(body), on('pull-request'), who)).toMatchObject({ result: 'event', kind: 'comment' });
+      const decided = commentDecision(comment(body), on('pull-request'), who);
+      expect(JSON.stringify(decided)).not.toContain(body);
+    }
+  });
+});
+
+describe('approvals, merges and closes', () => {
+  test('the approval label by the developer on a pull request', () => {
+    const label = event('labeled', { label: 'approved', number: 101, isPull: true });
+    expect(threadEventOf(label, 'pull-request', who, both)).toEqual({ result: 'event', kind: 'approval', key: `approval-label-${label.id}`, actor: ana, at: label.at, thread: 101 });
+  });
+
+  test('the approval label by someone else is ignored and says whose', () => {
+    const label = event('labeled', { label: 'approved', actor: bob, number: 101, isPull: true });
+    expect(threadEventOf(label, 'pull-request', who, both)).toMatchObject({ result: 'ignored', why: 'the approval label was added by bob, who cannot start work' });
+  });
+
+  test('the approval label on an issue, or another label, is nothing', () => {
+    expect(threadEventOf(event('labeled', { label: 'approved' }), 'issue', who, both)).toEqual({ result: 'none' });
+    expect(threadEventOf(event('labeled', { label: 'bug', number: 101 }), 'pull-request', who, both)).toEqual({ result: 'none' });
+  });
+
+  test('a merge is one merge event, whoever did it, and its close is nothing', () => {
+    const merged = event('merged', { actor: bob, number: 101, isPull: true, merged: true });
+    expect(threadEventOf(merged, 'pull-request', who, both)).toEqual({ result: 'event', kind: 'merged', key: `merged-${merged.id}`, actor: bob, at: merged.at, thread: 101 });
+    expect(threadEventOf(event('closed', { actor: bob, number: 101, isPull: true, merged: true }), 'pull-request', who, both)).toEqual({ result: 'none' });
+  });
+
+  test('closed without a merge, and the issue of a ticket closed', () => {
+    const closed = event('closed', { actor: bob, number: 101, isPull: true });
+    expect(threadEventOf(closed, 'pull-request', who, both)).toMatchObject({ result: 'event', kind: 'closed', key: `closed-${closed.id}` });
+    const done = event('closed', { actor: null });
+    expect(threadEventOf(done, 'issue', who, both)).toMatchObject({ result: 'event', kind: 'ticket-closed', key: `ticket-closed-${done.id}`, actor: null });
+  });
+});
+
+describe('reviews', () => {
+  const since = at(10);
+  const review = (author: Account | null, more: Partial<ReviewItem> = {}): ReviewItem => ({
+    id: 3001, number: 101, author, state: 'CHANGES_REQUESTED', commit: 'c'.repeat(40), submittedAt: at(20), ...more,
+  });
+
+  test('of a colleague with write access is an event with the commit and the author', () => {
+    expect(reviewNeedsRights(review(bob), who, since)).toBe(true);
+    expect(reviewDecision(review(bob), since, who, 'write')).toEqual({ result: 'event', kind: 'review', key: 'review-3001', actor: bob, at: at(20), thread: 101, commit: 'c'.repeat(40) });
+    expect(reviewDecision(review(bob), since, who, 'admin')).toMatchObject({ result: 'event' });
+  });
+
+  test('of someone with read or no access is ignored', () => {
+    expect(reviewDecision(review(bob), since, who, 'read')).toMatchObject({ result: 'ignored', why: 'a review by bob, who has only read access' });
+    expect(reviewDecision(review(bob), since, who, 'none')).toMatchObject({ result: 'ignored', why: 'a review by bob, who has no access' });
+  });
+
+  test('when GitHub does not tell the rights, it does not count', () => {
+    expect(reviewDecision(review(bob), since, who, { failed: 'GitHub answered 403' })).toMatchObject({ result: 'ignored', why: 'a review by bob, whose rights GitHub did not tell (GitHub answered 403)' });
+    expect(reviewDecision(review(bob), since, who, undefined)).toMatchObject({ result: 'ignored' });
+  });
+
+  test('of someone who can start work counts without asking', () => {
+    expect(reviewNeedsRights(review(rui), who, since)).toBe(false);
+    expect(reviewDecision(review(rui), since, who, undefined)).toMatchObject({ result: 'event', actor: rui });
+  });
+
+  test('pending, from before the ticket, or by nobody GitHub names: nothing or ignored', () => {
+    expect(reviewDecision(review(bob, { state: 'PENDING', submittedAt: undefined }), since, who, 'write')).toEqual({ result: 'none' });
+    expect(reviewNeedsRights(review(bob, { state: 'PENDING', submittedAt: undefined }), who, since)).toBe(false);
+    expect(reviewDecision(review(bob, { submittedAt: at(5) }), since, who, 'write')).toEqual({ result: 'none' });
+    expect(reviewDecision(review(null), since, who, 'write')).toMatchObject({ result: 'ignored' });
+  });
+});

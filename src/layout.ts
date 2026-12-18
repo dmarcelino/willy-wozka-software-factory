@@ -22,6 +22,12 @@ export interface Layout {
   worktrees: string;
   /** For the sandboxes of tickets: docs/sandboxes.md. */
   sandboxes: string;
+  /** The developer's own settings: docs/configuration.md. */
+  config: string;
+  /** A folder per ticket, with the thread as it was vouched for: docs/poller.md. */
+  tickets: string;
+  /** Held while `wozka watch` runs. */
+  watchLock: string;
 }
 
 export function layoutOf(home: string): Layout {
@@ -40,6 +46,9 @@ export function layoutOf(home: string): Layout {
     repos: join(home, 'repos'),
     worktrees: join(home, 'worktrees'),
     sandboxes: join(home, 'sandboxes'),
+    config: join(home, 'config.yaml'),
+    tickets: join(home, 'tickets'),
+    watchLock: join(home, 'watch.lock'),
   };
 }
 

@@ -1,6 +1,6 @@
 # State store
 
-What the factory remembers between runs and restarts is in one SQLite file, `state.db` in its folder (`~/.wozka` by default). The code is in `src/state/`. The [worktrees](worktrees.md) and the [sandboxes](sandboxes.md) use it. Of the commands, `wozka shell`, `wozka approve`, `wozka approvals`, `wozka revoke` and the test of a new version do.
+What the factory remembers between runs and restarts is in one SQLite file, `state.db` in its folder (`~/.wozka` by default). The code is in `src/state/`. The [worktrees](worktrees.md), the [sandboxes](sandboxes.md) and the [poller](poller.md) use it. Of the commands, `wozka shell`, `wozka approve`, `wozka approvals`, `wozka revoke`, `wozka watch` and the test of a new version do.
 
 | File | Holds |
 |---|---|
@@ -10,6 +10,8 @@ What the factory remembers between runs and restarts is in one SQLite file, `sta
 | `usage.ts` | Tokens per ticket and model |
 | `worktrees.ts` | The worktree of each ticket: its repo, branch, base branch and folder, and what is being done with it |
 | `sandboxes.ts` | The sandbox of each ticket for its work, and the one for its triage: its name, what it was made with, and the names of its secrets. Never a value |
+| `threads.ts` | The issues and pull requests of each ticket, and whether each is still open. The [poller](poller.md) follows them |
+| `events.ts` | What the poller found, each once, by a key of GitHub's ids, until it is done. And where it stopped reading each list of GitHub, with GitHub's tag for a conditional call |
 | `store.ts` | Opening the file, its form, and transactions |
 
 It does not hold text of tickets or comments, content of repos, or credentials. Keep it that way: record an id or a SHA-256. `assertSha256` refuses anything else.
@@ -19,6 +21,10 @@ It does not hold text of tickets or comments, content of repos, or credentials. 
 - **Everything goes through `store.transaction`.** It does all of its work or nothing, with no other process in between. Put what belongs together in one transaction, such as looking at a stage and changing it.
 - **A ticket moves only from the stage you name.** `moveTicket` returns `false` when another process was first. Stop then.
 - **Announce a comment before posting it** (`announceComment`), and then confirm it with its id, or withdraw it when it was certainly not posted. `isOwnComment` recognises it at every moment in between.
+- **An event is recorded once.** `recordEventIn` returns `false` for a key it knows, and changes nothing. A key is made of GitHub's ids, such as `comment-1234`, so a page read twice or a restart gives no second event.
+- **An event is handed out until it is done.** `newEvents` gives those that are not done, oldest first. Mark one done with `finishEventIn` in the same transaction as what you did for it: killed before, it is handed out again; done twice, the second gets `false`.
+- **Where reading stopped moves with its events.** `keepFeedIn` belongs in the transaction that records the events read up to there, so a kill leaves both or neither.
+- **A thread belongs to one ticket.** `recordThreadIn` refuses an issue or pull request of another ticket. The host step that opens a pull request records it.
 - **An approval stays until it is taken back.** `approve` adds one, and `revoke` takes back all of a repo. The content itself is not here but in the factory's clone of the repo: [sandboxes.md](sandboxes.md).
 - **There is no backup.** A store that is gone becomes an empty one. A damaged one is an error that names the file, and nothing replaces it.
 
