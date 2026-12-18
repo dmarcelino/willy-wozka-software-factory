@@ -50,9 +50,9 @@ Decisions are those in `design.md`. Every escape test has a control that shows t
 
 ## 8. Checks
 
-- [ ] 8.1 Check each row of the table "Requirements and findings covered" in `proposal.md` against the tests. Done when every test it names exists and passes, or the row says what is not covered
+- [x] 8.1 Check each row of the table "Requirements and findings covered" in `proposal.md` against the tests. Done when every test it names exists and passes, or the row says what is not covered
 - [ ] 8.2 Run `bun run test`, `bun run typecheck` and `openspec validate own-comment-handling --strict`. Done when all pass
-- [ ] 8.3 Record what was built in the design docs outside the public repo: requirements sections 5 and 10, red team finding 17, and piece 11 in the build plan, with what is left to pieces 12, 14, 16, 21 and 25, and the new key in configuration section 3. Done when they name the change `own-comment-handling` and claim nothing that was not tested
+- [x] 8.3 Record what was built in the design docs outside the public repo: requirements sections 5 and 10, red team finding 17, and piece 11 in the build plan, with what is left to pieces 12, 14, 16, 21 and 25, and the new key in configuration section 3. Done when they name the change `own-comment-handling` and claim nothing that was not tested
 
 ## Workflow follow-up
 
