@@ -18,7 +18,7 @@ The machine configuration SHALL be the file `config.yaml` in the factory's folde
 - **THEN** it is refused, and the message names the command that fixes the rights
 
 ### Requirement: What it holds so far
-The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, an optional list `people`, and an optional `status` with `started` and `review`. It MAY hold `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, and `author` with `name` and `email`. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, no author, and the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`.
+The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, an optional list `people`, an optional `status` with `started` and `review`, and an optional `triage` with `rules` and `default`. It MAY hold `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, and `author` with `name` and `email`. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, no author, the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`, no triage rules, and the default workflow `story`.
 
 #### Scenario: Only a repo
 - **WHEN** the file names one project with `repo: github.com/acme/webshop` and nothing else
@@ -44,8 +44,12 @@ The file SHALL hold a list `projects`, each with one `repo` of the form `github.
 - **WHEN** a project holds `status: { started: [] }`
 - **THEN** no status is moved for `started` in that project
 
+#### Scenario: Triage rules of a project
+- **WHEN** a project holds `triage: { rules: [{ when: { label: bug }, workflow: bugfix }], default: trivial }`
+- **THEN** a ticket with the label `bug` from someone who can start work gets `bugfix`, and one where nothing fits gets `trivial`
+
 ### Requirement: Mistakes are refused, not guessed
-A key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a mode other than `label+assignee` and `label`, a limit that is not a whole number of at least 1, an hourly limit above the daily one, a `parallel` that is not a whole number of at least 1, an `author` without both a name and an email address on one line each, or a status name that is empty, longer than 100 characters or holds a line break SHALL be refused with the key and where it is, such as the project's repo. Nothing SHALL be watched then.
+A key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a mode other than `label+assignee` and `label`, a limit that is not a whole number of at least 1, an hourly limit above the daily one, a `parallel` that is not a whole number of at least 1, an `author` without both a name and an email address on one line each, a status name that is empty, longer than 100 characters or holds a line break, or a triage rule without exactly one `when` of the kind `label` and a `workflow`, or a workflow name that is not a plain name SHALL be refused with the key and where it is, such as the project's repo. Nothing SHALL be watched then.
 
 #### Scenario: A misspelt key
 - **WHEN** a project holds `peple` in place of `people`
@@ -78,6 +82,14 @@ A key the factory does not know, a value of the wrong kind, a repo named twice, 
 #### Scenario: An empty status name
 - **WHEN** a project holds `status: { review: [""] }`
 - **THEN** the file is refused, and the message names `status.review` and the project's repo
+
+#### Scenario: A rule on a Jira issue type
+- **WHEN** a project holds `triage: { rules: [{ when: { jira_type: Bug }, workflow: bugfix }] }`
+- **THEN** the file is refused, and the message names `triage.rules[0].when.jira_type` and the project's repo
+
+#### Scenario: A workflow name with a path
+- **WHEN** a project holds `triage: { default: ../story }`
+- **THEN** the file is refused, and the message names `triage.default` and the project's repo
 
 ### Requirement: People are GitHub logins
 Each entry of `people` SHALL be a GitHub login. An email address SHALL be refused with a message that GitHub cannot look it up. The people on a project's list SHALL be able to start work on that project only.
@@ -125,3 +137,14 @@ The factory SHALL read a project's `status` from the machine configuration at ea
 #### Scenario: A mistake in the file
 - **WHEN** the file holds `status: { started: 7 }` and a move is asked for
 - **THEN** the step fails with the message that names `status.started`, and nothing is sent to GitHub
+
+### Requirement: Triage settings are read at each triage
+The factory SHALL read a project's `triage` from the machine configuration at each triage, so that a change counts from the next triage without a restart. A rule or default naming a workflow that cannot be chosen SHALL make that triage fail, with the name in the comment and in `wozka watch`.
+
+#### Scenario: Changed while watching
+- **WHEN** `wozka watch` runs and the developer adds a rule for the label `bug`
+- **THEN** the next triage applies the rule
+
+#### Scenario: A default that does not exist yet
+- **WHEN** nothing fits and the default `story` is not among the workflows that can be chosen
+- **THEN** the triage failed, and the comment and `wozka watch` name `story`

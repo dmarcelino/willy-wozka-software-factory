@@ -67,3 +67,22 @@ The record SHALL be taken for the last trigger or comment event of the ticket th
 #### Scenario: The factory's comment was taken for the developer's
 - **WHEN** a record was taken for a comment event that is later set aside as the factory's own, and a person who is not on the list commented after the developer's last real action
 - **THEN** in the next pass the record is taken again for that last real action, and the person's comment is held back
+
+### Requirement: The record holds the issue's labels and who added them
+The record SHALL say whether the ticket is a pull request, and SHALL hold the labels on the issue when it is taken, each with whether its latest addition was by someone who can start work, decided by GitHub's numeric user id from the issue's events. A label whose adder GitHub does not tell SHALL count as added by someone who cannot start work.
+
+#### Scenario: Labels at the trigger
+- **WHEN** the developer triggers issue 12, which carries `bug` added by the developer and `ui` added by someone else
+- **THEN** the record holds `bug` as added by someone who can start work, and `ui` as added by someone who cannot
+
+#### Scenario: Removed and added again
+- **WHEN** the developer added `wozka:bugfix`, someone else removed it and added it again, and the developer comments
+- **THEN** the record holds `wozka:bugfix` as added by someone who cannot start work
+
+#### Scenario: Adder not told
+- **WHEN** GitHub's events do not name who added a label
+- **THEN** the record holds it as added by someone who cannot start work
+
+#### Scenario: A pull request
+- **WHEN** the developer triggers pull request 31
+- **THEN** the record says that the ticket is a pull request
