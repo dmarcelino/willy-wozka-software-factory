@@ -1,0 +1,130 @@
+# Spec Delta
+
+## Purpose
+
+The end of a ticket on a merge or a close of its issue, the start over of a ticket whose pull request was closed without a merge, and how the factory removes what it made for the ticket on GitHub and on the machine.
+
+## ADDED Requirements
+
+### Requirement: A merge or a close of the issue ends the ticket
+A merge event of a ticket's pull request, or a close event of the ticket's issue, SHALL end the ticket when it is in `spec`, `spec-approval`, `build` or `review`. The ticket SHALL move to `ended`, and its events that are still new SHALL be done, in one transaction, once the parts of the end below are done.
+
+#### Scenario: Merged
+- **WHEN** a person merges ticket 12's pull request while the ticket is in `review`
+- **THEN** the ticket ends, and `wozka watch` says that it was merged and what was removed
+
+#### Scenario: The issue closes with the merge
+- **WHEN** the merge closes the issue through `Closes #12`, and both events are new
+- **THEN** the ticket ends once, and both events are done
+
+### Requirement: A pull request closed without a merge starts the ticket over
+A close event of a ticket's pull request without a merge SHALL NOT end the ticket when it is in `build` or `review`. The factory SHALL delete the ticket's branch on GitHub and remove what it made on the machine, as at the end of a ticket, and move the ticket to `questions`, with the close event and the events recorded before it done, in one transaction. A comment event recorded after the close SHALL stay new.
+
+#### Scenario: Closed without a merge
+- **WHEN** a person closes ticket 12's pull request without merging it while the ticket is in `review`
+- **THEN** issue 12 gets the comment with the link, the branch `wozka/12-fix-cart` is deleted on GitHub, the sandbox and the worktree are removed, and the ticket is in `questions`
+
+#### Scenario: The next comment is triaged
+- **WHEN** the developer then comments on issue 12 what to change
+- **THEN** a triage of ticket 12 starts for that comment, and a run for work it routes starts from the base branch
+
+#### Scenario: Waiting reviews
+- **WHEN** a review waits on the ticket when its pull request is closed without a merge
+- **THEN** no fix run starts, and the review is done
+
+### Requirement: The issue is told of a pull request closed without a merge
+When a ticket starts over, the factory SHALL post one comment on the ticket's issue that links the pull request, says that it was closed without a merge, and says that a comment asks the factory for a change.
+
+#### Scenario: The comment
+- **WHEN** ticket 12's pull request 34 is closed without a merge
+- **THEN** issue 12 gets one comment with the link to pull request 34, and a repeat of the start over after a kill posts no second one
+
+### Requirement: A close comes first
+For a ticket with a merge or close event that is new, the factory SHALL end the ticket, or start it over, before it continues a run that waits, starts a fix run, starts the work again or posts a failure notice.
+
+#### Scenario: A run that waits
+- **WHEN** a run of ticket 12 was stopped with `wozka watch`, and its issue is closed before the next start
+- **THEN** at the next start the ticket ends, and the run is not continued
+
+#### Scenario: A review and a merge in one pass
+- **WHEN** a review and the merge of ticket 12's pull request are recorded in the same pass
+- **THEN** the ticket ends, and no fix run starts
+
+### Requirement: An active run is cancelled
+When a merge or close event of a ticket is new and a run of the ticket is active, the factory SHALL cancel that run, and end the ticket, or start it over, once the run has ended.
+
+#### Scenario: Closed during a fix run
+- **WHEN** a person closes issue 12 while a run of `review-fix` of the ticket is active
+- **THEN** the run is cancelled, no further step of it runs, and the ticket then ends
+
+#### Scenario: The pull request closed during a fix run
+- **WHEN** a person closes ticket 12's pull request without a merge while a run of `review-fix` is active
+- **THEN** the run is cancelled, and the ticket then starts over
+
+### Requirement: The issue closed with an open pull request
+When the ticket's issue is closed while the ticket's pull request is open, the factory SHALL post one comment on the pull request that it closes it because its issue was closed, and then close it. The comment SHALL be posted also when the ticket is paused, and SHALL NOT count against the limits.
+
+#### Scenario: Abandoned
+- **WHEN** the developer closes issue 12 while its pull request is open
+- **THEN** the pull request gets the comment and is closed, without a merge
+
+#### Scenario: A paused ticket
+- **WHEN** the ticket is paused when its issue is closed
+- **THEN** the pull request gets the comment and is closed
+
+### Requirement: The ticket's branch is deleted on GitHub
+At the end of a ticket, and when it starts over, the factory SHALL delete on GitHub the branch it created for the ticket, and no other. A branch the ticket started from, the base branch, and a branch that is not the ticket's recorded branch SHALL NOT be deleted. A branch that is gone already, or that GitHub refuses to delete, SHALL be said in `wozka watch` and SHALL NOT stop the end.
+
+#### Scenario: After the merge
+- **WHEN** ticket 12's pull request was merged and its branch `wozka/12-fix-cart` is still on GitHub
+- **THEN** the branch is deleted
+
+#### Scenario: Deleted by GitHub already
+- **WHEN** the repo deletes merged branches by itself
+- **THEN** the ticket ends, and `wozka watch` says that the branch was gone
+
+#### Scenario: Escape: a branch the factory did not create
+- **WHEN** a ticket's worktree started from an existing branch
+- **THEN** that branch is not deleted at the end
+- **AND** control: the branch of a ticket whose worktree the factory started from the base branch is deleted
+
+#### Scenario: Protected
+- **WHEN** GitHub refuses to delete the branch
+- **THEN** the ticket ends, and `wozka watch` says that the branch stays and why
+
+### Requirement: What the factory made on the machine is removed
+At the end of a ticket, and when it starts over, the factory SHALL remove its work and triage sandboxes, its worktree with its local branch and whatever was not pushed, and Archon's project folders of the ticket's worktree and triage copy. It SHALL keep the ticket's records in the state store and the ticket's folder with its vouched record.
+
+#### Scenario: After the merge
+- **WHEN** ticket 12 ends
+- **THEN** its sandbox, its worktree, its local branch and Archon's folder of its worktree are gone, and `wozka watch` no longer lists anything of it
+
+#### Scenario: Kept
+- **WHEN** ticket 12 has ended
+- **THEN** its runs and events are still in the state store, and its vouched record is still in its folder
+
+### Requirement: Archon's folders are removed without following a link
+The factory SHALL remove Archon's project folders of a ticket without following a link in them or in their place, and SHALL remove nothing outside Archon's folder of projects.
+
+#### Scenario: Escape: a link in the place of a project folder
+- **WHEN** Archon's project folder of ticket 12 was replaced by a link to a folder of the developer's
+- **THEN** the link is removed, and the developer's folder is unchanged
+- **AND** control: a removal that follows links empties the developer's folder
+
+### Requirement: The end can be repeated
+Each part of the end, and of a start over, SHALL be done again without harm when the factory is killed during it, and the next pass SHALL finish it. A call to GitHub that fails without an answer SHALL leave the ticket where it is, and SHALL be tried again at the next pass.
+
+#### Scenario: Killed after the worktree was removed
+- **WHEN** the factory is killed after removing ticket 12's worktree and before the ticket moved to `ended`
+- **THEN** the next pass ends the ticket, and no error is said for the worktree that is gone
+
+#### Scenario: GitHub does not answer
+- **WHEN** GitHub does not answer the call that deletes the branch
+- **THEN** the ticket stays where it is, and the next pass tries the end again
+
+### Requirement: Events of an ended ticket start nothing
+No event of a ticket in `ended` SHALL start a run, and a ticket SHALL NOT be triggered again.
+
+#### Scenario: A comment after the merge
+- **WHEN** the developer comments on the merged pull request of ticket 12
+- **THEN** nothing starts
