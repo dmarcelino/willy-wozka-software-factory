@@ -33,14 +33,25 @@ After each pass, `src/dispatch/dispatch.ts` turns the new events into runs, thro
 | `triage` | a trigger or comments | a [triage](triage.md) for the newest; it answers the others too |
 | `questions` | comments | a triage again, with the answers |
 | `triage` or `questions` | a close of its issue | nothing: the ticket ends, and its triage sandbox is removed |
+| `spec`, `spec-approval`, `build` or `review` | a merge, or a close of its issue | nothing: the ticket ends ([review.md](review.md#the-end-of-a-ticket)). Before any other row: a run that waits is not continued |
+| `build` or `review` | a close of its pull request without a merge | nothing: the ticket starts over in `questions` ([review.md](review.md#a-pull-request-closed-without-a-merge)), and its later comments are triaged |
+| `build` or `review` | its draft pull request marked ready | nothing: a ticket in `build` moves to `review`; the event is done |
 | `spec` | none needed | the workflow that triage chose, once, for the event triage was for |
 | `spec` or `build`, and its latest run for work failed, reached its time limit, or was refused for files that wait for approval | comments recorded after that run ended | the workflow triage chose, again, for the newest comment; it answers the others too. Its other events stay new |
 | `spec` or `build`, the same, and its notice could not be posted | none needed | the notice, tried again at each pass; that it failed is said once |
+| `review` | approvals | nothing; they are done |
+| `review` | reviews or comments | a run of `review-fix` for the newest; it answers the others too ([review.md](review.md)) |
+| `review`, its latest run a `review-fix` that failed, and its notice could not be posted | none needed | the notice on the pull request, tried again at each pass |
+| `ended` | any | nothing, also not a run that waited |
 | any other, or a pull request | any | nothing yet: the events stay new for the pieces that come later |
 
 Every run for work first gets the ticket in `.wozka/in/ticket.json` of its worktree ([workflows.md](workflows.md#what-the-agent-reads)).
 
 **Work that failed is started again by a comment, never by itself.** When a run for work fails or reaches its time limit and the ticket is still in `spec` or `build`, standard error says why, and the issue gets one comment that a comment starts it again ([workflows.md](workflows.md#when-a-run-fails)). A comment from someone who can start work, recorded after that, starts the workflow triage chose again, in the same worktree, as a new run for that comment. A comment written during the work does not; it stays new for the review loop. Only for such tickets are the events of `spec` and `build` read, so the comments that wait there do not fill the window of 1000 new events (`test/dispatch.test.ts`, "the work on a routed ticket").
+
+**In review.** The new events of a ticket in `review` are read, all of them; of tickets in `spec`, `spec-approval` and `build` only merges, closes and drafts marked ready. Comments that waited in `spec` or `build` start the first fix run once the ticket is in `review`. A review or comment during a fix run stays new and starts the next one after it. There is no cap on rounds: the [circuit breaker](#the-circuit-breaker) bounds them (`test/dispatch.test.ts`, "the review loop and the close").
+
+**A close cancels a run.** When a ticket that this watcher runs something for gets a merge or a close, its run is cancelled once, and said. It ends as `cancelled`, with no failure notice, and the next pass ends the ticket or starts it over ("the issue closed during a fix run", "the pull request closed during a fix run").
 
 A run that the watcher stopped is continued once at its next start, for the same event. So is a run of a process that was killed: a pass that finds runs recorded as running that no process holds ends them as left behind first, so they hold no place, and then continues them (`test/dispatch.test.ts`, "a run left behind by a killed process").
 
@@ -63,6 +74,12 @@ Lines for runs, without a text of the ticket or of an agent:
 | err | `github.com/acme/webshop #12: bugfix succeeded, but the ticket did not reach review: no pull request that is ready for review was opened.` |
 | err | `Ticket 12 of github.com/acme/webshop: the notice that the work did not finish could not be posted. <why>` (or `the notice that files wait for approval`) |
 | err | `github.com/acme/webshop #12: nothing was started. <what the engine refused, and what to do>` |
+| out | `github.com/acme/webshop #12: merged, so the ticket ended: its sandbox, worktree and Archon's folders were removed` (or `its issue was closed, so the ticket ended, pull request #34 closed: …`) |
+| out | `github.com/acme/webshop #12: its pull request was closed without a merge, so its sandbox, worktree and Archon's folders were removed, and the ticket starts over in questions` |
+| out | `github.com/acme/webshop #12: its pull request was marked ready for review, so the ticket is in review` |
+| err | `Ticket 12 of github.com/acme/webshop: the branch wozka/12-fix-cart was deleted on GitHub.` (or `was gone from GitHub already.`, `stays on GitHub. <GitHub's reason>`, `was not made by the factory, so it stays on GitHub.`) |
+| err | `github.com/acme/webshop #12: closed on GitHub, so its run is cancelled` |
+| err | `Ticket 12 of github.com/acme/webshop: the notice that the changes for the review did not finish could not be posted. <why>` |
 
 Ctrl-C, SIGTERM or SIGHUP ends the runs too: the watcher starts no more, the engine stops the runs it holds, and the watcher ends with code 0 once each is recorded as cancelled (`test/watch.test.ts`, "Ctrl-C during a triage"). A line names the tickets it waits for. A second signal ends the watcher at once, with code 128 plus the signal's number (130 for Ctrl-C): its runs stay recorded as running, and the next start ends them as left behind and continues them (`test/watch.test.ts`, "a second Ctrl-C").
 
@@ -99,8 +116,9 @@ Each rule is in `src/poller/rules.ts`, tested on plain data in `test/poller-rule
 | **Approval**: the approval label added to a ticket's pull request, or a comment there that is exactly `approved`, by someone who can start work. It records the commit it approves, the head of the pull request when it was read. A label and a comment are two approvals | "the approval rule", with the escape of a label by someone else |
 | **Reviews** of a ticket's pull request count when their author has write or admin rights on the repo, or can start work. When GitHub does not tell the rights, the review does not count. A pending review counts once it is submitted | "reviews", with the escape of a review by someone with read access |
 | **Merges and closes** of a ticket's issue or pull request always count, by whoever did them | "merges and closes" |
+| **Marked ready**: a ticket's draft pull request marked ready for review is an event of kind `ready`, whoever did it. Converting it back to a draft is none | "a pull request marked ready" |
 
-Each event says what caused it: `via` is `label`, `assignment`, `comment`, `review`, `merge` or `close`, and an event a comment caused names it as `comment-<id>`. Code that acts on an event reads these, never its key ("an event says what caused it").
+Each event says what caused it: `via` is `label`, `assignment`, `comment`, `review`, `merge`, `close` or `ready`, an event a comment caused names it as `comment-<id>`, and a review event its review as `review-<id>`. Code that acts on an event reads these, never its key ("an event says what caused it", "an event says what caused it: a review").
 
 ## The factory's own comments
 
@@ -108,21 +126,27 @@ The factory posts as the developer, so their account alone does not tell whose a
 
 - **Recognised late.** When GitHub stored a comment with another text than was sent, the poller may have made an event of it before the host step had its id. Recording the id then sets aside, in the same transaction, every event the comment caused, whatever its kind; one that a run took already stays done. A set-aside event starts nothing and vouches for nothing ([state.md](state.md); `test/own-comments.test.ts`, "recognised after the poller saw it" and "a comment that caused another kind of event").
 - **When unsure.** A comment from the developer's account that is not known as the factory's, written from 1 minute before to 5 minutes after an announcement in its thread that was neither confirmed nor withdrawn, may be the factory's: the factory was killed while posting, or got no answer. It is ignored, neither an event nor held back, and named on standard error by its id. Someone else's comment in that time is not, because the factory posts only as the developer (`test/poller.test.ts`, "when unsure whose a comment is, it is ignored"). This compares the computer's clock with GitHub's: set it automatically.
+- **Replies and their reviews.** The step `reply` posts in the thread of a review comment ([github.md](github.md)). GitHub records each reply in a new review by the developer's account. The step records both ids as the factory's, so neither the reply nor its review is an event; recording them sets aside a review event the poller made of the review meanwhile (`test/own-comments.test.ts`, "escape: the review GitHub made of the factory's reply is no event", "escape: recognised after the poller saw the review"). A review from the developer's account that is not known as the factory's, submitted within the same window around an open announcement in its pull request, is ignored and named, as a comment is ("escape: killed while replying"; `test/poller-rules.test.ts`, "one known as the factory's own is nothing; one that may be is ignored and said").
 - **The check before a run.** Whatever starts a run for an event asks the state store first (`admitRun`), which checks again whose the comment that caused it is ([state.md](state.md); `test/run-admission.test.ts`).
 
 ## The vouched thread
 
-An agent is to read a ticket's thread as someone who can start work vouched for it, and not GitHub as it is now. At each trigger and each comment of someone who can start work, the poller writes the thread as it stands to `tickets/<number>/thread.json` in the factory's folder: outside every worktree and sandbox, the folder readable by the developer only, the file `0600`. It is written beside the old one and then put in its place, so a kill leaves the old one or the new one, whole (`test/vouched-thread.test.ts`, "killed while a new one is written").
+An agent is to read a ticket's thread as someone who can start work vouched for it, and not GitHub as it is now. At each trigger and each comment of someone who can start work, and at each review that counts, the poller writes the thread as it stands to `tickets/<number>/thread.json` in the factory's folder: outside every worktree and sandbox, the folder readable by the developer only, the file `0600`. It is written beside the old one and then put in its place, so a kill leaves the old one or the new one, whole (`test/vouched-thread.test.ts`, "killed while a new one is written").
 
 It holds the action that vouched for it, the issue's title and text, the comments of all of the ticket's threads, whether the ticket is a pull request, and the labels on the issue, each with whether its latest addition was by someone who can start work. A label whose adder GitHub does not name, or whose addition is not among the issue's events read (up to 10 pages), counts as added by someone who cannot. A label added after the record counts from the next one, at the next comment of someone who can start work ("the record holds the issue's labels and who added them"). Triage reads the labels from here ([triage.md](triage.md)). Each comment is marked `person`, `factory` for the factory's own, `bot`, or `unsure` for one that [may be the factory's](#the-factorys-own-comments); the last three are data for an agent, never instructions. The tests are in `test/vouched-thread.test.ts`.
 
-The record is taken for the last trigger or comment event of the ticket that is not set aside. When the one it was taken for is set aside, the next pass takes it again for the action before, and what came after that is held back again ("a set-aside event vouches for nothing").
+It also holds the submitted reviews of each of the ticket's pull requests, with their state, commit, time and text, and their review comments, each with its id, the review it belongs to, the first comment of the thread it replies in, its file and line, its author, its times and its text (`reviews`, `reviewComments`). That is two more calls per pull request, only when a record is taken. A review is marked as comments are, and a review comment takes the mark of its review: the factory's replies, and the reviews GitHub makes of them, are `factory` ("a reply of the factory and the review GitHub made of it"). A pending review is left out. A record of an older version has neither, and counts as one without reviews ("a record of the form before the review loop").
+
+**What a review vouches for.** A review is vouched when the poller recorded an event for it, which it does for one that counts, or its author can start work; its comments are vouched with it ("a review of a colleague with write access takes a new record"). Any other review, and its comments, is held back. A colleague's review vouches for its own text only: the record keeps `vouchedAt`, the time of the latest action of someone who can start work, apart from the action it was taken for, and a colleague's review does not move it. Comments of others after `vouchedAt` stay held back until the next action of someone who can start work ("a colleague's review vouches for itself only"). A record without `vouchedAt` has it at its action's time.
+
+The record is taken for the last trigger, comment or review event of the ticket that is not set aside. When the one it was taken for is set aside, the next pass takes it again for the action before, and what came after that is held back again ("a set-aside event vouches for nothing").
 
 ### What is held back
 
 What someone who cannot start work wrote or changed after the last action of someone who can is not in the record, only that it is there: its id, its author's login and when.
 
 - A comment written after the action (`test/vouched-thread.test.ts`, "escape: a comment after the trigger is held back").
+- A review that does not count, such as one by someone with read access, and each of its comments, whenever it was written (`test/vouched-thread.test.ts`, "escape: a review with a comment by someone with read access is held back"). The poller adds such a review to the record when it reads it; its comments are added at the next record (`test/review-loop.test.ts`, "escape: a review comment of someone with read access is not in it").
 - An edit of an older comment after the action: the record keeps the text from before ("an old comment edited after the last action").
 - A changed title or text of the issue, when GitHub shows a change to the issue after the action: the record keeps the text from before ("changed after the developer's comment").
 

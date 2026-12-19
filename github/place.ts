@@ -22,7 +22,7 @@ export function describeReal(name: string, tests: () => void): void {
 }
 
 /** A call that the factory never makes, for the tests alone. */
-async function asOwner(method: string, path: string, body: Record<string, unknown>): Promise<Record<string, any>> {
+async function asOwner(method: string, path: string, body?: Record<string, unknown>): Promise<Record<string, any>> {
   return await asHolder((await tokens(named))!, method, path, body);
 }
 
@@ -46,7 +46,26 @@ const acts: IssueActs = {
   comment: async (number, body) => (await asOwner('POST', `/issues/${number}/comments`, { body })).id,
   edit: async (id, body) => void (await asOwner('PATCH', `/issues/comments/${id}`, { body })),
   close: async number => void (await asOwner('PATCH', `/issues/${number}`, { state: 'closed' })),
+  async review(number, comment) {
+    const made = await asOwner('POST', `/pulls/${number}/reviews`, { event: 'COMMENT', body: '', comments: [comment] });
+    const listed = (await asOwner('GET', `/pulls/${number}/reviews/${made.id}/comments`)) as unknown as Record<string, any>[];
+    return { review: made.id, comment: listed[0]!.id };
+  },
+  ready: async number => await asGraphQL('mutation Ready($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { clientMutationId } }', number),
+  draft: async number => await asGraphQL('mutation Draft($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { clientMutationId } }', number),
 };
+
+/** A GraphQL mutation on a pull request, which GitHub offers only there, as the owner of the token. */
+async function asGraphQL(query: string, number: number): Promise<void> {
+  const { node_id: id } = await asOwner('GET', `/pulls/${number}`);
+  const answer = await fetch('https://api.github.com/graphql', {
+    method: 'POST', redirect: 'manual',
+    headers: { authorization: `Bearer ${(await tokens(named))!}`, 'content-type': 'application/json', 'user-agent': 'willy-wozka-software-factory-tests' },
+    body: JSON.stringify({ query, variables: { id } }),
+  });
+  const { errors } = (await answer.json()) as { errors?: unknown[] };
+  if (!answer.ok || (errors?.length ?? 0) > 0) throw new Error(`A GraphQL call on pull request ${number} failed: GitHub answered ${answer.status}`);
+}
 
 export function realGitHub(): GitHubPlace {
   const { url } = onGitHub(named);

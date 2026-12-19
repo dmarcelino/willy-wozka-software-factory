@@ -1,7 +1,10 @@
 #!/bin/bash
 # Stands in for Archon in the tests. Understands only what the factory uses. The @...@ parts are
 # filled in by test/stand-ins.ts. The "database" is a text file with the lines
-#   schema=<number>   hold=<reason>   run=<id>|<workflow>|<status>|<folder>|<pid>
+#   schema=<number>   hold=<reason>   run=<id>|<workflow>|<status>|<folder>|<pid>   project=<kind>|<key>|<folder>
+# A project is made at a project's first run, as the real Archon makes it (e2e/engine.test.ts, "Archon's project
+# folders"): workspaces/_local/<name>/ with a link `source` to a git folder, or workspaces/_folder/<name>/ without one for
+# a folder run with --folder; <name> is the folder's name, with -2, -3 when it is taken.
 # A run with --workflow-source runs in the foreground, as the engine starts it: it runs $ARCHON_HOME/steps/<workflow>
 # in the folder, when there is one, and ends with the status in $ARCHON_HOME/final-status, when there is one. With
 # $ARCHON_HOME/delay, it waits that many seconds before it lists the run, and says so with $ARCHON_HOME/started.
@@ -21,6 +24,16 @@ locked() {
 add_run() { echo "run=$1|$2|$3|$4|$5" >> "$db"; }
 set_status() { sed -i '' "s/^run=$1|\([^|]*\)|[^|]*|/run=$1|\1|$2|/" "$db"; }
 field() { sed -n "s/^run=$1|//p" "$db" | cut -d'|' -f"$2"; }
+add_project() {
+  local folder="$1" kind="$2" owner name key n=1
+  grep -q "^project=[^|]*|[^|]*|$folder\$" "$db" && return 0
+  owner=_local; [ "$kind" = folder ] && owner=_folder
+  name="$(basename "$folder")"; key="$owner/$name"
+  while grep -q "^project=[^|]*|$key|" "$db"; do n=$((n + 1)); key="$owner/$name-$n"; done
+  echo "project=$kind|$key|$folder" >> "$db"
+  mkdir -p "$ARCHON_HOME/workspaces/$key/logs" "$ARCHON_HOME/workspaces/$key/artifacts/runs"
+  [ "$kind" = folder ] || ln -s "$folder" "$ARCHON_HOME/workspaces/$key/source"
+}
 
 open_data() {
   mkdir -p "$ARCHON_HOME"
@@ -75,6 +88,8 @@ case "$1 ${2:-}" in
       trap 'trap - INT TERM; [ -z "$id" ] || locked set_status "$id" failed; kill -KILL -- -$$' INT TERM
       # Archon takes a moment before the run is listed.
       if [ -f "$ARCHON_HOME/delay" ]; then touch "$ARCHON_HOME/started"; sleep "$(cat "$ARCHON_HOME/delay")"; fi
+      kind=repo; [[ "$args " == *" --folder "* ]] && kind=folder
+      locked add_project "$repo" "$kind"
       id="$(uuidgen | tr 'A-Z' 'a-z')"
       locked add_run "$id" "$3" running "$repo" "$$"
       code=0
@@ -94,6 +109,14 @@ case "$1 ${2:-}" in
       [ "$BREAK" != "step" ] || { echo "run=1|$3|failed" >> "$db"; echo "the step failed"; exit 1; }
       echo "done" > "$repo/wozka-host-step.txt"; echo "run=1|$3|completed" >> "$db"
     fi ;;
+  "project list")
+    open_data
+    list=""
+    while IFS='|' read -r kind key folder; do
+      [ -n "$kind" ] || continue
+      list="$list${list:+, }{\"name\": \"$(basename "$key")\", \"kind\": \"$kind\", \"key\": \"$key\", \"default_cwd\": \"$folder\"}"
+    done <<< "$(sed -n 's/^project=//p' "$db")"
+    printf '{"projects": [%s]}\n' "$list" ;;
   "workflow get")
     open_data
     status="$(field "$3" 2)"

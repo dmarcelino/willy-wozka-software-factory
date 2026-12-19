@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { DEFAULT_LIMITS, type Limits } from '../config/machine.ts';
-import { countIn } from './breaker.ts';
-import { setAsideCausedBy } from './events.ts';
+import { countIn, type Paused } from './breaker.ts';
+import { OWN_ID, setAsideCausedBy } from './events.ts';
 import { assertSha256, now, type Store } from './store.ts';
 import { type Ref, ticketId } from './tickets.ts';
 
@@ -14,14 +14,19 @@ export interface Announcement {
 }
 
 /**
- * Records the fingerprint of a comment. Call it before posting. It counts for the circuit breaker, and throws `Paused`
- * and records nothing when the ticket is paused or the comment would go over a limit. Only the notice of a pause is
- * not counted, and is recorded while the ticket is paused.
+ * An announcement that is not counted, and is recorded while the ticket is paused: the notice of a pause, the comments
+ * of the close stage, and each reply of a step that was counted once (`countRepliesStep`).
  */
-export function announceComment(store: Store, { ticket, thread, fingerprint }: Announcement, limits: Limits | 'notice' = DEFAULT_LIMITS): void {
+export const UNCOUNTED = 'uncounted';
+
+/**
+ * Records the fingerprint of a comment. Call it before posting. It counts for the circuit breaker, and throws `Paused`
+ * and records nothing when the ticket is paused or the comment would go over a limit, unless it is `UNCOUNTED`.
+ */
+export function announceComment(store: Store, { ticket, thread, fingerprint }: Announcement, limits: Limits | typeof UNCOUNTED = DEFAULT_LIMITS): void {
   assertSha256(fingerprint);
   const paused = store.transaction(db => {
-    const refused = limits === 'notice' ? undefined : countIn(db, ticket, 'comment', limits);
+    const refused = limits === UNCOUNTED ? undefined : countIn(db, ticket, 'comment', limits);
     // Refused, the transaction still ends normally: a pause that the count caused is kept.
     if (refused !== undefined) return refused;
     db.run('INSERT INTO announced_comment (ticket_id, tracker, key, fingerprint, announced_at) VALUES (?, ?, ?, ?, ?)', [
@@ -34,12 +39,20 @@ export function announceComment(store: Store, { ticket, thread, fingerprint }: A
 
 /**
  * Records the id of a comment that was posted. The id has to be unique within the thread's tracker. An event that the
- * poller made of the comment meanwhile, taking it for the developer's, is set aside in the same transaction.
+ * poller made of the comment meanwhile, taking it for the developer's, is set aside in the same transaction. With
+ * `review`, the id of the review GitHub made for a reply in a review comment's thread is recorded with it, and the
+ * events it caused are set aside too: one announcement, two ids.
  */
-export function confirmComment(store: Store, { ticket, thread, fingerprint }: Announcement, commentId: string): void {
+export function confirmComment(store: Store, { ticket, thread, fingerprint }: Announcement, commentId: string, review?: string): void {
   assertSha256(fingerprint);
+  assertOwnId(commentId);
+  if (review !== undefined && !/^review-[1-9]\d{0,18}$/.test(review)) throw new Error('This is not the id of a review, so it was not recorded');
   store.transaction(db => {
     setAsideCausedBy(db, thread.tracker, commentId);
+    if (review !== undefined) {
+      setAsideCausedBy(db, thread.tracker, review);
+      if (!isKnown(db, thread, review)) addOwn(db, thread, review, ticketId(db, ticket));
+    }
     // When it is known, it was seen before and has used up an announcement. One that is left is for another comment.
     if (isKnown(db, thread, commentId)) {
       db.run('UPDATE own_comment SET unconfirmed_key = NULL, unconfirmed_fingerprint = NULL WHERE tracker = ? AND comment_id = ?', [thread.tracker, commentId]);
@@ -47,6 +60,24 @@ export function confirmComment(store: Store, { ticket, thread, fingerprint }: An
     }
     takeAnnouncement(db, thread, fingerprint);
     addOwn(db, thread, commentId, ticketId(db, ticket));
+  });
+}
+
+/**
+ * Counts the replies of one `reply` step as one comment, once per content of its file: claims the notice `replies`
+ * with that fingerprint in the transaction that counts. Returns false when the step was counted already, as for a step
+ * repeated after a kill, and the refusal when the ticket is paused or would go over a limit: then nothing is claimed.
+ */
+export function countRepliesStep(store: Store, ticket: Ref, fingerprint: string, limits: Limits = DEFAULT_LIMITS): boolean | Paused {
+  assertSha256(fingerprint);
+  return store.transaction(db => {
+    const id = ticketId(db, ticket);
+    if (db.query("SELECT 1 FROM notice WHERE ticket_id = ? AND kind = 'replies' AND fingerprint = ?").get(id, fingerprint) !== null) return false;
+    const refused = countIn(db, ticket, 'comment', limits);
+    // Refused, the transaction still ends normally: a pause that the count caused is kept.
+    if (refused !== undefined) return refused;
+    db.run("INSERT INTO notice (ticket_id, kind, fingerprint, said_at) VALUES (?, 'replies', ?, ?)", [id, fingerprint, now()]);
+    return true;
   });
 }
 
@@ -130,7 +161,13 @@ function takeAnnouncement(db: Database, { tracker, key }: Ref, fingerprint: stri
 
 /** With `seen`, the fingerprint it was recognised by, until a step confirms it. */
 function addOwn(db: Database, { tracker, key }: Ref, commentId: string, ticket: number, seen?: string): void {
+  assertOwnId(commentId);
   db.run('INSERT INTO own_comment (tracker, comment_id, ticket_id, unconfirmed_key, unconfirmed_fingerprint) VALUES (?, ?, ?, ?, ?)', [
     tracker, commentId, ticket, seen === undefined ? null : key, seen ?? null,
   ]);
+}
+
+/** Refuses anything but the id of a comment, a review comment or a review. Does not repeat what it got. */
+function assertOwnId(id: string): void {
+  if (!OWN_ID.test(id)) throw new Error('This is not the id of a comment, so it was not recorded');
 }

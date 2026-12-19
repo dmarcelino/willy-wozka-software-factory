@@ -2,10 +2,15 @@ import { readRunSettings } from '../config/machine.ts';
 import { EngineRefused, type StartResult, TRIAGE_WORKFLOW } from '../engine/engine.ts';
 import { NotApproved } from '../guard/guard.ts';
 import { readRecord } from '../poller/thread.ts';
-import { eventIn, newEvents, newCommentsAfterFailedWork, type RecordedEvent } from '../state/events.ts';
+import { closedWithoutMerge, closeTicket, type Closed, ENDING, endsTicket, startOver, STARTING_OVER } from '../close/close.ts';
+import { eventIn, eventsOf, finishEventIn, newEvents, newCommentsAfterFailedWork, newEventsOfReview, type RecordedEvent } from '../state/events.ts';
 import { isTicketNoticeSaid } from '../state/notices.ts';
 import { failedWorkRuns, latestRun, routedRun, type RunRecord, runningRuns, waitingRuns } from '../state/runs.ts';
-import { findTicket, type Ref, ticketId } from '../state/tickets.ts';
+import type { Store } from '../state/store.ts';
+import { threadsOf } from '../state/threads.ts';
+import { findTicket, moveTicketIn, type Ref, type Stage, ticketId } from '../state/tickets.ts';
+import { prepareReviewFix } from '../review/input.ts';
+import { REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
 import { endClosed, tellHeldBack, triage, type Triaged, type TriageOptions } from '../triage/triage.ts';
 import { prepareWork } from '../work/input.ts';
 import { isWorkFailedTold, tellWorkFailed, workFailed, workRefused, workStopped } from '../work/notices.ts';
@@ -30,6 +35,13 @@ type Step =
   | { kind: 'continue'; run: RunRecord; workflow: string }
   | { kind: 'again'; event: RecordedEvent; covers: number[]; workflow: string }
   | { kind: 'close'; event: RecordedEvent }
+  /** A merge or a close of the issue of a ticket at work: the close stage. */
+  | { kind: 'end'; events: RecordedEvent[] }
+  /** A pull request closed without a merge: the ticket starts over. */
+  | { kind: 'over'; event: RecordedEvent }
+  /** Events that start nothing and are done: a draft marked ready moves the ticket from `build` to `review`. */
+  | { kind: 'done'; events: RecordedEvent[]; ready: boolean }
+  | { kind: 'fix'; event: RecordedEvent; covers: number[] }
   | { kind: 'held-back' }
   | { kind: 'work-failed'; run: RunRecord };
 
@@ -40,6 +52,8 @@ export class Dispatcher {
   private readonly running = new Map<string, { done: Promise<void>; run: boolean }>();
   /** What was said once: a refusal per ticket and message, a pull request per ticket. */
   private readonly said = new Set<string>();
+  /** The tickets whose active run was asked to end because the ticket closed. */
+  private readonly cancelled = new Set<string>();
   private stopping = false;
 
   constructor(private readonly options: DispatchOptions) {}
@@ -79,7 +93,10 @@ export class Dispatcher {
       return;
     }
     for (const [ticket, events] of tickets) {
-      if (this.running.has(keyOf(ticket))) continue;
+      if (this.running.has(keyOf(ticket))) {
+        this.cancelOnClose(ticket, events);
+        continue;
+      }
       let step: Step | undefined;
       try {
         step = this.stepFor(ticket, events);
@@ -90,7 +107,7 @@ export class Dispatcher {
         continue;
       }
       if (step === undefined) continue;
-      const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again';
+      const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again' || step.kind === 'fix';
       if (run && runs() + others >= parallel) continue;
       this.launch(ticket, step, run);
     }
@@ -130,6 +147,12 @@ export class Dispatcher {
     for (const event of newEvents(store, NEW_EVENTS, ['triage', 'questions'])) add(event.ticket).events.push(event);
     // In `spec` and `build` only for tickets whose work failed: a comment there starts it again.
     for (const event of newCommentsAfterFailedWork(store, NEW_EVENTS, TRIAGE_WORKFLOW)) add(event.ticket).events.push(event);
+    // In `review` all; before it only merges, closes and drafts marked ready. An event is in one list at most, but a
+    // ticket's comment after failed work can be in both: each event once.
+    for (const event of newEventsOfReview(store, NEW_EVENTS)) {
+      const known = add(event.ticket);
+      if (!known.events.some(({ id }) => id === event.id)) known.events.push(event);
+    }
     for (const { run } of waitingRuns(store)) add(run.ticket);
     // A failed run whose notice could not be posted: it is tried again.
     for (const run of failedWorkRuns(store, TRIAGE_WORKFLOW)) if (!isWorkFailedTold(this.options, run)) add(run.ticket);
@@ -145,6 +168,8 @@ export class Dispatcher {
       this.sayOnce(`pull request ${keyOf(ticket)}`, `${ticket.tracker} #${ticket.key}: a pull request. The factory does not work on pull requests yet, so its events wait.`);
       return undefined;
     }
+    // An ended ticket starts nothing, also not a run that waited when it ended.
+    if (stage === undefined || stage === 'ended') return undefined;
     const latest = latestRun(store, ticket);
     const waiting = latest === undefined ? undefined : waitingRuns(store).find(({ run }) => run.id === latest.id);
     if (stage === 'triage' || stage === 'questions') {
@@ -163,8 +188,26 @@ export class Dispatcher {
       if (record !== undefined && record.heldBack.length > 0 && !isTicketNoticeSaid(store, ticket, 'held-back')) return { kind: 'held-back' };
       return undefined;
     }
+    // A close comes first: before a run that waits is continued, a fix run starts or the work starts again.
+    const { current, stale } = ofLatestPull(store, ticket, events);
+    const closing = closingStep(stage, current);
+    if (closing !== undefined) return closing;
+    // Of a pull request before the latest: it says nothing about the work now.
+    if (stale.length > 0 && (stage === 'build' || stage === 'review')) return { kind: 'done', events: stale, ready: false };
+    const ready = current.filter(({ kind }) => kind === 'ready');
+    if (ready.length > 0 && (stage === 'build' || stage === 'review')) return { kind: 'done', events: ready, ready: stage === 'build' };
     // A routed ticket, or a run for work that was stopped: the same event, continued.
     if (waiting !== undefined && waiting.workflow !== TRIAGE_WORKFLOW) return { kind: 'continue', ...waiting };
+    if (stage === 'review') {
+      // A trigger again starts nothing either: the ticket is at work.
+      const approvals = events.filter(({ kind }) => kind === 'approval' || kind === 'triggered');
+      if (approvals.length > 0) return { kind: 'done', events: approvals, ready: false };
+      // The newest review or comment, for all of them: the agent reads them all in the record.
+      const asked = events.filter(({ kind }) => kind === 'review' || kind === 'comment');
+      if (asked.length > 0) return { kind: 'fix', event: asked.at(-1)!, covers: asked.slice(0, -1).map(({ id }) => id) };
+      if (latest?.workflow === REVIEW_FIX_WORKFLOW && workFailed(latest) && !isWorkFailedTold(this.options, latest)) return { kind: 'work-failed', run: latest };
+      return undefined;
+    }
     if ((stage !== 'spec' && stage !== 'build') || latest === undefined || latest.workflow === TRIAGE_WORKFLOW || !workStopped(latest)) return undefined;
     // Work that failed, or was refused for files that wait for approval: the newest comment since starts the routed workflow again, for all of them.
     const comments = events.filter(({ kind }) => kind === 'comment');
@@ -207,7 +250,24 @@ export class Dispatcher {
       await this.tellFailed(step.run);
       return;
     }
-    const workflow = step.kind === 'triage' ? TRIAGE_WORKFLOW : step.workflow;
+    if (step.kind === 'end' || step.kind === 'over') {
+      const close = { ...this.options, say: (line: string) => this.options.err(line) };
+      const closed = step.kind === 'end' ? await closeTicket(close, ticket, step.events) : await startOver(close, ticket, step.event);
+      const line = closedLine(step, closed);
+      if (line !== undefined) out(`${at}: ${line}`);
+      this.cancelled.delete(keyOf(ticket));
+      return;
+    }
+    if (step.kind === 'done') {
+      const { store } = this.options;
+      store.transaction(db => {
+        for (const event of step.events) finishEventIn(db, event.id);
+        if (step.ready) moveTicketIn(db, ticket, 'build', 'review');
+      });
+      if (step.ready) out(`${at}: its pull request was marked ready for review, so the ticket is in review`);
+      return;
+    }
+    const workflow = step.kind === 'triage' ? TRIAGE_WORKFLOW : step.kind === 'fix' ? REVIEW_FIX_WORKFLOW : step.workflow;
     const admitted = (run: number) => {
       this.forget(ticket);
       out(`${at}: ${workflow} started (run ${run})`);
@@ -222,10 +282,15 @@ export class Dispatcher {
     const record = readRecord(this.options, ticket);
     const { store, layout } = this.options;
     const which = step.kind === 'continue' ? { event: step.run.event!, continues: step.run.id } : { event: step.event.id, covers: step.covers };
+    // A fix run's agent is told what started it: the events it is for and covers, by the ids of what caused them.
+    const fixing = workflow === REVIEW_FIX_WORKFLOW;
+    const startedBy =
+      step.kind === 'fix' ? [step.event, ...step.covers.map(id => store.transaction(db => eventIn(db, id)))] : fixing && step.kind === 'continue' ? coveredBy(store, ticket, step.run) : [];
+    const started = startedBy.flatMap(event => (event?.comment === undefined ? [] : [event.comment]));
     const start = await this.options.engine.start({
       ...which, workflow, admitted, wish: { repo: ticket.tracker, title: record?.title ?? `Ticket ${ticket.key}` },
       // What the run's agents read: the ticket as last vouched. A throw fails the run before Archon starts.
-      prepare: worktree => prepareWork({ store, layout }, ticket, worktree.folder, workflow),
+      prepare: worktree => (fixing ? prepareReviewFix({ store, layout }, ticket, worktree.folder, workflow, started) : prepareWork({ store, layout }, ticket, worktree.folder, workflow)),
     });
     const line = endedLine(workflow, start);
     if (line !== undefined) out(`${at}: ${line}`);
@@ -248,6 +313,22 @@ export class Dispatcher {
     }
   }
 
+  /**
+   * A ticket that this dispatcher runs something for, with a new merge or close: its run is cancelled, once, and the next
+   * pass after it ended closes the ticket or starts it over.
+   */
+  private cancelOnClose(ticket: Ref, events: RecordedEvent[]): void {
+    const key = keyOf(ticket);
+    const { current } = ofLatestPull(this.options.store, ticket, events);
+    if (this.cancelled.has(key) || closingStep(findTicket(this.options.store, ticket)?.stage, current) === undefined) return;
+    this.cancelled.add(key);
+    this.options.err(`${ticket.tracker} #${ticket.key}: closed on GitHub, so its run is cancelled`);
+    this.options.engine.cancel(ticket).catch((error: Error) => {
+      this.cancelled.delete(key);
+      this.options.err(`${ticket.tracker} #${ticket.key}: its run could not be cancelled. ${error.message}`);
+    });
+  }
+
   /** Posts the notice of a failed run. When it cannot be posted, that is said once, and the next passes try again. */
   private async tellFailed(run: RunRecord): Promise<void> {
     const notPosted = await tellWorkFailed(this.options, run);
@@ -268,6 +349,54 @@ export class Dispatcher {
 }
 
 const keyOf = ({ tracker, key }: Ref): string => `${tracker}#${key}`;
+
+/**
+ * What a fix run that is continued was started for: its event, and the reviews and comments it covered then, which are
+ * those done after the event of the fix run before it. The store does not link covered events to their run.
+ */
+function coveredBy(store: Store, ticket: Ref, run: RunRecord): RecordedEvent[] {
+  const event = run.event!;
+  const earlier = store.transaction(db =>
+    db
+      .query<{ event: number | null }, [string, string, string, number]>(
+        'SELECT max(event_id) AS event FROM run WHERE ticket_id = (SELECT id FROM ticket WHERE tracker = ? AND key = ?) AND workflow = ? AND event_id < ?'
+      )
+      .get(ticket.tracker, ticket.key, REVIEW_FIX_WORKFLOW, event)?.event ?? 0
+  );
+  return eventsOf(store, ticket).filter(
+    ({ id, kind, state }) => id === event || (id > earlier && id < event && state === 'done' && (kind === 'review' || kind === 'comment'))
+  );
+}
+
+/**
+ * The closes without a merge and the drafts marked ready of the ticket's latest pull request, with every other event
+ * (`current`), apart from those of an earlier pull request (`stale`), which must not start a ticket over that has a new one.
+ */
+function ofLatestPull(store: Store, ticket: Ref, events: RecordedEvent[]): { current: RecordedEvent[]; stale: RecordedEvent[] } {
+  const pull = threadsOf(store, ticket).filter(({ kind }) => kind === 'pull-request').at(-1)?.key;
+  const isStale = ({ kind, thread }: RecordedEvent) => (kind === 'closed' || kind === 'ready') && thread !== pull;
+  return { current: events.filter(event => !isStale(event)), stale: events.filter(isStale) };
+}
+
+/** The close stage's row: a merge or a close of the issue ends a ticket at work, a pull request closed without a merge in `build` or `review` starts it over. */
+function closingStep(stage: Stage | undefined, events: RecordedEvent[]): Step | undefined {
+  if (stage === undefined) return undefined;
+  const closes = events.filter(({ kind }) => kind === 'merged' || kind === 'ticket-closed' || kind === 'closed');
+  if (ENDING.includes(stage) && endsTicket(closes)) return { kind: 'end', events: closes };
+  const closed = closedWithoutMerge(closes);
+  if (closed !== undefined && STARTING_OVER.includes(stage)) return { kind: 'over', event: closed };
+  return undefined;
+}
+
+/** The end of a ticket, or its start over, in words. */
+function closedLine(step: { kind: 'end'; events: RecordedEvent[] } | { kind: 'over' }, closed: Closed): string | undefined {
+  if (closed.result === 'nothing') return undefined;
+  const removed = 'its sandbox, worktree and Archon\'s folders were removed';
+  if (step.kind === 'over') return `its pull request was closed without a merge, so ${removed}, and the ticket starts over in questions`;
+  const why = step.events.some(({ kind }) => kind === 'merged') ? 'merged' : 'its issue was closed';
+  const pulls = closed.closedPullRequests.length === 0 ? '' : `, pull request ${closed.closedPullRequests.map(n => `#${n}`).join(', ')} closed`;
+  return `${why}, so the ticket ended${pulls}: ${removed}`;
+}
 
 /** The end of a triage, in words. Never a text of the ticket or of an agent. */
 function triagedLine(triaged: Triaged): string | undefined {

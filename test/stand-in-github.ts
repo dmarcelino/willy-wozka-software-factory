@@ -64,7 +64,7 @@ export interface Issue {
 }
 export interface IssueEvent {
   id: number;
-  event: 'labeled' | 'unlabeled' | 'assigned' | 'unassigned' | 'closed' | 'reopened' | 'merged';
+  event: 'labeled' | 'unlabeled' | 'assigned' | 'unassigned' | 'closed' | 'reopened' | 'merged' | 'ready_for_review' | 'convert_to_draft';
   actor: Person | null;
   number: number;
   label?: string;
@@ -78,6 +78,23 @@ export interface Review {
   state: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | 'DISMISSED' | 'PENDING';
   commit_id: string;
   submitted_at?: string;
+  /** Its text, empty for a review that is only its comments. */
+  body: string;
+}
+
+/** A comment of a review, on a line of a file. A reply in its thread names the first comment of the thread. */
+export interface ReviewComment {
+  id: number;
+  /** The pull request. */
+  number: number;
+  review: number;
+  in_reply_to_id?: number;
+  path: string;
+  line: number;
+  body: string;
+  user: Person;
+  created_at: string;
+  updated_at: string;
 }
 
 /** What a test does on GitHub, as a person given by login. */
@@ -90,7 +107,14 @@ export interface Acts {
   comment(number: number, body: string, by: string): Posted;
   edit(commentId: number, body: string): void;
   editIssue(number: number, fields: { title?: string; body?: string }): void;
-  review(number: number, by: string, state?: Review['state']): Promise<Review>;
+  /** A review with its text and its comments on lines. */
+  review(number: number, by: string, state?: Review['state'], more?: { body?: string; comments?: { path: string; line: number; body: string }[] }): Promise<Review>;
+  /** A reply in the thread of a review comment, as a person writes it on GitHub's page: in a review of its own. */
+  replyTo(number: number, commentId: number, body: string, by: string): Promise<ReviewComment>;
+  /** Marks a draft pull request ready for review. */
+  ready(number: number, by: string): void;
+  /** Converts a pull request to a draft. */
+  draft(number: number, by: string): void;
   merge(number: number, by: string): void;
   close(number: number, by: string): void;
   reopen(number: number, by: string): void;
@@ -134,6 +158,11 @@ export interface StandInGitHub {
   comments: Posted[];
   events: IssueEvent[];
   reviews: Review[];
+  reviewComments: ReviewComment[];
+  /** Deletes the branch of a pull request when it is merged, as a repo with "Automatically delete head branches" does. */
+  deleteMerged: boolean;
+  /** Branches that GitHub refuses to delete, as for a rule that protects them. */
+  protectedBranches: Set<string>;
   /** By login. `ana` holds `TOKEN`, `bob` is a colleague with write access, `eve` someone with read access, `ci-bot[bot]` a bot. */
   people: Map<string, Person>;
   /** Adds a person, or changes one. */
@@ -141,6 +170,8 @@ export interface StandInGitHub {
   act: Acts;
   /** The time of the stand-in's clock, which an action moves on by a second. */
   now(): string;
+  /** Sets the clock, for a test of a window around this machine's time. Times then still only grow if it is later. */
+  clockTo(at: number): void;
   /** Sent as `x-poll-interval` with the lists, when set. */
   pollInterval: number | undefined;
   /** Lists the repo's events oldest first, as GitHub does not promise it will not. */
@@ -181,7 +212,9 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   const commitOf = async (ref: string) => (await git.run(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { accept: [0, 1] })).stdout.trim();
 
   const [pulls, comments, files, requests, answered]: [Pull[], Posted[], StandInGitHub['files'], string[], string[]] = [[], [], new Map(), [], []];
-  const [issues, events, reviews]: [Issue[], IssueEvent[], Review[]] = [[], [], []];
+  const [issues, events, reviews, reviewComments]: [Issue[], IssueEvent[], Review[], ReviewComment[]] = [[], [], [], []];
+  let deleteMerged = false;
+  const protectedBranches = new Set<string>();
   const boards: Board[] = [];
   let boardId = 0;
   const board = (title: string, options: string[] = []): Board => {
@@ -201,7 +234,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     on.items.push(item);
     return item;
   };
-  let [number, id, issueId, eventId, reviewId, personId] = [100, 5000, 70_000, 9000, 3000, 500];
+  let [number, id, issueId, eventId, reviewId, personId, reviewCommentId] = [100, 5000, 70_000, 9000, 3000, 500, 8000];
   let clock = Date.parse('2026-01-05T08:00:00Z');
   const tick = () => new Date((clock += 1000)).toISOString().replace('.000Z', 'Z');
   const people = new Map<string, Person>();
@@ -304,17 +337,33 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     editIssue(n, fields) {
       Object.assign(thread(n), fields, { updated_at: tick() });
     },
-    async review(n, by, state = 'COMMENTED') {
+    async review(n, by, state = 'COMMENTED', { body = '', comments: lines = [] } = {}) {
       const pull = pulls.find(pull => pull.number === n)!;
-      const made: Review = { id: ++reviewId, number: n, user: who(by), state, commit_id: await headOf(pull), ...(state !== 'PENDING' && { submitted_at: tick() }) };
+      const made: Review = { id: ++reviewId, number: n, user: who(by), state, commit_id: await headOf(pull), body, ...(state !== 'PENDING' && { submitted_at: tick() }) };
       reviews.push(made);
+      for (const line of lines) {
+        const at = tick();
+        reviewComments.push({ id: ++reviewCommentId, number: n, review: made.id, ...line, user: who(by), created_at: at, updated_at: at });
+      }
       return made;
+    },
+    async replyTo(n, commentId, body, by) {
+      return await replyIn(n, commentId, body, who(by));
+    },
+    ready(n, by) {
+      pulls.find(pull => pull.number === n)!.draft = false;
+      happen(n, 'ready_for_review', who(by));
+    },
+    draft(n, by) {
+      pulls.find(pull => pull.number === n)!.draft = true;
+      happen(n, 'convert_to_draft', who(by));
     },
     merge(n, by) {
       const pull = pulls.find(pull => pull.number === n)!;
       Object.assign(pull, { state: 'closed', merged: true });
       happen(n, 'merged', who(by));
       happen(n, 'closed', who(by));
+      if (deleteMerged) Bun.spawnSync(['/usr/bin/git', '--git-dir', dir, 'update-ref', '-d', `refs/heads/${pull.head}`], { env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
     },
     close(n, by) {
       thread(n).state = 'closed';
@@ -334,6 +383,28 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     },
   };
   const refusal = (status: number, message: string, more = {}) => Response.json({ message, ...more }, { status });
+  /**
+   * A reply in the thread of a review comment. As GitHub is expected to do it (design decision 6 of the change
+   * review-loop-and-close, to be looked at with the real GitHub): a new review by the one who replies, holding the reply,
+   * which names the first comment of the thread.
+   */
+  const replyIn = async (n: number, to: number, body: string, by: Person): Promise<ReviewComment> => {
+    const pull = pulls.find(pull => pull.number === n)!;
+    const target = reviewComments.find(comment => comment.id === to && comment.number === n)!;
+    const review: Review = { id: ++reviewId, number: n, user: by, state: 'COMMENTED', commit_id: await headOf(pull), body: '', submitted_at: tick() };
+    reviews.push(review);
+    const at = tick();
+    const reply: ReviewComment = {
+      id: ++reviewCommentId, number: n, review: review.id, in_reply_to_id: target.in_reply_to_id ?? target.id, path: target.path, line: target.line, body, user: by, created_at: at, updated_at: at,
+    };
+    reviewComments.push(reply);
+    return reply;
+  };
+  const shownReviewComment = (comment: ReviewComment) => ({
+    id: comment.id, pull_request_review_id: comment.review, ...(comment.in_reply_to_id !== undefined && { in_reply_to_id: comment.in_reply_to_id }), path: comment.path, line: comment.line,
+    body: comment.body, user: userOf(comment.user), created_at: comment.created_at, updated_at: comment.updated_at,
+    pull_request_url: `https://api.github.com/repos/${name}/pulls/${comment.number}`, author_association: comment.user.permission === 'none' ? 'NONE' : 'MEMBER',
+  });
   const signedIn = (request: Request) => [`Bearer ${TOKEN}`, `Basic ${Buffer.from(`x-access-token:${TOKEN}`).toString('base64')}`].includes(request.headers.get('authorization') ?? '');
   const shown = (pull: Pull, sha = '') => ({
     id: pull.id, number: pull.number, html_url: `https://github.com/${name}/pull/${pull.number}`, state: pull.state, draft: pull.draft, title: pull.title, body: pull.body,
@@ -360,12 +431,13 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       if (issue[2] === '/comments') return listed(request, path, query, comments.filter(comment => comment.number === n).map(shownComment));
       return Response.json(shownIssue(thread(n)));
     }
-    const pull = /^\/pulls\/(\d+)(\/reviews)?$/.exec(sub);
+    const pull = /^\/pulls\/(\d+)(\/reviews|\/comments)?$/.exec(sub);
     if (pull !== null) {
       const found = pulls.find(item => item.number === Number(pull[1]));
       if (found === undefined) return refusal(404, 'Not Found');
       if (pull[2] === undefined) return Response.json(shown(found, await headOf(found)));
-      const shownReview = ({ id, user, state, commit_id, submitted_at }: Review) => ({ id, user: userOf(user), state, commit_id, ...(submitted_at !== undefined && { submitted_at }) });
+      if (pull[2] === '/comments') return listed(request, path, query, reviewComments.filter(comment => comment.number === found.number).map(shownReviewComment));
+      const shownReview = ({ id, user, state, commit_id, submitted_at, body }: Review) => ({ id, user: userOf(user), state, commit_id, body, ...(submitted_at !== undefined && { submitted_at }) });
       return listed(request, path, query, reviews.filter(review => review.number === found.number).map(shownReview));
     }
     const rights = /^\/collaborators\/([^/]+)\/permission$/.exec(sub);
@@ -420,6 +492,28 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     if (comment !== null) {
       const posted = act.comment(Number(comment[1]), String(body.body), developer.login);
       return Response.json(shownComment(posted), { status: 201 });
+    }
+    const replying = /^POST \/pulls\/(\d+)\/comments\/(\d+)\/replies$/.exec(call);
+    if (replying !== null) {
+      const [n, to] = [Number(replying[1]), Number(replying[2])];
+      if (!pulls.some(pull => pull.number === n) || !reviewComments.some(other => other.id === to && other.number === n)) return refusal(404, 'Not Found');
+      return Response.json(shownReviewComment(await replyIn(n, to, String(body.body), developer)), { status: 201 });
+    }
+    const patching = /^PATCH \/pulls\/(\d+)$/.exec(call);
+    if (patching !== null) {
+      const pull = pulls.find(other => other.number === Number(patching[1]));
+      if (pull === undefined) return refusal(404, 'Not Found');
+      // Closing one that is closed already changes nothing, and is answered as any other change.
+      if (body.state === 'closed' && pull.state === 'open') act.close(pull.number, developer.login);
+      return Response.json(shown(pull, await headOf(pull)));
+    }
+    const deleting = /^DELETE \/git\/refs\/heads\/(.+)$/.exec(call);
+    if (deleting !== null) {
+      const branch = deleting[1]!.split('/').map(decodeURIComponent).join('/');
+      if (protectedBranches.has(branch)) return refusal(422, 'Cannot delete this protected branch');
+      if ((await commitOf(`refs/heads/${branch}`)) === '') return refusal(422, 'Reference does not exist');
+      await git.text(['update-ref', '-d', `refs/heads/${branch}`]);
+      return new Response(null, { status: 204 });
     }
     throw new Error(`The stand-in for GitHub has no answer for ${call}`);
   }
@@ -551,8 +645,16 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   });
   const origin = `http://127.0.0.1:${server.port}`;
   const made: StandInGitHub = {
-    dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, issues, comments, events, reviews, people, person, act, boards, board, addToBoard,
+    dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, issues, comments, events, reviews, reviewComments, people, person, act, boards, board, addToBoard,
+    protectedBranches,
+    get deleteMerged() {
+      return deleteMerged;
+    },
+    set deleteMerged(value) {
+      deleteMerged = value;
+    },
     now: () => new Date(clock).toISOString().replace('.000Z', 'Z'),
+    clockTo: (at: number) => void (clock = at),
     repoId,
     get pageAt() {
       return pageAt;

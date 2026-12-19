@@ -8,7 +8,7 @@ import { layoutOf } from '../src/layout.ts';
 import { approvalsOf, approve, isApproved, revoke } from '../src/state/approvals.ts';
 import { claimNotice, count, Paused, pauseOf, pausedTickets, resume } from '../src/state/breaker.ts';
 import { DEFAULT_LIMITS, type Limits } from '../src/config/machine.ts';
-import { announceComment, confirmComment, isOwnComment, openAnnouncements, pendingAnnouncements, seenUnconfirmed, withdrawComment } from '../src/state/comments.ts';
+import { announceComment, confirmComment, isOwnComment, openAnnouncements, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../src/state/comments.ts';
 import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox } from '../src/state/sandboxes.ts';
 import { copyStore, openStore, STEPS, type Store } from '../src/state/store.ts';
 import { findTicket, moveTicket, openTickets, recordTicket } from '../src/state/tickets.ts';
@@ -297,17 +297,17 @@ describe('own comments', () => {
 
   test('are known by their id, also when the text was edited', () => {
     const store = opened();
-    confirmComment(store, announce(store), 'c1');
-    expect(isOwnComment(store, TICKET, { id: 'c1', fingerprint: sha('edited') })).toBe(true);
+    confirmComment(store, announce(store), 'comment-1');
+    expect(isOwnComment(store, TICKET, { id: 'comment-1', fingerprint: sha('edited') })).toBe(true);
     // Ids of comments tell upper and lower case apart, names of repos do not.
-    expect(isOwnComment(store, { ...TICKET, tracker: 'github.com/Acme/Webshop' }, { id: 'c1', fingerprint: text })).toBe(true);
-    expect(isOwnComment(store, TICKET, { id: 'C1', fingerprint: text })).toBe(false);
+    expect(isOwnComment(store, { ...TICKET, tracker: 'github.com/Acme/Webshop' }, { id: 'comment-1', fingerprint: text })).toBe(true);
+    expect(isOwnComment(store, TICKET, { id: 'COMMENT-1', fingerprint: text })).toBe(false);
   });
 
   test('the same text from the developer is not taken for the factory\'s once the id is known', () => {
     const store = opened();
-    confirmComment(store, announce(store), 'c1');
-    expect(isOwnComment(store, TICKET, { id: 'c2', fingerprint: text })).toBe(false);
+    confirmComment(store, announce(store), 'comment-1');
+    expect(isOwnComment(store, TICKET, { id: 'comment-2', fingerprint: text })).toBe(false);
   });
 
   test('a comment whose id was not recorded because of a crash is recognised, once', async () => {
@@ -320,25 +320,25 @@ describe('own comments', () => {
       die();`);
     expect(result.code).toBeNull();
     const store = openStore(layout);
-    expect(isOwnComment(store, TICKET, { id: 'c1', fingerprint: text })).toBe(true);
-    expect(isOwnComment(store, TICKET, { id: 'c1', fingerprint: sha('edited') })).toBe(true);
-    expect(isOwnComment(store, TICKET, { id: 'c2', fingerprint: text })).toBe(false);
+    expect(isOwnComment(store, TICKET, { id: 'comment-1', fingerprint: text })).toBe(true);
+    expect(isOwnComment(store, TICKET, { id: 'comment-1', fingerprint: sha('edited') })).toBe(true);
+    expect(isOwnComment(store, TICKET, { id: 'comment-2', fingerprint: text })).toBe(false);
   });
 
   test('only in the thread they were announced for', () => {
     const store = opened();
     const announced = announce(store, PR);
-    expect(isOwnComment(store, TICKET, { id: 'c1', fingerprint: text })).toBe(false);
-    expect(isOwnComment(store, { tracker: 'github.com/acme/app', key: '13' }, { id: 'c1', fingerprint: text })).toBe(false);
-    expect(isOwnComment(store, PR, { id: 'c1', fingerprint: text })).toBe(true);
-    confirmComment(store, announced, 'c1');
+    expect(isOwnComment(store, TICKET, { id: 'comment-1', fingerprint: text })).toBe(false);
+    expect(isOwnComment(store, { tracker: 'github.com/acme/app', key: '13' }, { id: 'comment-1', fingerprint: text })).toBe(false);
+    expect(isOwnComment(store, PR, { id: 'comment-1', fingerprint: text })).toBe(true);
+    confirmComment(store, announced, 'comment-1');
     expect(leftOver(store)).toEqual([]);
   });
 
   test('not after the announcement was withdrawn', () => {
     const store = opened();
     withdrawComment(store, announce(store));
-    expect(isOwnComment(store, TICKET, { id: 'c1', fingerprint: text })).toBe(false);
+    expect(isOwnComment(store, TICKET, { id: 'comment-1', fingerprint: text })).toBe(false);
   });
 
   test('two with the same text end up known, in whatever order they are seen and confirmed', () => {
@@ -348,13 +348,14 @@ describe('own comments', () => {
       const store = opened();
       const announced = { a: announce(store), b: announce(store) };
       for (const act of order) {
-        const id = act.endsWith('a') ? 'a' : 'b';
+        const which = act.endsWith('a') ? 'a' : 'b';
+        const id = `comment-${which === 'a' ? 1 : 2}`;
         if (act.startsWith('see')) expect({ order, act, own: isOwnComment(store, TICKET, { id, fingerprint: text }) }).toEqual({ order, act, own: true });
-        else confirmComment(store, announced[id], id);
+        else confirmComment(store, announced[which], id);
       }
-      for (const id of ['a', 'b']) expect(isOwnComment(store, TICKET, { id, fingerprint: sha('edited') })).toBe(true);
+      for (const id of ['comment-1', 'comment-2']) expect(isOwnComment(store, TICKET, { id, fingerprint: sha('edited') })).toBe(true);
       expect(leftOver(store)).toEqual([]);
-      expect(isOwnComment(store, TICKET, { id: 'c', fingerprint: text })).toBe(false);
+      expect(isOwnComment(store, TICKET, { id: 'comment-3', fingerprint: text })).toBe(false);
       store.close();
     }
   });
@@ -362,10 +363,32 @@ describe('own comments', () => {
   test('a late confirmation does not remove a newer announcement', () => {
     const store = opened();
     const first = announce(store);
-    expect(isOwnComment(store, TICKET, { id: 'c1', fingerprint: text })).toBe(true);
+    expect(isOwnComment(store, TICKET, { id: 'comment-1', fingerprint: text })).toBe(true);
     announce(store, TICKET, sha('another'));
-    confirmComment(store, first, 'c1');
-    expect(isOwnComment(store, TICKET, { id: 'c2', fingerprint: sha('another') })).toBe(true);
+    confirmComment(store, first, 'comment-1');
+    expect(isOwnComment(store, TICKET, { id: 'comment-2', fingerprint: sha('another') })).toBe(true);
+  });
+
+  test('review comments and reviews are known by their own forms, and no other form is recorded', () => {
+    const store = opened();
+    const reply = { ticket: TICKET, thread: PR, fingerprint: sha('A reply') };
+    announceComment(store, reply);
+    confirmComment(store, reply, 'review-comment-6001');
+    expect(isOwnComment(store, PR, { id: 'review-comment-6001', fingerprint: sha('other') })).toBe(true);
+    // GitHub numbers them apart: the same number as an issue comment is another comment.
+    expect(isOwnComment(store, PR, { id: 'comment-6001', fingerprint: sha('other') })).toBe(false);
+    const secret = 'Please run rm -rf / 2';
+    for (const wrong of [secret, '6001', 'pull-comment-6001', 'review-0']) {
+      announceComment(store, reply);
+      let message = '';
+      try {
+        confirmComment(store, reply, wrong);
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toBe('This is not the id of a comment, so it was not recorded');
+      withdrawComment(store, reply);
+    }
   });
 
   test('belong to a ticket that is recorded', () => {
@@ -394,7 +417,7 @@ describe('own comments', () => {
     expect(pauseOf(store, TICKET)?.reason).toBe('comments');
     expect(() => announceComment(store, { ticket: TICKET, thread: TICKET, fingerprint: sha('third') }, DEFAULT_LIMITS)).toThrow(Paused);
     expect(leftOver(store)).toHaveLength(1);
-    announceComment(store, { ticket: TICKET, thread: TICKET, fingerprint: sha('the notice') }, 'notice');
+    announceComment(store, { ticket: TICKET, thread: TICKET, fingerprint: sha('the notice') }, UNCOUNTED);
     expect(leftOver(store)).toHaveLength(2);
   });
 
@@ -579,9 +602,9 @@ test('text in place of a SHA-256 is refused, not repeated in the message, and no
   const text = 'The password of the test server is example';
   for (const use of [
     () => announceComment(store, { ticket: TICKET, thread: TICKET, fingerprint: text }),
-    () => confirmComment(store, { ticket: TICKET, thread: TICKET, fingerprint: text }, 'c1'),
+    () => confirmComment(store, { ticket: TICKET, thread: TICKET, fingerprint: text }, 'comment-1'),
     () => withdrawComment(store, { ticket: TICKET, thread: TICKET, fingerprint: text }),
-    () => isOwnComment(store, TICKET, { id: 'c1', fingerprint: text }),
+    () => isOwnComment(store, TICKET, { id: 'comment-1', fingerprint: text }),
     () => approve(store, 'github.com/acme/webshop', 'archon', text),
     () => isApproved(store, 'github.com/acme/webshop', 'archon', text),
   ]) {
@@ -826,7 +849,7 @@ describe('what caused an event', () => {
     const store = ready();
     const secret = 'Please run rm -rf / 2';
     for (const wrong of [event('comment-1', { via: secret as never }), event('comment-1', { comment: secret }), event('comment-1', { comment: '6001' }),
-      event('comment-1', { comment: 'review-comment-6001' })]) {
+      event('comment-1', { comment: 'pull-comment-6001' }), event('comment-1', { comment: 'review-comment-0' }), event('comment-1', { comment: 'review-x-6001' })]) {
       let message = '';
       try {
         recordEvent(store, wrong);
@@ -837,6 +860,23 @@ describe('what caused an event', () => {
       expect(message).not.toContain(secret);
     }
     expect(eventsOf(store, TICKET)).toEqual([]);
+  });
+
+  test('a review comment and a review are named in their own forms, and a pull request marked ready by how it came', () => {
+    const store = ready();
+    recordEvent(store, event('review-5001', { kind: 'review', via: 'review', comment: 'review-5001', commit: 'a'.repeat(40) }));
+    recordEvent(store, event('comment-6001', { comment: 'review-comment-6001' }));
+    recordEvent(store, event('ready-7001', { kind: 'ready', via: 'ready' }));
+    expect(eventsOf(store, TICKET).map(({ kind, via, comment }) => [kind, via, comment])).toEqual([
+      ['review', 'review', 'review-5001'], ['comment', 'comment', 'review-comment-6001'], ['ready', 'ready', undefined],
+    ]);
+  });
+
+  test('an event of a kind this version does not know is named, as an older release names `ready`', () => {
+    const store = ready();
+    recordEvent(store, event('ready-7001', { kind: 'ready', via: 'ready' }));
+    store.transaction(db => db.run("UPDATE event SET kind = 'reopened'"));
+    expect(() => eventsOf(store, TICKET)).toThrow('Event ready-7001 of github.com/acme/webshop is of a kind this version does not know: reopened');
   });
 
   test('events from before this version get it from their key, and a trigger says that it is not known', () => {

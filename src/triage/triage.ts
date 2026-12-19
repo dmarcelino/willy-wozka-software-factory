@@ -3,7 +3,7 @@ import { type Engine, EngineRefused, type StartResult, TRIAGE_WORKFLOW, type Tri
 import { NotApproved } from '../guard/guard.ts';
 import { type HostStepOptions, postOnIssue } from '../host-steps/host-steps.ts';
 import { readRecord, type ThreadRecord } from '../poller/thread.ts';
-import { endTriage } from '../sandbox/ticket-sandbox.ts';
+import { endTriage, triageCopyOf } from '../sandbox/ticket-sandbox.ts';
 import { finishEventIn, type RecordedEvent } from '../state/events.ts';
 import { claimTicketNotice, forgetTicketNotice, routeTicketIn } from '../state/notices.ts';
 import type { RoutedBy } from '../state/runs.ts';
@@ -103,7 +103,7 @@ export async function triage(options: TriageOptions, event: RecordedEvent, { cov
   const { run, error } = start;
   if (run.state === 'succeeded') {
     if (run.routedTo === null) return { result: 'questions', start };
-    await endTriage(options, ticket).catch((failure: Error) => say(`The triage sandbox of ticket ${ticket.key} of ${ticket.tracker} could not be removed: ${failure.message}`));
+    await endTriageOf(options, ticket).catch((failure: Error) => say(`The triage sandbox of ticket ${ticket.key} of ${ticket.tracker} could not be removed: ${failure.message}`));
     return { result: 'routed', workflow: run.routedTo, by: run.routedBy!, start };
   }
   if (error instanceof NotApproved) {
@@ -127,6 +127,19 @@ export async function endClosed(options: TriageOptions, event: RecordedEvent): P
     if (stage === 'triage' || stage === 'questions') moveTicketIn(db, ticket, stage, 'ended');
     finishEventIn(db, event.id);
   });
+  await endTriageOf(options, ticket);
+}
+
+/**
+ * Removes the triage sandbox of a ticket and its copy, and first Archon's project folder of the copy, while the record
+ * still names it (docs/engine.md, "What Archon keeps").
+ */
+async function endTriageOf(options: TriageOptions, ticket: Ref): Promise<void> {
+  const copy = triageCopyOf(options, ticket);
+  // A folder of Archon's left there takes room and does nothing: it is said, and the sandbox and copy still go.
+  if (copy !== undefined) {
+    await options.engine.forget([copy]).catch((error: Error) => options.say(`Archon's folder of the triage copy of ticket ${ticket.key} of ${ticket.tracker} could not be removed: ${error.message.split('\n')[0]}`));
+  }
   await endTriage(options, ticket);
 }
 

@@ -6,7 +6,12 @@ import { type RoutedBy, routeIn } from './runs.ts';
 // What the factory told a ticket once, and the route a triage chose: docs/state.md. A notice holds no text, only its
 // kind and a fingerprint of what it was about.
 
-export const NOTICE_KINDS = ['held-back', 'not-approved', 'work-failed'] as const;
+/**
+ * `replies`: a `reply` step was counted for the circuit breaker (`countRepliesStep`). `pull-request-closed`: the issue
+ * was told that a pull request was closed without a merge. `closing-pull-request`: a pull request was told that it is
+ * closed because its issue was.
+ */
+export const NOTICE_KINDS = ['held-back', 'not-approved', 'work-failed', 'replies', 'pull-request-closed', 'closing-pull-request'] as const;
 export type NoticeKind = (typeof NOTICE_KINDS)[number];
 
 const FINGERPRINT = /^(?:-|[0-9a-f]{64})$/;

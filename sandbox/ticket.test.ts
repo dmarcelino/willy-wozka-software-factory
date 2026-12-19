@@ -9,6 +9,7 @@ import { rulesOf } from '../src/sandbox-defaults.ts';
 import { PRESETS, registriesOf } from '../src/sandbox/presets.ts';
 import { EVERYTHING, rulesFor, type SiteRule } from '../src/sandbox/sites.ts';
 import { runSbx } from '../src/sbx.ts';
+import { REVIEW_FILE } from '../src/review/input.ts';
 import { CHANGE_FILE, TICKET_FILE, writeInputFile } from '../src/work/input.ts';
 import { tempDir, writeProgram } from '../test/helpers.ts';
 import { sandboxNames } from '../test/stand-ins.ts';
@@ -256,6 +257,26 @@ sudo -n python3 /tmp/again.py '${then}' && echo changed`;
       const committed = await carelessGit(at.folder, ['show', '--name-only', '--format=', 'HEAD']);
       // Control: the same file in the root of the worktree is committed.
       expect(committed.stdout.trim().split('\n').sort()).toEqual(['README.md', 'notes.md']);
+    } finally {
+      await at.end();
+    }
+  });
+
+  test('the agent of a fix run reads .wozka/in/review.json, and its .wozka/out/replies.json is not committed', async () => {
+    const at = await realFactory(sbx);
+    try {
+      await at.open();
+      // As the factory writes it before a fix run, while the sandbox is stopped.
+      writeInputFile(at.folder, REVIEW_FILE, '{"pullRequest": 34, "started": ["review-5001"]}\n');
+      const { stdout } = await at.inside(`cat .wozka/in/${REVIEW_FILE}; mkdir -p .wozka/out
+        echo '{"replies": [{"to": 9001, "text": "Done."}], "answer": "Done."}' > .wozka/out/replies.json; echo Fix > .wozka/out/commit.md
+        echo '{}' > replies.json; echo two >> README.md`);
+      expect(stdout).toBe('{"pullRequest": 34, "started": ["review-5001"]}\n');
+      expect(JSON.parse(await at.commit())).toMatchObject({ result: 'committed' });
+      const committed = await carelessGit(at.folder, ['show', '--name-only', '--format=', 'HEAD']);
+      // Control: the same file in the root of the worktree is committed.
+      expect(committed.stdout.trim().split('\n').sort()).toEqual(['README.md', 'replies.json']);
+      expect(existsSync(join(at.folder, '.wozka', 'out', 'replies.json'))).toBe(true);
     } finally {
       await at.end();
     }

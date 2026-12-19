@@ -219,7 +219,8 @@ async function create(options: WorktreeOptions, clone: Clone, ticket: Ref, folde
   await clone.assertNamesFit(start);
   await clone.fetchLfs(start);
 
-  recordWorktree(store, ticket, { repo, branch, base, folder });
+  // A branch the ticket started from is someone else's: the close never deletes it on GitHub.
+  recordWorktree(store, ticket, { repo, branch, base, folder, ownBranch: wanted.branch === undefined });
   const known = recorded(ticket, findWorktree(store, ticket));
   try {
     onStep?.('recorded');

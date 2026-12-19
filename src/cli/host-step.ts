@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { MOMENTS, type Moment } from '../config/machine.ts';
-import { commitWork, type HostStepOptions, moveStatus, openPullRequest, postComment, pushWork, updateWork } from '../host-steps/host-steps.ts';
+import { commitWork, type HostStepOptions, moveStatus, openPullRequest, postComment, postReplies, pushWork, updateWork } from '../host-steps/host-steps.ts';
 import { OUT } from '../outgoing/agent-file.ts';
 import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { findPlace } from '../sandbox/ticket-sandbox.ts';
@@ -18,18 +18,19 @@ const STEPS: Record<string, { text: boolean; options: readonly string[] }> = {
   push: { text: false, options: [] },
   'pull-request': { text: true, options: ['text', 'draft'] },
   comment: { text: true, options: ['text', 'pull-request'] },
+  reply: { text: true, options: ['text'] },
   status: { text: false, options: ['to'] },
 };
 
 /** Only tests take a repo from elsewhere than GitHub. */
 export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tokens' | 'address'> = {}): Command => command({
   name: NAME,
-  summary: 'Commit, update with the base branch, push, open the pull request, comment or move the status, for the ticket whose folder this is started in',
+  summary: 'Commit, update with the base branch, push, open the pull request, comment, reply to review comments or move the status, for the ticket whose folder this is started in',
   details: `The steps are ${Object.keys(STEPS).join(', ')}. Each prints its result as JSON, and fails with exit code 1 when it was refused. Workflows call it: docs/sandboxes.md.`,
   internal: true,
   arguments: [{ name: 'step', help: Object.keys(STEPS).join(', ') }],
   options: {
-    text: { type: 'string', value: 'file', help: `The text that an agent wrote, directly in ${OUT}/. The first line is the subject of the commit, or the title of the pull request` },
+    text: { type: 'string', value: 'file', help: `The text that an agent wrote, directly in ${OUT}/. The first line is the subject of the commit, or the title of the pull request. For reply, the replies as JSON` },
     draft: { type: 'boolean', help: 'Open the pull request as a draft' },
     'pull-request': { type: 'boolean', help: 'Comment on the pull request and not on the issue' },
     to: { type: 'string', value: 'moment', help: `For status: ${MOMENTS.join(' or ')}. The names of the statuses come from the machine configuration` },
@@ -80,5 +81,6 @@ async function run(step: string, options: HostStepOptions, ticket: Ref, values: 
   if (step === 'update') return await updateWork(options, ticket, { author });
   if (step === 'pull-request') return await openPullRequest(options, ticket, { text, draft: values.draft });
   if (step === 'status') return await moveStatus(options, ticket, values.to as Moment);
+  if (step === 'reply') return await postReplies(options, ticket, { text });
   return await postComment(options, ticket, { text, on: values['pull-request'] ? 'pull request' : 'issue' });
 }

@@ -178,7 +178,7 @@ A secret for a site needs a name in upper case and at least 8 characters. It wor
 
 ## Steps for GitHub
 
-A workflow commits, merges the base branch, pushes, opens the pull request, comments and moves the ticket's status with the factory's own program. It finds the ticket by the folder it runs in. An agent writes the texts, and never the command:
+A workflow commits, merges the base branch, pushes, opens the pull request, comments, replies to review comments and moves the ticket's status with the factory's own program. It finds the ticket by the folder it runs in. An agent writes the texts, and never the command:
 
 ```yaml
 name: example
@@ -208,6 +208,7 @@ nodes:
 | `push` | `result`: `pushed`, `current` or `moved`, and `commit` |
 | `pull-request --text <file> [--draft]` | `number`, `url`, and `created`: false when there was an open one already. That one is not changed. One that is no draft on GitHub moves the ticket from `build` to `review` |
 | `comment --text <file> [--pull-request]` | `id`. On the issue of the ticket, or on its pull request |
+| `reply --text <file>` | `posted`, the ids of the replies and the answer; `unanswered`, the review comments whose thread still waits for an answer; `nothing` when the file held none. The file is `replies.json` of a fix run, as JSON: [github.md](github.md#replies-to-review-comments) (`test/host-steps.test.ts`, "replies to review comments") |
 | `status --to started\|review` | `moment`, `looked` (the status names), and per Project of the issue `title`, `url`, `result` and the statuses `from` and `to`; or `nothing` with why. Call it with `started` when the workflow starts executing the spec, and with `review` once it opened the code pull request: [github.md](github.md#ticket-statuses). `started` also moves the ticket from `spec` to `build`, when the moves on the Projects did not fail |
 
 - A step that is refused ends with exit code 1 and says why, and so does a push with `moved`. Archon then does not run the steps that depend on it.

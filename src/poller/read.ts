@@ -1,13 +1,13 @@
 import type { Database } from 'bun:sqlite';
 import { type Account, commentFingerprint, type GitHub, GitHubError, type Listed, type Rights } from '../github/api.ts';
 import type { Layout } from '../layout.ts';
-import { isOwnComment, openAnnouncements } from '../state/comments.ts';
+import { isOwnComment, isOwnIn, openAnnouncements } from '../state/comments.ts';
 import { eventsOf, feedIn, feedOf, isKnownEvent, keepFeedIn, type NewEvent, recordEventIn } from '../state/events.ts';
 import type { Store } from '../state/store.ts';
 import { findThread, findThreadIn, openPullRequestsIn, recordThreadIn, setThreadOpen, type Thread } from '../state/threads.ts';
 import { openTickets, type Ref, recordTicketIn } from '../state/tickets.ts';
-import { type CommentItem, commentOf, headOf, issueEventOf, issueOf, reviewOf } from './items.ts';
-import { commentDecision, type Decision, type Labels, mayBeOwn, ownCommentId, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from './rules.ts';
+import { type CommentItem, commentOf, headOf, issueEventOf, issueOf, type ReviewItem, reviewOf } from './items.ts';
+import { commentDecision, type Decision, type Labels, mayBeOwn, ownCommentId, ownReviewId, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from './rules.ts';
 import { holdBack, readRecord, takeRecord } from './thread.ts';
 
 // One pass over one repo: docs/poller.md. It reads GitHub's lists, records what counts as events, and keeps where it
@@ -73,17 +73,17 @@ export async function readRepo(reader: RepoReader): Promise<Recorded[]> {
 }
 
 /**
- * Takes the record of each open ticket of the repo whose last trigger or comment is not the action its record names:
+ * Takes the record of each open ticket of the repo whose last trigger, comment or review is not the action its record names:
  * the thread as it stands. Also catches up after a kill between recording the event and writing the record.
  */
 async function vouchFor(pass: Pass): Promise<void> {
   const { reader } = pass;
   for (const ticket of openTickets(reader.store).filter(({ tracker }) => tracker.toLowerCase() === reader.repo.toLowerCase())) {
     // An event set aside, such as a comment of the factory's own taken for the developer's, vouches for nothing.
-    const last = eventsOf(reader.store, ticket).filter(({ kind, state }) => (kind === 'triggered' || kind === 'comment') && state !== 'set-aside').at(-1);
+    const last = eventsOf(reader.store, ticket).filter(({ kind, state }) => (kind === 'triggered' || kind === 'comment' || kind === 'review') && state !== 'set-aside').at(-1);
     if (last === undefined || readRecord(reader, ticket)?.action.key === last.key) continue;
     const by = pass.vouch.get(last.key)?.by ?? (last.actor === null ? null : { id: last.actor, login: undefined });
-    await takeRecord(reader, ticket, { key: last.key, kind: last.kind === 'triggered' ? 'triggered' : 'comment', by, at: last.happenedAt });
+    await takeRecord(reader, ticket, { key: last.key, kind: last.kind === 'triggered' ? 'triggered' : last.kind === 'review' ? 'review' : 'comment', by, at: last.happenedAt });
   }
 }
 
@@ -332,20 +332,31 @@ async function readReviews(pass: Pass): Promise<void> {
     const reviews = answer.items.map(item => reviewOf(item, number)).filter(({ id }) => id > position);
     const since = threadSince(store, thread);
     const found: Found = { events: [], open: [] };
+    const held: { ticket: Ref; review: ReviewItem }[] = [];
     let highest = position;
     for (const review of reviews) {
       // A pending review can still be submitted: it is looked at again.
       if (review.submittedAt === undefined) continue;
       highest = Math.max(highest, review.id);
-      const rights = reviewNeedsRights(review, who, since) ? await rightsOf(pass, review.author!) : undefined;
-      const decision = reviewDecision(review, since, who, rights);
+      // The review GitHub made of a reply of the factory's: known by its id once the step recorded it, and before that
+      // ignored within the unsure window, as a comment is. Before the rights: it needs no call.
+      const own = store.transaction(db => isOwnIn(db, repo, ownReviewId(review.id)));
+      const unsure = !own && mayBeOwn({ author: review.author, createdAt: review.submittedAt }, who, openAnnouncements(store, { tracker: repo, key: thread.key }));
+      const rights = !own && !unsure && reviewNeedsRights(review, who, since) ? await rightsOf(pass, review.author!) : undefined;
+      const decision = reviewDecision(review, since, who, rights, { own, unsure });
       tell(pass, decision, `${repo} review ${review.id}`, ` (review ${review.id})`);
       if (decision.result === 'event') found.events.push({ event: toEvent(pass, decision, thread.ticket, decision.commit), by: decision.actor, ticket: undefined });
+      // A review that does not count is held back in the record until the next one is taken, as a comment of others is.
+      else if (decision.result === 'ignored' && !own && !unsure) held.push({ ticket: thread.ticket, review });
     }
     // A pending review keeps its id when it is submitted, so reading stays before the first one.
     const pending = reviews.filter(({ submittedAt }) => submittedAt === undefined).map(({ id }) => id);
     const stop = pending.length === 0 ? highest : Math.min(highest, Math.min(...pending) - 1);
     record(pass, found, db => keepFeedIn(db, repo, list, { position: String(stop), etag: pending.length === 0 ? answer.etag : undefined }));
+    for (const { ticket, review } of held) {
+      const by = review.author === null ? null : { id: review.author.id, login: review.author.login };
+      holdBack(reader, ticket, { what: 'review', thread: number, id: review.id, by, at: review.submittedAt! });
+    }
   }
 }
 

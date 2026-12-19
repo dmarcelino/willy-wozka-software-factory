@@ -119,15 +119,18 @@ export function routedRun(store: Store, ticket: Ref): RunRecord | undefined {
 
 /**
  * The latest run of each ticket in `spec` or `build`, where it is a run for work, not of `triage`, that failed, reached
- * its time limit or was refused for files that wait for approval. Oldest first.
+ * its time limit or was refused for files that wait for approval; and of each ticket in `review`, where it is a run of
+ * `reviewFix` that failed or reached its time limit. Oldest first.
  */
-export function failedWorkRuns(store: Store, triage: string): RunRecord[] {
+export function failedWorkRuns(store: Store, triage: string, reviewFix = 'review-fix'): RunRecord[] {
   return store.transaction(db =>
     select(
       db,
-      `WHERE r.id = (SELECT max(o.id) FROM run o WHERE o.ticket_id = r.ticket_id) AND t.stage IN ('spec', 'build') AND r.workflow != ?
-         AND (r.state = 'failed' OR (r.state = 'interrupted' AND r.reason = 'time-limit') OR (r.state = 'refused' AND r.reason = 'not-approved')) ORDER BY r.id`,
-      [triage]
+      `WHERE r.id = (SELECT max(o.id) FROM run o WHERE o.ticket_id = r.ticket_id) AND (
+           (t.stage IN ('spec', 'build') AND r.workflow != ?
+             AND (r.state = 'failed' OR (r.state = 'interrupted' AND r.reason = 'time-limit') OR (r.state = 'refused' AND r.reason = 'not-approved')))
+        OR (t.stage = 'review' AND r.workflow = ? AND (r.state = 'failed' OR (r.state = 'interrupted' AND r.reason = 'time-limit')))) ORDER BY r.id`,
+      [triage, reviewFix]
     )
   );
 }

@@ -2,8 +2,8 @@
 // no Docker and uses no model: docs/testing.md says how to run it. A test that fails with a new Archon means that it
 // tells about its runs in another way.
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { Archon } from '../src/archon.ts';
 import { ArchonEngine, type ArchonEngineOptions } from '../src/engine/archon-engine.ts';
 import { EngineRefused } from '../src/engine/engine.ts';
@@ -11,13 +11,13 @@ import { writeSource } from '../src/engine/workflows.ts';
 import { initRepo } from '../src/git.ts';
 import { NotApproved } from '../src/guard/guard.ts';
 import { claudeProgram } from '../src/layout.ts';
-import { duringRun } from '../src/sandbox/ticket-sandbox.ts';
+import { duringRun, openTriage } from '../src/sandbox/ticket-sandbox.ts';
 import { eventsOf, newEvents, recordEvent } from '../src/state/events.ts';
 import { latestRun } from '../src/state/runs.ts';
 import type { Ref } from '../src/state/tickets.ts';
 import { tempDir, writeProgram } from '../test/helpers.ts';
 import { ticketAtGitHub } from '../test/ticket-at-github.ts';
-import { REPO, TICKET, ticketFactory, writeFiles } from '../test/ticket-factory.ts';
+import { OTHER, REPO, TICKET, ticketFactory, writeFiles } from '../test/ticket-factory.ts';
 import { installAgents } from './agent-factory.ts';
 import { PINS } from '../scripts/pins.ts';
 
@@ -160,6 +160,47 @@ describe('what the design relies on', () => {
       await Promise.all(programs.map(program => program.exited));
     }
     expect(programs.map(program => program.exitCode)).toEqual([0, 0]);
+  });
+});
+
+describe('Archon\'s project folders', () => {
+  /** Each entry of workspaces/<kind>/ in Archon's home, with where a link named `source` in it leads, unfollowed. */
+  const projects = (home: string) => {
+    const found: { kind: string; name: string; isLink: boolean; source?: string }[] = [];
+    const root = join(home, 'workspaces');
+    for (const kind of existsSync(root) ? readdirSync(root) : []) {
+      for (const name of readdirSync(join(root, kind))) {
+        const path = join(root, kind, name);
+        const isLink = lstatSync(path).isSymbolicLink();
+        const source = !isLink && lstatSync(join(path, 'source'), { throwIfNoEntry: false })?.isSymbolicLink() ? readlinkSync(join(path, 'source')) : undefined;
+        found.push({ kind, name, isLink, ...(source !== undefined && { source }) });
+      }
+    }
+    return found;
+  };
+
+  test('a worktree is a project in workspaces/_local/ with a link to it, a triage copy one in workspaces/_folder/ without; both named by project list, and removed', async () => {
+    const at = await engineFactory();
+    at.define('own', host('a', 'true'));
+    expect(await at.start(at.event())).toMatchObject({ started: true, run: { state: 'succeeded' } });
+    const triage = await openTriage(at.options, OTHER, { repo: REPO });
+    const source = tempDir();
+    writeSource(at.layout, source);
+    // As the engine starts a triage: a folder project.
+    const { code, stdout, stderr } = await at.archon.run(['workflow', 'run', 'own', '--cwd', triage.folder, '--no-worktree', '--workflow-source', source, '--folder'], 120_000);
+    expect({ code, said: stdout + stderr }).toMatchObject({ code: 0 });
+    const worktree = realpathSync(at.folder);
+    expect(projects(at.layout.archonHome)).toEqual([
+      { kind: '_folder', name: basename(triage.folder), isLink: false },
+      { kind: '_local', name: basename(worktree), isLink: false, source: worktree },
+    ]);
+    expect((await at.archon.json(['project', 'list'])).projects).toEqual([
+      expect.objectContaining({ kind: 'repo', key: `_local/${basename(worktree)}`, default_cwd: worktree }),
+      expect.objectContaining({ kind: 'folder', key: `_folder/${basename(triage.folder)}`, default_cwd: triage.folder }),
+    ]);
+    expect(await at.engine.forget([worktree, triage.folder])).toHaveLength(2);
+    expect(projects(at.layout.archonHome)).toEqual([]);
+    expect(existsSync(join(worktree, 'README.md'))).toBe(true);
   });
 });
 

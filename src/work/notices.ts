@@ -3,6 +3,7 @@ import { claimTicketNotice, forgetTicketNotice, isTicketNoticeSaid } from '../st
 import type { RunRecord } from '../state/runs.ts';
 import { findTicket, type Ref } from '../state/tickets.ts';
 import { NOT_APPROVED_COMMENT } from '../triage/notices.ts';
+import { postReviewFixFailed, REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
 
 // What the ticket is told when its work did not finish, or was refused because files wait for the developer's approval:
 // docs/workflows.md. Fixed texts, with nothing of the run's reason, which `wozka watch` shows.
@@ -31,18 +32,28 @@ export function isWorkFailedTold({ store }: Pick<HostStepOptions, 'store'>, run:
 
 /**
  * Posts the comment on the ticket's issue, once per run that failed, reached its time limit or was refused for files that
- * wait for approval, while the ticket is in `spec` or `build`. Returns what to say in `wozka watch` when it could not be
- * posted: then a later call tries again.
+ * wait for approval, while the ticket is in `spec` or `build`. For a fix run that failed or reached its time limit while
+ * the ticket is in `review`, the comment of the review loop on its open pull request. Returns what to say in
+ * `wozka watch` when it could not be posted: then a later call tries again.
  */
 export async function tellWorkFailed(options: HostStepOptions, run: RunRecord): Promise<string | undefined> {
   const { ticket } = run;
+  if (run.workflow === REVIEW_FIX_WORKFLOW && findTicket(options.store, ticket)?.stage === 'review') {
+    return await tellOnce(options, run, workFailed(run), 'the notice that the changes for the review did not finish', () => postReviewFixFailed(options, run));
+  }
   if (!workStopped(run) || !stillAtWork(options, ticket)) return undefined;
-  const fingerprint = fingerprintOf(run);
   const refused = workRefused(run);
   const what = refused ? 'the notice that files wait for approval' : 'the notice that the work did not finish';
-  if (!claimTicketNotice(options.store, ticket, 'work-failed', fingerprint)) return undefined;
+  return await tellOnce(options, run, true, what, () => postOnIssue(options, ticket, refused ? NOT_APPROVED_COMMENT : WORK_FAILED_COMMENT, what));
+}
+
+/** Posts a notice of the run once: claimed first, and taken back when it could not be posted. */
+async function tellOnce(options: HostStepOptions, run: RunRecord, due: boolean, what: string, post: () => Promise<unknown>): Promise<string | undefined> {
+  const { ticket } = run;
+  const fingerprint = fingerprintOf(run);
+  if (!due || !claimTicketNotice(options.store, ticket, 'work-failed', fingerprint)) return undefined;
   try {
-    await postOnIssue(options, ticket, refused ? NOT_APPROVED_COMMENT : WORK_FAILED_COMMENT, what);
+    await post();
     return undefined;
   } catch (error) {
     forgetTicketNotice(options.store, ticket, 'work-failed', fingerprint);

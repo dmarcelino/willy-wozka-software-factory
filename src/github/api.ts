@@ -37,6 +37,14 @@ export interface PullRequest {
   answeredAt?: string | undefined;
 }
 
+/** A reply posted in the thread of a review comment: its id, and that of the review GitHub made of it. */
+export interface Reply {
+  /** `review-comment-1234`. */
+  id: string;
+  /** `review-1234`, when GitHub's answer names the review. */
+  review?: string | undefined;
+}
+
 /** A person or a bot on GitHub. The id stays when the login changes. */
 export interface Account {
   id: number;
@@ -226,6 +234,51 @@ export class GitHub {
   }
 
   /**
+   * Posts a reply in the thread of a review comment of a pull request. Returns the reply's id and, when GitHub gives it,
+   * the id of the review that GitHub makes of the reply, in the forms the factory knows its own by.
+   */
+  async reply(number: number, to: number, text: Outgoing<'text'>): Promise<Reply> {
+    const what = `Replying to review comment ${positive(to)} on pull request #${positive(number)}`;
+    const { answer } = await this.call('POST', `/pulls/${number}/comments/${to}/replies`, { what, right: 'Pull requests: write', body: { body: text.text } });
+    const { id, pull_request_review_id: review } = (answer ?? {}) as { id?: unknown; pull_request_review_id?: unknown };
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) throw unreadable(what);
+    return { id: `review-comment-${id}`, ...(typeof review === 'number' && Number.isSafeInteger(review) && review > 0 && { review: `review-${review}` }) };
+  }
+
+  /** The review comments of a pull request, oldest first, as GitHub gives them. */
+  async reviewComments(number: number, options: ListOptions = {}): Promise<Listed> {
+    return await this.list(`/pulls/${positive(number)}/comments?per_page=100`, options);
+  }
+
+  /** Closes a pull request without merging it. One that is closed already stays closed. Returns its state after the call. */
+  async closePullRequest(number: number): Promise<string> {
+    const what = `Closing pull request #${positive(number)} of ${this.options.repo}`;
+    const { answer } = await this.call('PATCH', `/pulls/${number}`, { what, right: 'Pull requests: write', body: { state: 'closed' } });
+    const { state } = objectOf(answer, what);
+    if (typeof state !== 'string') throw unreadable(what);
+    return state;
+  }
+
+  /**
+   * Deletes a branch of the repo. `gone` when GitHub says it is not there; `stays` with GitHub's reason for any other
+   * refusal, such as a protected branch. Throws when GitHub gives no answer, or asks to wait. The name has to come from
+   * the factory's records: one with an empty part or `..` is refused before any call.
+   */
+  async deleteBranch(branch: string): Promise<{ result: 'deleted' | 'gone' } | { result: 'stays'; reason: string }> {
+    const parts = branch.split('/');
+    if (parts.some(part => part === '' || part === '.' || part.includes('..')) || /[\x00-\x20\x7f~^:?*[\\]/.test(branch)) {
+      throw new Error(`"${visible(branch)}" is not the name of a branch, so it was not deleted`);
+    }
+    const what = `Deleting the branch ${visible(branch)} of ${this.options.repo}`;
+    const { status, answer } = await this.call('DELETE', `/git/refs/heads/${parts.map(encodeURIComponent).join('/')}`, { what, right: 'Contents: write', accept: [403, 404, 409, 422] });
+    if (status === 204 || (status >= 200 && status < 300)) return { result: 'deleted' };
+    const said = messageOf(answer) ?? '';
+    // GitHub answers a branch that is not there with 422 and this message, and 404 for a ref it cannot find at all.
+    if (status === 404 || (status === 422 && /reference does not exist/i.test(said))) return { result: 'gone' };
+    return { result: 'stays', reason: `GitHub answered ${status}${said === '' ? '' : `, "${visible(shorten(said, 500))}"`}.${hint(status, this.options.repo, 'Contents: write')}` };
+  }
+
+  /**
    * The items of the issue on Projects, with the field `Status` of each Project and the item's current option. Items that
    * GitHub counts but does not show, or shows with an error that it may not, are counted as unseen.
    */
@@ -390,7 +443,7 @@ export class GitHub {
   }
 
   /** Never repeats a call by itself: one that writes could be carried out twice. */
-  private async call(method: 'GET' | 'POST', path: string, { what, right, body, accept = [], outside = false, headers: more = {} }: Call): Promise<Answer> {
+  private async call(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, { what, right, body, accept = [], outside = false, headers: more = {} }: Call): Promise<Answer> {
     const { repo, tokens, signal, address = ADDRESS } = this.options;
     let token: string | undefined;
     try {
@@ -429,7 +482,8 @@ export class GitHub {
     const wait = waitUntil(status, headers, messageOf(answer));
     if (wait !== undefined) throw new GitHubError(`${what} failed: GitHub got too many requests (${status}). Try again after ${new Date(wait).toISOString()}.`, status, true, wait);
     if (status >= 200 && status < 300) {
-      if (answer === undefined) throw unreadable(what);
+      // 204 has no content, as for a deleted branch.
+      if (answer === undefined && status !== 204) throw unreadable(what);
       return { status, answer, headers };
     }
     if (accept.includes(status)) return { status, answer, headers };

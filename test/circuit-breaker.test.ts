@@ -5,11 +5,14 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_LIMITS, readLimits } from '../src/config/machine.ts';
 import { commentFingerprint, GitHub } from '../src/github/api.ts';
-import { noticePause, noticeText, postComment } from '../src/host-steps/host-steps.ts';
+import { commitWork, noticePause, noticeText, openPullRequest, postComment, postReplies, pushWork } from '../src/host-steps/host-steps.ts';
+import { AUTHOR } from './git-repos.ts';
+import { CLOSING_COMMENT, closeTicket, startOver } from '../src/close/close.ts';
+import { findTicket, moveTicket } from '../src/state/tickets.ts';
 import { newMemory, readRepo, type RepoReader } from '../src/poller/read.ts';
 import { admitRun } from '../src/state/admission.ts';
 import { Paused, pauseOf, resume } from '../src/state/breaker.ts';
-import { isOwnComment } from '../src/state/comments.ts';
+import { announceComment, isOwnComment, UNCOUNTED } from '../src/state/comments.ts';
 import { eventsOf, finishEvent, recordEvent } from '../src/state/events.ts';
 import { recordThread } from '../src/state/threads.ts';
 import type { Ref } from '../src/state/tickets.ts';
@@ -154,6 +157,126 @@ describe('a comment counts before it is posted', () => {
     await refusal(made.post());
     made.gitHub.intercept = undefined;
     expect(await refusal(made.post())).toBeInstanceOf(Paused);
+  });
+});
+
+describe('the replies of one step count once', () => {
+  const comments = (made: Awaited<ReturnType<typeof place>>) => made.store.transaction(db => db.query("SELECT count(*) AS n FROM activity WHERE kind = 'comment'").get() as { n: number }).n;
+  /** The ticket's pull request with a review of bob's with ten comments, read by the poller, after `before` comments. */
+  async function reviewed(before: number) {
+    const made = await place();
+    for (let i = 0; i < before; i++) await made.post();
+    writeFiles(made.at.folder(), { 'src/cart.ts': 'two\n', '.wozka/out/commit.md': 'Add a cart' });
+    await commitWork(made.options, TICKET, { author: AUTHOR, text: '.wozka/out/commit.md' });
+    await pushWork(made.options, TICKET);
+    writeFiles(made.at.folder(), { '.wozka/out/pull-request.md': 'Add a cart' });
+    const pull = await openPullRequest(made.options, TICKET, { text: '.wozka/out/pull-request.md' });
+    const lines = Array.from({ length: 10 }, (_, i) => ({ path: 'src/cart.ts', line: 1, body: `Thing ${i + 1}` }));
+    await made.gitHub.act.review(pull.number, 'bob', 'CHANGES_REQUESTED', { comments: lines });
+    await made.pass();
+    const asked = made.gitHub.reviewComments.map(({ id }) => id);
+    const reply = () => {
+      writeFiles(made.at.folder(), { '.wozka/out/replies.json': JSON.stringify({ replies: asked.map((to, i) => ({ to, text: `Done ${i + 1}` })), answer: 'All ten are done.' }) });
+      return postReplies(made.options, TICKET, { text: '.wozka/out/replies.json' });
+    };
+    const replies = () => made.gitHub.reviewComments.filter(({ in_reply_to_id }) => in_reply_to_id !== undefined);
+    return { made, reply, replies };
+  }
+
+  test('a review with ten comments, at the default limits after 5 comments: all ten are posted, and 6 are counted', async () => {
+    const { made, reply, replies } = await reviewed(5);
+    await reply();
+    expect(replies()).toHaveLength(10);
+    expect(comments(made)).toBe(6);
+    expect(pauseOf(made.store, TICKET)).toBeUndefined();
+  });
+
+  test('at the limit: no reply is posted, the ticket is paused, and the step says why', async () => {
+    const { made, reply, replies } = await reviewed(10);
+    const error = await refusal(reply());
+    expect(error).toBeInstanceOf(Paused);
+    expect(error.message).toContain('is paused');
+    expect(replies()).toEqual([]);
+    expect(pauseOf(made.store, TICKET)).toBeDefined();
+  });
+
+  test('repeated after a kill: the remaining replies are posted, and the count is as before the repeat', async () => {
+    const { made, reply, replies } = await reviewed(0);
+    let sent = 0;
+    made.gitHub.intercept = request => (request.method === 'POST' && request.url.endsWith('/replies') && ++sent === 3 ? new Response('oops', { status: 502 }) : undefined);
+    await refusal(reply());
+    expect([replies().length, comments(made)]).toEqual([2, 1]);
+    made.gitHub.intercept = undefined;
+    await reply();
+    expect(replies().map(({ body }) => body)).toEqual(Array.from({ length: 10 }, (_, i) => `Done ${i + 1}`));
+    expect(comments(made)).toBe(1);
+  });
+});
+
+describe('the comments of the close stage', () => {
+  const comments = (made: Awaited<ReturnType<typeof place>>) => made.store.transaction(db => db.query("SELECT count(*) AS n FROM activity WHERE kind = 'comment'").get() as { n: number }).n;
+  /** Ticket 12 in review with its pull request open, after `before` comments. */
+  async function reviewed(before: number) {
+    const made = await place();
+    // The eleventh is refused, and pauses the ticket.
+    for (let i = 0; i < before; i++) await made.post().catch(() => undefined);
+    moveTicket(made.store, TICKET, 'triage', 'build');
+    writeFiles(made.at.folder(), { 'src/cart.ts': 'two\n', '.wozka/out/commit.md': 'Add a cart' });
+    await commitWork(made.options, TICKET, { author: AUTHOR, text: '.wozka/out/commit.md' });
+    await pushWork(made.options, TICKET);
+    writeFiles(made.at.folder(), { '.wozka/out/pull-request.md': 'Add a cart' });
+    const pull = await openPullRequest(made.options, TICKET, { text: '.wozka/out/pull-request.md' });
+    const close = { ...made.options, engine: { forget: async () => [] }, say: () => {} };
+    const happens = (kind: 'ticket-closed' | 'closed', thread: string) => {
+      recordEvent(made.store, { tracker: REPO, key: `${kind}-1`, ticket: TICKET, thread, kind, actor: 1, happenedAt: made.gitHub.now(), via: 'close' });
+      return eventsOf(made.store, TICKET).find(({ key }) => key === `${kind}-1`)!;
+    };
+    return { made, pull: pull.number, close, happens };
+  }
+
+  test('after 10 comments within the hour, the issue closed: the closing comment is posted, and 10 are counted', async () => {
+    const { made, pull, close, happens } = await reviewed(10);
+    expect(comments(made)).toBe(10);
+    made.gitHub.act.close(12, 'ana');
+    await closeTicket(close, TICKET, [happens('ticket-closed', '12')]);
+    expect(made.gitHub.comments.filter(({ number }) => number === pull).map(({ body }) => body)).toEqual([CLOSING_COMMENT]);
+    expect(comments(made)).toBe(10);
+  });
+
+  test('the issue closed on a paused ticket: the pull request gets the closing comment and is closed, and the ticket ends', async () => {
+    const { made, pull, close, happens } = await reviewed(11);
+    expect(pauseOf(made.store, TICKET)).toBeDefined();
+    made.gitHub.act.close(12, 'ana');
+    await closeTicket(close, TICKET, [happens('ticket-closed', '12')]);
+    expect(made.gitHub.comments.filter(({ number }) => number === pull).map(({ body }) => body)).toEqual([CLOSING_COMMENT]);
+    expect(made.gitHub.pulls[0]).toMatchObject({ state: 'closed' });
+    expect(findTicket(made.store, TICKET)?.stage).toBe('ended');
+  });
+
+  test('the notice of a pull request closed without a merge: posted on a paused ticket, and not counted', async () => {
+    const { made, pull, close, happens } = await reviewed(11);
+    const before = comments(made);
+    made.gitHub.act.close(pull, 'ana');
+    await startOver(close, TICKET, happens('closed', String(pull)));
+    expect(made.gitHub.comments.at(-1)!.body).toContain('was closed without a merge');
+    expect(comments(made)).toBe(before);
+    expect(findTicket(made.store, TICKET)?.stage).toBe('questions');
+  });
+});
+
+describe('an uncounted announcement', () => {
+  test('leaves the counts as they were, and is recorded also while the ticket is paused', async () => {
+    const made = await place();
+    for (let i = 0; i < 10; i++) await made.post();
+    const counts = () => made.store.transaction(db => db.query("SELECT count(*) AS n FROM activity WHERE kind = 'comment'").get() as { n: number }).n;
+    expect(counts()).toBe(10);
+    announceComment(made.store, { ticket: TICKET, thread: TICKET, fingerprint: commentFingerprint('Closing this pull request.') }, UNCOUNTED);
+    expect(counts()).toBe(10);
+    expect(pauseOf(made.store, TICKET)).toBeUndefined();
+    // Control: a counted one goes over the limit and pauses the ticket.
+    expect(await refusal(made.post())).toBeInstanceOf(Paused);
+    announceComment(made.store, { ticket: TICKET, thread: TICKET, fingerprint: commentFingerprint('Closing this pull request.') }, UNCOUNTED);
+    expect(counts()).toBe(10);
   });
 });
 

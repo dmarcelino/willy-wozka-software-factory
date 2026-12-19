@@ -40,6 +40,12 @@ describe('the stand-in for GitHub', () => {
       comment: async (number, body) => gitHub.act.comment(number, body, 'ana').id,
       edit: async (id, body) => gitHub.act.edit(id, body),
       close: async number => gitHub.act.close(number, 'ana'),
+      async review(number, comment) {
+        const made = await gitHub.act.review(number, 'ana', 'COMMENTED', { comments: [comment] });
+        return { review: made.id, comment: gitHub.reviewComments.find(one => one.review === made.id)!.id };
+      },
+      ready: async number => gitHub.act.ready(number, 'ana'),
+      draft: async number => gitHub.act.draft(number, 'ana'),
     },
   }));
 
@@ -134,6 +140,61 @@ describe('calls', () => {
     expect(error.message).toContain('GitHub answered 307');
     expect(error.refused).toBe(false);
     expect(seen).toEqual([]);
+  });
+
+  describe('the calls of the review loop and the close', () => {
+    const pushed = async (branch: string) => {
+      const main = (await gitHub.git.text(['rev-parse', 'main'])).trim();
+      await gitHub.git.text(['update-ref', `refs/heads/${branch}`, main]);
+    };
+
+    test('a protected branch is refused, said with GitHub\'s reason and the right, and stays', async () => {
+      await pushed('wozka/12-cart');
+      gitHub.protectedBranches.add('wozka/12-cart');
+      const result = await as().deleteBranch('wozka/12-cart');
+      expect(result).toEqual({ result: 'stays', reason: 'GitHub answered 422, "Cannot delete this protected branch".' });
+      expect((await gitHub.git.text(['rev-parse', 'wozka/12-cart'])).trim()).toMatch(/^[0-9a-f]{40}$/);
+      answerWith(403, { message: 'Resource not accessible by personal access token' });
+      expect(await as().deleteBranch('wozka/12-cart')).toEqual({
+        result: 'stays', reason: 'GitHub answered 403, "Resource not accessible by personal access token". The token may lack the right "Contents: write".',
+      });
+    });
+
+    test('a branch deleted by the repo itself after a merge is gone', async () => {
+      await pushed('wozka/12-cart');
+      gitHub.deleteMerged = true;
+      gitHub.act.merge(gitHub.act.pull({ head: 'wozka/12-cart' }).number, 'bob');
+      expect(await as().deleteBranch('wozka/12-cart')).toEqual({ result: 'gone' });
+    });
+
+    test.each(['wozka/../main', 'wozka//12', 'wozka/12/', '../main', 'a b', 'wozka/12\nx'])('the name %j is refused before any call', async name => {
+      expect((await refusal(as().deleteBranch(name))).message).toContain('is not the name of a branch, so it was not deleted');
+      expect(gitHub.requests).toEqual([]);
+    });
+
+    test('a name is sent part by part, encoded', async () => {
+      await pushed('wozka/12-ü');
+      expect(await as().deleteBranch('wozka/12-ü')).toEqual({ result: 'deleted' });
+      expect(gitHub.requests).toEqual(['DELETE /api/repos/acme/webshop/git/refs/heads/wozka/12-%C3%BC']);
+    });
+
+    test('without an answer the deletion, the close and a reply throw, and nobody knows whether they were done', async () => {
+      for (const call of [as(TOKEN, 'http://127.0.0.1:9').deleteBranch('wozka/12-cart'), as(TOKEN, 'http://127.0.0.1:9').closePullRequest(34),
+        as(TOKEN, 'http://127.0.0.1:9').reply(34, 9001, text('x'))]) {
+        const error = await refusal(call);
+        expect(error.message).toContain('no answer from GitHub');
+        expect([error.status, error.refused]).toEqual([undefined, false]);
+      }
+    });
+
+    test('a reply whose answer names no review gives its id alone, and the rights are named', async () => {
+      answerWith(201, { id: 9002 });
+      expect(await as().reply(34, 9001, text('Done.'))).toEqual({ id: 'review-comment-9002' });
+      answerWith(403, { message: 'Resource not accessible by personal access token' });
+      expect((await refusal(as().reply(34, 9001, text('Done.')))).message).toEndWith('The token may lack the right "Pull requests: write".');
+      expect((await refusal(as().closePullRequest(34))).message).toEndWith('The token may lack the right "Pull requests: write".');
+      expect((await refusal(as().reviewComments(34))).message).toEndWith('The token may lack the right "Pull requests: read".');
+    });
   });
 
   test('without an answer nobody knows whether it was done', async () => {

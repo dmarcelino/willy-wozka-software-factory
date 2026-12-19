@@ -81,7 +81,7 @@ A comment on a thread of a recorded ticket SHALL be recorded as an event only wh
 - **THEN** no event is recorded
 
 ### Requirement: The factory's own comments start nothing
-A comment that the state store knows as the factory's own SHALL NOT be an event and SHALL NOT be held back. A comment whose author GitHub marks as a bot SHALL NOT be an event. When the factory confirms a comment as its own after the poller recorded an event that the comment caused, whatever its kind, that event SHALL be set aside in the same transaction.
+A comment that the state store knows as the factory's own SHALL NOT be an event and SHALL NOT be held back. This holds for replies in the threads of review comments too, and for the review that GitHub records for such a reply. A comment whose author GitHub marks as a bot SHALL NOT be an event. When the factory confirms a comment as its own after the poller recorded an event that the comment or its review caused, whatever its kind, that event SHALL be set aside in the same transaction.
 
 #### Scenario: The factory's question
 - **WHEN** the poller reads a comment the factory posted under the developer's account
@@ -94,6 +94,15 @@ A comment that the state store knows as the factory's own SHALL NOT be an event 
 #### Scenario: Recognised after the poller saw it
 - **WHEN** GitHub gives a comment of the factory back with a changed text, the poller records an event of it as the developer's, and then the host step that posted it records its id
 - **THEN** the event is set aside, and starts nothing
+
+#### Scenario: Escape: the review of a reply
+- **WHEN** the factory replies in the thread of a review comment, and GitHub lists a new review by the developer's account for that reply
+- **THEN** no review event is recorded for it, and no fix run starts
+- **AND** control: a review that the developer submits on the pull request outside the unsure window is an event
+
+#### Scenario: Escape: recognised after the poller saw the review
+- **WHEN** the poller records a review event for the review of a reply before the host step recorded the reply's ids, because the computer's clock is wrong
+- **THEN** the step sets that event aside when it records them, and it starts nothing
 
 ### Requirement: The approval rule
 An approval event SHALL be recorded for a pull request of a recorded ticket when someone who can start work adds the approval label to it, or writes a comment on it that is exactly `approved`, apart from white space at its start and end. The event SHALL name the pull request's head commit at the time it is read.
@@ -188,7 +197,7 @@ Of what GitHub sends, only ids, numbers, times, label names, review states and t
 - **THEN** one comment event is recorded, with its id and author only
 
 ### Requirement: An event says what caused it
-Each event SHALL record how it came: a label, an assignment, a comment, a review, a merge or a close. An event that a comment caused SHALL record that comment's id, in the form the factory knows its own comments by. Code that acts on events SHALL be able to tell an approval by label from one by comment without reading the event's key.
+Each event SHALL record how it came: a label, an assignment, a comment, a review, a merge, a close or a pull request marked ready. An event that a comment caused SHALL record that comment's id, and a review event that review's id, in the form the factory knows its own comments and reviews by. Code that acts on events SHALL be able to tell an approval by label from one by comment without reading the event's key.
 
 #### Scenario: Two approvals
 - **WHEN** the developer adds the approval label to a ticket's pull request and later comments `approved` there
@@ -198,8 +207,12 @@ Each event SHALL record how it came: a label, an assignment, a comment, a review
 - **WHEN** a ticket is triggered by the developer assigning it to themself after the label was added
 - **THEN** the trigger event records that it came by an assignment
 
+#### Scenario: A review
+- **WHEN** a colleague with write access submits a review
+- **THEN** the review event records that it came by a review, and names that review
+
 ### Requirement: When unsure whose a comment is, it is ignored
-A comment from the developer's account that is not known as the factory's own SHALL be ignored when it was created from 1 minute before to 5 minutes after the factory recorded a comment for the same thread whose posting has neither been confirmed nor withdrawn. It SHALL NOT be an event and SHALL NOT be held back, and the poller SHALL say on standard error, without its text, that it ignored it.
+A comment from the developer's account that is not known as the factory's own SHALL be ignored when it was created from 1 minute before to 5 minutes after the factory recorded a comment for the same thread whose posting has neither been confirmed nor withdrawn. The same SHALL hold for a review from the developer's account, by the time it was submitted. It SHALL NOT be an event and SHALL NOT be held back, and the poller SHALL say on standard error, without its text, that it ignored it.
 
 #### Scenario: Escape: the factory's comment changed by GitHub
 - **WHEN** the factory is killed while posting a comment that GitHub stores with a changed text, and the poller then reads it
@@ -213,6 +226,10 @@ A comment from the developer's account that is not known as the factory's own SH
 - **WHEN** a person on the project's list, who is not the developer, comments within that time
 - **THEN** an event is recorded, because the factory posts only as the developer
 
+#### Scenario: Escape: killed while replying
+- **WHEN** the factory is killed after posting a reply in a review comment's thread and before recording its ids, and the poller then reads the review GitHub made of it
+- **THEN** no event is recorded for that review, and a line names it as ignored because it may be the factory's
+
 ### Requirement: A thread counts from when it was recorded
 On an issue or pull request recorded for a ticket after the ticket's trigger, comments created and reviews submitted before it was recorded SHALL NOT be events. A comment created before it was recorded and edited afterwards by someone who cannot start work SHALL be held back, as on the ticket's own issue.
 
@@ -223,3 +240,14 @@ On an issue or pull request recorded for a ticket after the ticket's trigger, co
 #### Scenario: A pull request the factory opens
 - **WHEN** the factory opens a ticket's pull request and the developer comments on it a minute later
 - **THEN** an event is recorded
+
+### Requirement: A pull request marked ready
+The poller SHALL record an event when a pull request of a recorded ticket is marked ready for review, whoever did it. Converting a pull request to a draft SHALL NOT be an event.
+
+#### Scenario: Marked ready
+- **WHEN** the developer marks ticket 12's draft pull request ready for review
+- **THEN** one event is recorded that the pull request was marked ready
+
+#### Scenario: Back to a draft
+- **WHEN** a person converts that pull request to a draft
+- **THEN** no event is recorded

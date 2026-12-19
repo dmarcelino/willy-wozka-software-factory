@@ -1,6 +1,6 @@
 # GitHub
 
-The factory reads your repos and writes to them with a token that you store per repo. Five steps write, and nothing else does: commit, push, open a pull request, comment, and move the status of the ticket's issue on its Projects. They are in `src/host-steps/host-steps.ts`. Agents cannot reach GitHub or the token.
+The factory reads your repos and writes to them with a token that you store per repo. Six steps write: commit, push, open a pull request, comment, reply to review comments, and move the status of the ticket's issue on its Projects. They are in `src/host-steps/host-steps.ts`. Besides them only the end of a ticket writes: it closes the ticket's pull request and deletes the branch the factory made ([review.md](review.md)). Agents cannot reach GitHub or the token.
 
 Everything appears under your account, because the token is yours.
 
@@ -82,6 +82,21 @@ The step `status` also reads, and writes only the Status of the ticket's own iss
 | `x-poll-interval` | Not tried |
 | A pull request whose branch is deleted | Closed by GitHub a few seconds later, not at once |
 
+## What the review loop and the close write
+
+The calls of the [review loop and the close](review.md), in `src/github/api.ts`. They need no right beyond those of the token above.
+
+| Call | For | Right |
+|---|---|---|
+| `GET /repos/{repo}/pulls/{number}/comments` | The review comments of a pull request, for the [vouched record](poller.md#the-vouched-thread) and a repeated `reply` step | Pull requests: read |
+| `POST /repos/{repo}/pulls/{number}/comments/{id}/replies` | A reply in the thread of a review comment. GitHub answers with the reply's id and the id of the review it makes of the reply | Pull requests: write |
+| `PATCH /repos/{repo}/pulls/{number}` with `state: closed` | Closing the ticket's pull request when its issue was closed. One that is closed already stays closed | Pull requests: write |
+| `DELETE /repos/{repo}/git/refs/heads/{branch}` | Deleting the branch the factory made for the ticket. The name comes from the factory's record; one with an empty part or `..` is refused before any call, and each part is sent encoded | Contents: write |
+
+A branch that GitHub answers with 404, or with 422 and "Reference does not exist", is gone already, as when the repo deletes merged branches by itself. Any other refusal leaves it, and `wozka watch` says GitHub's reason. A call without an answer leaves the ticket where it is, and the next pass tries again (`test/github-api.test.ts`, "the calls of the review loop and the close").
+
+**What the tests with GitHub showed** (19 December 2026, `github/contract.test.ts`): a reply makes a new review by your account, in the state `COMMENTED`, named in the answer as `pull_request_review_id`, and names the comment it answers in `in_reply_to_id`. Marking a draft ready and converting it back gives the issue events `ready_for_review` and `convert_to_draft`. Closing a closed pull request answers 200 with it closed. Deleting a branch that is not there answers 422 "Reference does not exist". Not tried: deleting a protected branch, which needs a repo where GitHub offers protection.
+
 ## The steps
 
 | Function | Does | Result |
@@ -91,6 +106,7 @@ The step `status` also reads, and writes only the Status of the ticket's own iss
 | `pushWork` | Pushes the ticket's branch | `pushed`, `current` or `moved` |
 | `openPullRequest` | Opens a pull request from the ticket's branch to its base branch. When there is an open one, returns that one as it is. One that is no draft moves the ticket from `build` to `review` | `number`, `url`, `created` |
 | `postComment` | Comments on the issue of the ticket, or on its open pull request | `id` |
+| `postReplies` | Replies in the threads of review comments of the ticket's open pull request, and posts one answer there, from the agent's `replies.json`: [below](#replies-to-review-comments) | `posted`, `unanswered`, `nothing` |
 | `moveStatus` | Moves the Status of the ticket's issue on its Projects: [ticket statuses](#ticket-statuses). At `started` also the ticket from `spec` to `build` | per Project, `result` |
 
 Workflows call them as a command: [sandboxes.md](sandboxes.md#steps-for-github). From code:
@@ -120,6 +136,21 @@ export async function deliver(options: HostStepOptions, ticket: Ref, author: Aut
 - `openPullRequest` records the pull request for its ticket with GitHub's time of the answer (its `Date` header), and the poller counts what happens there from then on: [poller.md](poller.md#the-rules).
 - Set the computer's clock to be set automatically. The factory compares its own time with GitHub's to tell whether a comment from your account may be its own, and to find the first comment of a repeated step.
 - The factory adds below each description that it opened the pull request, and `Closes #12`. GitHub then closes the issue when the pull request is merged into the default branch. A pull request into another branch, such as a base branch named in the [machine configuration](configuration.md), leaves the issue open. For a ticket in Jira it names the ticket.
+
+## Replies to review comments
+
+`postReplies` (the step `reply`) answers a review for a fix run ([review.md](review.md)). The agent writes `.wozka/out/replies.json`:
+
+```json
+{ "replies": [{ "to": 9001, "text": "Rounded now." }], "answer": "All three are done." }
+```
+
+- `to` is the id of a review comment of the ticket's open pull request. The step posts only to review comments in the ticket's [vouched record](poller.md#the-vouched-thread) that are not the factory's own: the ids come from the factory's records, never from a file of the worktree. One id that is not allowed refuses the step, and nothing is posted (`test/host-steps.test.ts`, "escape: a comment of another pull request", "escape: the agent changed its input", "escape: a reply to the factory's own reply"). A reply to a reply goes to the first comment of its thread, as GitHub takes it.
+- The file is data: any key or type other than those above refuses the step, without quoting it. It is read as every text of an agent's: no link, directly in `.wozka/out/` ("escape: replies.json is a link, or not of the form").
+- Every reply and the answer go through the rules of every comment: cleaned, scanned for secrets, refused when only `approved`. All are checked before any is posted: one refusal posts nothing ("escape: a secret in a reply").
+- The step counts once for the circuit breaker, before the first is posted, however many replies it posts: a notice of kind `replies` with the fingerprint of the file. Repeated with the same file, as after a kill, it does not count again, and does not post again what is known as the factory's in that thread with the same text, nor a reply GitHub took before the factory had its id (`test/circuit-breaker.test.ts`, "the replies of one step count once"; `test/host-steps.test.ts`, "a repeated step", "killed after GitHub took a reply").
+- For each reply GitHub makes a review by your account. The step records the reply's id and that review's id as the factory's, so neither starts a fix run ([poller.md](poller.md#the-factorys-own-comments)).
+- It prints the ids it posted, and in `unanswered` the review comments of the pull request in the record whose thread still waits for an answer: its latest comment is someone else's, and this step posted nothing there ("a comment left unanswered is named"). `nothing` says that the file held no reply and no answer; then nothing is posted.
 
 ## Ticket statuses
 

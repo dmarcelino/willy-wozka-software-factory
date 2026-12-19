@@ -31,7 +31,7 @@ export interface RunWish {
    * that ended because the factory stopped, was killed or an update began. Each run is continued at most once.
    */
   continues?: number | undefined;
-  /** Earlier comment events of the same ticket that this run covers: done with it, or set aside when the factory's own. */
+  /** Earlier comment and review events of the same ticket that this run covers: done with it, or set aside when the factory's own. */
   covers?: readonly number[] | undefined;
 }
 
@@ -67,12 +67,12 @@ function continuable(db: Database, eventId: number, state: RecordedEvent['state'
   return !isContinuedIn(db, run) && mayContinue(prior, workflow);
 }
 
-/** Marks the covered comment events done, or sets aside those that are the factory's own. Others are left as they are. */
+/** Marks the covered comment and review events done, or sets aside those that are the factory's own. Others are left as they are. */
 function coverIn(db: Database, eventId: number, covers: readonly number[]): void {
   const ticket = ticketId(db, eventIn(db, eventId)!.ticket);
   for (const id of covers) {
     const covered = id === eventId ? undefined : eventIn(db, id);
-    if (covered === undefined || covered.state !== 'new' || covered.kind !== 'comment' || ticketId(db, covered.ticket) !== ticket) continue;
+    if (covered === undefined || covered.state !== 'new' || (covered.kind !== 'comment' && covered.kind !== 'review') || ticketId(db, covered.ticket) !== ticket) continue;
     if (covered.comment !== undefined && isOwnIn(db, covered.tracker, covered.comment)) setAsideIn(db, id);
     else finishEventIn(db, id);
   }

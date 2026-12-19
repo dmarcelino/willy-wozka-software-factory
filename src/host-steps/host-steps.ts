@@ -7,10 +7,12 @@ import { type AgentFile, MissingFile, readAgentFile, removeAgentFile } from '../
 import { assertNoSecret, type KnownSecrets, secretsIn } from '../outgoing/secrets.ts';
 import { Outgoing } from '../outgoing/text.ts';
 import { type SandboxOptions, updateWithin, type Work, withWork } from '../sandbox/ticket-sandbox.ts';
-import { commentOf } from '../poller/items.ts';
-import { isApprovalText, UNSURE_AFTER_MS, UNSURE_BEFORE_MS } from '../poller/rules.ts';
+import { commentOf, reviewCommentOf } from '../poller/items.ts';
+import { isApprovalText, ownCommentId, ownReviewCommentId, ownReviewId, UNSURE_AFTER_MS, UNSURE_BEFORE_MS } from '../poller/rules.ts';
+import { readRecord, type VouchedReviewComment } from '../poller/thread.ts';
 import { claimNotice, Paused, pauseOf } from '../state/breaker.ts';
-import { type Announcement, announceComment, confirmComment, isOwnIn, pendingAnnouncements, seenUnconfirmed, withdrawComment } from '../state/comments.ts';
+import { type Announcement, announceComment, confirmComment, countRepliesStep, isOwnIn, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../state/comments.ts';
+import { latestRun } from '../state/runs.ts';
 import { findThread, recordThreadIn } from '../state/threads.ts';
 import { moveTicket, moveTicketIn, type Ref } from '../state/tickets.ts';
 import { CHANGE_FILE, CONFLICT_FILE, writeInputFile } from '../work/input.ts';
@@ -154,13 +156,27 @@ export async function postComment(options: HostStepOptions, ticket: Ref, { text:
 /**
  * Posts a text of the factory's on the ticket's issue, as a comment: cleaned by the rules for outgoing text, announced
  * and counted for the circuit breaker, and known by its fingerprint. For a ticket without a worktree, such as one in
- * triage. `what` names the text in a refusal.
+ * triage. `what` names the text in a refusal. `uncounted` for the comments of the close stage, posted also when paused.
  */
-export async function postOnIssue(options: HostStepOptions, ticket: Ref, text: string, what: string): Promise<{ id: string }> {
+export async function postOnIssue(options: HostStepOptions, ticket: Ref, text: string, what: string, { uncounted = false }: { uncounted?: boolean } = {}): Promise<{ id: string }> {
   assertIssue(ticket, 'issue');
   const gitHub = gitHubFor(options, ticket.tracker);
   await gitHub.checkToken();
-  return { id: await postText(options, ticket, { gitHub, place: ticket.tracker, number: Number(ticket.key), text, what, secrets: [] }) };
+  return { id: await postText(options, ticket, { gitHub, place: ticket.tracker, number: Number(ticket.key), text, what, secrets: [], uncounted }) };
+}
+
+/**
+ * Posts a text of the factory's on one of the ticket's recorded threads, such as its pull request, as a comment: by the
+ * same rules as `postOnIssue`. `uncounted` for the comments of the close stage, which are posted also on a paused ticket.
+ */
+export async function postOnThread(options: HostStepOptions, ticket: Ref, thread: Ref, text: string, what: string, { uncounted = false }: { uncounted?: boolean } = {}): Promise<{ id: string }> {
+  const known = findThread(options.store, thread);
+  if (known === undefined || known.ticket.tracker !== ticket.tracker || known.ticket.key !== ticket.key) {
+    throw new Error(`#${thread.key} of ${thread.tracker} is not a thread of ticket ${ticket.key}. Nothing was posted.`);
+  }
+  const gitHub = gitHubFor(options, thread.tracker);
+  await gitHub.checkToken();
+  return { id: await postText(options, ticket, { gitHub, place: thread.tracker, number: Number(thread.key), text, what, secrets: [], uncounted }) };
 }
 
 function assertIssue(ticket: Ref, on: 'issue' | 'pull request'): void {
@@ -178,26 +194,30 @@ interface Posting {
   what: string;
   /** The values that may not be in it: a triage's sandbox holds none. */
   secrets: KnownSecrets;
+  /**
+   * Not counted, and posted while the ticket is paused: the comments of the close stage, and the replies of a `reply`
+   * step, which was counted once.
+   */
+  uncounted?: boolean | undefined;
+  /** Posts it in the thread of this review comment of the pull request `number`, the first of its thread. */
+  reply?: number | undefined;
 }
 
 /** The part of a comment that every comment of the factory's goes through. Returns the comment's id. */
-async function postText(options: HostStepOptions, ticket: Ref, { gitHub, place, number, text: raw, what, secrets }: Posting): Promise<string> {
-  const text = Outgoing.comment(raw, place);
-  if (text.text === '') throw new Error(`${what} is empty. Nothing was posted.`);
-  assertNoSecret(secrets, text, what);
-  // The poller would take it for an approval by the developer, whose account the factory posts with.
-  if (isApprovalText(text.text)) throw new Error(`${what} says only "approved", which would read as an approval of the developer's. Nothing was posted.`);
+export async function postText(options: HostStepOptions, ticket: Ref, { gitHub, place, number, text: raw, what, secrets, uncounted = false, reply }: Posting): Promise<string> {
+  const text = checkedText(raw, place, what, secrets);
   const announced = { ticket, thread: { tracker: place, key: String(number) }, fingerprint: commentFingerprint(text.text) };
 
   // A repeated step: the first one may have been posted without its id being recorded.
-  const first = await firstPosted(options, gitHub, announced, number);
+  const first = reply === undefined ? await firstPosted(options, gitHub, announced, number) : await firstReply(options, gitHub, announced, number, reply);
   if (first !== undefined) {
-    confirmComment(options.store, announced, first);
-    return first;
+    const [id, review] = typeof first === 'string' ? [first, undefined] : [first.id, first.review];
+    confirmComment(options.store, announced, id, review);
+    return id;
   }
 
   // Read at each comment, so that a limit the developer changed counts at once.
-  const limits = readLimits(options.layout.config);
+  const limits = uncounted ? UNCOUNTED : readLimits(options.layout.config);
   try {
     // Before it is posted: the poller can see it before the answer is here. It counts from here on.
     announceComment(options.store, announced, limits);
@@ -206,21 +226,195 @@ async function postText(options: HostStepOptions, ticket: Ref, { gitHub, place, 
     const failed = await noticePause(options, ticket, announced.thread);
     throw new Paused(error.ticket, error.reason, error.justNow, failed);
   }
-  return await posted(options, gitHub, announced, number, text);
+  return await posted(options, gitHub, announced, number, text, reply);
 }
 
-/** Posts a comment that was announced, and records its id. Withdraws it when GitHub clearly refused it. */
-async function posted(options: HostStepOptions, gitHub: GitHub, announced: Announcement, number: number, text: Outgoing<'text'>): Promise<string> {
+/** A text as every comment of the factory's is posted: cleaned, and refused when empty, with a secret, or only `approved`. */
+function checkedText(raw: string, place: string, what: string, secrets: KnownSecrets): Outgoing<'text'> {
+  const text = Outgoing.comment(raw, place);
+  if (text.text === '') throw new Error(`${what} is empty. Nothing was posted.`);
+  assertNoSecret(secrets, text, what);
+  // The poller would take it for an approval by the developer, whose account the factory posts with.
+  if (isApprovalText(text.text)) throw new Error(`${what} says only "approved", which would read as an approval of the developer's. Nothing was posted.`);
+  return text;
+}
+
+/**
+ * Posts a comment that was announced, and records its id; a reply with the id of the review GitHub made of it. Withdraws
+ * it when GitHub clearly refused it.
+ */
+async function posted(options: HostStepOptions, gitHub: GitHub, announced: Announcement, number: number, text: Outgoing<'text'>, reply?: number): Promise<string> {
   let id: string;
+  let review: string | undefined;
   try {
-    id = await gitHub.comment(number, text);
+    if (reply === undefined) id = await gitHub.comment(number, text);
+    else ({ id, review } = await gitHub.reply(number, reply, text));
   } catch (error) {
     // Or it was never sent. After anything else it can be there, and would then have to be known as the factory's.
     if (error instanceof GitHubError && error.refused) withdrawComment(options.store, announced);
     throw error;
   }
-  confirmComment(options.store, announced, id);
+  confirmComment(options.store, announced, id, review);
   return id;
+}
+
+/**
+ * The reply that an earlier try of this step posted in the thread of `to` without recording its ids: from the token
+ * owner's account, with the same text, in that thread, written from a minute before to five minutes after an open
+ * announcement of it, and not known as the factory's. Two calls, only for a repeated step.
+ */
+async function firstReply(options: HostStepOptions, gitHub: GitHub, { thread, fingerprint }: Announcement, number: number, to: number): Promise<{ id: string; review?: string | undefined } | undefined> {
+  const pending = pendingAnnouncements(options.store, thread, fingerprint).map(at => Date.parse(at));
+  if (pending.length === 0) return undefined;
+  const owner = await gitHub.tokenOwner();
+  const listed = await gitHub.reviewComments(number);
+  if (!listed.modified) return undefined;
+  const near = (created: number) => pending.some(at => created >= at - UNSURE_BEFORE_MS && created <= at + UNSURE_AFTER_MS);
+  for (const comment of listed.items.map(item => reviewCommentOf(item, number))) {
+    const id = ownReviewCommentId(comment.id);
+    if (comment.inReplyTo !== to || comment.author?.id !== owner.id || !near(Date.parse(comment.createdAt)) || commentFingerprint(comment.body) !== fingerprint) continue;
+    if (!options.store.transaction(db => isOwnIn(db, thread.tracker, id))) return { id, review: comment.review === null ? undefined : ownReviewId(comment.review) };
+  }
+  return undefined;
+}
+
+/** What the agent of a fix run writes for the step `reply`: docs/workflows.md. */
+export interface Replies {
+  replies: { to: number; text: string }[];
+  answer?: string | undefined;
+}
+
+export interface RepliesResult {
+  /** The ids of what was posted, or found posted by an earlier try: replies, then the answer. */
+  posted: string[];
+  /** Review comments of the pull request whose thread waits for an answer and got none. */
+  unanswered: number[];
+  /** Nothing to post was in the file. */
+  nothing?: true;
+}
+
+/**
+ * Posts the agent's replies in the threads of review comments of the ticket's open pull request, and its answer as one
+ * comment there. Only to review comments in the ticket's vouched record that are not the factory's own; every text is
+ * checked before any is posted; the step counts once for the circuit breaker; a repeated step posts nothing twice.
+ */
+export async function postReplies(options: HostStepOptions, ticket: Ref, { text: name }: { text: string }): Promise<RepliesResult> {
+  return await step(options, ticket, async ({ folder, repo, branch, base }, secrets) => {
+    const gitHub = gitHubFor(options, repo);
+    const file = readAgentFile(folder, name);
+    const wanted = repliesOf(file.text, name);
+    await gitHub.checkToken();
+    const open = await gitHub.openPullRequest(branch, base);
+    if (open === undefined) throw new Error(`There is no open pull request from ${branch} to ${base} in ${repo}. Nothing was posted.`);
+    const number = open.number;
+    // From the factory's records, never from a file of the worktree.
+    const all = (readRecord(options, ticket)?.reviewComments ?? []).filter(comment => comment.thread === number);
+    const allowed = new Map(all.filter(({ from }) => from === 'person' || from === 'bot').map(comment => [comment.id, comment]));
+    const refused = wanted.replies.map(({ to }) => to).filter(to => !allowed.has(to));
+    if (refused.length > 0) {
+      throw new Error(`${name} names ${refused.length === 1 ? 'a review comment' : 'review comments'} that the factory may not reply to: ${[...new Set(refused)].join(', ')}. Only those of the vouched record on pull request #${number} that are not the factory's own are allowed. Nothing was posted.`);
+    }
+    // Every text before anything is posted: one refusal posts nothing.
+    for (const { to, text } of wanted.replies) checkedText(text, repo, `The reply to review comment ${to} in ${name}`, secrets);
+    const texts = wanted.replies;
+    const answer = wanted.answer === undefined || wanted.answer.trim() === '' ? undefined : wanted.answer;
+    if (answer !== undefined) checkedText(answer, repo, `The answer in ${name}`, secrets);
+    const unanswered = (posted: Set<number>) => waiting(all).filter(root => !posted.has(root));
+    if (texts.length === 0 && answer === undefined) {
+      file.remove();
+      return { posted: [], unanswered: unanswered(new Set()), nothing: true };
+    }
+    // Once per run and content of the file, which stays until the step succeeds: a repeated step is not counted again,
+    // and a later run that writes the same file is a new step.
+    const run = latestRun(options.store, ticket)?.id ?? 0;
+    const counted = countRepliesStep(options.store, ticket, commentFingerprint(`run ${run}\n${file.text}`), readLimits(options.layout.config));
+    if (counted instanceof Paused) {
+      const failed = await noticePause(options, ticket, { tracker: repo, key: String(number) });
+      throw new Paused(counted.ticket, counted.reason, counted.justNow, failed);
+    }
+    // Counted before, by a try that was killed: a pause since then still holds.
+    const pause = counted ? undefined : pauseOf(options.store, ticket);
+    if (pause !== undefined) throw new Paused(ticket, pause.reason, false);
+    // A repeated step: what the earlier try posted and recorded is not posted again.
+    const before = counted ? undefined : await postedBefore(options, gitHub, repo, number);
+    const ids: string[] = [];
+    const roots = new Set<number>();
+    for (const { to, text } of texts) {
+      // GitHub takes replies to the first comment of a thread only.
+      const root = allowed.get(to)!.inReplyTo ?? to;
+      roots.add(root);
+      const found = before?.take(root, Outgoing.comment(text, repo).text);
+      ids.push(found ?? (await postText(options, ticket, { gitHub, place: repo, number, text, what: `The reply to review comment ${to} in ${name}`, secrets, uncounted: true, reply: root })));
+    }
+    if (answer !== undefined) {
+      const found = before?.take(undefined, Outgoing.comment(answer, repo).text);
+      ids.push(found ?? (await postText(options, ticket, { gitHub, place: repo, number, text: answer, what: `The answer in ${name}`, secrets, uncounted: true })));
+    }
+    file.remove();
+    return { posted: ids, unanswered: unanswered(roots) };
+  });
+}
+
+/**
+ * The replies and comments on the pull request that are known as the factory's, by their thread and fingerprint, for
+ * a step repeated with the same file. `take` gives each once: two equal replies in a thread are two. The same file of a
+ * later run would find the earlier one's replies too, and post again only what is not there.
+ */
+async function postedBefore(options: HostStepOptions, gitHub: GitHub, repo: string, number: number) {
+  const found: { root: number | undefined; fingerprint: string; id: string }[] = [];
+  const own = (id: string) => options.store.transaction(db => isOwnIn(db, repo, id));
+  const replies = await gitHub.reviewComments(number);
+  for (const comment of replies.modified ? replies.items.map(item => reviewCommentOf(item, number)) : []) {
+    const id = ownReviewCommentId(comment.id);
+    if (comment.inReplyTo !== null && own(id)) found.push({ root: comment.inReplyTo, fingerprint: commentFingerprint(comment.body), id });
+  }
+  const comments = await gitHub.list(`/issues/${number}/comments?per_page=100`);
+  for (const comment of comments.modified ? comments.items.map(item => commentOf(item, number)) : []) {
+    const id = ownCommentId(comment.id);
+    if (own(id)) found.push({ root: undefined, fingerprint: commentFingerprint(comment.body), id });
+  }
+  return {
+    take(root: number | undefined, text: string): string | undefined {
+      const at = found.findIndex(item => item.root === root && item.fingerprint === commentFingerprint(text));
+      return at === -1 ? undefined : found.splice(at, 1)[0]!.id;
+    },
+  };
+}
+
+/** The first comments of the threads whose latest comment is not the factory's: they wait for an answer. */
+function waiting(comments: readonly VouchedReviewComment[]): number[] {
+  const latest = new Map<number, VouchedReviewComment>();
+  for (const comment of comments) {
+    const root = comment.inReplyTo ?? comment.id;
+    const known = latest.get(root);
+    if (known === undefined || comment.createdAt > known.createdAt || (comment.createdAt === known.createdAt && comment.id > known.id)) latest.set(root, comment);
+  }
+  return [...latest].filter(([, comment]) => comment.from === 'person' || comment.from === 'bot').map(([root]) => root).sort((a, b) => a - b);
+}
+
+/** `replies.json`, checked: data, never an argument, an address or a path. Says nothing of its content when refused. */
+function repliesOf(raw: string, name: string): Replies {
+  const wrong = (why: string) => new Error(`${name} ${why}. It has to be {"replies": [{"to": <id of a review comment>, "text": "..."}], "answer": "..."}. Nothing was posted.`);
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw wrong('is not JSON');
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw wrong('is not an object');
+  const { replies, answer, ...other } = value as Record<string, unknown>;
+  if (Object.keys(other).length > 0) throw wrong('has a key other than replies and answer');
+  if (!Array.isArray(replies)) throw wrong('has no list of replies');
+  if (answer !== undefined && typeof answer !== 'string') throw wrong('has an answer that is not a text');
+  const checked = replies.map((reply: unknown) => {
+    if (typeof reply !== 'object' || reply === null || Array.isArray(reply)) throw wrong('has a reply that is not an object');
+    const { to, text, ...more } = reply as Record<string, unknown>;
+    if (Object.keys(more).length > 0) throw wrong('has a reply with a key other than to and text');
+    if (typeof to !== 'number' || !Number.isSafeInteger(to) || to < 1) throw wrong('has a reply whose "to" is not the id of a review comment');
+    if (typeof text !== 'string') throw wrong('has a reply whose text is not a text');
+    return { to, text };
+  });
+  return { replies: checked, ...(answer !== undefined && { answer }) };
 }
 
 /**
@@ -319,7 +513,7 @@ export async function noticePause(options: HostStepOptions, ticket: Ref, otherwi
     const gitHub = gitHubFor(options, thread.tracker);
     const text = Outgoing.comment(noticeText(ticket, pause.reason), thread.tracker);
     announced.fingerprint = commentFingerprint(text.text);
-    announceComment(options.store, announced, 'notice');
+    announceComment(options.store, announced, UNCOUNTED);
     await posted(options, gitHub, announced, Number(thread.key), text);
     return undefined;
   } catch (error) {
@@ -337,4 +531,5 @@ async function step<T>(options: HostStepOptions, ticket: Ref, work: (place: Work
   return await withWork(options, ticket, async place => work(place, await secretsIn(place.secrets, options.keychain ?? macKeychain())), { waitMs: options.patienceMs });
 }
 
-const gitHubFor = ({ tokens = keychainTokens(), signal, address }: HostStepOptions, repo: string): GitHub => new GitHub({ repo, tokens, signal, address });
+/** The client of GitHub's API for a repo, with the developer's token from the keychain unless the options give others. */
+export const gitHubFor = ({ tokens = keychainTokens(), signal, address }: HostStepOptions, repo: string): GitHub => new GitHub({ repo, tokens, signal, address });

@@ -22,7 +22,7 @@ export interface Labels {
 }
 
 /** Whether this person can start work: the developer or someone on the list. Somebody GitHub does not name cannot. */
-export function canStart(who: Who, account: Account | null | undefined): boolean {
+export function canStart(who: Who, account: Pick<Account, 'id'> | null | undefined): boolean {
   return account !== null && account !== undefined && (account.id === who.developer || who.people.has(account.id));
 }
 
@@ -77,7 +77,7 @@ export function triggerOf(issue: IssueItem, events: readonly IssueEventItem[], w
   return { result: 'event', kind: 'triggered', key: `trigger-${issue.id}`, actor, at, thread: issue.number, via };
 }
 
-/** What an event of the repo's list means for a thread of a ticket: an approval, a merge or a close. */
+/** What an event of the repo's list means for a thread of a ticket: an approval, a merge, a close, or a draft marked ready. */
 export function threadEventOf(event: IssueEventItem, thread: ThreadKind, who: Who, labels: Labels): Decision {
   const base = { actor: event.actor, at: event.at, thread: event.number };
   if (event.event === 'labeled' && sameLabel(event.label, labels.approved) && thread === 'pull-request') {
@@ -87,6 +87,8 @@ export function threadEventOf(event: IssueEventItem, thread: ThreadKind, who: Wh
     return { result: 'event', kind: 'approval', key: `approval-label-${event.id}`, ...base, via: 'label' };
   }
   if (event.event === 'merged' && thread === 'pull-request') return { result: 'event', kind: 'merged', key: `merged-${event.id}`, ...base, via: 'merge' };
+  // Whoever marked it: it only moves the ticket to review. Back to a draft is nothing.
+  if (event.event === 'ready_for_review' && thread === 'pull-request') return { result: 'event', kind: 'ready', key: `ready-${event.id}`, ...base, via: 'ready' };
   if (event.event === 'closed') {
     // A merge comes with a close; the merge says it all.
     if (thread === 'pull-request') return event.merged ? NONE : { result: 'event', kind: 'closed', key: `closed-${event.id}`, ...base, via: 'close' };
@@ -157,14 +159,27 @@ export function reviewNeedsRights(review: ReviewItem, who: Who, since: string): 
   return review.submittedAt !== undefined && review.submittedAt > since && review.author !== null && !canStart(who, review.author);
 }
 
+/** Whose a review may be: the factory's own (GitHub makes one for each reply it posts), or perhaps, as for comments. */
+export interface ReviewPlace {
+  /** The state store knows it as the factory's: `review-<id>`. */
+  own: boolean;
+  /** From the developer's account, submitted within the unsure window of an open announcement in its thread. */
+  unsure: boolean;
+}
+
 /**
  * A review of a pull request of a ticket. It counts when it was submitted after the ticket started, and its author can
- * start work or has write access. `rights` is GitHub's answer, or the reason why there is none.
+ * start work or has write access, unless it is the factory's own or may be. `rights` is GitHub's answer, or the reason
+ * why there is none. Its event names the review as its cause.
  */
-export function reviewDecision(review: ReviewItem, since: string, who: Who, rights: Rights | { failed: string } | undefined): Decision {
+export function reviewDecision(review: ReviewItem, since: string, who: Who, rights: Rights | { failed: string } | undefined, place: ReviewPlace = { own: false, unsure: false }): Decision {
   if (review.submittedAt === undefined || review.state === 'PENDING' || review.submittedAt <= since) return NONE;
+  if (place.own) return NONE;
   const by = review.author;
-  const event: Decision = { result: 'event', kind: 'review', key: `review-${review.id}`, actor: by, at: review.submittedAt, thread: review.number, commit: review.commit, via: 'review' };
+  if (place.unsure) return { result: 'ignored', why: "a review that may be the factory's own", thread: review.number, by };
+  const event: Decision = {
+    result: 'event', kind: 'review', key: `review-${review.id}`, actor: by, at: review.submittedAt, thread: review.number, commit: review.commit, via: 'review', comment: ownReviewId(review.id),
+  };
   if (canStart(who, by)) return event;
   if (by === null) return { result: 'ignored', why: 'a review by a person GitHub does not name', thread: review.number, by };
   if (rights === 'admin' || rights === 'write') return event;
@@ -176,3 +191,9 @@ export function reviewDecision(review: ReviewItem, since: string, who: Who, righ
 
 /** The id by which the factory knows a comment of GitHub's issues and pull requests as its own, and as a cause. */
 export const ownCommentId = (id: number): string => `comment-${id}`;
+
+/** The same for a review, which GitHub numbers on its own. */
+export const ownReviewId = (id: number): string => `review-${id}`;
+
+/** The same for a review comment, numbered on their own too. */
+export const ownReviewCommentId = (id: number): string => `review-comment-${id}`;

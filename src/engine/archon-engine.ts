@@ -8,6 +8,7 @@ import { GitHub } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import { approvedOnBase, NotApproved } from '../guard/guard.ts';
 import { type HostStepOptions, noticePause } from '../host-steps/host-steps.ts';
+import { removeProjects } from './projects.ts';
 import { SandboxLocks } from '../sandbox/locks.ts';
 import { duringRun, duringTriage, TicketBusy, triageCopyOf, type Triage } from '../sandbox/ticket-sandbox.ts';
 import { admitRun } from '../state/admission.ts';
@@ -148,7 +149,13 @@ export class ArchonEngine implements Engine {
       } else {
         const { prepare, answered } = request.triage;
         const placeOf = (triage: Triage): TriagePlace => ({ ...triage, source: this.folderOf(run!) });
+        // A copy for an older base commit is replaced by one in another folder: Archon's project of the old one goes.
+        const earlier = triageCopyOf(this.options, ticket);
         await duringTriage(this.options, ticket, { repo, base }, prepare && (triage => prepare(placeOf(triage))), async triage => {
+          // A folder left there takes room and does nothing: it is said, and the triage goes on.
+          if (earlier !== undefined && earlier !== triage.folder) {
+            await this.forget([earlier]).catch((error: Error) => this.options.warn?.(`Archon's folder of an earlier triage copy of ticket ${ticket.key} of ${ticket.tracker} could not be removed: ${error.message.split('\n')[0]}`));
+          }
           ended = await this.runIn(run!, triage.folder, workflow, settings.author, true);
         }, {
           ...hooks,
@@ -202,6 +209,10 @@ export class ArchonEngine implements Engine {
    */
   stop(): void {
     this.onSignal('SIGINT');
+  }
+
+  async forget(folders: readonly string[]): Promise<string[]> {
+    return await removeProjects(this.archon(undefined), this.options.archon.home, folders);
   }
 
   status(ticket: Ref): RunRecord | undefined {

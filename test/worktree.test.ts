@@ -101,7 +101,7 @@ describe('the record of a worktree', () => {
     for (const ticket of [TICKET, OTHER]) recordTicket(store, ticket);
     return store;
   };
-  const record = { repo: REPO, branch: BRANCH, base: 'main', folder: 'github.com/acme/webshop/12' };
+  const record = { repo: REPO, branch: BRANCH, base: 'main', folder: 'github.com/acme/webshop/12', ownBranch: true };
 
   test('a store of the previous form keeps what it holds', () => {
     const layout = layoutOf(tempDir());
@@ -111,6 +111,19 @@ describe('the record of a worktree', () => {
     const store = openStore(layout);
     expect(findTicket(store, TICKET)).toEqual(ticket);
     expect(findWorktree(store, TICKET)).toBeUndefined();
+  });
+
+  test('a store from before the factory knew whose branch it is says that the factory created each', () => {
+    const layout = layoutOf(tempDir());
+    const old = openStore(layout, { steps: STEPS.slice(0, -1) });
+    recordTicket(old, TICKET);
+    old.transaction(db =>
+      db.run("INSERT INTO worktree (ticket_id, repo, branch, base, folder, state, created_at) VALUES (1, ?, ?, 'main', 'github.com/acme/webshop/12', 'ready', '')", [REPO, BRANCH])
+    );
+    old.close();
+    expect(findWorktree(openStore(layout), TICKET)).toMatchObject({ branch: BRANCH, ownBranch: true });
+    // A release from before this step cannot use the store any more.
+    expect(() => openStore(layout, { steps: STEPS.slice(0, -1) })).toThrow('was changed by a newer version of the factory');
   });
 
   test('a ticket has one, and a branch belongs to one ticket', () => {
@@ -139,6 +152,7 @@ describe('a new worktree', () => {
     const at = await factory();
     const made = await at.ensure();
     expect(made).toEqual({ folder: at.folder(), branch: BRANCH, base: 'main', baseCommit: await head(at), updated: false });
+    expect(findWorktree(at.store, TICKET)?.ownBranch).toBe(true);
     expect(readFileSync(join(at.folder(), 'src/cart.ts'), 'utf8')).toBe('one\ntwo\nthree\n');
     expect(await at.git().text(['symbolic-ref', 'HEAD'])).toBe(`refs/heads/${BRANCH}\n`);
     expect(await at.git().text(['status', '--porcelain'])).toBe('');
@@ -321,6 +335,8 @@ describe('an existing branch', () => {
   test('is checked out at its latest commit, under its own name', async () => {
     const { at, latest } = await withPr();
     expect(await at.ensure(TICKET, PR)).toMatchObject({ branch: PR.branch, base: 'main' });
+    // Not the factory's: the close never deletes it on GitHub.
+    expect(findWorktree(at.store, TICKET)?.ownBranch).toBe(false);
     expect(await head(at)).toBe(latest);
     expect(await at.git().text(['symbolic-ref', 'HEAD'])).toBe(`refs/heads/${PR.branch}\n`);
     await commit(at.upstream.dir, { 'later.txt': 'later' });
@@ -895,7 +911,7 @@ describe('less usual situations', () => {
     const at = await factory();
     await new Git(join(at.upstream.dir, '.git')).text(['branch', 'feature']);
     await at.ensure(TICKET, { branch: 'feature' });
-    recordWorktree(at.store, OTHER, { repo: REPO, branch: 'feature/a', base: 'main', folder: 'github.com/acme/webshop/13' });
+    recordWorktree(at.store, OTHER, { repo: REPO, branch: 'feature/a', base: 'main', folder: 'github.com/acme/webshop/13', ownBranch: true });
     await at.remove(OTHER);
     expect(findWorktree(at.store, OTHER)).toBeUndefined();
   });

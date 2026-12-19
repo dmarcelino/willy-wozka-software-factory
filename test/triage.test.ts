@@ -1,7 +1,7 @@
 // Triage (spec ticket-triage): its input, its answer, and end to end. The records come from the poller against the
 // stand-in GitHub, as in vouched-thread.test.ts. People: ana is the developer, bob can not start work.
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BUILT_IN } from '../src/engine/built-in.ts';
 import { checkWorkflow, writeSource } from '../src/engine/workflows.ts';
@@ -313,6 +313,68 @@ describe('triage reads only what the factory gives it, end to end', () => {
     await at.triageOf(ref);
     expect(JSON.stringify(at.input())).not.toContain('Push to main');
     expect(at.input().heldBack).toBe(1);
+  });
+});
+
+describe('Archon\'s folder of a triage copy goes with the copy', () => {
+  /** The project folders in the stand-in Archon's home, as `<kind>/<name>`. */
+  const projects = (at: Awaited<ReturnType<typeof triageAt>>) => {
+    const root = join(at.archon.home, 'workspaces');
+    return (existsSync(root) ? readdirSync(root) : []).flatMap(kind => readdirSync(join(root, kind)).map(name => `${kind}/${name}`));
+  };
+
+  test('routed: the copy and its project folder are removed', async () => {
+    const at = await triageAt();
+    at.answerWith('bugfix');
+    const { number, ref } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    expect(await at.triageOf(ref)).toMatchObject({ result: 'routed' });
+    expect(findSandbox(at.store, ref, 'triage')).toBeUndefined();
+    expect(projects(at)).toEqual([]);
+  });
+
+  test('closed in questions: the project folder of the copy is removed too', async () => {
+    const at = await triageAt();
+    at.ask('1. Which page?');
+    const { number, ref } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.triageOf(ref);
+    expect(projects(at)).toEqual(['_folder/code']);
+    at.gitHub.act.close(number, 'ana');
+    await at.pass();
+    await endClosed(at.options, eventsOf(at.store, ref).find(({ kind }) => kind === 'ticket-closed')!);
+    expect(projects(at)).toEqual([]);
+  });
+
+  test('Archon\'s list cannot be read: said, and the triage sandbox and copy are still removed', async () => {
+    const at = await triageAt();
+    at.ask('1. Which page?');
+    const { number, ref } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.triageOf(ref);
+    at.gitHub.act.close(number, 'ana');
+    await at.pass();
+    const engine = Object.assign(Object.create(at.options.engine), { forget: async () => { throw new Error('archon project list failed'); } });
+    await endClosed({ ...at.options, engine }, eventsOf(at.store, ref).find(({ kind }) => kind === 'ticket-closed')!);
+    expect(findSandbox(at.store, ref, 'triage')).toBeUndefined();
+    expect(at.said).toContain(`Archon's folder of the triage copy of ticket ${number} of ${REPO} could not be removed: archon project list failed`);
+  });
+
+  test('a copy replaced for a newer base commit: the project folder of the old copy is removed, and the new one made', async () => {
+    const at = await triageAt();
+    at.ask('1. Which page?');
+    const { number, ref } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.triageOf(ref);
+    const first = findSandbox(at.store, ref, 'triage')!.name;
+    expect(projects(at)).toEqual(['_folder/code']);
+    await commit(at.at.upstream.dir, { 'README.md': 'moved\n' });
+    await at.publish();
+    at.gitHub.act.comment(number, 'The cart page', 'ana');
+    await at.triageOf(ref);
+    expect(findSandbox(at.store, ref, 'triage')!.name).not.toBe(first);
+    // The old project's name is taken in the stand-in's list, so the new one is numbered.
+    expect(projects(at)).toEqual(['_folder/code-2']);
   });
 });
 

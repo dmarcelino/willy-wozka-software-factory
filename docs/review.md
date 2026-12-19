@@ -1,0 +1,61 @@
+# The review loop and the end of a ticket
+
+Once a ticket's pull request is open and ready for review, the ticket is in `review`. From there the factory answers reviews, and ends the ticket when its work is done or given up. The rows that start each part are in [poller.md](poller.md#runs); the code is in `src/review/`, `src/close/close.ts` and `src/dispatch/dispatch.ts`. The tests are in `test/dispatch.test.ts` ("the review loop and the close"), `test/review-loop.test.ts`, `test/ticket-close.test.ts` and, with the real Archon, `e2e/engine.test.ts` ("Archon's project folders").
+
+## The review loop
+
+A review that counts, a review comment, or a comment on the issue or the pull request from someone who can start work, starts a run of `review-fix` in the ticket's worktree ([workflows.md](workflows.md#the-fix-run)). Its agent merges the latest base branch, answers each comment, by changing the code or by saying why not, runs the tests, and the steps push and reply. The ticket stays in `review`: you merge, or ask again.
+
+- **One run for several.** All that waited starts one run, for the newest; the agent reads all of them in `.wozka/in/review.json`, from the [vouched record](poller.md#the-vouched-thread). A review or a comment written during a fix run waits for the next one.
+- **Who counts.** A review counts when its author can start work, as for an approval. A review of someone else starts nothing, and its text is not shown to the agent, only that something is held back (`test/review-loop.test.ts`, "escape: a review comment of someone with read access is not in it"). Approvals start nothing.
+- **Replies.** Each answer to a review comment goes into that comment's thread, and one answer on the pull request says what was done. A `reply` step counts once for the [circuit breaker](poller.md#the-circuit-breaker), however many replies it posts ([github.md](github.md#replies-to-review-comments)).
+- **No cap on rounds.** You decide when it is good enough. The run limits of the circuit breaker stop a loop: more runs in an hour than the limit pause the ticket (`test/dispatch.test.ts`, "no cap on rounds").
+- **A draft.** A pull request opened as a draft keeps the ticket in `build`. Marking it ready moves the ticket to `review`, with no run. Converting it back to a draft changes nothing: the ticket stays in `review`.
+- **A failed fix run** is said in `wozka watch`, and the pull request gets one comment that a review or a comment starts it again. Nothing is tried again by itself.
+- **Comments during the work.** A comment written while the ticket was in `spec` or `build` waits, and the first fix run answers it once the pull request is open.
+
+## The end of a ticket
+
+A merge of the ticket's pull request, or a close of its issue, ends the ticket, in any stage from `spec` to `review`. It comes before anything else: a fix run that is running is cancelled, with no failure notice, and a run that waited is not continued. `wozka watch` says what happened and what was removed.
+
+| What happened | On GitHub | Here |
+|---|---|---|
+| The pull request was merged | The branch is deleted | The sandbox, the worktree with its local branch, and Archon's folders of the ticket are removed |
+| The issue was closed, with the pull request open | The pull request gets a comment that the factory stopped its work on the ticket, and is closed without a merge. Then the branch is deleted | The same |
+| The issue was closed, before any pull request | The branch, if one was pushed, is deleted | The same |
+
+- **Only the factory's own branch is deleted.** The worktree record says whether the factory created the branch; one it did not, such as a branch you named, stays on GitHub, and `wozka watch` says so (`test/ticket-close.test.ts`, "escape: a branch the factory did not create is not deleted"). Nor is the base branch ever deleted.
+- **A branch GitHub keeps.** When GitHub refuses the deletion, as for a protected branch, the ticket ends anyway, the branch stays, and `wozka watch` says GitHub's reason. A branch GitHub deleted already, as when the repo deletes merged branches by itself, is said to be gone.
+- **The closing comment** is posted also when the ticket is paused, and does not count (`test/circuit-breaker.test.ts`, "the comments of the close stage"). It is posted once, also when the end is repeated after a kill.
+- **It can be repeated.** Each part is done again only when it is not done yet, so the next pass after a kill or a refusal finishes it. The ticket ends only after all of it: a branch that GitHub did not answer for leaves the ticket where it is, and the next pass tries again (`test/ticket-close.test.ts`, "the end can be repeated").
+- **Unpushed work is lost.** The worktree is removed with what was not pushed, also when you have it open in an editor.
+
+## A pull request closed without a merge
+
+Closing the ticket's pull request without a merge, with its issue still open, means the change is not the solution, not that the ticket is done. The ticket starts over:
+
+1. The issue gets one comment: the pull request, with its link, was closed without a merge, its branch, worktree and sandbox were removed (or, when GitHub kept the branch or the factory did not make it, that the branch stays), and a comment asks the factory for a change. For a ticket in Jira it is only said in `wozka watch`.
+2. The branch is deleted on GitHub, if the factory made it, and the sandbox, the worktree and Archon's folders are removed, as at the end.
+3. The ticket is in `questions`. Your next comment is triaged again, with the whole conversation, and the work starts from the latest base branch, on a branch of the same name.
+
+The comment is posted also when the ticket is paused, and does not count (`test/ticket-close.test.ts`, "a pull request closed without a merge starts the ticket over").
+
+When GitHub kept the factory's branch, as for a protected branch, the next run cannot make its worktree: `wozka watch` says the branch exists already, and the ticket waits until you delete or rename the branch on GitHub. The factory does not pick another branch name.
+
+### Restoring a deleted branch
+
+The commits stay in the closed pull request. To have the branch back, open the closed pull request on GitHub and choose "Restore branch". Do that before the factory starts the ticket over with a branch of the same name, or rename the restored one. The factory does not build on a branch it deleted: a new change starts from the base branch.
+
+## What is kept
+
+- In the state store: the ticket, its runs, events, comments and notices, and the ended ticket's stage, `ended`. Nothing of the store is deleted.
+- In the ticket's folder: the vouched record.
+- In Archon's database: the rows of the ticket's runs. `archon workflow cleanup` removes those of old runs ([engine.md](engine.md#what-archon-keeps)).
+
+(`test/ticket-close.test.ts`, "kept: the runs and events in the state store, and the vouched record in the ticket's folder".)
+
+## Tickets in review when you update
+
+A release with the review loop treats the reviews and comments recorded since a pull request opened as new. For each ticket that is in `review` when you install it, the first pass starts one fix run for all of them. Before you update, look at those tickets: merge or close what is done, so that the factory does not answer reviews that were settled by hand. Records taken by an older release have no reviews; the next review or comment takes a new one.
+
+Every worktree recorded before this release counts as having a branch the factory made: until then the factory made each branch from the base branch.

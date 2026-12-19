@@ -100,4 +100,9 @@ export interface Engine {
   cancel(ticket: Ref): Promise<CancelResult>;
   /** The latest run of a ticket, or undefined when it never had one. */
   status(ticket: Ref): RunRecord | undefined;
+  /**
+   * Removes what the engine keeps of the runs in these folders, a ticket's worktree and triage copy, once the ticket has
+   * ended or starts over. Follows no link. Returns what it removed. Call it only while nothing runs in them.
+   */
+  forget(folders: readonly string[]): Promise<string[]>;
 }

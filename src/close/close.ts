@@ -1,0 +1,185 @@
+import { join } from 'node:path';
+import type { Engine } from '../engine/engine.ts';
+import { GitHubError } from '../github/api.ts';
+import { gitHubFor, type HostStepOptions, postOnIssue, postOnThread } from '../host-steps/host-steps.ts';
+import { endTicket, endTriage, triageCopyOf } from '../sandbox/ticket-sandbox.ts';
+import { eventsOf, finishEventIn, type RecordedEvent } from '../state/events.ts';
+import { claimTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
+import { threadsOf } from '../state/threads.ts';
+import { findTicket, moveTicketIn, type Ref, type Stage } from '../state/tickets.ts';
+import { findWorktree, type WorktreeRecord } from '../state/worktrees.ts';
+
+// The close stage: docs/review.md. A merge or a close of the issue ends a ticket; a pull request closed without a merge
+// starts it over. Each part can be repeated after a kill: GitHub first, because deleting the branch needs the worktree
+// record that the removal forgets, then the machine, then the stage in one transaction.
+
+export interface CloseOptions extends HostStepOptions {
+  engine: Pick<Engine, 'forget'>;
+  /** A line for the developer in `wozka watch`. Never a text of GitHub's besides its reason for a refusal. */
+  say: (line: string) => void;
+}
+
+/** The comment on a pull request that the factory closes because its issue was closed. */
+export const CLOSING_COMMENT = 'This pull request is closed because its issue was closed. The factory stopped its work on the ticket.';
+
+/** The comment on the issue when its pull request was closed without a merge. */
+/** With `branchStays` when GitHub kept the branch, or the factory did not make it. */
+export const pullRequestClosedComment = (link: string, branchStays = false): string =>
+  branchStays
+    ? `Pull request ${link} was closed without a merge, so its worktree and sandbox were removed. Its branch stays on GitHub. Comment here to ask the factory for a change: it triages the ticket again.`
+    : `Pull request ${link} was closed without a merge, so its branch, worktree and sandbox were removed. Comment here to ask the factory for a change: it triages the ticket again.`;
+
+/** The stages a merge or a close of the issue ends. */
+export const ENDING: readonly Stage[] = ['spec', 'spec-approval', 'build', 'review'];
+/** The stages a pull request closed without a merge starts over from. */
+export const STARTING_OVER: readonly Stage[] = ['build', 'review'];
+
+/** What the close did, for `wozka watch`. */
+export interface Closed {
+  result: 'ended' | 'over' | 'nothing';
+  /** What became of the ticket's branch on GitHub. */
+  branch: 'deleted' | 'gone' | 'stays' | 'kept' | 'none';
+  /** The pull requests closed because the issue was. */
+  closedPullRequests: number[];
+}
+
+/** Whether these events of the ticket end it: a merge, or a close of its issue. */
+export const endsTicket = (events: readonly RecordedEvent[]): boolean => events.some(({ kind }) => kind === 'merged' || kind === 'ticket-closed');
+
+/** The close of a pull request without a merge among the events, the first, or undefined. */
+export const closedWithoutMerge = (events: readonly RecordedEvent[]): RecordedEvent | undefined => events.find(({ kind }) => kind === 'closed');
+
+/** What the close parts need, read before anything is removed. */
+interface Known {
+  stage: Stage | undefined;
+  worktree: WorktreeRecord | undefined;
+  folders: string[];
+}
+
+function known(options: CloseOptions, ticket: Ref): Known {
+  const worktree = findWorktree(options.store, ticket);
+  const copy = triageCopyOf(options, ticket);
+  const folders = [...(worktree === undefined ? [] : [join(options.layout.worktrees, worktree.folder)]), ...(copy === undefined ? [] : [copy])];
+  return { stage: findTicket(options.store, ticket)?.stage, worktree, folders };
+}
+
+/**
+ * Ends a ticket on a merge or a close of its issue (`events`, its new events). When its issue was closed, a pull request
+ * of it that is open on GitHub gets the closing comment and is closed. Then the branch the factory made is deleted on
+ * GitHub, what the factory made on the machine is removed, and the ticket moves to `ended` with all its new events done.
+ * Throws when a call to GitHub got no answer: the ticket stays where it is, and the next pass repeats the end.
+ */
+export async function closeTicket(options: CloseOptions, ticket: Ref, events: readonly RecordedEvent[]): Promise<Closed> {
+  const first = known(options, ticket);
+  if (first.stage === undefined || !ENDING.includes(first.stage)) return { result: 'nothing', branch: 'none', closedPullRequests: [] };
+  const closedPullRequests = events.some(({ kind }) => kind === 'ticket-closed') ? await closePullRequests(options, ticket) : [];
+  const branch = await deleteBranch(options, ticket, first.worktree);
+  await removeAll(options, ticket, first);
+  options.store.transaction(db => {
+    const stage = findTicket(options.store, ticket)?.stage;
+    if (stage !== undefined && ENDING.includes(stage)) moveTicketIn(db, ticket, stage, 'ended');
+    for (const event of eventsOf(options.store, ticket)) if (event.state === 'new') finishEventIn(db, event.id);
+  });
+  return { result: 'ended', branch, closedPullRequests };
+}
+
+/**
+ * Starts a ticket over whose pull request was closed without a merge (`closed`, that event). The issue is told once,
+ * with the link to the pull request; the branch the factory made is deleted on GitHub, and what the factory made on the
+ * machine is removed. The ticket moves to `questions`, with the close and the events recorded before it done: a comment
+ * after it stays new, and is triaged.
+ */
+export async function startOver(options: CloseOptions, ticket: Ref, closed: RecordedEvent): Promise<Closed> {
+  const first = known(options, ticket);
+  if (first.stage === undefined || !STARTING_OVER.includes(first.stage)) return { result: 'nothing', branch: 'none', closedPullRequests: [] };
+  // The branch first, so that the comment says what became of it.
+  const branch = await deleteBranch(options, ticket, first.worktree);
+  await tellClosed(options, ticket, closed, branch === 'stays' || branch === 'kept');
+  await removeAll(options, ticket, first);
+  options.store.transaction(db => {
+    const stage = findTicket(options.store, ticket)?.stage;
+    if (stage !== undefined && STARTING_OVER.includes(stage)) moveTicketIn(db, ticket, stage, 'questions');
+    for (const event of eventsOf(options.store, ticket)) if (event.state === 'new' && event.id <= closed.id) finishEventIn(db, event.id);
+  });
+  return { result: 'over', branch, closedPullRequests: [] };
+}
+
+/** The issue told once per close event. Posted also on a paused ticket, and not counted. */
+async function tellClosed(options: CloseOptions, ticket: Ref, closed: RecordedEvent, branchStays: boolean): Promise<void> {
+  const fingerprint = fingerprintOf(`${closed.tracker} ${closed.key}`);
+  if (isTicketNoticeSaid(options.store, ticket, 'pull-request-closed', fingerprint)) return;
+  const link = `https://${closed.tracker}/pull/${closed.thread}`;
+  if (!/^github\.com\/.+#[1-9]\d*$/.test(`${ticket.tracker}#${ticket.key}`)) {
+    // A ticket in Jira: its issue is not on GitHub. The pull request was what the factory had there.
+    options.say(`Ticket ${ticket.key} of ${ticket.tracker}: pull request ${link} was closed without a merge, so the ticket starts over. Its issue is not on GitHub, so it was not told.`);
+  } else {
+    // A repeated try finds the comment that an earlier one posted without recording it: postText.
+    await refusedIsSaid(options, ticket, () => postOnIssue(options, ticket, pullRequestClosedComment(link, branchStays), 'the notice that the pull request was closed', { uncounted: true }));
+  }
+  claimTicketNotice(options.store, ticket, 'pull-request-closed', fingerprint);
+}
+
+/** Each recorded pull request of the ticket that is open on GitHub: the closing comment once, then closed. */
+async function closePullRequests(options: CloseOptions, ticket: Ref): Promise<number[]> {
+  const closed: number[] = [];
+  for (const thread of threadsOf(options.store, ticket).filter(({ kind }) => kind === 'pull-request')) {
+    const gitHub = gitHubFor(options, thread.tracker);
+    const number = Number(thread.key);
+    if ((await gitHub.pullRequest(number)).state !== 'open') continue;
+    const fingerprint = fingerprintOf(`${thread.tracker} ${thread.key}`);
+    if (!isTicketNoticeSaid(options.store, ticket, 'closing-pull-request', fingerprint)) {
+      await refusedIsSaid(options, ticket, () => postOnThread(options, ticket, thread, CLOSING_COMMENT, 'the comment that closes the pull request', { uncounted: true }));
+      claimTicketNotice(options.store, ticket, 'closing-pull-request', fingerprint);
+    }
+    await gitHub.closePullRequest(number);
+    closed.push(number);
+  }
+  return closed;
+}
+
+/**
+ * Deletes on GitHub the branch the factory made for the ticket, by its record. A branch the ticket started from, and
+ * the base branch, are never sent. Gone already or refused: said, and the close goes on. No answer: throws.
+ */
+async function deleteBranch(options: CloseOptions, ticket: Ref, worktree: WorktreeRecord | undefined): Promise<Closed['branch']> {
+  if (worktree === undefined) return 'none';
+  const at = `Ticket ${ticket.key} of ${ticket.tracker}`;
+  if (!worktree.ownBranch || worktree.branch === worktree.base) {
+    options.say(`${at}: the branch ${worktree.branch} was not made by the factory, so it stays on GitHub.`);
+    return 'kept';
+  }
+  const deleted = await gitHubFor(options, worktree.repo).deleteBranch(worktree.branch);
+  if (deleted.result === 'stays') options.say(`${at}: the branch ${worktree.branch} stays on GitHub. ${deleted.reason}`);
+  else if (deleted.result === 'deleted') options.say(`${at}: the branch ${worktree.branch} was deleted on GitHub.`);
+  else options.say(`${at}: the branch ${worktree.branch} was gone from GitHub already.`);
+  return deleted.result;
+}
+
+/**
+ * Archon's project folders first, while the records still name the folders they belong to; then the work sandbox, the
+ * worktree with its local branch, and the triage sandbox with its copy. Each is gone already when repeated.
+ */
+async function removeAll(options: CloseOptions, ticket: Ref, { folders }: Known): Promise<void> {
+  await options.engine.forget(folders);
+  await endTicket(options, ticket);
+  await endTriage(options, ticket);
+}
+
+/** What GitHub answers when it will not take this comment, such as on a locked or deleted issue, and not the token. */
+const REFUSED_COMMENT = [403, 404, 410, 422];
+
+/**
+ * A comment of the close that GitHub refuses, such as on a locked issue, is said and not tried again: the close goes
+ * on. No answer, an answer to wait, a token GitHub does not take (401), or one that could not be read, throws, and the
+ * next pass repeats the close, with the notice not yet claimed.
+ */
+async function refusedIsSaid(options: CloseOptions, ticket: Ref, post: () => Promise<unknown>): Promise<void> {
+  try {
+    await post();
+  } catch (error) {
+    if (!(error instanceof GitHubError) || !error.sent || error.status === undefined || !REFUSED_COMMENT.includes(error.status) || error.waitUntil !== undefined) throw error;
+    options.say(`Ticket ${ticket.key} of ${ticket.tracker}: ${error.message}`);
+  }
+}
+
+const fingerprintOf = (text: string): string => new Bun.CryptoHasher('sha256').update(text).digest('hex');

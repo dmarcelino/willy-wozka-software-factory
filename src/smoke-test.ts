@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Archon, shorten } from './archon.ts';
@@ -155,12 +155,14 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
       const ticket = { tracker: 'smoke-test.example.invalid', key: randomBytes(8).toString('hex') };
       const fingerprint = randomBytes(32).toString('hex');
       const comment = { ticket, thread: ticket, fingerprint };
+      // In the form of a comment's id on GitHub, which the store checks.
+      const commentId = `comment-${randomInt(1, 2 ** 47)}`;
       const used = { model: 'example', input: 1, output: 2, cacheRead: 3, cacheWrite: 4 };
       const store = open();
       recordTicket(store, ticket);
       moveTicket(store, ticket, 'triage', 'ended');
       announceComment(store, comment);
-      confirmComment(store, comment, ticket.key);
+      confirmComment(store, comment, commentId);
       approve(store, ticket.tracker, 'archon', fingerprint);
       recordUsage(store, ticket, 'smoke test', used);
       store.close();
@@ -168,7 +170,7 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
       const again = open();
       const found = {
         ticket: findTicket(again, ticket)?.stage === 'ended',
-        comment: isOwnComment(again, ticket, { id: ticket.key, fingerprint }),
+        comment: isOwnComment(again, ticket, { id: commentId, fingerprint }),
         approval: isApproved(again, ticket.tracker, 'archon', fingerprint),
         usage: Bun.deepEquals(usageOf(again, ticket), [used]),
       };

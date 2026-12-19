@@ -419,6 +419,39 @@ describe('merges and closes', () => {
   });
 });
 
+describe('a pull request marked ready', () => {
+  test('marked ready by anyone: one event; back to a draft: none', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    const pull = await at.pullOf(ref);
+    // Whoever did it: it starts nothing, and only moves the ticket to review.
+    at.gitHub.act.ready(pull.number, 'eve');
+    expect(await at.kinds()).toEqual([`ready #${pull.number} by eve`]);
+    expect(lastEvent(at.store, ref)).toMatchObject({ kind: 'ready', via: 'ready', key: expect.stringMatching(/^ready-\d+$/) });
+    expect(findThread(at.store, { tracker: REPO, key: String(pull.number) })?.open).toBe(true);
+    at.gitHub.act.draft(pull.number, 'bob');
+    expect(await at.kinds()).toEqual([]);
+  });
+
+  test('on an issue there is no such event', async () => {
+    const at = await place();
+    const { issue } = await at.ticket();
+    at.gitHub.events.push({ id: 99_999, event: 'ready_for_review', actor: at.gitHub.people.get('ana')!, number: issue.number, created_at: at.gitHub.now() });
+    expect(await at.kinds()).toEqual([]);
+  });
+});
+
+describe('an event says what caused it: a review', () => {
+  test('a colleague with write access submits a review: it came by a review, and names it', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    const pull = await at.pullOf(ref);
+    const review = await at.gitHub.act.review(pull.number, 'bob', 'CHANGES_REQUESTED');
+    expect(await at.kinds()).toEqual([`review #${pull.number} by bob`]);
+    expect(lastEvent(at.store, ref)).toMatchObject({ kind: 'review', via: 'review', comment: `review-${review.id}` });
+  });
+});
+
 describe('an event is recorded once, and nothing is missed or taken from before', () => {
   test('read again after a restart: no second event', async () => {
     const at = await place();

@@ -38,6 +38,24 @@ export interface ReviewItem {
   commit: string | undefined;
   /** Missing for a review that is pending. */
   submittedAt: string | undefined;
+  /** Its text, empty when it has none. */
+  body: string;
+}
+
+export interface ReviewCommentItem {
+  id: number;
+  /** The pull request. */
+  number: number;
+  /** Its review. GitHub documents it as nullable; such a comment is left out of the record. */
+  review: number | null;
+  /** The first comment of the thread it replies in, or null. */
+  inReplyTo: number | null;
+  path: string;
+  line: number | null;
+  author: Account | null;
+  createdAt: string;
+  updatedAt: string;
+  body: string;
 }
 
 export interface IssueItem {
@@ -119,6 +137,21 @@ export function reviewOf(value: unknown, number: number): ReviewItem {
     id: id(item.id, what), number, author: accountIn(item.user, what), state: item.state,
     commit: typeof item.commit_id === 'string' && /^[0-9a-f]{40}$/.test(item.commit_id) ? item.commit_id : undefined,
     submittedAt: item.submitted_at === undefined || item.submitted_at === null ? undefined : time(item.submitted_at, what),
+    body: typeof item.body === 'string' ? item.body : '',
+  };
+}
+
+/** A comment of a review, from `GET /pulls/{n}/comments`, of the pull request `number`. */
+export function reviewCommentOf(value: unknown, number: number): ReviewCommentItem {
+  const what = 'a review comment';
+  const item = (value ?? {}) as Record<string, any>;
+  if ((typeof item.body !== 'string' && item.body !== null) || typeof item.path !== 'string') throw unreadable(what);
+  const line = item.line ?? item.original_line ?? null;
+  return {
+    id: id(item.id, what), number, review: item.pull_request_review_id === null || item.pull_request_review_id === undefined ? null : id(item.pull_request_review_id, what),
+    inReplyTo: item.in_reply_to_id === undefined || item.in_reply_to_id === null ? null : id(item.in_reply_to_id, what), path: item.path,
+    line: typeof line === 'number' && Number.isSafeInteger(line) && line > 0 ? line : null, author: accountIn(item.user, what),
+    createdAt: time(item.created_at, what), updatedAt: time(item.updated_at, what), body: item.body ?? '',
   };
 }
 

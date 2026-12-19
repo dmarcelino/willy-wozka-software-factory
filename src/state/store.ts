@@ -173,6 +173,9 @@ export const STEPS: readonly string[] = [
      said_at TEXT NOT NULL,
      PRIMARY KEY (ticket_id, kind, fingerprint)
    ) STRICT;`,
+  // The review loop and the close: docs/state.md. Whether the factory created a worktree's branch, and so may delete it
+  // on GitHub. Every worktree until here was made from the base branch, on a new branch.
+  `ALTER TABLE worktree ADD COLUMN own_branch INTEGER NOT NULL DEFAULT 1;`,
 ];
 
 export interface StoreOptions {

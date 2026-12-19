@@ -6,14 +6,15 @@ import { type Ref, type Stage, ticketId } from './tickets.ts';
 // until whoever acts on it marks it done or sets it aside. The store holds no text: keys, ids, numbers, times, commits
 // and tags.
 
-export const EVENT_KINDS = ['triggered', 'comment', 'approval', 'review', 'merged', 'closed', 'ticket-closed'] as const;
+/** An older release refuses a kind it does not know, and names it: `ready` came with the review loop. */
+export const EVENT_KINDS = ['triggered', 'comment', 'approval', 'review', 'merged', 'closed', 'ticket-closed', 'ready'] as const;
 export type EventKind = (typeof EVENT_KINDS)[number];
 
 /**
  * How an event came. `kind` says what it means, `via` where it came from, and `comment` which comment caused it. Code
  * that acts on events reads these, never the key.
  */
-export const VIAS = ['label', 'assignment', 'comment', 'review', 'merge', 'close'] as const;
+export const VIAS = ['label', 'assignment', 'comment', 'review', 'merge', 'close', 'ready'] as const;
 export type Via = (typeof VIAS)[number];
 
 /** `new` until it is done, or set aside: then it starts nothing. */
@@ -36,7 +37,10 @@ export interface NewEvent {
   /** For an approval or a review: the commit it is for. */
   commit?: string | undefined;
   via: Via;
-  /** The comment that caused it, in the form the factory knows its own comments by: `comment-1234`. */
+  /**
+   * The comment or review that caused it, in the form the factory knows its own by: `comment-1234` for a comment of an
+   * issue or pull request, `review-comment-1234` for a review comment, `review-1234` for a review.
+   */
   comment?: string | undefined;
 }
 
@@ -52,8 +56,11 @@ const KEY = /^[a-z]+(?:-[a-z]+)*-[1-9]\d{0,18}$/;
 const THREAD = /^[1-9]\d{0,9}$/;
 const TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/;
 const COMMIT = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
-/** The form of `own_comment`. Review comments (piece 16) get theirs here and there together. */
-const COMMENT = /^comment-[1-9]\d{0,18}$/;
+/**
+ * The forms of `own_comment` and of what caused an event. GitHub numbers review comments and reviews apart from the
+ * comments of issues, so each has a form of its own.
+ */
+export const OWN_ID = /^(?:comment|review-comment|review)-[1-9]\d{0,18}$/;
 const LIST = /^(?:events|comments|reviews-[1-9]\d{0,9})$/;
 const POSITION = /^(?:0|[1-9]\d{0,18}|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z)$/;
 const ETAG = /^(?:W\/)?"[\x21\x23-\x7e]{0,200}"$/;
@@ -100,6 +107,23 @@ export function newCommentsAfterFailedWork(store: Store, limit: number, triage: 
          AND (run.state = 'failed' OR (run.state = 'interrupted' AND run.reason = 'time-limit') OR (run.state = 'refused' AND run.reason = 'not-approved')) AND event.recorded_at > run.ended_at
        ORDER BY event.id LIMIT ?`,
       [triage, limit]
+    )
+  );
+}
+
+/**
+ * The new events of tickets in `review`, and the merges, closes and `ready` of tickets in `spec`, `spec-approval` and
+ * `build`: what the review loop and the close stage act on (docs/poller.md, "Runs"). Oldest first. The other events of
+ * tickets at work wait, and do not fill the window.
+ */
+export function newEventsOfReview(store: Store, limit: number): RecordedEvent[] {
+  return store.transaction(db =>
+    select(
+      db,
+      `WHERE event.state = 'new' AND (ticket.stage = 'review'
+         OR (ticket.stage IN ('spec', 'spec-approval', 'build') AND event.kind IN ('merged', 'closed', 'ticket-closed', 'ready')))
+       ORDER BY event.id LIMIT ?`,
+      [limit]
     )
   );
 }
@@ -168,7 +192,7 @@ function assertEvent({ key, thread, kind, actor, happenedAt, commit, via, commen
   if (!TIME.test(happenedAt)) throw new Error('This is not a time of GitHub, so nothing was recorded');
   if (commit !== undefined && !COMMIT.test(commit)) throw new Error('This is not a commit, so nothing was recorded');
   if (!VIAS.includes(via)) throw new Error('This is not how an event comes, so nothing was recorded');
-  if (comment !== undefined && !COMMENT.test(comment)) throw new Error('This is not the id of a comment, so nothing was recorded');
+  if (comment !== undefined && !OWN_ID.test(comment)) throw new Error('This is not the id of a comment, so nothing was recorded');
 }
 
 function select(db: Database, where: string, values: (string | number)[]): RecordedEvent[] {

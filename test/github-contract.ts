@@ -30,6 +30,12 @@ export interface IssueActs {
   edit(commentId: number, body: string): Promise<void>;
   /** Closes the issue, which is all a token can do to remove it. */
   close(number: number): Promise<void>;
+  /** A review of the owner's own pull request, with one comment on a line: its id and that of the comment. */
+  review(number: number, comment: { path: string; line: number; body: string }): Promise<{ review: number; comment: number }>;
+  /** Marks a draft pull request ready for review, as a person does on GitHub's page. */
+  ready(number: number): Promise<void>;
+  /** Converts a pull request to a draft. */
+  draft(number: number): Promise<void>;
 }
 
 /** A call of the factory's own git on a repo with one new commit on the default branch of the place. */
@@ -42,7 +48,16 @@ async function cloned({ url, repo, tokens, protocol }: GitHubPlace) {
   const main = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(said)![1]!;
   await git.text(['fetch', '--quiet', '--no-tags', url, `+refs/heads/${main}:refs/heads/start`], { network: true });
   const commit = async (parent: string, message: string) => (await git.text(['commit-tree', `${parent}^{tree}`, '-p', parent, '-m', message], { author: AUTHOR })).trim();
-  return { git, main, commit, push: (commit: string, branch: string) => git.run(['push', '--porcelain', url, `${commit}:refs/heads/${branch}`], { network: true, accept: [0, 1] }) };
+  /** A commit that adds one file at the top, for a review to comment on. */
+  const withFile = async (parent: string, file: string, content: string) => {
+    let blob = '';
+    await git.feed(['hash-object', '-w', '--stdin'], content, chunk => void (blob += chunk.toString()));
+    const entries = (await git.text(['ls-tree', `${parent}^{tree}`])).split('\n').filter(line => line !== '' && !line.endsWith(`\t${file}`));
+    let tree = '';
+    await git.feed(['mktree'], [...entries, `100644 blob ${blob.trim()}\t${file}`].join('\n') + '\n', chunk => void (tree += chunk.toString()));
+    return (await git.text(['commit-tree', tree.trim(), '-p', parent, '-m', `Add ${file}`], { author: AUTHOR })).trim();
+  };
+  return { git, main, commit, withFile, push: (commit: string, branch: string) => git.run(['push', '--porcelain', url, `${commit}:refs/heads/${branch}`], { network: true, accept: [0, 1] }) };
 }
 
 /** Reads a list until `found` says it has what it waits for. GitHub can show an action a few seconds late. */
@@ -101,6 +116,54 @@ export function describeGitHub(place: () => GitHubPlace): void {
     expect(again).toMatchObject({ status: 422 });
     expect(again!.message).toContain('already exists');
     expect(await gitHub().comment(made.number, Outgoing.comment('A comment for a test.', place().repo))).toMatch(/^comment-\d+$/);
+  }));
+
+  test('a draft marked ready and converted back: the events ready_for_review and convert_to_draft', () => withBranch(async branch => {
+    const { main, withFile, push } = await cloned(place());
+    await push(await withFile('start', 'contract.txt', 'one\ntwo\n'), branch);
+    const made = await gitHub().createPullRequest({ branch, base: main, title: Outgoing.title('Contract: ready'), text: Outgoing.comment('For a test.', place().repo), draft: true });
+    await place().acts.ready(made.number);
+    await place().acts.draft(made.number);
+    const items = await waitForList(gitHub(), `/issues/${made.number}/events?per_page=100`, items => items.some(item => item.event === 'convert_to_draft'));
+    expect(items.map(({ event }) => event).filter(event => event === 'ready_for_review' || event === 'convert_to_draft')).toEqual(['ready_for_review', 'convert_to_draft']);
+    // The repo's list names the pull request, as the poller reads it.
+    const repo = await waitForList(gitHub(), '/issues/events?per_page=100', items => items.some(item => item.issue?.number === made.number && item.event === 'ready_for_review'));
+    expect(repo.find(item => item.issue?.number === made.number && item.event === 'ready_for_review')?.issue?.pull_request).toBeDefined();
+  }));
+
+  test('a reply in a review comment\'s thread: its id, a review of its own by the owner of the token, and the thread it names', () => withBranch(async branch => {
+    const { main, withFile, push } = await cloned(place());
+    await push(await withFile('start', 'contract.txt', 'one\ntwo\n'), branch);
+    const made = await gitHub().createPullRequest({ branch, base: main, title: Outgoing.title('Contract: a reply'), text: Outgoing.comment('For a test.', place().repo), draft: false });
+    const asked = await place().acts.review(made.number, { path: 'contract.txt', line: 1, body: 'Why one?' });
+    const owner = await gitHub().tokenOwner();
+    const reply = await gitHub().reply(made.number, asked.comment, Outgoing.comment('Because it comes first.', place().repo));
+    expect(reply.id).toMatch(/^review-comment-[1-9]\d*$/);
+    expect(reply.review).toMatch(/^review-[1-9]\d*$/);
+    const reviewId = Number(reply.review!.slice('review-'.length));
+    expect(reviewId).not.toBe(asked.review);
+    const reviews = await waitForList(gitHub(), `/pulls/${made.number}/reviews?per_page=100`, items => items.some(item => item.id === reviewId));
+    expect(reviews.find(item => item.id === reviewId)).toMatchObject({ user: { id: owner.id }, state: 'COMMENTED' });
+    const comments = await waitForList(gitHub(), `/pulls/${made.number}/comments?per_page=100`, items => items.some(item => `review-comment-${item.id}` === reply.id));
+    expect(comments.find(item => `review-comment-${item.id}` === reply.id)).toMatchObject({
+      in_reply_to_id: asked.comment, pull_request_review_id: reviewId, path: 'contract.txt', user: { id: owner.id }, body: 'Because it comes first.',
+    });
+    expect(comments.find(item => item.id === asked.comment)).toMatchObject({ pull_request_review_id: asked.review, path: 'contract.txt' });
+    expect(comments.find(item => item.id === asked.comment)?.in_reply_to_id).toBeUndefined();
+    // A comment that is not on this pull request.
+    expect(await refusal(gitHub().reply(made.number, 1, Outgoing.comment('Nothing.', place().repo)))).toMatchObject({ status: 404 });
+  }));
+
+  test('PATCH /pulls and DELETE /git/refs: closed, closed again, and a branch deleted, then gone', () => withBranch(async branch => {
+    const { main, withFile, push } = await cloned(place());
+    await push(await withFile('start', 'contract.txt', 'one\n'), branch);
+    const made = await gitHub().createPullRequest({ branch, base: main, title: Outgoing.title('Contract: closed'), text: Outgoing.comment('For a test.', place().repo), draft: false });
+    expect(await gitHub().closePullRequest(made.number)).toBe('closed');
+    expect(await gitHub().closePullRequest(made.number)).toBe('closed');
+    expect(await gitHub().openPullRequest(branch, main)).toBeUndefined();
+    expect(await gitHub().deleteBranch(branch)).toEqual({ result: 'deleted' });
+    expect(await gitHub().deleteBranch(branch)).toEqual({ result: 'gone' });
+    expect(await gitHub().deleteBranch(`${branch}-never-made`)).toEqual({ result: 'gone' });
   }));
 
   test('GET /user, /users and the rights: the owner of the token is found by login with the same id', async () => {

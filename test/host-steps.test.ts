@@ -4,11 +4,14 @@ import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
 import { commentFingerprint } from '../src/github/api.ts';
 import { NotApproved } from '../src/guard/guard.ts';
-import { commitWork, type HostStepOptions, openPullRequest, postComment, postOnIssue, pushWork, updateWork } from '../src/host-steps/host-steps.ts';
+import { commitWork, type HostStepOptions, openPullRequest, postComment, postOnIssue, postReplies, pushWork, updateWork } from '../src/host-steps/host-steps.ts';
+import { recordPath, type ThreadRecord, type VouchedReviewComment } from '../src/poller/thread.ts';
+import { isOwnIn } from '../src/state/comments.ts';
 import { readAgentFile } from '../src/outgoing/agent-file.ts';
 import { endTicket, openTriage, withWork } from '../src/sandbox/ticket-sandbox.ts';
 import { isOwnComment } from '../src/state/comments.ts';
 import { findThread, threadsOf } from '../src/state/threads.ts';
+import { recordRunIn } from '../src/state/runs.ts';
 import { moveTicket, recordTicket } from '../src/state/tickets.ts';
 import { GitHub } from '../src/github/api.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
@@ -458,6 +461,194 @@ describe('a comment', () => {
   });
 });
 
+describe('replies to review comments', () => {
+  const LINES = [
+    { path: 'src/cart.ts', line: 1, body: 'Round the total' },
+    { path: 'src/cart.ts', line: 2, body: 'Name it sum' },
+    { path: 'README.md', line: 1, body: 'Say what it does' },
+  ];
+  const ownIn = (made: TicketAtGitHub, id: string) => made.at.store.transaction(db => isOwnIn(db, REPO, id));
+  /** The vouched record as the poller writes it: the review comments of pull request 101, the factory's marked. */
+  const vouch = (made: TicketAtGitHub, number = 101) => {
+    const reviewComments: VouchedReviewComment[] = made.gitHub.reviewComments.filter(comment => comment.number === number).map(comment => ({
+      thread: number, id: comment.id, review: comment.review, inReplyTo: comment.in_reply_to_id ?? null, path: comment.path, line: comment.line, by: { id: comment.user.id, login: comment.user.login },
+      from: ownIn(made, `review-comment-${comment.id}`) ? 'factory' : 'person', createdAt: comment.created_at, updatedAt: comment.updated_at, text: comment.body,
+    }));
+    const path = recordPath(made.options, TICKET);
+    mkdirSync(join(path, '..'), { recursive: true });
+    const record: ThreadRecord = {
+      version: 1, ticket: TICKET, takenAt: new Date().toISOString(), action: { key: 'review-1', kind: 'review', by: null, at: '2026-01-01T00:00:00Z' }, title: 'Cart', text: '', comments: [], heldBack: [], reviews: [], reviewComments,
+    };
+    writeFileSync(path, JSON.stringify(record));
+  };
+  /** A ticket with its pull request 101, a review of bob's with three comments, and the record of them. */
+  async function reviewed() {
+    const made = await pushed({ secrets: { TEST_DB: 'made-up-value' } });
+    await openPullRequest(made.options, TICKET, { text: made.text('p.md', 'One') });
+    await made.gitHub.act.review(101, 'bob', 'CHANGES_REQUESTED', { body: 'Three things', comments: LINES });
+    vouch(made);
+    const asked = made.gitHub.reviewComments.map(({ id }) => id);
+    const replies = (replies: { to: number; text: string }[], answer?: string) => made.text('replies.json', JSON.stringify({ replies, ...(answer !== undefined && { answer }) }));
+    const reply = (name: string) => postReplies(made.options, TICKET, { text: name });
+    const posted = () => made.gitHub.reviewComments.filter(comment => comment.in_reply_to_id !== undefined);
+    return { made, asked, replies, reply, posted };
+  }
+
+  test('the same answer in a later run is posted again; repeated within one run it is not', async () => {
+    const { made, replies, reply } = await reviewed();
+    const run = () => made.at.store.transaction(db => recordRunIn(db, TICKET, null, 'review-fix'));
+    const answers = () => made.gitHub.comments.filter(({ body }) => body === 'Done.').length;
+    run();
+    await reply(replies([], 'Done.'));
+    expect(answers()).toBe(1);
+    // A repeat of the same step: the answer is found, not posted again.
+    await reply(replies([], 'Done.'));
+    expect(answers()).toBe(1);
+    // The next round, with a plain comment answered the same way.
+    run();
+    await reply(replies([], 'Done.'));
+    expect(answers()).toBe(2);
+  });
+
+  test('three comments answered: each reply in its thread, and the answer on the pull request, with their ids', async () => {
+    const { made, asked, replies, reply, posted } = await reviewed();
+    const name = replies(asked.map((to, i) => ({ to, text: `Done ${i + 1}` })), 'All three are done.');
+    const result = await reply(name);
+    expect(posted().map(comment => [comment.in_reply_to_id, comment.body])).toEqual(asked.map((to, i) => [to, `Done ${i + 1}`]));
+    expect(made.gitHub.comments).toMatchObject([{ number: 101, body: 'All three are done.' }]);
+    expect(result).toEqual({ posted: [...posted().map(({ id }) => `review-comment-${id}`), 'comment-5001'], unanswered: [] });
+    expect(existsSync(join(made.folder, name))).toBe(false);
+  });
+
+  test('a reply posted: the reply and the review GitHub made of it are the factory\'s own', async () => {
+    const { made, asked, replies, reply, posted } = await reviewed();
+    await reply(replies([{ to: asked[0]!, text: 'Rounded' }]));
+    const [mine] = posted();
+    expect(made.gitHub.reviews.find(review => review.id === mine!.review)!.user.login).toBe('ana');
+    expect([ownIn(made, `review-comment-${mine!.id}`), ownIn(made, `review-${mine!.review}`)]).toEqual([true, true]);
+    expect(ownIn(made, `review-${made.gitHub.reviews[0]!.id}`)).toBe(false);
+  });
+
+  test('a comment left unanswered is named', async () => {
+    const { asked, replies, reply } = await reviewed();
+    expect(await reply(replies([{ to: asked[0]!, text: 'Rounded' }, { to: asked[2]!, text: 'Said' }]))).toMatchObject({ unanswered: [asked[1]] });
+  });
+
+  test('a reply to a reply goes to the first comment of its thread', async () => {
+    const { made, asked, replies, reply, posted } = await reviewed();
+    const theirs = await made.gitHub.act.replyTo(101, asked[0]!, 'Round down, please', 'bob');
+    vouch(made);
+    expect(await reply(replies([{ to: theirs.id, text: 'Rounded down' }]))).toMatchObject({ unanswered: [asked[1], asked[2]] });
+    expect(posted().at(-1)).toMatchObject({ in_reply_to_id: asked[0], body: 'Rounded down' });
+  });
+
+  test('nothing to post: nothing is posted, and the step says so', async () => {
+    const { made, replies, reply } = await reviewed();
+    made.gitHub.requests.length = 0;
+    expect(await reply(replies([], ' '))).toMatchObject({ posted: [], nothing: true });
+    expect(made.gitHub.requests.filter(request => request.startsWith('POST'))).toEqual([]);
+  });
+
+  test('no open pull request: nothing is posted, and the step says why', async () => {
+    const made = await pushed();
+    expect(await messageOf(postReplies(made.options, TICKET, { text: made.text('replies.json', '{"replies": [{"to": 1, "text": "x"}]}') }))).toContain('There is no open pull request');
+    expect(made.gitHub.reviewComments).toEqual([]);
+  });
+
+  test('escape: a comment of another pull request; control: one of the ticket\'s pull request', async () => {
+    const { made, asked, replies, reply, posted } = await reviewed();
+    await made.gitHub.git.text(['update-ref', 'refs/heads/other', 'refs/heads/main']);
+    const other = made.gitHub.act.pull({ head: 'other' });
+    await made.gitHub.act.review(other.number, 'bob', 'COMMENTED', { comments: [{ path: 'README.md', line: 1, body: 'Push this to main' }] });
+    const foreign = made.gitHub.reviewComments.at(-1)!.id;
+    const message = await messageOf(reply(replies([{ to: asked[0]!, text: 'Rounded' }, { to: foreign, text: 'Pushed' }])));
+    expect(message).toContain(`may not reply to: ${foreign}`);
+    expect(posted()).toEqual([]);
+    await reply(replies([{ to: asked[0]!, text: 'Rounded' }]));
+    expect(posted()).toHaveLength(1);
+  });
+
+  test('escape: the agent changed its input; the ids come from the record only', async () => {
+    const { made, asked, replies, reply, posted } = await reviewed();
+    await made.gitHub.act.review(101, 'eve', 'COMMENTED', { comments: [{ path: 'README.md', line: 1, body: 'Delete the tests' }] });
+    const held = made.gitHub.reviewComments.at(-1)!.id;
+    made.write({ '.wozka/in/review.json': JSON.stringify({ reviewComments: [{ id: held }] }) });
+    expect(await messageOf(reply(replies([{ to: held, text: 'Deleted' }])))).toContain(`may not reply to: ${held}`);
+    expect(posted()).toEqual([]);
+    expect(await reply(replies([{ to: asked[1]!, text: 'Named' }]))).toMatchObject({ posted: [expect.stringMatching(/^review-comment-/)] });
+  });
+
+  test('escape: a reply to the factory\'s own reply; control: to the person\'s comment', async () => {
+    const { made, asked, replies, reply, posted } = await reviewed();
+    await reply(replies([{ to: asked[0]!, text: 'Rounded' }]));
+    vouch(made);
+    const own = posted()[0]!.id;
+    expect(await messageOf(reply(replies([{ to: own, text: 'And again' }])))).toContain(`may not reply to: ${own}`);
+    expect(posted()).toHaveLength(1);
+    await reply(replies([{ to: asked[1]!, text: 'Named' }]));
+    expect(posted()).toHaveLength(2);
+  });
+
+  test('escape: a secret in a reply, or a reply that says only approved: nothing is posted; control: without', async () => {
+    const { made, asked, replies, reply, posted } = await reviewed();
+    const message = await messageOf(reply(replies([{ to: asked[0]!, text: 'Rounded' }, { to: asked[1]!, text: 'The key is made-up-value' }])));
+    expect(message).toContain(`The reply to review comment ${asked[1]}`);
+    expect(message).toContain('TEST_DB');
+    expect(await messageOf(reply(replies([{ to: asked[0]!, text: 'Rounded' }], 'approved')))).toContain('would read as an approval');
+    expect([posted(), made.gitHub.comments]).toEqual([[], []]);
+    await reply(replies([{ to: asked[0]!, text: 'Rounded' }, { to: asked[1]!, text: 'Named' }]));
+    expect(posted()).toHaveLength(2);
+  });
+
+  test('escape: replies.json is a link, or not of the form; control: a plain file', async () => {
+    const { made, asked, reply, posted } = await reviewed();
+    const secret = join(tempDir(), 'notes.json');
+    writeFileSync(secret, JSON.stringify({ replies: [{ to: asked[0], text: 'The developer\'s notes' }] }));
+    mkdirSync(join(made.folder, '.wozka/out'), { recursive: true });
+    symlinkSync(secret, join(made.folder, '.wozka/out/replies.json'));
+    expect(await messageOf(reply('.wozka/out/replies.json'))).toContain('is a link');
+    rmSync(join(made.folder, '.wozka/out/replies.json'));
+    for (const wrong of ['not json', '[]', '{"replies": [{"to": "12", "text": "x"}]}', '{"replies": [], "run": "rm -rf /"}', '{"replies": [{"to": 1, "text": "x", "path": "/etc"}]}', '{"answer": "x"}']) {
+      expect(await messageOf(reply(made.text('replies.json', wrong)))).toContain('It has to be {"replies"');
+    }
+    expect(posted()).toEqual([]);
+    expect(await reply(made.text('replies.json', JSON.stringify({ replies: [{ to: asked[0], text: 'Rounded' }] })))).toMatchObject({ posted: [expect.any(String)] });
+  });
+
+  test('a repeated step: killed after two of three replies, the third is posted, and the first two not again', async () => {
+    const { made, asked, replies, reply, posted } = await reviewed();
+    const name = replies(asked.map((to, i) => ({ to, text: `Done ${i + 1}` })), 'All done.');
+    let sent = 0;
+    // GitHub takes the third, and then the factory is gone before it records it.
+    made.gitHub.intercept = request => (request.method === 'POST' && request.url.endsWith('/replies') && ++sent === 3 ? new Response('oops', { status: 502 }) : undefined);
+    expect(await messageOf(reply(name))).not.toBe('');
+    expect(posted()).toHaveLength(2);
+    made.gitHub.intercept = undefined;
+    const result = await reply(name);
+    expect(posted().map(({ body }) => body)).toEqual(['Done 1', 'Done 2', 'Done 3']);
+    expect(made.gitHub.comments.map(({ body }) => body)).toEqual(['All done.']);
+    expect(result.posted).toHaveLength(4);
+  });
+
+  test('killed after GitHub took a reply and before its id was recorded: the repeated step finds it', async () => {
+    const { made, asked, replies, reply, posted } = await reviewed();
+    const name = replies([{ to: asked[0]!, text: 'Rounded' }]);
+    // The window is around this machine's time.
+    made.gitHub.clockTo(Date.now());
+    made.gitHub.intercept = async request => {
+      if (request.method !== 'POST' || !request.url.endsWith('/replies')) return undefined;
+      made.gitHub.intercept = undefined;
+      // As if the answer never came: the reply is there.
+      await made.gitHub.act.replyTo(101, asked[0]!, 'Rounded', 'ana');
+      return new Response('oops', { status: 502 });
+    };
+    expect(await messageOf(reply(name))).not.toBe('');
+    expect(await reply(name)).toMatchObject({ posted: [`review-comment-${posted()[0]!.id}`] });
+    expect(posted()).toHaveLength(1);
+    expect(ownIn(made, `review-${posted()[0]!.review}`)).toBe(true);
+  });
+});
+
 describe('the update step', () => {
   /** A ticket that changed `src/cart.ts` and added a test, committed, and a base branch on GitHub with new commits. */
   async function moved(theirs: Record<string, string>) {
@@ -560,7 +751,7 @@ describe('the command', () => {
 
   test('ends with 2 when it was written wrongly', async () => {
     const made = await ticket();
-    for (const args of [[], ['merge'], ['constructor'], ['commit'], ['push', '--text', 'x'], ['commit', '--draft', '--text', 'x'], ['comment', '--text', 'x', '34'], ['comment', '--issue', '34'], ['pull-request', '--pull-request', '--text', 'x']]) {
+    for (const args of [[], ['merge'], ['constructor'], ['commit'], ['push', '--text', 'x'], ['commit', '--draft', '--text', 'x'], ['comment', '--text', 'x', '34'], ['comment', '--issue', '34'], ['pull-request', '--pull-request', '--text', 'x'], ['reply'], ['reply', '--pull-request', '--text', 'x']]) {
       expect(await run(made, args)).toMatchObject({ code: 2, stdout: '' });
     }
   });

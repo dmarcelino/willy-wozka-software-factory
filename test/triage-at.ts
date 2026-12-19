@@ -57,6 +57,7 @@ export async function triageAt(config = '', more: Partial<ArchonEngineOptions> =
     },
     cancel: ticket => at.engine.cancel(ticket),
     status: ticket => at.engine.status(ticket),
+    forget: folders => at.engine.forget(folders),
   };
   const options: TriageOptions = { ...at.options, engine, say: line => said.push(line) };
   /** What the agent does: the input is kept as `input` among the marks, and `script` answers. */

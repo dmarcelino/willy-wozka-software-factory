@@ -4,11 +4,11 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { commentFingerprint, GitHub } from '../src/github/api.ts';
-import { commitWork, openPullRequest, postComment, pushWork } from '../src/host-steps/host-steps.ts';
+import { commitWork, openPullRequest, postComment, postReplies, pushWork } from '../src/host-steps/host-steps.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { newMemory, readRepo, type RepoReader } from '../src/poller/read.ts';
 import { admitRun } from '../src/state/admission.ts';
-import { isOwnComment } from '../src/state/comments.ts';
+import { announceComment, confirmComment, isOwnComment } from '../src/state/comments.ts';
 import { eventsOf, recordEvent } from '../src/state/events.ts';
 import { DEFAULT_LIMITS } from '../src/config/machine.ts';
 import { recordThread } from '../src/state/threads.ts';
@@ -258,6 +258,25 @@ describe('recognised late', () => {
     expect(admitRun(made.store, approval!.id, DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: false, why: 'handled' });
   });
 
+  test('a reply and the review GitHub made of it are confirmed together: the events either caused are set aside at once', async () => {
+    const made = await place();
+    const PULL = { tracker: REPO, key: '34' };
+    recordThread(made.store, PULL, TICKET, 'pull-request', made.gitHub.now());
+    const at = made.gitHub.now();
+    const ana = made.gitHub.people.get('ana')!.id;
+    // What the poller could have made of them before the step recorded their ids.
+    recordEvent(made.store, { tracker: REPO, key: 'comment-9101', ticket: TICKET, thread: '34', kind: 'comment', actor: ana, happenedAt: at, via: 'comment', comment: 'review-comment-9101' });
+    recordEvent(made.store, { tracker: REPO, key: 'review-5101', ticket: TICKET, thread: '34', kind: 'review', actor: ana, happenedAt: at, via: 'review', comment: 'review-5101', commit: 'c'.repeat(40) });
+    const reply = { ticket: TICKET, thread: PULL, fingerprint: commentFingerprint('Done: the total is rounded now.') };
+    announceComment(made.store, reply);
+    // A wrong review id records neither.
+    expect(() => confirmComment(made.store, reply, 'review-comment-9101', 'comment-5101')).toThrow('This is not the id of a review');
+    expect(made.events().map(({ state }) => state)).toEqual(['new', 'new']);
+    confirmComment(made.store, reply, 'review-comment-9101', 'review-5101');
+    expect(made.events().map(({ key, state }) => [key, state])).toEqual([['comment-9101', 'set-aside'], ['review-5101', 'set-aside']]);
+    for (const id of ['review-comment-9101', 'review-5101']) expect(isOwnComment(made.store, PULL, { id, fingerprint: commentFingerprint('other') })).toBe(true);
+  });
+
   test('control: the developer\'s own comment stays an event and is admitted', async () => {
     const made = await place();
     made.gitHub.act.comment(12, 'Blue, please', 'ana');
@@ -265,6 +284,75 @@ describe('recognised late', () => {
     const [event] = made.events();
     expect(event).toMatchObject({ kind: 'comment', via: 'comment', state: 'new' });
     expect(admitRun(made.store, event!.id, DEFAULT_LIMITS, RUN).admitted).toBe(true);
+  });
+});
+
+describe('replies in the threads of review comments', () => {
+  /** A pull request with a review of bob's, read by the poller, and the step that replies to its comment. */
+  async function reviewed() {
+    const made = await place();
+    const pull = await pulled(made);
+    const review = await made.gitHub.act.review(pull.number, 'bob', 'CHANGES_REQUESTED', { comments: [{ path: 'src/cart.ts', line: 1, body: 'Round the total' }] });
+    await made.pass();
+    expect(made.events()).toMatchObject([{ kind: 'review', comment: `review-${review.id}` }]);
+    const asked = made.gitHub.reviewComments.at(-1)!;
+    const reply = (text: string) => postReplies(made.options, TICKET, { text: made.text('replies.json', JSON.stringify({ replies: [{ to: asked.id, text }] })) });
+    const reviews = () => made.events().filter(({ kind }) => kind === 'review');
+    return { made, pull: pull.number, asked, reply, reviews };
+  }
+  /** Answers the next reply as GitHub would after `then`, and lets the rest through. */
+  const onReply = (made: TicketAtGitHub, then: (body: string) => Response | Promise<Response>) => {
+    made.gitHub.intercept = async (request, body) => {
+      if (request.method !== 'POST' || !request.url.endsWith('/replies')) return undefined;
+      made.gitHub.intercept = undefined;
+      return await then(JSON.parse(body).body as string);
+    };
+  };
+
+  test('escape: the review GitHub made of the factory\'s reply is no event; control: a review the developer submits is', async () => {
+    const { made, pull, reply, reviews } = await reviewed();
+    await reply('Rounded now.');
+    expect(made.gitHub.reviews.at(-1)!.user.login).toBe('ana');
+    await made.pass();
+    expect(reviews()).toHaveLength(1);
+    // The control, outside the unsure window.
+    const theirs = await made.gitHub.act.review(pull, 'ana', 'COMMENTED', { body: 'One more thing' });
+    await made.pass();
+    expect(reviews().map(({ comment }) => comment)).toEqual([expect.any(String), `review-${theirs.id}`]);
+  });
+
+  test('escape: recognised after the poller saw the review: the step sets the event aside, and it starts nothing', async () => {
+    const { made, pull, asked, reply, reviews } = await reviewed();
+    onReply(made, async body => {
+      const posted = await made.gitHub.act.replyTo(pull, asked.id, body, 'ana');
+      // The computer's clock is wrong: the unsure window misses it, and the poller takes it for the developer's.
+      await made.pass();
+      expect(reviews().at(-1)).toMatchObject({ comment: `review-${posted.review}`, state: 'new' });
+      return Response.json({ id: posted.id, pull_request_review_id: posted.review, in_reply_to_id: asked.id }, { status: 201 });
+    });
+    await reply('Rounded now.');
+    const event = reviews().at(-1)!;
+    expect(event).toMatchObject({ state: 'set-aside' });
+    expect(admitRun(made.store, event.id, DEFAULT_LIMITS, RUN)).toMatchObject({ admitted: false, why: 'handled' });
+  });
+
+  test('escape: killed while replying: the review of the reply is ignored and named; the repeated step finds the reply', async () => {
+    const { made, pull, asked, reply, reviews } = await reviewed();
+    let posted: Awaited<ReturnType<typeof made.gitHub.act.replyTo>> | undefined;
+    onReply(made, async body => {
+      agreeing(made);
+      posted = await made.gitHub.act.replyTo(pull, asked.id, body, 'ana');
+      // No answer reaches the factory.
+      return new Response('oops', { status: 502 });
+    });
+    expect(await messageOf(reply('Rounded now.'))).not.toBe('');
+    await made.pass();
+    expect(reviews()).toHaveLength(1);
+    expect(made.said.some(line => line.includes("a review that may be the factory's own"))).toBe(true);
+    expect(made.said.join('\n')).not.toContain('Rounded now.');
+    agreeing(made);
+    expect(await reply('Rounded now.')).toMatchObject({ posted: [`review-comment-${posted!.id}`] });
+    expect(made.gitHub.reviewComments.filter(({ in_reply_to_id }) => in_reply_to_id === asked.id)).toHaveLength(1);
   });
 });
 

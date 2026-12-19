@@ -1,10 +1,10 @@
 # The engine
 
-The engine starts, cancels and reads the runs of tickets. The code is in `src/engine/`: `engine.ts` is the interface, and `archon-engine.ts` its one implementation on Archon. No other part of the factory starts a run of Archon's, and `test/engine-boundary.test.ts` fails when a file outside `src/engine/` tries. Only `src/transition.ts` and `src/smoke-test.ts` still ask Archon about runs, for an update.
+The engine starts, cancels and reads the runs of tickets, and forgets them when a ticket ends. The code is in `src/engine/`: `engine.ts` is the interface, and `archon-engine.ts` its one implementation on Archon. No other part of the factory starts a run of Archon's, and `test/engine-boundary.test.ts` fails when a file outside `src/engine/` tries. Only `src/transition.ts` and `src/smoke-test.ts` still ask Archon about runs, for an update.
 
 `wozka watch` uses it, through the dispatcher ([poller.md](poller.md#runs)), with `raiseAgain: false`: it ends its runs itself on a signal, and then ends. The ticket's commands come later.
 
-## The three calls
+## The four calls
 
 ```ts
 import { type Engine, EngineRefused } from '../src/engine/engine.ts';
@@ -27,6 +27,7 @@ export async function runFor(engine: Engine, event: number, workflow: string): P
 | `start({ event, workflow, wish })`, or `start({ event, workflow, triage })` for a [triage](#a-triage-start) | Starts a run of `workflow` for a recorded event, and resolves when the run has ended | `started: true` with the run's record. Otherwise `why`: `handled`, `own`, `paused` or `full`. Throws an `EngineRefused` for a check before the admission |
 | `cancel(ticket)` | Ends the active run of a ticket, from any process of the factory, and resolves when the end is recorded | `cancelled: true` with the run's record, or `cancelled: false` when no run was active |
 | `status(ticket)` | The latest run of a ticket | Its record, or `undefined` when the ticket never had a run |
+| `forget(folders)` | Removes Archon's project folders of these folders, a ticket's worktree and triage copy, once the ticket has ended or starts over: [what Archon keeps](#what-archon-keeps). Call it only while nothing runs there | The project folders it removed |
 
 What a caller does with each answer:
 
@@ -161,7 +162,9 @@ Archon treats each worktree folder as a project of its own, in `~/.wozka/archon-
 - `archon workflow cleanup [days]` removes the runs that ended more than that many days ago, 7 by default, with their logs, artifacts and frozen workflows.
 - `archon workflow cleanup --retention --yes` removes the files of runs that ended more than 14 days ago, and keeps their rows. Without `--yes` it lists them.
 - `archon home status` shows what each project holds.
-- No command of Archon's removes a project. The folder stays after the ticket's worktree is gone, with a link that leads nowhere. Removing it is for a later part of the factory.
+- No command of Archon's removes a project. The factory does, when a ticket ends or starts over ([review.md](review.md)), and when a triage copy goes: the engine's `forget` reads `archon project list --json` and removes the folder of each project whose folder is one of the ticket's, a worktree or the copy of a triage, with all it holds. It checks that `workspaces` and the folder above each project are real folders, and removes a link as a link, never what it leads to (`test/ticket-close.test.ts`, "Archon's folders are removed without following a link"). The project's rows in Archon's database stay.
+- A triage copy is a project of the kind `folder`, in `workspaces/_folder/code/`, then `code-2` and on, because every copy's folder is named `code`; it holds no link. A worktree is a project of the kind `repo`, in `workspaces/_local/<folder>/`, with a link `source` to the worktree (`e2e/engine.test.ts`, "Archon's project folders").
+- A triage copy's project goes with the copy: when triage routes the ticket, when the issue is closed in `questions`, and when a triage replaces the copy with one for a newer base commit (`test/triage.test.ts`, "Archon's folder of a triage copy goes with the copy").
 
 ## What a caller has to do
 

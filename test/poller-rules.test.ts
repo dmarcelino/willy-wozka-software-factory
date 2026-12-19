@@ -198,13 +198,20 @@ describe('approvals, merges and closes', () => {
 describe('reviews', () => {
   const since = at(10);
   const review = (author: Account | null, more: Partial<ReviewItem> = {}): ReviewItem => ({
-    id: 3001, number: 101, author, state: 'CHANGES_REQUESTED', commit: 'c'.repeat(40), submittedAt: at(20), ...more,
+    id: 3001, number: 101, author, state: 'CHANGES_REQUESTED', commit: 'c'.repeat(40), submittedAt: at(20), body: '', ...more,
   });
 
   test('of a colleague with write access is an event with the commit and the author', () => {
     expect(reviewNeedsRights(review(bob), who, since)).toBe(true);
-    expect(reviewDecision(review(bob), since, who, 'write')).toEqual({ result: 'event', kind: 'review', key: 'review-3001', actor: bob, at: at(20), thread: 101, commit: 'c'.repeat(40), via: 'review' });
+    expect(reviewDecision(review(bob), since, who, 'write')).toEqual({
+      result: 'event', kind: 'review', key: 'review-3001', actor: bob, at: at(20), thread: 101, commit: 'c'.repeat(40), via: 'review', comment: 'review-3001',
+    });
     expect(reviewDecision(review(bob), since, who, 'admin')).toMatchObject({ result: 'event' });
+  });
+
+  test('one known as the factory\'s own is nothing; one that may be is ignored and said', () => {
+    expect(reviewDecision(review(bob), since, who, 'write', { own: true, unsure: false })).toEqual({ result: 'none' });
+    expect(reviewDecision(review(bob), since, who, 'write', { own: false, unsure: true })).toMatchObject({ result: 'ignored', why: "a review that may be the factory's own" });
   });
 
   test('of someone with read or no access is ignored', () => {
@@ -266,7 +273,7 @@ describe('a thread counts from when it was recorded', () => {
     expect(commentDecision({ ...before, createdAt: at(35), updatedAt: at(35) }, place, who)).toMatchObject({ result: 'event', kind: 'comment' });
     // An edit after it was recorded, by someone who cannot start work, is held back as on the ticket's issue.
     expect(commentDecision({ ...before, author: bob, updatedAt: at(40) }, place, who)).toMatchObject({ result: 'held' });
-    const review = { id: 3001, number: 101, author: ana, state: 'CHANGES_REQUESTED', commit: 'c'.repeat(40), submittedAt: at(25) };
+    const review = { id: 3001, number: 101, author: ana, state: 'CHANGES_REQUESTED', commit: 'c'.repeat(40), submittedAt: at(25), body: '' };
     expect(reviewDecision(review, recorded, who, undefined)).toEqual({ result: 'none' });
     expect(reviewDecision({ ...review, submittedAt: at(35) }, recorded, who, undefined)).toMatchObject({ result: 'event', kind: 'review' });
   });

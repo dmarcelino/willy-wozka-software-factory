@@ -74,7 +74,7 @@ describe('built-in and the developer\'s own', () => {
   test('every workflow the factory comes with passes the check', () => {
     const { layout, run } = ready();
     writeSource(layout, run);
-    expect(Object.keys(BUILT_IN.workflows).sort()).toEqual(['bugfix.yaml', 'triage.yaml', 'trivial.yaml']);
+    expect(Object.keys(BUILT_IN.workflows).sort()).toEqual(['bugfix.yaml', 'review-fix.yaml', 'triage.yaml', 'trivial.yaml']);
     for (const file of Object.keys(BUILT_IN.workflows)) checkWorkflow(run, file.replace(/\.yaml$/, ''));
   });
 
@@ -93,6 +93,23 @@ describe('built-in and the developer\'s own', () => {
   });
 });
 
+describe('the fix run of the review loop', () => {
+  test('review-fix passes the check, triage cannot choose it, and the developer\'s review-fix.yaml replaces it', () => {
+    const { layout, run, archon } = ready();
+    writeSource(layout, run);
+    checkWorkflow(run, 'review-fix');
+    expect(Bun.YAML.parse(BUILT_IN.workflows['review-fix.yaml']!)).not.toHaveProperty('tags');
+    expect(listedWorkflows(run).map(({ name }) => name)).not.toContain('review-fix');
+    expect(readFileSync(join(archon, 'commands', 'review-fix.md'), 'utf8')).toContain('.wozka/out/replies.json');
+    const own = ready();
+    mkdirSync(own.layout.workflows, { recursive: true });
+    writeFileSync(join(own.layout.workflows, 'review-fix.yaml'), workflow('review-fix', 'The developer answers reviews.'));
+    writeSource(own.layout, own.run);
+    expect(readFileSync(join(own.archon, 'workflows', 'review-fix.yaml'), 'utf8')).toBe(workflow('review-fix', 'The developer answers reviews.'));
+    checkWorkflow(own.run, 'review-fix');
+  });
+});
+
 describe('the workflows for a ticket\'s work', () => {
   test('triage can choose bugfix and trivial, each with its description, on a machine with no workflows of its own', () => {
     const { layout, run } = ready();
@@ -106,7 +123,7 @@ describe('the workflows for a ticket\'s work', () => {
   test('their commands are there, and the developer\'s bugfix.yaml replaces the factory\'s', () => {
     const { layout, run, archon } = ready();
     writeSource(layout, run);
-    expect(list(join(archon, 'commands'))).toEqual(['bugfix.md', 'review-change.md', 'triage.md', 'trivial.md']);
+    expect(list(join(archon, 'commands'))).toEqual(['bugfix.md', 'review-change.md', 'review-fix.md', 'triage.md', 'trivial.md']);
     const own = ready();
     mkdirSync(own.layout.workflows, { recursive: true });
     writeFileSync(join(own.layout.workflows, 'bugfix.yaml'), `${workflow('bugfix', 'The developer fixes it.')}description: For our bugs.\ntags: [ticket]\n`);
