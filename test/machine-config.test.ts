@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import { checkConfig, ConfigError, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readLimits, readMachineConfig, readRunSettings, readStatusNames } from '../src/config/machine.ts';
+import { checkConfig, ConfigError, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readLimits, readMachineConfig, readRunSettings, readStatusNames, readTriage } from '../src/config/machine.ts';
 import { tempDir } from './helpers.ts';
 
 const write = (text: string, mode = 0o600) => {
@@ -13,6 +13,8 @@ const write = (text: string, mode = 0o600) => {
 };
 /** The statuses of a project that names none. */
 const STATUS = { started: ['In Progress'], review: ['In Review', 'Review', 'Code Review'] };
+/** The triage of a project that names none. */
+const TRIAGE = { rules: [], default: 'story' };
 const refusal = (text: string): string => {
   try {
     readMachineConfig(write(text));
@@ -49,16 +51,16 @@ describe('one file, owned by the developer', () => {
 describe('what it holds so far', () => {
   test('only a repo gives the defaults, and nobody but the developer', () => {
     expect(readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n'))).toEqual({
-      projects: [{ repo: 'github.com/acme/webshop', people: [], status: STATUS }],
+      projects: [{ repo: 'github.com/acme/webshop', people: [], status: STATUS, triage: TRIAGE }],
       trigger: { label: 'wozka', mode: 'label+assignee' }, labels: { approved: 'approved' }, interval: 30,
       limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } }, parallel: 5, author: undefined,
     });
   });
 
   test('every key', () => {
-    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\n    status: { started: Doing, review: [Code Review] }\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nauthor: { name: Ana Lima, email: ana@acme.example }\n';
+    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\n    status: { started: Doing, review: [Code Review] }\n    triage: { rules: [{ when: { label: bug }, workflow: bugfix }], default: trivial }\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nauthor: { name: Ana Lima, email: ana@acme.example }\n';
     expect(readMachineConfig(write(text))).toEqual({
-      projects: [{ repo: 'github.com/acme/webshop', people: ['rui-acme', 'ana-acme'], status: { started: ['Doing'], review: ['Code Review'] } }],
+      projects: [{ repo: 'github.com/acme/webshop', people: ['rui-acme', 'ana-acme'], status: { started: ['Doing'], review: ['Code Review'] }, triage: { rules: [{ label: 'bug', workflow: 'bugfix' }], default: 'trivial' } }],
       trigger: { label: 'factory', mode: 'label' }, labels: { approved: 'ok' }, interval: 60,
       limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' },
     });
@@ -78,6 +80,8 @@ describe('what it holds so far', () => {
     // And a project's statuses, which are the defaults.
     expect((Bun.YAML.parse(examples[1]!) as { projects: unknown[] }).projects[0]).toHaveProperty('status');
     expect(checkConfig(Bun.YAML.parse(examples[1]!)).projects[0]!.status).toEqual(STATUS);
+    // And a project's triage, with a rule and the default.
+    expect(checkConfig(Bun.YAML.parse(examples[1]!)).projects[0]!.triage).toEqual({ rules: [{ label: 'bug', workflow: 'bugfix' }], default: 'story' });
   });
 });
 
@@ -132,7 +136,7 @@ describe('people are GitHub logins', () => {
 
   test('a list is per project', () => {
     const { projects } = readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme]\n  - repo: github.com/acme/api\n'));
-    expect(projects).toEqual([{ repo: 'github.com/acme/webshop', people: ['rui-acme'], status: STATUS }, { repo: 'github.com/acme/api', people: [], status: STATUS }]);
+    expect(projects).toEqual([{ repo: 'github.com/acme/webshop', people: ['rui-acme'], status: STATUS, triage: TRIAGE }, { repo: 'github.com/acme/api', people: [], status: STATUS, triage: TRIAGE }]);
   });
 });
 
@@ -303,5 +307,57 @@ describe('ticket statuses', () => {
   test('readStatusNames refuses a file with a mistake, with the message wozka watch gives', () => {
     const path = write(project('{ started: 7 }'));
     expect(() => readStatusNames(path, 'github.com/acme/webshop')).toThrow('`status.started`');
+  });
+});
+
+describe('triage settings', () => {
+  const project = (triage: string) => `projects:\n  - repo: github.com/acme/webshop\n    triage: ${triage}\n`;
+  const triageOf = (triage: string) => readMachineConfig(write(project(triage))).projects[0]!.triage;
+
+  test('triage rules of a project: a rule on a label, and a default', () => {
+    expect(triageOf('{ rules: [{ when: { label: bug }, workflow: bugfix }], default: trivial }')).toEqual({ rules: [{ label: 'bug', workflow: 'bugfix' }], default: 'trivial' });
+  });
+
+  test('without `triage`, or with only rules: no rules, and the default `story`', () => {
+    expect(readMachineConfig(write('projects: [{ repo: github.com/acme/webshop }]\n')).projects[0]!.triage).toEqual(TRIAGE);
+    expect(triageOf('{ rules: [{ when: { label: docs }, workflow: trivial }] }').default).toBe('story');
+  });
+
+  test('rules keep their order', () => {
+    expect(triageOf('{ rules: [{ when: { label: bug }, workflow: bugfix }, { when: { label: ui }, workflow: story }] }').rules.map(rule => rule.label)).toEqual(['bug', 'ui']);
+  });
+
+  test('a rule on a Jira issue type is refused with the key and the repo', () => {
+    const message = refusal(project('{ rules: [{ when: { jira_type: Bug }, workflow: bugfix }] }'));
+    expect(message).toContain('`triage.rules[0].when.jira_type`');
+    expect(message).toContain('github.com/acme/webshop');
+  });
+
+  test('a workflow name with a path, or that is no name, is refused with the key and the repo', () => {
+    for (const [triage, key] of [['{ default: ../story }', '`triage.default`'], ['{ default: story/x }', '`triage.default`'], ['{ default: 7 }', '`triage.default`'], ['{ rules: [{ when: { label: bug }, workflow: ../bugfix }] }', '`triage.rules[0].workflow`'], ['{ rules: [{ when: { label: bug } }] }', '`triage.rules[0].workflow`']]) {
+      const message = refusal(project(triage!));
+      expect(message).toContain(key!);
+      expect(message).toContain('github.com/acme/webshop');
+    }
+  });
+
+  test('a rule without exactly one `when` of the kind `label` is refused', () => {
+    for (const [triage, key] of [['{ rules: [{ workflow: bugfix }] }', 'triage.rules[0].when'], ['{ rules: [{ when: {}, workflow: bugfix }] }', 'triage.rules[0].when'], ['{ rules: [{ when: { label: bug, component: ui }, workflow: bugfix }] }', 'triage.rules[0].when.component'], ['{ rules: [{ when: { label: "" }, workflow: bugfix }] }', 'triage.rules[0].when.label'], ['{ rules: bug }', 'triage.rules'], ['{ rule: [] }', 'rule'], ['{ rules: [{ when: { label: bug }, workflow: bugfix, why: x }] }', 'why']]) {
+      const message = refusal(project(triage!));
+      expect(message).toContain(key!);
+      expect(message).toContain('github.com/acme/webshop');
+    }
+  });
+
+  test('readTriage reads the file again at each call: a change counts from the next triage', () => {
+    const path = write(project('{ default: story }'));
+    expect(readTriage(path, 'github.com/acme/webshop').rules).toEqual([]);
+    writeFileSync(path, project('{ rules: [{ when: { label: bug }, workflow: bugfix }] }'));
+    expect(readTriage(path, 'github.com/Acme/WebShop').rules).toEqual([{ label: 'bug', workflow: 'bugfix' }]);
+  });
+
+  test('readTriage: the defaults without a file, and for a repo that is no project', () => {
+    expect(readTriage(join(tempDir(), 'config.yaml'), 'github.com/acme/webshop')).toEqual(TRIAGE);
+    expect(readTriage(write(project('{ default: trivial }')), 'github.com/acme/api')).toEqual(TRIAGE);
   });
 });

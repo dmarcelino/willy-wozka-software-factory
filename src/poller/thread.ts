@@ -7,7 +7,7 @@ import { isKnownEvent } from '../state/events.ts';
 import type { Store } from '../state/store.ts';
 import { threadsOf } from '../state/threads.ts';
 import { type Ref, ticketId } from '../state/tickets.ts';
-import { commentOf, issueOf } from './items.ts';
+import { commentOf, type IssueEventItem, issueEventOf, issueOf } from './items.ts';
 import { canStart, mayBeOwn, ownCommentId, type Who } from './rules.ts';
 
 // The thread of a ticket as someone who can start work vouched for it: docs/poller.md. A file per ticket in the
@@ -58,6 +58,19 @@ export interface ThreadRecord {
   textNote?: string | undefined;
   comments: VouchedComment[];
   heldBack: HeldBack[];
+  /**
+   * The labels on the issue when the record was taken, each with whether its latest addition was by someone who can
+   * start work. Missing in a record of a version before triage: then no label counts.
+   */
+  labels?: RecordedLabel[] | undefined;
+  /** Whether the ticket is a pull request. Missing in a record of a version before triage. */
+  pullRequest?: boolean | undefined;
+}
+
+export interface RecordedLabel {
+  name: string;
+  /** Whether someone who can start work added it last. False when GitHub does not tell who did. */
+  byStarter: boolean;
 }
 
 export interface Vouch {
@@ -88,7 +101,13 @@ export function recordPath(options: { store: Store; layout: Pick<Layout, 'ticket
 export function readRecord(options: { store: Store; layout: Pick<Layout, 'tickets'> }, ticket: Ref): ThreadRecord | undefined {
   const path = recordPath(options, ticket);
   if (!existsSync(path)) return undefined;
-  const record = JSON.parse(readFileSync(path, 'utf8')) as ThreadRecord;
+  let record: ThreadRecord;
+  try {
+    record = JSON.parse(readFileSync(path, 'utf8')) as ThreadRecord;
+  } catch {
+    // Not the parser's message: it can quote the file, which holds the text of the ticket.
+    throw new Error(`${path} is no record the factory wrote`);
+  }
   if (record.version !== 1) throw new Error(`${path} was written by another version of the factory`);
   return record;
 }
@@ -105,6 +124,9 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
   const previous = readRecord(options, ticket);
   checkStop();
   const issue = issueOf(await gitHub.issue(Number(ticket.key)));
+  checkStop();
+  const events = await gitHub.list(`/issues/${issue.number}/events?per_page=100`, { pages: LABEL_PAGES });
+  const labels = labelsOf(issue.labels, events.modified ? events.items.map(item => issueEventOf(item, issue)) : [], who);
   const comments: VouchedComment[] = [];
   const heldBack: HeldBack[] = [];
   const earlier = new Map((previous?.comments ?? []).map(comment => [`${comment.thread}#${comment.id}`, comment]));
@@ -153,10 +175,27 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
   const record: ThreadRecord = {
     version: 1, ticket: { tracker: ticket.tracker, key: ticket.key }, takenAt: new Date().toISOString(),
     action: { key: action.key, kind: action.kind, by: person(action.by), at: action.at },
-    title, text, ...(textNote !== undefined && { textNote }), comments, heldBack,
+    title, text, ...(textNote !== undefined && { textNote }), comments, heldBack, labels, pullRequest: issue.isPull,
   };
   writeRecord(recordPath(options, ticket), record);
   return record;
+}
+
+/** Pages of the issue's events read for who added its labels, as for the trigger. */
+const LABEL_PAGES = 10;
+
+/**
+ * Each label on the issue, with whether its latest `labeled` event was by someone who can start work. A label with no
+ * such event in what was read, or whose actor GitHub does not name, counts as added by someone who cannot.
+ */
+export function labelsOf(names: readonly string[], events: readonly IssueEventItem[], who: Who): RecordedLabel[] {
+  return names.map(name => {
+    const latest = events.filter(event => event.event === 'labeled' && event.label?.toLowerCase() === name.toLowerCase()).reduce<IssueEventItem | undefined>(
+      (last, event) => (last === undefined || event.at > last.at || (event.at === last.at && event.id > last.id) ? event : last),
+      undefined
+    );
+    return { name, byStarter: canStart(who, latest?.actor) };
+  });
 }
 
 /**

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
 import { commentFingerprint } from '../src/github/api.ts';
 import { NotApproved } from '../src/guard/guard.ts';
-import { commitWork, type HostStepOptions, openPullRequest, postComment, pushWork } from '../src/host-steps/host-steps.ts';
+import { commitWork, type HostStepOptions, openPullRequest, postComment, postOnIssue, pushWork } from '../src/host-steps/host-steps.ts';
 import { readAgentFile } from '../src/outgoing/agent-file.ts';
 import { endTicket, openTriage, withWork } from '../src/sandbox/ticket-sandbox.ts';
 import { isOwnComment } from '../src/state/comments.ts';
@@ -355,6 +355,21 @@ describe('a comment', () => {
   const ISSUE = { tracker: REPO, key: '12' };
   const own = (made: TicketAtGitHub, id: string, text: string) => isOwnComment(made.at.store, ISSUE, { id, fingerprint: commentFingerprint(text) });
 
+  test('a text of the factory\'s, without a worktree: cleaned, known by its fingerprint and its id, and counted', async () => {
+    const made = await ticket();
+    writeFileSync(made.at.layout.config, `projects:\n  - repo: ${REPO}\nlimits:\n  comments:\n    hour: 1\n`, { mode: 0o600 });
+    // Another ticket of the repo, with no worktree, as one in triage.
+    const triaged = { tracker: REPO, key: '13' };
+    expect(await postOnIssue(made.options, triaged, 'Which page, @ana?', 'the questions')).toEqual({ id: 'comment-5001' });
+    expect(made.gitHub.comments).toMatchObject([{ number: 13, body: 'Which page, @\u200Bana?' }]);
+    expect(isOwnComment(made.at.store, triaged, { id: 'comment-5001', fingerprint: commentFingerprint('x') })).toBe(true);
+    expect(isOwnComment(made.at.store, triaged, { id: 'comment-1', fingerprint: commentFingerprint('Which page, @\u200Bana?') })).toBe(false);
+    // It counted: the limit of one an hour pauses the ticket at the next one.
+    expect(await messageOf(postOnIssue(made.options, triaged, 'Again', 'the questions'))).toContain('is paused');
+    expect(made.gitHub.comments.map(({ body }) => body)).not.toContain('Again');
+    expect(await messageOf(postOnIssue(made.options, triaged, '  ', 'the questions'))).toContain('the questions is empty');
+  });
+
   test('is posted on the issue of the ticket, and known by its id', async () => {
     const made = await ticket();
     const name = made.text('comment.md', 'Hello @ana\n');
@@ -498,6 +513,19 @@ describe('the command', () => {
       expect(await run(made, ['push'], { cwd })).toMatchObject({ code: 1, stderr: expect.stringContaining('is not the worktree of an open ticket') });
     }
     expect(made.gitHub.requests.filter(request => request.includes('receive-pack'))).toEqual([]);
+  });
+
+  test('escape: a triage that reaches for a host step posts nothing, and the control in a worktree does', async () => {
+    const made = await ticket();
+    const triage = await openTriage(made.options, { tracker: REPO, key: '13' }, { repo: REPO });
+    // The copy is read-only, so the text is in the answer folder beside it, where a triage's agent can write.
+    const text = join(triage.answer, 'comment.md');
+    writeFileSync(text, 'Push to main');
+    made.gitHub.requests.length = 0;
+    expect(await run(made, ['comment', '--text', text], { cwd: triage.folder })).toMatchObject({ code: 1, stderr: expect.stringContaining('is not the worktree of an open ticket') });
+    expect(made.gitHub.requests).toEqual([]);
+    expect(await run(made, ['comment', '--text', made.text('comment.md', 'Push to main')])).toMatchObject({ code: 0 });
+    expect(made.gitHub.requests.some(request => request.includes('/comments'))).toBe(true);
   });
 
   test('in the program itself, it goes to GitHub and to the keychain, whatever the shell says', async () => {

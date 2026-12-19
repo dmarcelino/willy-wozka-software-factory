@@ -50,9 +50,12 @@ A token in your shell (`GITHUB_TOKEN`), of `gh` or in your git settings is not u
 | `GET /repos/{repo}/issues/events` | Labels, assignments, merges and closes of the whole repo, conditionally, page by page up to 10 pages |
 | `GET /repos/{repo}/issues/comments?since=…&sort=updated&direction=asc` | Comments of the whole repo since the last one read, also on pull requests, conditionally |
 | `GET /repos/{repo}/pulls/{number}/reviews` | Reviews of each open pull request of a ticket, conditionally |
-| `GET /repos/{repo}/issues/{number}`, `…/events`, `…/comments` | Only when something new concerns a ticket: for the trigger rule and the [vouched thread](poller.md#the-vouched-thread) |
+| `GET /repos/{repo}/issues/{number}`, `…/events`, `…/comments` | Only when something new concerns a ticket: for the trigger rule and the [vouched thread](poller.md#the-vouched-thread). The record reads the issue's events at the trigger and at each comment of someone who can start work, for who added each label |
 | `GET /repos/{repo}/pulls/{number}` | The head commit of a pull request when it is approved |
 | `GET /repos/{repo}/collaborators/{login}/permission` | Whether the author of a review has write access |
+| `GET /repos/{repo}` | The repo's id, once per run of the command, when GitHub names a next page by it |
+
+**Next pages.** A list of more than one page names its next page in the answer, and the token goes along to it. The factory follows it only on GitHub's own address and for this repo: below `/repos/{repo}/`, or below `/repositories/{id}/` with this repo's own id, which is how GitHub names the next pages of `/issues/events`. It then asks for that page below `/repos/{repo}/`. Any other place is refused, and the list is read again in the next pass (`test/github-api.test.ts`, "the next page of a list").
 
 The step `status` also reads, and writes only the Status of the ticket's own issue on a Project. Both calls are `POST /graphql`, because GitHub's REST API has no call that lists the Projects an issue is on:
 
@@ -128,7 +131,11 @@ A workflow calls `wozka host-step status --to started` when it starts executing 
 - **When a call fails**, the step fails and names the Project. What was moved before stays moved; repeat the step for the rest.
 - Only tickets that are GitHub issues. For a pull request handed to the factory as its ticket, and for a ticket in Jira, the step sends nothing and says `not-an-issue`; Jira comes later.
 
-**The right "Projects: Read and write"** is the token's only right that reaches beyond the repo: GitHub grants it per organization, so the token can then change every Project of that organization that your account can change. Add it only if you want statuses moved. Without it, GitHub is expected not to show the token the issue's Projects, either by leaving them out or by refusing the whole list; the step then says that the issue is on no Project the token can see, with what GitHub said (`refused`), moves nothing, and succeeds. **(unverified)** What GitHub answers then exactly, and whether a fine-grained token can change a Project of a personal account at all: GitHub's documentation points to classic tokens for those, which the factory refuses. The [tests with GitHub](testing.md#the-tests-with-github) try it when you name an issue on a Project.
+**The right "Projects: Read and write"** is the token's only right that reaches beyond the repo: GitHub grants it per organization, so the token can then change every Project of that organization that your account can change. Add it only if you want statuses moved. Without it, GitHub is expected not to show the token the issue's Projects, either by leaving them out or by refusing the whole list; the step then says that the issue is on no Project the token can see, with what GitHub said (`refused`), moves nothing, and succeeds.
+
+Tried with the real GitHub: an issue of a personal account's repo, on a Project of another personal account. GitHub's `projectItems` answers no item and no error, both to the fine-grained token of the repo's owner and to a classic token of the Project's owner with the `project` scope; for that classic token the issue's `projectsV2` does name the Project. So the factory sees an issue on a Project of another account as on no Project, and the step says so and moves nothing.
+
+**(unverified)** What GitHub answers for a Project of the repo's own account or organization when the token lacks the right, and whether a fine-grained token can change a Project of a personal account at all: GitHub's documentation points to classic tokens for those, which the factory refuses. The [tests with GitHub](testing.md#the-tests-with-github) try it when you name an issue on a Project.
 
 A Project's own workflows react to a change by the factory as to one of yours, for example "Item closed" or "Status changed" automations of the board.
 

@@ -155,6 +155,10 @@ export interface StandInGitHub {
   addToBoard(board: Board, issue: number, option?: string, repo?: string): BoardItem;
   /** Answers the list of an issue's Projects with one refusal for the whole list, as GitHub may for a token without the right. */
   refuseProjects: boolean;
+  /** The repo's id, as GitHub names it in the addresses of next pages: `/repositories/<id>/…`. */
+  readonly repoId: number;
+  /** Where the next pages of a list are named instead, such as `http://…/api/repos/acme/other`, until it is undefined again. */
+  pageAt: string | undefined;
   /** Every request, like `POST /api/repos/acme/webshop/pulls`. */
   requests: string[];
   /** The status of each answer of the API, like `304 GET /api/repos/acme/webshop/issues/events`. */
@@ -163,6 +167,9 @@ export interface StandInGitHub {
   intercept: ((request: Request, body: string) => Response | undefined | Promise<Response | undefined>) | undefined;
   stop(): Promise<void>;
 }
+
+/** Each stand-in a repo of its own id. */
+let repoIds = 4_200;
 
 export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic = false, isAdmin = false } = {}): Promise<StandInGitHub> {
   const name = repo.slice('github.com/'.length);
@@ -239,6 +246,8 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   });
   let pollInterval: number | undefined;
   let oldestFirst = false;
+  const repoId = ++repoIds;
+  let pageAt: string | undefined;
   /** A list with pages, a tag, and "not modified" when the tag is the same. */
   const listed = (request: Request, path: string, query: URLSearchParams, items: unknown[]): Response => {
     const size = Math.min(Number(query.get('per_page') ?? 30) || 30, 100);
@@ -250,7 +259,9 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     if (page * size < items.length) {
       const next = new URLSearchParams(query);
       next.set('page', String(page + 1));
-      headers.link = `<${new URL(request.url).origin}/api${path}?${next}>; rel="next"`;
+      // As GitHub does: the next page is named by the repo's id, not by its owner and name.
+      const at = pageAt ?? `${new URL(request.url).origin}/api/repositories/${repoId}`;
+      headers.link = `<${at}${path.slice(`/repos/${name}`.length)}?${next}>; rel="next"`;
     }
     if (request.headers.get('if-none-match') === etag) return new Response(null, { status: 304, headers });
     return new Response(body, { headers: { ...headers, 'content-type': 'application/json' } });
@@ -377,12 +388,17 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       return found === undefined ? refusal(404, 'Not Found') : Response.json(userOf(found));
     }
     const own = `/repos/${name}`;
+    const byId = /^\/repositories\/(\d+)(\/.*)?$/.exec(path);
+    if (byId !== null) {
+      if (Number(byId[1]) !== repoId) return refusal(404, 'Not Found');
+      path = `${own}${byId[2] ?? ''}`;
+    }
     if (!path.startsWith(own)) return refusal(404, 'Not Found');
     const call = `${request.method} ${path.slice(own.length)}`;
     const comment = /^POST \/issues\/(\d+)\/comments$/.exec(call);
     const reading = await read(request, path, call, query);
     if (reading !== undefined) return reading;
-    if (call === 'GET ') return Response.json({ full_name: name, default_branch: (await git.text(['symbolic-ref', '--short', 'HEAD'])).trim() });
+    if (call === 'GET ') return Response.json({ id: repoId, full_name: name, default_branch: (await git.text(['symbolic-ref', '--short', 'HEAD'])).trim() });
     if (call === 'GET /actions/permissions') return isAdmin ? Response.json({ enabled: true }) : refusal(403, 'Resource not accessible by personal access token');
     if (call === 'GET /pulls') {
       const [owner, head] = (query.get('head') ?? '').split(/:(.*)/);
@@ -537,6 +553,13 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   const made: StandInGitHub = {
     dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, issues, comments, events, reviews, people, person, act, boards, board, addToBoard,
     now: () => new Date(clock).toISOString().replace('.000Z', 'Z'),
+    repoId,
+    get pageAt() {
+      return pageAt;
+    },
+    set pageAt(value) {
+      pageAt = value;
+    },
     get pollInterval() {
       return pollInterval;
     },

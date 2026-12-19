@@ -83,14 +83,15 @@ describe('making a sandbox', () => {
     mkdirSync(join(dir, 'a'));
     mkdirSync(join(dir, 'b'));
     mkdirSync(join(dir, 'c'));
+    mkdirSync(join(dir, 'd'));
     const made = new SbxDriver({ program: stand.program });
     await made.make({ name: 'wozka-1', folder: join(dir, 'a'), gitFile: join(dir, 'git') });
-    await made.make({ name: 'wozka-2', folder: join(dir, 'b'), readOnly: join(dir, 'c') });
+    await made.make({ name: 'wozka-2', folder: join(dir, 'b'), readOnly: [join(dir, 'c'), join(dir, 'd')] });
     expect(CLAUDE_IMAGE).toMatch(/^docker\.io\/sbx\/claude@sha256:[0-9a-f]{64}$/);
     const options = '--skills off --static-mcp none --deny-network ** --no-input --no-progress';
     expect(stand.calls().filter(call => call.startsWith('create'))).toEqual([
       `create ${CLAUDE_IMAGE} ${dir}/a ${dir}/git:${dir}/a/.git:ro --name wozka-1 ${options}`,
-      `create ${CLAUDE_IMAGE} ${dir}/b ${dir}/c:${dir}/c:ro --name wozka-2 ${options}`,
+      `create ${CLAUDE_IMAGE} ${dir}/b ${dir}/c:${dir}/c:ro ${dir}/d:${dir}/d:ro --name wozka-2 ${options}`,
     ]);
     expect(await made.list()).toEqual([{ name: 'wozka-1', running: true }, { name: 'wozka-2', running: true }]);
   });

@@ -16,7 +16,22 @@ export interface Project {
   people: string[];
   /** Per moment, the status names to look for, the first that fits winning. An empty list: that moment is off. */
   status: StatusNames;
+  /** How triage chooses a workflow in this project: docs/triage.md. */
+  triage: TriageSettings;
 }
+
+/** A project's rules for the choice of a workflow, and its default: docs/triage.md. */
+export interface TriageSettings {
+  /** In order: the first whose label the ticket carries, added by someone who can start work, wins. */
+  rules: { label: string; workflow: string }[];
+  /** When nothing else chose. */
+  default: string;
+}
+
+/** The workflow taken when nothing else chose. */
+export const DEFAULT_WORKFLOW = 'story';
+/** The names of workflows that the factory accepts: a plain name, as runs record it. */
+const WORKFLOW_NAME = /^[A-Za-z0-9][\w.-]{0,99}$/;
 
 /** The factory's two moments of a ticket: it starts executing the spec, and it opened the code pull request. No "Done". */
 export const MOMENTS = ['started', 'review'] as const;
@@ -123,6 +138,16 @@ export function readStatusNames(path: string, repo: string): StatusNames {
   return project?.status ?? defaultStatus();
 }
 
+/**
+ * The triage settings of the project of a repo, read again at each call so that a change counts from the next triage.
+ * Without a file, or for a repo that is no project of the file, the defaults. A file with a mistake throws.
+ */
+export function readTriage(path: string, repo: string): TriageSettings {
+  if (!existsSync(path)) return { rules: [], default: DEFAULT_WORKFLOW };
+  const project = readMachineConfig(path).projects.find(other => other.repo.toLowerCase() === repo.toLowerCase());
+  return project?.triage ?? { rules: [], default: DEFAULT_WORKFLOW };
+}
+
 const defaultStatus = (): StatusNames => ({ started: [...DEFAULT_STATUS.started], review: [...DEFAULT_STATUS.review] });
 
 const copyOf = ({ runs, comments }: Limits): Limits => ({ runs: { ...runs }, comments: { ...comments } });
@@ -165,7 +190,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
     const project = objectAt(entry, `Project ${index + 1}`, wrong);
     const repoText = project.repo;
     const where = typeof repoText === 'string' ? `The project ${visible(repoText)}` : `Project ${index + 1}`;
-    onlyKeys(project, ['repo', 'people', 'status'], where, wrong);
+    onlyKeys(project, ['repo', 'people', 'status', 'triage'], where, wrong);
     if (typeof repoText !== 'string') throw wrong(where, 'has no `repo`, such as github.com/acme/webshop');
     let repo: string;
     try {
@@ -184,7 +209,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
       if (typeof person !== 'string' || !LOGIN.test(person)) throw wrong(`${where}:`, `\`people\` holds ${shown(person)}, which is no GitHub login`);
       if (!logins.some(other => other.toLowerCase() === person.toLowerCase())) logins.push(person);
     }
-    projects.push({ repo, people: logins, status: statusAt(project.status, where, wrong) });
+    projects.push({ repo, people: logins, status: statusAt(project.status, where, wrong), triage: triageAt(project.triage, where, wrong) });
   });
   return { projects, trigger: { label, mode }, labels: { approved }, interval, limits, parallel, author };
 }
@@ -239,6 +264,35 @@ function statusAt(value: unknown, where: string, wrong: Wrong): StatusNames {
     });
   }
   return status;
+}
+
+/** `triage` of a project: rules, each one label and one workflow, and a default. */
+function triageAt(value: unknown, where: string, wrong: Wrong): TriageSettings {
+  const settings: TriageSettings = { rules: [], default: DEFAULT_WORKFLOW };
+  if (value === undefined) return settings;
+  const top = objectAt(value, `${where}: \`triage\``, wrong);
+  onlyKeys(top, ['rules', 'default'], `${where}: \`triage\``, wrong);
+  const workflowAt = (name: unknown, key: string): string => {
+    if (typeof name !== 'string' || !WORKFLOW_NAME.test(name)) {
+      throw wrong(`${where}:`, `\`${key}\` is ${shown(name)}. It has to be the name of a workflow: letters, digits, \`.\`, \`_\` and \`-\`, without a path`);
+    }
+    return name;
+  };
+  if (top.default !== undefined) settings.default = workflowAt(top.default, 'triage.default');
+  if (top.rules === undefined) return settings;
+  if (!Array.isArray(top.rules)) throw wrong(`${where}:`, '`triage.rules` has to be a list of rules, each with `when` and `workflow`');
+  top.rules.forEach((entry: unknown, index: number) => {
+    const key = `triage.rules[${index}]`;
+    const rule = objectAt(entry, `${where}: \`${key}\``, wrong);
+    onlyKeys(rule, ['when', 'workflow'], `${where}: \`${key}\``, wrong);
+    const when = objectAt(rule.when, `${where}: \`${key}.when\``, wrong);
+    const other = Object.keys(when).find(kind => kind !== 'label');
+    if (other !== undefined) throw wrong(`${where}:`, `\`${key}.when.${visible(other)}\` is no property the factory knows for a rule. It knows: \`label\``);
+    if (when.label === undefined) throw wrong(`${where}:`, `\`${key}.when\` has no \`label\``);
+    const label = labelAt(when.label, `${where}: \`${key}.when.label\``, '', wrong);
+    settings.rules.push({ label, workflow: workflowAt(rule.workflow, `${key}.workflow`) });
+  });
+  return settings;
 }
 
 /** `author`: a name and an email address, each on one line, as git takes them. */

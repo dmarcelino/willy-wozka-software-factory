@@ -2,7 +2,7 @@
 
 Each ticket gets its own sandbox next to its [worktree](worktrees.md). Agents, builds and tests of a ticket run in it, and Archon stays on your Mac. The code is in `src/sandbox/`. sbx is the only thing that can isolate them today, and only `src/sandbox/sbx-driver.ts` knows about it.
 
-Of the commands, `wozka shell` and `wozka approve` use them. Runs use them through the [engine](engine.md), which no command uses yet. What leaves your Mac for GitHub is described in [github.md](github.md).
+Of the commands, `wozka shell` and `wozka approve` use them. Runs use them through the [engine](engine.md), which `wozka watch` uses. What leaves your Mac for GitHub is described in [github.md](github.md).
 
 ## The life of a sandbox
 
@@ -12,7 +12,8 @@ Of the commands, `wozka shell` and `wozka approve` use them. Runs use them throu
 | `openTicket` | Returns the worktree, and makes the worktree and the sandbox when they are missing. Also finishes or undoes what was interrupted |
 | `updateTicket` | Stops the sandbox and merges the base branch into the ticket's branch |
 | `endTicket` | Removes the sandbox, and then the worktree with everything that was not pushed |
-| `openTriage`, `endTriage` | The same for a triage: a light sandbox with a copy of the base branch that it can only read. No tools and no secrets |
+| `duringTriage` | The same as `duringRun` for a triage: opens it with `openTriage`, lets you run Archon in its copy, and stops the sandbox before you read the answer. The engine uses it |
+| `openTriage`, `endTriage` | The same as `openTicket` and `endTicket` for a triage: a light sandbox with a copy of the base branch that it can only read, and its input and answer folders ([A triage](#a-triage)). No tools and no secrets |
 | `withWork` | Lets a step on your Mac use the worktree while nothing runs in the sandbox. For the steps in [github.md](github.md) |
 | `sweep` | Removes what belongs to no open ticket, and stops what nobody uses. For the start of the factory, and from time to time |
 
@@ -23,11 +24,23 @@ Runs start only through the [engine](engine.md), which runs Archon in `duringRun
 What a caller has to do:
 
 - **No host step beside an agent step.** A host step after an agent step finds the sandbox stopped and the `.git` file checked. One that runs at the same time does not. The factory's own [steps for GitHub](#steps-for-github) wait for an agent step, but a workflow should not count on that.
-- **Start runs through the engine.** It runs Archon inside `duringRun` with `--cwd <folder> --no-worktree` and the folder `duringRun` gives, names the workflows with `--workflow-source`, never uses `--detach`, and checks every workflow: [engine.md](engine.md#what-a-workflow-may-use). A triage needs no `duringRun`: use the folder of `openTriage`, which an agent can only read.
+- **Start runs through the engine.** It runs Archon inside `duringRun` with `--cwd <folder> --no-worktree` and the folder `duringRun` gives, names the workflows with `--workflow-source`, never uses `--detach`, and checks every workflow: [engine.md](engine.md#what-a-workflow-may-use). A triage runs inside `duringTriage`, in the copy that `openTriage` makes.
 - **Show a `NotApproved` to the developer.** Its text says what to do. `JSON.stringify` gives the same as data. After `updateTicket` it does not undo the merge, so run the tests again.
 - **Do not count on an earlier conversation.** It is gone when the sandbox was made again. Keep what matters in files.
 - **Commit before `updateTicket`**, as for `updateWorktree`.
 - **Treat the files in the worktree as an agent's**: [worktrees.md](worktrees.md), "Look at a worktree safely".
+
+## A triage
+
+A triage's sandbox reaches three folders of the factory, each at the same path as on your Mac:
+
+| Folder | In it | The sandbox |
+|---|---|---|
+| `code` | A copy of the base branch, without `.git` | Can only read it, also as root. The folder Archon runs in |
+| `input` | What the factory gives the triage, such as `triage.json` | Can only read it, also as root |
+| `answer` | What the agent answers | Can write to it. The factory empties it before each triage, with the sandbox stopped |
+
+An agent finds them as `../input/` and `../answer/` from the copy. A triage sandbox made by a version before these folders is made again at the next triage. Tests: `sandbox/ticket.test.ts`, "a triage cannot write to its copy" and "escape: a triage cannot write to its input"; `test/ticket-sandbox.test.ts`, "triage".
 
 ## What a repo may do on your Mac
 
@@ -200,6 +213,7 @@ nodes:
 - A text has to be directly in `.wozka/out/`, as a plain file in UTF-8 of at most 10 MB. A link is refused. The file is removed once its step has succeeded, so that no later step posts it again.
 - **Put nothing an agent wrote into a command**, also not between quotes. Name the file.
 - The ticket, its branch and its repo come from the factory's records. No option names another one.
+- Every step refuses to run from a triage's copy, which is not the worktree of a ticket, and does nothing (`test/host-steps.test.ts`, "escape: a triage that reaches for a host step").
 - Whoever starts Archon names the author of the commits, as `author` of `ArchonPlace` in `src/archon.ts`. Without one, `commit` is refused. `gitLfs` there is the path of `git-lfs`, which repos with Git LFS need: Archon does not have your `PATH`.
 
 ## `wozka shell`

@@ -3,13 +3,15 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { commentFingerprint, GitHub } from '../src/github/api.ts';
+import { Git } from '../src/git.ts';
 import { layoutOf } from '../src/layout.ts';
 import { newMemory, readRepo, type RepoReader } from '../src/poller/read.ts';
-import { readRecord, recordPath } from '../src/poller/thread.ts';
+import { labelsOf, readRecord, recordPath } from '../src/poller/thread.ts';
 import { announceComment, confirmComment } from '../src/state/comments.ts';
 import { eventsOf } from '../src/state/events.ts';
 import { openStore } from '../src/state/store.ts';
 import type { Ref } from '../src/state/tickets.ts';
+import { newUpstream } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 
@@ -243,5 +245,78 @@ describe('where the record is kept', () => {
     }
     expect([...seen].sort()).toEqual(['new', 'old']);
     expect(existsSync(path)).toBe(true);
+  });
+});
+
+describe('the record holds the issue\'s labels and who added them', () => {
+  test('labels at the trigger: one added by the developer, one by someone else', async () => {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'bug', 'ana');
+    at.gitHub.act.label(at.issue.number, 'ui', 'bob');
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    expect(at.record().labels).toEqual([{ name: 'bug', byStarter: true }, { name: 'ui', byStarter: false }, { name: 'wozka', byStarter: true }]);
+    expect(at.record().pullRequest).toBe(false);
+  });
+
+  test('escape: removed and added again by someone else, then the developer comments: it counts as theirs', async () => {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'wozka:bugfix', 'ana');
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    expect(at.record().labels).toContainEqual({ name: 'wozka:bugfix', byStarter: true });
+    at.gitHub.act.unlabel(at.issue.number, 'wozka:bugfix', 'bob');
+    at.gitHub.act.label(at.issue.number, 'wozka:bugfix', 'bob');
+    // Not in the record until the next action of someone who can start work.
+    await at.pass();
+    expect(at.record().labels).toContainEqual({ name: 'wozka:bugfix', byStarter: true });
+    at.gitHub.act.comment(at.issue.number, 'Go on', 'ana');
+    await at.pass();
+    expect(at.record().labels).toContainEqual({ name: 'wozka:bugfix', byStarter: false });
+  });
+
+  test('control: added again by the developer', async () => {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'wozka:bugfix', 'bob');
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    expect(at.record().labels).toContainEqual({ name: 'wozka:bugfix', byStarter: false });
+    at.gitHub.act.unlabel(at.issue.number, 'wozka:bugfix', 'ana');
+    at.gitHub.act.label(at.issue.number, 'wozka:bugfix', 'ana');
+    at.gitHub.act.comment(at.issue.number, 'Go on', 'ana');
+    await at.pass();
+    expect(at.record().labels).toContainEqual({ name: 'wozka:bugfix', byStarter: true });
+  });
+
+  test('a record at a comment reads the issue\'s events once more, and nothing else new', async () => {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    at.gitHub.requests.length = 0;
+    at.gitHub.act.comment(at.issue.number, 'Go on', 'ana');
+    await at.pass();
+    expect(at.gitHub.requests.filter(request => request.endsWith(`/issues/${at.issue.number}/events`))).toHaveLength(1);
+  });
+
+  test('a pull request', async () => {
+    const at = await place();
+    await new Git(join((await newUpstream()).dir, '.git'), { protocol: 'file' }).text(['push', '--quiet', at.gitHub.dir, 'main']);
+    await at.gitHub.git.text(['update-ref', 'refs/heads/deps', 'refs/heads/main']);
+    const pull = at.gitHub.act.pull({ head: 'deps', by: 'bob' });
+    at.gitHub.act.label(pull.number, 'wozka', 'ana');
+    await at.pass();
+    expect(readRecord(at, { tracker: REPO, key: String(pull.number) })!.pullRequest).toBe(true);
+  });
+
+  test('adder not told, or no event of it in what was read: someone who cannot start work', () => {
+    const who = { developer: 7, people: new Set<number>() };
+    const of = { id: 1, number: 12, isPull: false };
+    const labeled = (id: number, actor: { id: number; login: string; bot: boolean } | null, at: string) => ({ id, event: 'labeled', actor, at, number: 12, issueId: 1, isPull: false, merged: false, label: 'bug' });
+    expect(labelsOf(['bug'], [labeled(1, null, '2026-01-05T08:00:00Z')], who)).toEqual([{ name: 'bug', byStarter: false }]);
+    expect(labelsOf(['bug'], [], who)).toEqual([{ name: 'bug', byStarter: false }]);
+    // The latest counts, and a name is compared without regard to case, as GitHub does.
+    const ana = { id: 7, login: 'ana', bot: false };
+    expect(labelsOf(['Bug'], [labeled(2, ana, '2026-01-05T08:00:01Z'), labeled(1, null, '2026-01-05T08:00:00Z')], who)).toEqual([{ name: 'Bug', byStarter: true }]);
+    expect(of.number).toBe(12);
   });
 });

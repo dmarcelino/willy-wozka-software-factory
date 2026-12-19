@@ -23,9 +23,20 @@ export interface WatchOptions {
   signal: AbortSignal;
   once?: boolean | undefined;
   json?: boolean | undefined;
+  /**
+   * What starts runs after each pass, made with the store once it is open: docs/poller.md, "Runs". None with `--once`.
+   * Without it, the watcher only records events.
+   */
+  dispatch?: ((store: Store) => Dispatch) | undefined;
   /** Only tests take another clock and another wait. */
   now?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+/** Starts runs without waiting for them, and ends them when the watcher stops. */
+export interface Dispatch {
+  pass(): Promise<void>;
+  stop(): Promise<void>;
 }
 
 /** A repo that is watched, with whom it counts. */
@@ -131,6 +142,16 @@ async function swept({ sweep, signal }: WatchOptions, store: Store): Promise<str
 }
 
 async function passes(options: WatchOptions, store: Store, config: MachineConfig, watched: Watched[]): Promise<number> {
+  const dispatcher = options.once ? undefined : options.dispatch?.(store);
+  try {
+    return await passesWith(options, store, config, watched, dispatcher);
+  } finally {
+    // Ctrl-C, or the end of the watcher: its runs end with it, and are recorded before the store is closed.
+    await dispatcher?.stop();
+  }
+}
+
+async function passesWith(options: WatchOptions, store: Store, config: MachineConfig, watched: Watched[], dispatcher: Dispatch | undefined): Promise<number> {
   const { out, err, signal, once, json, now = Date.now, sleep = abortableSleep } = options;
   const labels: Labels = { trigger: config.trigger.label, approved: config.labels.approved, mode: config.trigger.mode };
   const checkStop = () => {
@@ -165,6 +186,7 @@ async function passes(options: WatchOptions, store: Store, config: MachineConfig
         }
       }
       if (!signal.aborted) for (const line of pausedLines(store, watched, paused)) err(line);
+      if (!signal.aborted) await dispatcher?.pass();
       if (once) break;
       await sleep(Math.max(0, started + config.interval * 1000 - now()), signal);
     }

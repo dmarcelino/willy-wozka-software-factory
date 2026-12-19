@@ -66,7 +66,7 @@ export class SbxDriver implements SandboxDriver {
   }
 
   async make({ name, folder, readOnly, gitFile }: BoxSpec, signal?: AbortSignal): Promise<void> {
-    const mounts = [folder, ...(readOnly === undefined ? [] : [`${readOnly}:${readOnly}:ro`]), ...(gitFile === undefined ? [] : [`${gitFile}:${folder}/.git:ro`])];
+    const mounts = [folder, ...(readOnly ?? []).map(path => `${path}:${path}:ro`), ...(gitFile === undefined ? [] : [`${gitFile}:${folder}/.git:ro`])];
     const options = ['--name', name, ...SANDBOX_DEFAULTS, '--no-input', '--no-progress'];
     const result = await runSbx(this.program, ['create', CLAUDE_IMAGE, ...mounts, ...options], MAKING_LIMIT_MS, signal);
     try {

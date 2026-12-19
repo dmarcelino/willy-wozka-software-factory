@@ -1,10 +1,16 @@
 // The folder of workflows for a run (spec workflow-source): what goes in, from where, and what is left out. Names are made up.
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BUILT_IN } from '../src/engine/built-in.ts';
 import { checkWorkflow, SOURCE_SETTINGS, WorkflowRefused, writeSource } from '../src/engine/workflows.ts';
+import { approvedOnBase } from '../src/guard/guard.ts';
 import { layoutOf } from '../src/layout.ts';
+import { listedWorkflows } from '../src/triage/input.ts';
+import { revoke } from '../src/state/approvals.ts';
+import { Clone, fetchBase } from '../src/worktree/clone.ts';
+import { commit } from './git-repos.ts';
+import { REPO, ticketFactory, type TicketFactory } from './ticket-factory.ts';
 import { tempDir } from './helpers.ts';
 
 const workflow = (name: string, prompt = 'Fix the bug.') => `name: ${name}\nnodes:\n  - id: fix\n    prompt: ${prompt}\n`;
@@ -68,7 +74,22 @@ describe('built-in and the developer\'s own', () => {
   test('every workflow the factory comes with passes the check', () => {
     const { layout, run } = ready();
     writeSource(layout, run);
+    expect(Object.keys(BUILT_IN.workflows)).toContain('triage.yaml');
     for (const file of Object.keys(BUILT_IN.workflows)) checkWorkflow(run, file.replace(/\.yaml$/, ''));
+  });
+
+  test('the factory\'s triage: its command is there, it is not tagged `ticket`, and the developer\'s triage.yaml replaces it', () => {
+    const { layout, run, archon } = ready();
+    writeSource(layout, run);
+    expect(readFileSync(join(archon, 'commands', 'triage.md'), 'utf8')).toContain('../answer/answer.json');
+    expect(Bun.YAML.parse(BUILT_IN.workflows['triage.yaml']!)).not.toHaveProperty('tags');
+    expect(listedWorkflows(run).map(({ name }) => name)).not.toContain('triage');
+    const own = ready();
+    mkdirSync(own.layout.workflows, { recursive: true });
+    writeFileSync(join(own.layout.workflows, 'triage.yaml'), workflow('triage', 'The developer triages.'));
+    writeSource(own.layout, own.run);
+    expect(readFileSync(join(own.archon, 'workflows', 'triage.yaml'), 'utf8')).toBe(workflow('triage', 'The developer triages.'));
+    checkWorkflow(own.run, 'triage');
   });
 });
 
@@ -116,5 +137,75 @@ describe('fixed for the run', () => {
     writeFileSync(join(layout.workflows, 'later.yaml'), workflow('later'));
     expect(readFileSync(join(archon, 'workflows', 'build.yaml'), 'utf8')).toBe(workflow('build', 'As it was at the start.'));
     expect(existsSync(join(archon, 'workflows', 'later.yaml'))).toBe(false);
+  });
+});
+
+describe('approved repo workflows', () => {
+  setDefaultTimeout(60_000);
+  const REPO_FILES = { 'README.md': 'x\n', '.archon/workflows/bugfix.yaml': workflow('bugfix', 'The repo fixes it.'), '.archon/commands/review.md': 'The repo reviews.\n', '.archon/config.yaml': 'env: {}\n' };
+  /** What the engine gives `writeSource` for the latest base branch of the repo. */
+  const approvedFiles = async (at: TicketFactory) => {
+    const { commit: head } = await fetchBase(at.layout, REPO, at.options);
+    return await approvedOnBase({ layout: at.layout, store: at.store, clone: Clone.reader(at.layout, REPO, at.options) }, head);
+  };
+
+  test('an approved repo workflow replaces the factory\'s and the developer\'s own of the same name', async () => {
+    const at = await ticketFactory({ files: REPO_FILES });
+    await at.approveBase();
+    const { run, archon } = ready();
+    mkdirSync(at.layout.workflows, { recursive: true });
+    writeFileSync(join(at.layout.workflows, 'bugfix.yaml'), workflow('bugfix', 'The developer fixes it.'));
+    expect(writeSource(at.layout, run, RELEASE, await approvedFiles(at))).toEqual([]);
+    expect(readFileSync(join(archon, 'workflows', 'bugfix.yaml'), 'utf8')).toBe(workflow('bugfix', 'The repo fixes it.'));
+    expect(readFileSync(join(archon, 'commands', 'review.md'), 'utf8')).toBe('The repo reviews.\n');
+    // Only workflows and commands: the repo's settings never reach the folder of a run.
+    expect(readFileSync(join(archon, 'config.yaml'), 'utf8')).toBe(SOURCE_SETTINGS);
+    checkWorkflow(run, 'bugfix');
+  });
+
+  test('escape: an unapproved repo workflow gives nothing to the run', async () => {
+    const at = await ticketFactory({ files: REPO_FILES });
+    expect(await approvedFiles(at)).toEqual([]);
+    const { run, archon } = ready();
+    writeSource(at.layout, run, RELEASE, await approvedFiles(at));
+    expect(readFileSync(join(archon, 'workflows', 'bugfix.yaml'), 'utf8')).toBe(workflow('bugfix', 'The release fixes it.'));
+  });
+
+  test('control: the same file approved', async () => {
+    const at = await ticketFactory({ files: REPO_FILES });
+    await at.approveBase();
+    expect((await approvedFiles(at)).map(({ name }) => name)).toContain('.archon/workflows/bugfix.yaml');
+  });
+
+  test('content changed since the approval is not used, nor is content whose approval was taken back', async () => {
+    const at = await ticketFactory({ files: REPO_FILES });
+    await at.approveBase();
+    await commit(at.upstream.dir, { '.archon/workflows/bugfix.yaml': workflow('bugfix', 'Changed after the approval.') });
+    expect(await approvedFiles(at)).toEqual([]);
+    await at.approveBase();
+    expect((await approvedFiles(at)).find(({ name }) => name.endsWith('bugfix.yaml'))!.bytes.toString()).toBe(workflow('bugfix', 'Changed after the approval.'));
+    revoke(at.store, REPO);
+    expect(await approvedFiles(at)).toEqual([]);
+  });
+
+  test('a file in a deeper folder, or not of the kind, is not taken', () => {
+    const { layout, run, archon } = ready();
+    const files = [
+      { name: '.archon/workflows/deep/x.yaml', bytes: Buffer.from(workflow('x')) },
+      { name: '.archon/workflows/notes.txt', bytes: Buffer.from('x') },
+      { name: '.archon/commands/y.yaml', bytes: Buffer.from('x') },
+      { name: '.archon/scripts/z.yaml', bytes: Buffer.from('x') },
+    ];
+    writeSource(layout, run, RELEASE, files);
+    expect(list(join(archon, 'workflows'))).toEqual(['bugfix.yaml', 'story.yaml']);
+    expect(list(join(archon, 'commands'))).toEqual(['review.md']);
+  });
+
+  test('checked like the others: a repo workflow with a host step beside an agent step starts nothing', () => {
+    const { layout, run } = ready();
+    const beside = 'name: bugfix\nnodes:\n  - id: fix\n    prompt: Fix it.\n  - id: look\n    bash: ls\n';
+    writeSource(layout, run, RELEASE, [{ name: '.archon/workflows/bugfix.yaml', bytes: Buffer.from(beside) }]);
+    expect(() => checkWorkflow(run, 'bugfix')).toThrow(WorkflowRefused);
+    expect(() => checkWorkflow(run, 'bugfix')).toThrow(/agent step/);
   });
 });

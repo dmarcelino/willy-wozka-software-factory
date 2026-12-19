@@ -46,10 +46,12 @@ export function openTickets(store: Store): Ticket[] {
 
 /** Moves a ticket when it is still in the stage `from`. Returns whether it was. */
 export function moveTicket(store: Store, ticket: Ref, from: Stage, to: Stage): boolean {
-  return store.transaction(db => {
-    const id = ticketId(db, ticket);
-    return db.run('UPDATE ticket SET stage = ?, changed_at = ? WHERE id = ? AND stage = ?', [to, now(), id, from]).changes === 1;
-  });
+  return store.transaction(db => moveTicketIn(db, ticket, from, to));
+}
+
+/** The same within a transaction. */
+export function moveTicketIn(db: Database, ticket: Ref, from: Stage, to: Stage): boolean {
+  return db.run('UPDATE ticket SET stage = ?, changed_at = ? WHERE id = ? AND stage = ?', [to, now(), ticketId(db, ticket), from]).changes === 1;
 }
 
 /** For records that belong to a ticket. Throws when the ticket is not recorded. */

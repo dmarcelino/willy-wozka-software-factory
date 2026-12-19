@@ -94,8 +94,7 @@ export interface RunHooks<T> {
 export async function duringRun<T>(options: SandboxOptions, ticket: Ref, wanted: TicketWish, work: (worktree: Worktree) => Promise<T>, hooks: RunHooks<T> = {}): Promise<T> {
   // Before a lock is made for a ticket that is not recorded.
   findSandbox(options.store, ticket, 'work');
-  const end = await new SandboxLocks(options.layout, ticket, 'work').tryRun();
-  if (end === undefined) throw new TicketBusy(ticket);
+  const end = await activeOnly(options, ticket, 'work');
   try {
     await hooks.begin?.();
     let ended: { value: T; error?: undefined } | { error: Error };
@@ -187,14 +186,25 @@ export interface Triage {
   /** A copy of the base branch that nobody in the sandbox can write to. */
   folder: string;
   commit: string;
+  /** The factory's input for the triage, beside the copy. Nobody in the sandbox can write to it. */
+  input: string;
+  /** Where the agent writes its answer, beside the copy. Empty when the triage begins. */
+  answer: string;
 }
+
+/** The names of the folders beside a triage's copy, which its agent reaches as `../input` and `../answer`. */
+export const TRIAGE_INPUT = 'input';
+export const TRIAGE_ANSWER = 'answer';
 
 /**
  * Makes a light sandbox for a triage, with a copy of the latest base branch. It has no tools, no secrets, and
  * reaches only Claude. One that is there for the same commit stays. Throws a `NotApproved` as `openTicket` does, but
- * not for the `.wozka/sandbox.yaml` alone, which a triage does not use.
+ * not for the `.wozka/sandbox.yaml` alone, which a triage does not use. With the sandbox stopped, it empties the folder
+ * for the answer and lets `prepare` write the input.
  */
-export async function openTriage(options: SandboxOptions, ticket: Ref, wanted: { repo: string; base?: string | undefined }): Promise<Triage> {
+export async function openTriage(
+  options: SandboxOptions, ticket: Ref, wanted: { repo: string; base?: string | undefined }, prepare?: (triage: Triage) => void | Promise<void>
+): Promise<Triage> {
   const { driver, store, layout, onStep } = options;
   if ('secrets' in wanted) throw new Error('A triage gets no secrets. Nothing was started.');
   const repo = checkedRepo(wanted.repo);
@@ -206,7 +216,9 @@ export async function openTriage(options: SandboxOptions, ticket: Ref, wanted: {
     const missing = await missingOnBase({ layout, store, clone: Clone.reader(layout, repo, options) }, commit);
     if (missing.some(({ kind }) => kind === 'archon')) refuse({ repo, base, named: wanted.base !== undefined }, missing, 'Nothing was started.');
     const known = findSandbox(store, ticket, 'triage');
-    if (known === undefined || known.commit !== commit || known.state !== 'ready' || !existsSync(copyFolder(layout, known.name))) {
+    // A sandbox of a version before triage had no input and named its other folder `empty`: it is made again.
+    const whole = (name: string) => [copyFolder, inputFolder, answerFolder].every(folder => existsSync(folder(layout, name)));
+    if (known === undefined || known.commit !== commit || known.state !== 'ready' || !whole(known.name)) {
       await removeSandbox(options, ticket, 'triage');
       const name = newName(layout);
       recordSandbox(store, ticket, { kind: 'triage', name, tools: '', secrets: [] });
@@ -217,8 +229,78 @@ export async function openTriage(options: SandboxOptions, ticket: Ref, wanted: {
     }
     const place = placeOfTriage(options, ticket)!;
     await inSandbox(options, place, async () => {}, { checked: true });
-    return { folder: place.folder, commit };
+    // Stopped by now: nothing in the sandbox sees the folders change.
+    const name = findSandbox(store, ticket, 'triage')!.name;
+    const triage = { folder: place.folder, commit, input: realpathSync(inputFolder(layout, name)), answer: realpathSync(answerFolder(layout, name)) };
+    await emptyFolderAt(triage.answer);
+    await emptyFolderAt(triage.input);
+    await prepare?.(triage);
+    return triage;
   });
+}
+
+/**
+ * Holds a triage run, as `duringRun` holds a run for work: with the ticket's triage lock, `begin` once no other triage
+ * of it can begin, then `openTriage` (which throws `NotApproved` before `work` starts), `work`, and `end`. After `work`
+ * the triage sandbox is stopped, and then `stopped` reads the answer: nothing in the sandbox changes it meanwhile. Throws a `TicketBusy` when a
+ * triage or a run for work of the ticket is active.
+ */
+export async function duringTriage<T>(
+  options: SandboxOptions,
+  ticket: Ref,
+  wanted: { repo: string; base?: string | undefined },
+  prepare: ((triage: Triage) => void | Promise<void>) | undefined,
+  work: (triage: Triage) => Promise<T>,
+  hooks: RunHooks<T> & { stopped?: (triage: Triage) => Promise<void> } = {}
+): Promise<T> {
+  findSandbox(options.store, ticket, 'triage');
+  const end = await activeOnly(options, ticket, 'triage');
+  try {
+    await hooks.begin?.();
+    let ended: { value: T; error?: undefined } | { error: Error };
+    try {
+      const triage = await openTriage(options, ticket, wanted, prepare);
+      let value: T;
+      try {
+        value = await work(triage);
+      } finally {
+        await exclusively(options, ticket, 'triage', () => settle(options, ticket, 'triage'));
+      }
+      await hooks.stopped?.(triage);
+      ended = { value };
+    } catch (error) {
+      ended = { error: error as Error };
+    }
+    hooks.end?.(ended);
+    if (ended.error !== undefined) throw ended.error;
+    return ended.value;
+  } finally {
+    end();
+  }
+}
+
+/**
+ * Takes the `active` lock of `kind` for a run, and checks the other kind after that: of two starts at the same moment,
+ * at least one sees the other, so a ticket never has a triage and a run for work at once. Throws a `TicketBusy`.
+ */
+async function activeOnly({ layout }: Pick<SandboxOptions, 'layout'>, ticket: Ref, kind: SandboxKind): Promise<() => void> {
+  const end = await new SandboxLocks(layout, ticket, kind).tryRun();
+  if (end === undefined) throw new TicketBusy(ticket);
+  if (await new SandboxLocks(layout, ticket, kind === 'work' ? 'triage' : 'work').isActive()) {
+    end();
+    throw new TicketBusy(ticket);
+  }
+  return end;
+}
+
+/** The copy of the ticket's triage, when it has one. */
+export function triageCopyOf(options: Pick<SandboxOptions, 'layout' | 'store'>, ticket: Ref): string | undefined {
+  return placeOfTriage(options, ticket)?.folder;
+}
+
+/** Removes what is in a folder, and keeps the folder, which a sandbox may have mounted. Follows no link. */
+async function emptyFolderAt(folder: string): Promise<void> {
+  for (const entry of readdirSync(folder)) await deleteFolder(join(folder, entry));
 }
 
 /** Removes the light sandbox of a ticket and its copy. Does nothing when there is none. */
@@ -400,9 +482,10 @@ export async function sweep(options: SandboxOptions): Promise<Swept> {
 }
 
 const copies = (layout: Layout): string => join(layout.sandboxes, 'triage');
-// sbx needs a folder that programs can write to, so a triage has an empty one beside the copy.
+// sbx needs a folder that programs can write to: a triage's agent writes its answer there.
 const copyFolder = (layout: Layout, name: string): string => join(copies(layout), name, 'code');
-const emptyFolder = (layout: Layout, name: string): string => join(copies(layout), name, 'empty');
+const answerFolder = (layout: Layout, name: string): string => join(copies(layout), name, TRIAGE_ANSWER);
+const inputFolder = (layout: Layout, name: string): string => join(copies(layout), name, TRIAGE_INPUT);
 
 /** The start of the names of this factory's sandboxes. It knows them by that also when its state store is lost. */
 function prefixOf({ home }: Layout): string {
@@ -607,9 +690,11 @@ async function make(options: SandboxOptions, place: Place, { needs, sites, tools
   onStep?.('sandbox recorded');
   if (work === undefined) {
     // What an agent of an earlier sandbox wrote there is not for the next one.
-    await deleteFolder(emptyFolder(layout, name));
-    mkdirSync(emptyFolder(layout, name), { mode: 0o700 });
-    await driver.make({ name, folder: realpathSync(emptyFolder(layout, name)), readOnly: folder }, signal);
+    for (const made of [answerFolder(layout, name), inputFolder(layout, name)]) {
+      await deleteFolder(made);
+      mkdirSync(made, { mode: 0o700 });
+    }
+    await driver.make({ name, folder: realpathSync(answerFolder(layout, name)), readOnly: [folder, realpathSync(inputFolder(layout, name))] }, signal);
   } else {
     await driver.make({ name, folder, gitFile: hidingFile(layout) }, signal);
   }

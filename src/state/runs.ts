@@ -13,6 +13,10 @@ export type RunState = 'running' | Outcome;
 export const REASONS = ['not-approved', 'busy', 'update', 'stopped', 'left-behind', 'time-limit', 'unknown-status'] as const;
 export type Reason = (typeof REASONS)[number];
 
+/** How a triage chose the workflow it routed its ticket to: docs/triage.md. */
+export const ROUTED_BY = ['label', 'rule', 'triage', 'default'] as const;
+export type RoutedBy = (typeof ROUTED_BY)[number];
+
 export interface RunRecord {
   id: number;
   ticket: Ref;
@@ -27,6 +31,11 @@ export interface RunRecord {
   cancelAsked: boolean;
   startedAt: string;
   endedAt: string | null;
+  /** The run of the same event that this one continues. */
+  continues: number | null;
+  /** For a triage that chose a workflow: which, and how. */
+  routedTo: string | null;
+  routedBy: RoutedBy | null;
 }
 
 /** As Archon allows the name of a workflow, and the factory the file it is in. */
@@ -35,12 +44,69 @@ const WORKFLOW = /^[A-Za-z0-9][\w.-]{0,99}$/;
 const ENGINE_ID = /^[0-9a-f][0-9a-f-]{7,63}$/;
 
 /** Records a run as running, within a transaction. The caller has admitted its event in the same one. */
-export function recordRunIn(db: Database, ticket: Ref, event: number | null, workflow: string): number {
+export function recordRunIn(db: Database, ticket: Ref, event: number | null, workflow: string, continues?: number): number {
   if (!WORKFLOW.test(workflow)) throw new Error('The name of the workflow is not a plain name, so the run was not recorded');
   const row = db
-    .query<{ id: number }, [number, number | null, string, string]>("INSERT INTO run (ticket_id, event_id, workflow, state, started_at) VALUES (?, ?, ?, 'running', ?) RETURNING id")
-    .get(ticketId(db, ticket), event, workflow, now())!;
+    .query<{ id: number }, [number, number | null, string, string, number | null]>(
+      "INSERT INTO run (ticket_id, event_id, workflow, state, started_at, continues) VALUES (?, ?, ?, 'running', ?, ?) RETURNING id"
+    )
+    .get(ticketId(db, ticket), event, workflow, now(), continues ?? null)!;
   return row.id;
+}
+
+/** Whether a plain name of a workflow, as runs record it. */
+export const isWorkflowName = (name: string): boolean => WORKFLOW.test(name);
+
+/** A run by its id, within a transaction. */
+export function runIn(db: Database, run: number): RunRecord | undefined {
+  return select(db, 'WHERE r.id = ?', [run])[0];
+}
+
+/** The latest run of an event, within a transaction. */
+export function latestRunOfEventIn(db: Database, event: number): RunRecord | undefined {
+  return select(db, 'WHERE r.event_id = ? ORDER BY r.id DESC LIMIT 1', [event])[0];
+}
+
+/** Whether another run continues this one, within a transaction. */
+export function isContinuedIn(db: Database, run: number): boolean {
+  return db.query('SELECT 1 FROM run WHERE continues = ?').get(run) !== null;
+}
+
+/**
+ * Whether a run that ended may be continued for `workflow`: a triage that routed its ticket there, or a run of the same
+ * workflow that ended because the factory stopped, was killed, or an update began.
+ */
+export function mayContinue(run: RunRecord, workflow: string): boolean {
+  if (run.state === 'succeeded') return run.routedTo === workflow;
+  if (run.workflow !== workflow) return false;
+  return (
+    (run.state === 'cancelled' && run.reason === 'stopped') || (run.state === 'interrupted' && run.reason === 'left-behind') || (run.state === 'refused' && run.reason === 'update')
+  );
+}
+
+/**
+ * The runs that wait to be continued: each the latest of its event, not continued yet, and either a triage that
+ * routed or a run that was stopped, left behind or met an update. With the workflow to continue it with. Oldest first.
+ */
+export function waitingRuns(store: Store): { run: RunRecord; workflow: string }[] {
+  return store.transaction(db =>
+    select(
+      db,
+      `WHERE r.state != 'running' AND r.event_id IS NOT NULL AND r.id = (SELECT max(o.id) FROM run o WHERE o.event_id = r.event_id)
+         AND NOT EXISTS (SELECT 1 FROM run c WHERE c.continues = r.id) ORDER BY r.id`,
+      []
+    )
+  )
+    .map(run => ({ run, workflow: run.routedTo ?? run.workflow }))
+    .filter(({ run, workflow }) => mayContinue(run, workflow));
+}
+
+/** Records, within a transaction, the workflow that a triage run chose for its ticket, and how. Only once. */
+export function routeIn(db: Database, run: number, workflow: string, by: RoutedBy): void {
+  if (!WORKFLOW.test(workflow) || !ROUTED_BY.includes(by)) throw new Error('This is no workflow or way of choosing it, so nothing was recorded');
+  if (db.run('UPDATE run SET routed_to = ?, routed_by = ? WHERE id = ? AND routed_to IS NULL', [workflow, by, run]).changes !== 1) {
+    throw new Error(`Run ${run} was routed already, or is not recorded`);
+  }
 }
 
 /** How many runs are recorded as running, of every ticket. */
@@ -54,13 +120,18 @@ export function setEngineId(store: Store, run: number, engineId: string): void {
   store.transaction(db => db.run('UPDATE run SET engine_id = ? WHERE id = ?', [engineId, run]));
 }
 
-/** Records how a run ended. Returns false, and changes nothing, when it had ended already. */
-export function endRun(store: Store, run: number, outcome: Outcome, reason?: Reason): boolean {
+/**
+ * Records how a run ended. Returns false, and changes nothing, when it had ended already. `within` is done in the same
+ * transaction, only when the run had not ended yet: what the run decided is recorded together with its end, or not at all.
+ */
+export function endRun(store: Store, run: number, outcome: Outcome, reason?: Reason, within?: (db: Database) => void): boolean {
   if (!OUTCOMES.includes(outcome)) throw new Error(`${String(outcome)} is no outcome of a run, so nothing was recorded`);
   if (reason !== undefined && !REASONS.includes(reason)) throw new Error('This is no reason on the list, so nothing was recorded');
-  return store.transaction(
-    db => db.run("UPDATE run SET state = ?, reason = ?, ended_at = ? WHERE id = ? AND state = 'running'", [outcome, reason ?? null, now(), run]).changes === 1
-  );
+  return store.transaction(db => {
+    const ended = db.run("UPDATE run SET state = ?, reason = ?, ended_at = ? WHERE id = ? AND state = 'running'", [outcome, reason ?? null, now(), run]).changes === 1;
+    if (ended) within?.(db);
+    return ended;
+  });
 }
 
 /** Asks for the running run of a ticket to be cancelled. Returns it, or undefined when none is running. */
@@ -102,12 +173,16 @@ interface Row {
   cancel_asked_at: string | null;
   started_at: string;
   ended_at: string | null;
+  continues: number | null;
+  routed_to: string | null;
+  routed_by: string | null;
 }
 
 function select(db: Database, where: string, values: (string | number)[]): RunRecord[] {
   const rows = db
     .query<Row, (string | number)[]>(
-      `SELECT r.id, t.tracker, t.key, r.event_id, r.workflow, r.engine_id, r.state, r.reason, r.cancel_asked_at, r.started_at, r.ended_at
+      `SELECT r.id, t.tracker, t.key, r.event_id, r.workflow, r.engine_id, r.state, r.reason, r.cancel_asked_at, r.started_at, r.ended_at,
+              r.continues, r.routed_to, r.routed_by
        FROM run r JOIN ticket t ON t.id = r.ticket_id ${where}`
     )
     .all(...values);
@@ -124,6 +199,9 @@ function select(db: Database, where: string, values: (string | number)[]): RunRe
       cancelAsked: row.cancel_asked_at !== null,
       startedAt: row.started_at,
       endedAt: row.ended_at,
+      continues: row.continues,
+      routedTo: row.routed_to !== null && WORKFLOW.test(row.routed_to) ? row.routed_to : null,
+      routedBy: ROUTED_BY.includes(row.routed_by as RoutedBy) ? (row.routed_by as RoutedBy) : null,
     };
   });
 }

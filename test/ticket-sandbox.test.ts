@@ -580,12 +580,13 @@ describe('triage', () => {
     expect(readFileSync(join(folder, 'src/a.ts'), 'utf8')).toBe('a');
     expect(existsSync(join(folder, '.git'))).toBe(false);
     const { name } = at.record(TICKET, 'triage')!;
-    expect(at.sbx.calls().find(call => call.startsWith('create'))).toStartWith(`create ${pins.claude.image} ${join(folder, '..', 'empty')} ${folder}:${folder}:ro --name ${name} `);
+    const input = join(folder, '..', 'input');
+    expect(at.sbx.calls().find(call => call.startsWith('create'))).toStartWith(`create ${pins.claude.image} ${join(folder, '..', 'answer')} ${folder}:${folder}:ro ${input}:${input}:ro --name ${name} `);
     expect(await openSites({ sbx: at.sbx, name: () => name })).toEqual(['api.anthropic.com']);
     expect(findPlace(at.options, folder)).toMatchObject({ ticket: TICKET, kind: 'triage', folder });
     expect(findWorktree(at.store, TICKET)).toBeUndefined();
     // Again, for the same commit and for a later one.
-    expect(await triage(at)).toEqual({ folder, commit: at1 });
+    expect(await triage(at)).toEqual({ folder, commit: at1, input, answer: join(folder, '..', 'answer') });
     await commit(at.upstream.dir, { 'src/a.ts': 'b' });
     const later = await triage(at);
     expect(readFileSync(join(later.folder, 'src/a.ts'), 'utf8')).toBe('b');
@@ -593,6 +594,36 @@ describe('triage', () => {
     await endTriage(at.options, TICKET);
     expect([left(at), await at.sbx.sandboxes(), at.record(TICKET, 'triage')]).toEqual([[], [], undefined]);
     await endTriage(at.options, TICKET);
+  });
+
+  test('the input is written with the sandbox stopped, and the answer of an earlier triage is gone', async () => {
+    const at = await ticketFactory();
+    const first = await openTriage(at.options, TICKET, { repo: REPO }, ({ input }) => writeFileSync(join(input, 'triage.json'), '{"a":1}'));
+    expect(readFileSync(join(first.input, 'triage.json'), 'utf8')).toBe('{"a":1}');
+    writeFileSync(join(first.answer, 'answer.json'), '{}');
+    mkdirSync(join(first.answer, 'more'));
+    // The same sandbox, for the same commit: what the last triage wrote is not read as the next one's answer.
+    const { name } = at.record(TICKET, 'triage')!;
+    const second = await openTriage(at.options, TICKET, { repo: REPO }, async ({ input }) => {
+      // The last that sbx was asked of the sandbox was to stop it.
+      expect(at.sbx.calls().filter(call => new RegExp(`^(exec|run|stop)\\b.*\\b${name}\\b`).test(call)).at(-1)).toStartWith('stop');
+      expect(readdirSync(input)).toEqual([]);
+      writeFileSync(join(input, 'triage.json'), '{"a":2}');
+    });
+    expect(second.answer).toBe(first.answer);
+    expect(readdirSync(second.answer)).toEqual([]);
+    expect(readFileSync(join(second.input, 'triage.json'), 'utf8')).toBe('{"a":2}');
+  });
+
+  test('a triage sandbox of the version before, without an input folder, is made again', async () => {
+    const at = await ticketFactory();
+    const { input } = await triage(at);
+    const before = at.record(TICKET, 'triage')!.name;
+    rmSync(input, { recursive: true });
+    const again = await triage(at);
+    expect(existsSync(again.input)).toBe(true);
+    expect(at.sbx.calls().filter(call => call.startsWith('create'))).toHaveLength(2);
+    expect(at.record(TICKET, 'triage')!.name).not.toBe(before);
   });
 
   test('gets no secrets', async () => {

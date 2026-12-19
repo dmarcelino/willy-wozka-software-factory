@@ -68,7 +68,7 @@ security add-generic-password -s wozka-github-test-second -a github.com/acme/fac
 
 GitHub's lists can take minutes to show an action, so these tests take a while. On a repo of a personal account every collaborator has write access, and the review then counts: the escape test of a review by someone with read access needs a repo of an organization.
 
-For the two calls of [ticket statuses](github.md#ticket-statuses), name also an issue of that repo that is on a Project of yours, whose Status field has at least two options and is set to one of them. The token needs "Projects: Read and write" for that Project. The test moves the issue to another option and back:
+For the two calls of [ticket statuses](github.md#ticket-statuses), name also an issue of that repo that is on a Project of the account or organization that owns the repo (on a Project of another account GitHub shows no item of the issue), whose Status field has at least two options and is set to one of them. The token needs "Projects: Read and write" for that Project. The test moves the issue to another option and back:
 
 ```bash
 WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_PROJECT_ISSUE=3 bun run test:github

@@ -10,7 +10,7 @@ import { announceComment, confirmComment } from '../src/state/comments.ts';
 import { eventsOf, type NewEvent, newEvents, recordEvent } from '../src/state/events.ts';
 import { openStore, type Store } from '../src/state/store.ts';
 import { recordTicket } from '../src/state/tickets.ts';
-import { endRun, latestRun, runningRuns, runOf } from '../src/state/runs.ts';
+import { endRun, latestRun, routeIn, runningRuns, runOf } from '../src/state/runs.ts';
 import { tempDir } from './helpers.ts';
 
 /** What a run admitted here would be. */
@@ -211,5 +211,145 @@ describe('the parallel limit is part of the admission', () => {
     const answers = await Promise.all(ids.map(id => exec(process.execPath, ['--no-env-file', '-e', script(id)], { cwd: '/', env: {}, timeoutMs: 20_000 })));
     expect(answers.map(({ stdout }) => stdout.trim()).sort()).toEqual(['admitted', 'full']);
     expect(runningRuns(store)).toHaveLength(1);
+  });
+});
+
+describe('a run is continued at most once', () => {
+  /** A trigger admitted for triage, whose run ended as `end` says. */
+  function triaged(end: (store: Store, run: number) => void) {
+    const { home, store } = ready();
+    recordEvent(store, event('triggered-7001', { kind: 'triggered', via: 'label' }));
+    const id = idOf(store, 'triggered-7001');
+    const admission = admitRun(store, id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 5 });
+    if (!admission.admitted) throw new Error('not admitted');
+    end(store, admission.run);
+    return { home, store, id, run: admission.run };
+  }
+  const routed = (workflow: string) => (store: Store, run: number) => endRun(store, run, 'succeeded', undefined, db => routeIn(db, run, workflow, 'triage'));
+
+  test('the routed workflow: admitted again once, and a third ask is refused as handled', () => {
+    const { store, id, run } = triaged(routed('bugfix'));
+    const second = admitRun(store, id, DEFAULT_LIMITS, { workflow: 'bugfix', parallel: 5, continues: run });
+    expect(second).toMatchObject({ admitted: true, event: { state: 'done' } });
+    if (!second.admitted) return;
+    expect(runOf(store, second.run)).toMatchObject({ workflow: 'bugfix', continues: run, state: 'running' });
+    expect(admitRun(store, id, DEFAULT_LIMITS, { workflow: 'bugfix', parallel: 5, continues: run })).toMatchObject({ admitted: false, why: 'handled' });
+  });
+
+  test('another workflow than the routed one is refused as handled', () => {
+    const { store, id, run } = triaged(routed('bugfix'));
+    expect(admitRun(store, id, DEFAULT_LIMITS, { workflow: 'story', parallel: 5, continues: run })).toMatchObject({ admitted: false, why: 'handled' });
+  });
+
+  test('after Ctrl-C, after a kill and after an update: admitted again for the same workflow', () => {
+    for (const [outcome, reason] of [['cancelled', 'stopped'], ['interrupted', 'left-behind'], ['refused', 'update']] as const) {
+      const { store, id, run } = triaged((store, run) => endRun(store, run, outcome, reason));
+      expect(admitRun(store, id, DEFAULT_LIMITS, { workflow: 'story', parallel: 5, continues: run })).toMatchObject({ admitted: false, why: 'handled' });
+      expect(admitRun(store, id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 5, continues: run }).admitted).toBe(true);
+    }
+  });
+
+  test('a run that failed, was cancelled by a person, or succeeded without routing is not continued', () => {
+    for (const end of [(store: Store, run: number) => endRun(store, run, 'failed'), (store: Store, run: number) => endRun(store, run, 'cancelled'), (store: Store, run: number) => endRun(store, run, 'succeeded'), (store: Store, run: number) => endRun(store, run, 'refused', 'not-approved')]) {
+      const { store, id, run } = triaged(end);
+      expect(admitRun(store, id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 5, continues: run })).toMatchObject({ admitted: false, why: 'handled' });
+    }
+  });
+
+  test('a run that is still running, or is not the latest of its event, or of another event, is not continued', () => {
+    const { store } = ready();
+    recordEvent(store, event('triggered-7001', { kind: 'triggered', via: 'label' }));
+    const id = idOf(store, 'triggered-7001');
+    const first = admitRun(store, id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 5 });
+    if (!first.admitted) throw new Error('not admitted');
+    expect(admitRun(store, id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 5, continues: first.run })).toMatchObject({ admitted: false, why: 'handled' });
+    endRun(store, first.run, 'cancelled', 'stopped');
+    const second = admitRun(store, id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 5, continues: first.run });
+    if (!second.admitted) throw new Error('not admitted');
+    endRun(store, second.run, 'cancelled', 'stopped');
+    // The first is no longer the latest; the second can be continued, once.
+    expect(admitRun(store, id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 5, continues: first.run })).toMatchObject({ admitted: false, why: 'handled' });
+    expect(admitRun(store, id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 5, continues: second.run }).admitted).toBe(true);
+    recordEvent(store, event('comment-6009', { comment: 'comment-6009' }));
+    expect(admitRun(store, idOf(store, 'comment-6009'), DEFAULT_LIMITS, { workflow: 'triage', parallel: 5, continues: second.run })).toMatchObject({ admitted: false, why: 'handled' });
+  });
+
+  test('a new event cannot be continued, and an event that a comment of the factory caused is not continued', () => {
+    const { store } = ready();
+    recordEvent(store, event('comment-6001', { comment: 'comment-6001' }));
+    const id = idOf(store, 'comment-6001');
+    const first = admitRun(store, id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 5 });
+    if (!first.admitted) throw new Error('not admitted');
+    endRun(store, first.run, 'succeeded', undefined, db => routeIn(db, first.run, 'bugfix', 'triage'));
+    const announced = { ticket: TICKET, thread: TICKET, fingerprint: sha('Which colour?') };
+    announceComment(store, announced);
+    confirmComment(store, announced, 'comment-6001');
+    expect(admitRun(store, id, DEFAULT_LIMITS, { workflow: 'bugfix', parallel: 5, continues: first.run })).toMatchObject({ admitted: false, why: 'own', event: { state: 'done' } });
+  });
+
+  test('continuing counts: over the limits it is not admitted, and the ticket is paused', () => {
+    const { store, id, run } = triaged(routed('bugfix'));
+    const limits: Limits = { runs: { hour: 1, day: 1 }, comments: DEFAULT_LIMITS.comments };
+    expect(admitRun(store, id, limits, { workflow: 'bugfix', parallel: 5, continues: run })).toMatchObject({ admitted: false, why: 'paused' });
+    expect(pauseOf(store, TICKET)).toBeDefined();
+  });
+
+  test('two processes continue the same run: one is admitted', async () => {
+    const { home, store, id, run } = triaged(routed('bugfix'));
+    const src = join(import.meta.dir, '..', 'src');
+    const moment = Date.now() + 800;
+    const script = `
+      import { layoutOf } from '${src}/layout.ts';
+      import { openStore } from '${src}/state/store.ts';
+      import { admitRun } from '${src}/state/admission.ts';
+      import { DEFAULT_LIMITS } from '${src}/config/machine.ts';
+      const store = openStore(layoutOf(${JSON.stringify(home)}));
+      while (Date.now() < ${moment}) {}
+      const result = admitRun(store, ${id}, DEFAULT_LIMITS, { workflow: 'bugfix', parallel: 5, continues: ${run} });
+      console.log(result.admitted ? 'admitted' : result.why);`;
+    const answers = await Promise.all([0, 1].map(() => exec(process.execPath, ['--no-env-file', '-e', script], { cwd: '/', env: {}, timeoutMs: 20_000 })));
+    expect(answers.map(({ stdout }) => stdout.trim()).sort()).toEqual(['admitted', 'handled']);
+    expect(runningRuns(store)).toHaveLength(1);
+  });
+});
+
+describe('one admission covers earlier waiting comments', () => {
+  test('two answers: both are done, and one run is counted', () => {
+    const { store } = ready();
+    recordEvent(store, event('comment-6041', { comment: 'comment-6041' }));
+    recordEvent(store, event('comment-6042', { comment: 'comment-6042' }));
+    const [first, second] = [idOf(store, 'comment-6041'), idOf(store, 'comment-6042')];
+    expect(admitRun(store, second, DEFAULT_LIMITS, { workflow: 'triage', parallel: 5, covers: [first] }).admitted).toBe(true);
+    expect(eventsOf(store, TICKET).map(({ state }) => state)).toEqual(['done', 'done']);
+    const limits: Limits = { runs: { hour: 1, day: 1 }, comments: DEFAULT_LIMITS.comments };
+    recordEvent(store, event('comment-6043', { comment: 'comment-6043' }));
+    expect(admitRun(store, idOf(store, 'comment-6043'), limits, RUN)).toMatchObject({ admitted: false, why: 'paused' });
+  });
+
+  test('a covered comment that is the factory\'s own is set aside, not done', () => {
+    const { store } = ready();
+    const announced = { ticket: TICKET, thread: TICKET, fingerprint: sha('Which colour?') };
+    announceComment(store, announced);
+    confirmComment(store, announced, 'comment-6041');
+    // Recorded after the confirm, as a poller of another version or a mistake might: still new.
+    recordEvent(store, event('comment-6041', { comment: 'comment-6041' }));
+    recordEvent(store, event('comment-6042', { comment: 'comment-6042' }));
+    expect(admitRun(store, idOf(store, 'comment-6042'), DEFAULT_LIMITS, { workflow: 'triage', parallel: 5, covers: [idOf(store, 'comment-6041')] }).admitted).toBe(true);
+    expect(eventsOf(store, TICKET).map(({ key, state }) => [key, state])).toEqual([['comment-6041', 'set-aside'], ['comment-6042', 'done']]);
+  });
+
+  test('events of another ticket, of another kind, or not new, and nothing when the admission is refused, are left as they are', () => {
+    const { store } = ready();
+    recordTicket(store, OTHER);
+    recordEvent(store, event('comment-6041', { comment: 'comment-6041', ticket: OTHER, thread: '14' }));
+    recordEvent(store, event('approval-label-6043', { kind: 'approval', via: 'label' }));
+    recordEvent(store, event('comment-6044', { comment: 'comment-6044' }));
+    recordEvent(store, event('comment-6042', { comment: 'comment-6042' }));
+    const covers = [eventsOf(store, OTHER)[0]!.id, idOf(store, 'approval-label-6043'), idOf(store, 'comment-6044')];
+    expect(admitRun(store, idOf(store, 'comment-6042'), DEFAULT_LIMITS, { workflow: 'triage', parallel: 0, covers })).toMatchObject({ admitted: false, why: 'full' });
+    expect(newEvents(store)).toHaveLength(4);
+    expect(admitRun(store, idOf(store, 'comment-6042'), DEFAULT_LIMITS, { workflow: 'triage', parallel: 5, covers })).toMatchObject({ admitted: true });
+    expect(eventsOf(store, OTHER)[0]!.state).toBe('new');
+    expect(eventsOf(store, TICKET).map(({ key, state }) => [key, state])).toEqual([['approval-label-6043', 'new'], ['comment-6044', 'done'], ['comment-6042', 'done']]);
   });
 });

@@ -82,11 +82,18 @@ const PLACES = [
   { folder: 'commands', ending: '.md' },
 ] as const;
 
+/** A file of a repo's approved `.archon/` content, named from the root of the repo. */
+export interface RepoFile {
+  name: string;
+  bytes: Buffer;
+}
+
 /**
  * Writes the folder for a run at `folder`: the factory's own workflows and commands (built into its program), then the developer's, which
- * replace them by name. Returns what was left out, one line each. Throws a `WorkflowRefused` for a link.
+ * replace them by name, then those of the repo's approved `.archon/` content, which replace both. Returns what was left out, one line
+ * each. Throws a `WorkflowRefused` for a link.
  */
-export function writeSource(layout: Pick<Layout, 'workflows' | 'commands'>, folder: string, builtIn = BUILT_IN): string[] {
+export function writeSource(layout: Pick<Layout, 'workflows' | 'commands'>, folder: string, builtIn = BUILT_IN, repo: readonly RepoFile[] = []): string[] {
   const left: string[] = [];
   const archon = join(folder, '.archon');
   for (const { folder: place, ending } of PLACES) {
@@ -102,6 +109,12 @@ export function writeSource(layout: Pick<Layout, 'workflows' | 'commands'>, fold
         }
         files.set(entry.name, readFileSync(path));
       }
+    }
+    // Only files directly in the folder, with a plain name: Archon reads no others, and the guard checked them all.
+    const prefix = `.archon/${place}/`;
+    for (const { name, bytes } of repo) {
+      const file = name.startsWith(prefix) ? name.slice(prefix.length) : '';
+      if (file.endsWith(ending) && NAME.test(file.slice(0, -ending.length))) files.set(file, bytes);
     }
     mkdirSync(join(archon, place), { recursive: true, mode: 0o700 });
     for (const [name, content] of files) writeFileSync(join(archon, place, name), content, { mode: 0o600 });

@@ -571,6 +571,15 @@ describe('few calls, and GitHub\'s limits', () => {
     expect(at.gitHub.requests.some(request => request.endsWith('/issues/events'))).toBe(true);
   });
 
+  test('the record at a comment adds one call, for the issue\'s events, who added its labels', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    at.gitHub.requests.length = 0;
+    at.gitHub.act.comment(Number(ref.key), 'Yes', 'ana');
+    await at.pass();
+    expect(at.gitHub.requests.filter(request => request.endsWith(`/issues/${ref.key}/events`))).toHaveLength(1);
+  });
+
   test('where reading stopped is kept per list', async () => {
     const at = await place();
     await at.ticket();

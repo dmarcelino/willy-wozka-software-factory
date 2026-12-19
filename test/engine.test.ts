@@ -1,80 +1,30 @@
 // The engine (spec engine-runs) with the stand-in Archon of test/stand-in-archon.sh, the stand-in sbx and the
 // stand-in GitHub. Holders that are signalled or killed are programs of their own: test/engine-driver.ts.
-import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_LIMITS } from '../src/config/machine.ts';
-import { ArchonEngine, type ArchonEngineOptions, outcomeOf } from '../src/engine/archon-engine.ts';
-import { EngineRefused } from '../src/engine/engine.ts';
-import { initRepo } from '../src/git.ts';
+import { outcomeOf } from '../src/engine/archon-engine.ts';
+import { EngineRefused, type TriageRequest } from '../src/engine/engine.ts';
+import { NotApproved } from '../src/guard/guard.ts';
 import { SandboxLocks } from '../src/sandbox/locks.ts';
 import { count, pauseOf } from '../src/state/breaker.ts';
 import { announceComment, confirmComment } from '../src/state/comments.ts';
-import { eventsOf, newEvents, recordEvent } from '../src/state/events.ts';
 import { latestRun, runningRuns } from '../src/state/runs.ts';
+import { findSandbox } from '../src/state/sandboxes.ts';
 import { recordThread } from '../src/state/threads.ts';
 import type { Ref } from '../src/state/tickets.ts';
+import { findWorktree } from '../src/state/worktrees.ts';
+import { type At, BUILD, engineAt } from './engine-at.ts';
+import { commit } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
-import { fillStandIn } from './releases.ts';
 import { TOKEN } from './stand-in-github.ts';
-import { ticketAtGitHub } from './ticket-at-github.ts';
 import { OTHER, REPO, TICKET, writeFiles } from './ticket-factory.ts';
 
 setDefaultTimeout(120_000);
 
-const stops: (() => Promise<void>)[] = [];
-afterEach(async () => {
-  for (const stop of stops.splice(0)) await stop();
-});
-
-const BUILD = 'name: build\ndescription: For a test.\nnodes:\n  - id: work\n    bash: echo\n';
 const sha = (text: string) => new Bun.CryptoHasher('sha256').update(text).digest('hex');
 
-/** A ticket with its worktree and sandbox, the stand-ins, and an engine with the developer's workflow `build`. */
-async function engineAt(more: Partial<ArchonEngineOptions> = {}) {
-  const made = await ticketAtGitHub();
-  stops.push(made.gitHub.stop);
-  const { layout, store } = made.at;
-  const release = tempDir();
-  fillStandIn(release, '0.20.0-wozka.1', 'a'.repeat(40));
-  const archon = { program: join(release, 'archon', 'archon'), home: join(tempDir(), 'archon'), launch: tempDir(), tmp: tempDir(), claude: '/made/up/bin/claude' };
-  await initRepo(archon.launch);
-  mkdirSync(join(archon.home, 'steps'), { recursive: true });
-  const options: ArchonEngineOptions = { ...made.options, archon, sbx: made.at.sbx.program, pollMs: 100, graceMs: 5_000, ...more };
-  const engine = new ArchonEngine(options);
-  const workflow = (name: string, text: string) => writeFiles(layout.workflows, { [`${name}.yaml`]: text });
-  workflow('build', BUILD);
-  let n = 0;
-  const event = (ticket: Ref = TICKET) => {
-    const key = `comment-${7000 + ++n}`;
-    recordEvent(store, { tracker: ticket.tracker, key, ticket, thread: ticket.key, kind: 'comment', actor: 501, happenedAt: made.gitHub.now(), via: 'comment', comment: key });
-    return eventsOf(store, ticket).find(found => found.key === key)!.id;
-  };
-  const marks = tempDir();
-  return {
-    ...made, layout, store, engine, options, archon, event, workflow, marks,
-    /** What the stand-in Archon runs as the workflow: a script in the worktree. */
-    step: (name: string, script: string) => writeFileSync(join(archon.home, 'steps', name), script),
-    start: (id: number, workflow = 'build', ticket: Ref = TICKET) => engine.start({ event: id, workflow, wish: { repo: REPO, title: ticket === TICKET ? 'Cart' : 'Other' } }),
-    config: (text: string) => writeFileSync(layout.config, `projects:\n  - repo: ${REPO}\n${text}`, { mode: 0o600 }),
-    /** Archon's runs, and its hold. Empty when Archon was never asked. */
-    archonDb: () => (existsSync(join(archon.home, 'archon.db')) ? readFileSync(join(archon.home, 'archon.db'), 'utf8') : ''),
-    isNew: (id: number) => newEvents(store).some(found => found.id === id),
-    mark: (name: string) => join(marks, name),
-    /** A holder in a process of its own. */
-    drive: (call: 'start' | 'cancel', input: { event?: number; workflow?: string; ticket?: Ref }, killAt = '-') => {
-      const ticket = input.ticket ?? TICKET;
-      const json = JSON.stringify({
-        home: layout.home, place: JSON.parse(made.place), sbx: made.at.sbx.program, archon, pollMs: options.pollMs, graceMs: options.graceMs, timeLimitMs: options.timeLimitMs,
-        request: { event: input.event, workflow: input.workflow ?? 'build', wish: { repo: REPO, title: ticket === TICKET ? 'Cart' : 'Other' } }, ticket,
-      });
-      return Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, 'engine-driver.ts'), call, killAt, json], {
-        cwd: '/', env: { HOME: process.env.HOME!, PATH: '/usr/bin:/bin' }, stdout: 'pipe', stderr: 'pipe',
-      });
-    },
-  };
-}
-type At = Awaited<ReturnType<typeof engineAt>>;
 
 const until = async (done: () => boolean | Promise<boolean>, ms = 30_000) => {
   const deadline = Date.now() + ms;
@@ -446,6 +396,18 @@ describe('a run ends with the factory', () => {
     });
   }
 
+  test('with raiseAgain false, the owner ends on the signal: the run is recorded as stopped, and the process ends with 0', async () => {
+    const at = await engineAt();
+    at.step('build', `touch "${at.mark('started')}-$(basename "$PWD")"; sleep 60`);
+    const holder = at.drive('start', { event: at.event(), raiseAgain: false });
+    await until(() => existsSync(`${at.mark('started')}-${TICKET.key}`));
+    holder.kill('SIGINT');
+    // The driver installs no handler of its own: only the engine's keeps it from ending at once.
+    await holder.exited;
+    expect([holder.signalCode, holder.exitCode]).toEqual([null, 0]);
+    expect(latestRun(at.store, TICKET)).toMatchObject({ state: 'cancelled', reason: 'stopped' });
+  });
+
   test('killed: the run left behind is ended in Archon and recorded as interrupted before the next run starts', async () => {
     const at = await engineAt();
     const { holder, started } = await holding(at);
@@ -523,5 +485,105 @@ describe('the parallel limit', () => {
     await at.open(OTHER);
     expect(runningRuns(at.store)).toEqual([]);
     expect(await at.start(at.event())).toMatchObject({ started: true, run: { state: 'succeeded' } });
+  });
+});
+
+describe('a triage start', () => {
+  const TRIAGE = 'name: triage\ndescription: Triage.\nnodes:\n  - id: look\n    bash: echo\n';
+  /** The developer's `triage` workflow, and a step that reads the input and writes an answer, as an agent would. */
+  const triaging = (at: At, answer = '{"workflow":"build","why":"why.md"}') => {
+    at.workflow('triage', TRIAGE);
+    at.step('triage', `cat ../input/triage.json > "${at.mark('input')}"; pwd > "${at.mark('cwd')}"; ls > "${at.mark('ls')}"; echo '${answer}' > ../answer/answer.json`);
+  };
+  const startTriage = (at: At, id: number, more: Partial<TriageRequest['triage']> = {}) =>
+    at.engine.start({ event: id, workflow: 'triage', triage: { repo: REPO, ...more } });
+
+  test('runs in the copy of the base branch, with the input written before and the answer read after, and makes no worktree', async () => {
+    const at = await engineAt();
+    triaging(at);
+    const id = at.event(OTHER);
+    let source = '';
+    let answer = '';
+    const result = await startTriage(at, id, {
+      prepare: place => {
+        source = readdirSync(join(place.source, '.archon', 'workflows')).sort().join(',');
+        writeFileSync(join(place.input, 'triage.json'), '{"title":"Other"}');
+      },
+      answered: async place => {
+        answer = readFileSync(join(place.answer, 'answer.json'), 'utf8');
+        return db => db.run("UPDATE run SET routed_to = 'build', routed_by = 'triage' WHERE workflow = 'triage'");
+      },
+    });
+    expect(result).toMatchObject({ started: true, run: { state: 'succeeded', workflow: 'triage', routedTo: 'build', routedBy: 'triage' } });
+    expect(source).toBe('build.yaml,triage.yaml');
+    expect(readFileSync(at.mark('input'), 'utf8')).toBe('{"title":"Other"}');
+    expect(answer).toBe('{"workflow":"build","why":"why.md"}\n');
+    // The copy: the repo's files, and no .git.
+    expect(readFileSync(at.mark('ls'), 'utf8')).toBe('README.md\nsrc\n');
+    expect(readFileSync(at.mark('cwd'), 'utf8').trim()).toEndWith('/code');
+    expect(findWorktree(at.store, OTHER)).toBeUndefined();
+    expect(findSandbox(at.store, OTHER, 'work')).toBeUndefined();
+    expect(await running(at)).not.toContain(findSandbox(at.store, OTHER, 'triage')!.name);
+    expect(at.isNew(id)).toBe(false);
+  });
+
+  test('what `answered` throws makes the run failed, and nothing of it is written', async () => {
+    const at = await engineAt();
+    triaging(at, 'not json');
+    const result = await startTriage(at, at.event(OTHER), {
+      answered: async () => {
+        throw new Error('The answer is not JSON');
+      },
+    });
+    expect(result).toMatchObject({ started: true, run: { state: 'failed', routedTo: null } });
+    if (!result.started) throw new Error('not started');
+    expect(result.error?.message).toBe('The answer is not JSON');
+  });
+
+  test('a triage that Archon fails is not answered', async () => {
+    const at = await engineAt();
+    triaging(at);
+    at.step('triage', 'exit 3');
+    let asked = false;
+    const result = await startTriage(at, at.event(OTHER), { answered: async () => void (asked = true) });
+    expect(result).toMatchObject({ started: true, run: { state: 'failed' } });
+    expect(asked).toBe(false);
+  });
+
+  test('unapproved content on the base branch: refused with not-approved, and no step runs', async () => {
+    const at = await engineAt();
+    triaging(at);
+    await commit(at.at.upstream.dir, { '.archon/config.yaml': 'env: {}\n' });
+    await at.publish();
+    const result = await startTriage(at, at.event(OTHER));
+    expect(result).toMatchObject({ started: true, run: { state: 'refused', reason: 'not-approved' } });
+    if (!result.started) throw new Error('not started');
+    expect(result.error).toBeInstanceOf(NotApproved);
+    expect(existsSync(at.mark('input'))).toBe(false);
+  });
+
+  test('refused as active while a run for work of the ticket is active, and the other way round', async () => {
+    const at = await engineAt();
+    triaging(at);
+    const { holder, started } = await holding(at);
+    await until(started);
+    const id = at.event();
+    expect((await refusal(startTriage(at, id))).check).toBe('active');
+    expect(at.isNew(id)).toBe(true);
+    holder.kill('SIGINT');
+    await holder.exited;
+    // A triage held in another process: a run for work of the ticket is refused.
+    at.step('triage', `touch "${at.mark('triaging')}"; sleep 60`);
+    const driven = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, 'engine-driver.ts'), 'start', '-', JSON.stringify({
+      home: at.layout.home, place: JSON.parse(at.place), sbx: at.at.sbx.program, archon: at.archon, pollMs: 100, graceMs: 5_000,
+      request: { event: id, workflow: 'triage', triage: { repo: REPO } },
+    })], { cwd: '/', env: { HOME: process.env.HOME!, PATH: '/usr/bin:/bin' }, stdout: 'pipe', stderr: 'pipe' });
+    await until(() => existsSync(at.mark('triaging')));
+    const other = at.event();
+    expect((await refusal(at.start(other))).check).toBe('active');
+    expect(at.isNew(other)).toBe(true);
+    driven.kill('SIGINT');
+    await driven.exited;
+    expect(latestRun(at.store, TICKET)).toMatchObject({ workflow: 'triage', state: 'cancelled', reason: 'stopped' });
   });
 });

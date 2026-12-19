@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { now, type Store } from './store.ts';
-import { type Ref, ticketId } from './tickets.ts';
+import { type Ref, type Stage, ticketId } from './tickets.ts';
 
 // What the poller found: docs/poller.md. An event is recorded once, by a key made of GitHub's own ids, and stays new
 // until whoever acts on it marks it done or sets it aside. The store holds no text: keys, ids, numbers, times, commits
@@ -79,9 +79,10 @@ export function isKnownEvent(store: Store, tracker: string, key: string): boolea
   return store.transaction(db => db.query('SELECT 1 FROM event WHERE tracker = ? AND key = ?').get(tracker, key) !== null);
 }
 
-/** The events that are not done, oldest first. */
-export function newEvents(store: Store, limit = 100): RecordedEvent[] {
-  return store.transaction(db => select(db, "WHERE event.state = 'new' ORDER BY event.id LIMIT ?", [limit]));
+/** The events that are not done, oldest first. With `stages`, only those of tickets in one of them. */
+export function newEvents(store: Store, limit = 100, stages?: readonly Stage[]): RecordedEvent[] {
+  const of = stages === undefined ? '' : ` AND ticket.stage IN (${stages.map(() => '?').join(', ')})`;
+  return store.transaction(db => select(db, `WHERE event.state = 'new'${of} ORDER BY event.id LIMIT ?`, [...(stages ?? []), limit]));
 }
 
 /** All events of a ticket, oldest first. */

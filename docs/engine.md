@@ -2,7 +2,7 @@
 
 The engine starts, cancels and reads the runs of tickets. The code is in `src/engine/`: `engine.ts` is the interface, and `archon-engine.ts` its one implementation on Archon. No other part of the factory starts a run of Archon's, and `test/engine-boundary.test.ts` fails when a file outside `src/engine/` tries. Only `src/transition.ts` and `src/smoke-test.ts` still ask Archon about runs, for an update.
 
-No command uses the engine yet. The poller and the ticket's commands come later.
+`wozka watch` uses it, through the dispatcher ([poller.md](poller.md#runs)), with `raiseAgain: false`: it ends its runs itself on a signal, and then ends. The ticket's commands come later.
 
 ## The three calls
 
@@ -24,7 +24,7 @@ export async function runFor(engine: Engine, event: number, workflow: string): P
 
 | Call | Does | Answers |
 |---|---|---|
-| `start({ event, workflow, wish })` | Starts a run of `workflow` for a recorded event, and resolves when the run has ended | `started: true` with the run's record. Otherwise `why`: `handled`, `own`, `paused` or `full`. Throws an `EngineRefused` for a check before the admission |
+| `start({ event, workflow, wish })`, or `start({ event, workflow, triage })` for a [triage](#a-triage-start) | Starts a run of `workflow` for a recorded event, and resolves when the run has ended | `started: true` with the run's record. Otherwise `why`: `handled`, `own`, `paused` or `full`. Throws an `EngineRefused` for a check before the admission |
 | `cancel(ticket)` | Ends the active run of a ticket, from any process of the factory, and resolves when the end is recorded | `cancelled: true` with the run's record, or `cancelled: false` when no run was active |
 | `status(ticket)` | The latest run of a ticket | Its record, or `undefined` when the ticket never had a run |
 
@@ -47,16 +47,31 @@ Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paus
 2. Read `parallel` and `author` from `~/.wozka/config.yaml`, at each start: a change counts from the next run ([configuration.md](configuration.md)).
 3. End the runs left behind by a process that was killed (see [After a crash](#after-a-crash)).
 4. Refuse during an update: its journal, or Archon's hold.
-5. Refuse when a run of the ticket is active.
+5. Refuse when a run of the ticket is active, for work or a triage.
 6. Check the GitHub token of the repo.
 7. Write the folder of the run and check the workflow (see [The workflows of a run](#the-workflows-of-a-run)).
 8. Take the ticket's lock, refuse when an update began or a signal came meanwhile, and admit the run. The admission checks the event, the pause and `parallel`, and records the run, all in one transaction of the [state](state.md).
-9. Open the ticket's sandbox and worktree, and run Archon in the foreground: `workflow run <name> --cwd <worktree> --no-worktree --workflow-source <folder of the run>`.
+9. Open the ticket's sandbox and worktree, and run Archon in the foreground: `workflow run <name> --cwd <worktree> --no-worktree --workflow-source <folder of the run>`. A triage opens its triage sandbox in their place, and adds `--folder`: its copy has no `.git`, and Archon runs in a folder that is no git repository only as a project of the kind `folder`. [A triage start](#a-triage-start).
 10. Check the worktree after the run, record the outcome while the lock is still held, and remove the folder of the run.
 
 Steps 1 to 7 refuse with an `EngineRefused`, and nothing is counted. From step 8 on, every start has a record.
 
 Archon gets only the factory's own environment, the place of `git-lfs` and `sbx`, and the `author` of `config.yaml` for a host step that commits. Nothing else of yours reaches it. Without an `author`, a run starts, and a step that commits fails with a message that names the key. Tests: "what every run gets".
+
+## A triage start
+
+```ts
+await engine.start({ event, workflow: 'triage', triage: { repo, prepare, answered } });
+```
+
+The same order as any start up to the admission, with these differences:
+
+- No worktree and no sandbox for work are made. The ticket's triage sandbox is opened with `openTriage`, which checks the base branch's `.archon/` content first: unapproved content records the run as `refused` with `not-approved`, and no step runs. Archon runs with `--cwd` at the triage's copy of the base branch, which nothing in the sandbox can write to.
+- `prepare` gets the place of the triage, with the sandbox stopped: the copy (`folder`), `input`, `answer` and the folder of the run's workflows (`source`). It writes the input there. `answer` is empty by then. An agent reaches them as `../input/` and `../answer/` ([sandboxes.md](sandboxes.md#a-triage)).
+- When Archon's run succeeded, the triage sandbox is stopped, and then `answered` reads the answer. What it throws makes the run `failed` with that error. What it returns is written in the transaction that records the end, so a route and the run's end are written together or not at all.
+- A ticket never has a triage and a run for work at once: each takes its own lock and then checks the other's, and a start while either is active is refused with `active`.
+
+Tests: `test/engine.test.ts`, "a triage start".
 
 ## Outcomes and reasons
 
@@ -80,7 +95,7 @@ A run ends once: a second end does not change it. Archon keeps its own record of
 A run belongs to the process that started it: Archon runs in the foreground, as a child of that process, in a process group of its own.
 
 - **`cancel`** asks the holder, through the state, to end the run. The holder sends SIGINT to Archon's group, and SIGKILL when it has not ended a minute later. Archon then ends its steps and records the run as `failed` with the signal as its reason to stop: Archon has no other way to end a run in the foreground. No further step runs, the sandbox is stopped and the `.git` file is checked, as after every run.
-- **SIGINT, SIGTERM or SIGHUP** to the holder, for example Ctrl-C: it ends its runs the same way, records them as `cancelled` with `stopped`, and then ends with the same signal.
+- **SIGINT, SIGTERM or SIGHUP** to the holder, for example Ctrl-C: it ends its runs the same way, records them as `cancelled` with `stopped`, and then ends with the same signal. An owner that ends on the signal itself, such as `wozka watch`, passes `raiseAgain: false`: the engine then leaves the process running once its last run is recorded ("with raiseAgain false, the owner ends on the signal").
 - **The time limit** ends a run the same way, and records it as `interrupted` with `time-limit`.
 
 Tests: "cancelling a run", "a run ends with the factory", and in `e2e/engine.test.ts` "one run, end to end".
@@ -105,8 +120,9 @@ Archon takes the workflows of a run only from the folder that the engine writes 
 |---|---|
 | The workflows and commands the factory comes with | Compiled into the program |
 | Yours | `~/.wozka/workflows/` and `~/.wozka/commands/`, files named `<name>.yaml` and `<name>.md` |
+| The repo's, once you approved them | `.archon/workflows/<name>.yaml` and `.archon/commands/<name>.md` of the repo's latest base branch, when you approved exactly that `.archon/` content with `wozka approve` |
 
-One of yours with the name of the factory's takes its place. The folder is fixed for the run: a change to yours counts from the next run. Archon's own workflows and commands are switched off, and nothing in the worktree counts, not its `.archon/` folder and not a pack in its root. Links are refused, and other files are left out with a warning.
+One of yours with the name of the factory's takes its place, and one of the repo's takes the place of both. The repo's files count only while their content is the one you approved: after a change on the base branch the guard refuses the run until you approve again, and a ticket's worktree adds nothing (`test/workflow-source.test.ts`, "approved repo workflows"). The folder is fixed for the run: a change to yours counts from the next run. Archon's own workflows and commands are switched off, and nothing in the worktree counts, not its `.archon/` folder and not a pack in its root. Of the repo, only the approved workflows and commands above count, never its `.archon/config.yaml` or scripts. Links are refused, and other files are left out with a warning.
 
 Tests: `test/workflow-source.test.ts`, and in `e2e/engine.test.ts` "the factory names the workflows of every run".
 

@@ -1,0 +1,40 @@
+import type { RoutedBy } from '../state/runs.ts';
+
+// The comments triage posts on a ticket: docs/triage.md. Fixed texts; an agent's text is only ever inside the
+// questions and the reason, and every comment goes through the rules for outgoing text when it is posted.
+
+export function questionsComment(questions: string): string {
+  return `Before the factory starts on this ticket, it needs answers to these questions:\n\n${questions.trim()}\n\nAnswer in a comment here. The factory reads the ticket again then.`;
+}
+
+export function chosenComment(workflow: string, by: RoutedBy, { label, why }: { label?: string | undefined; why?: string | undefined }): string {
+  const head = `The factory starts on this ticket with the workflow \`${workflow}\``;
+  if (by === 'label') return `${head}, because the label \`${label}\` asks for it.`;
+  if (by === 'rule') return `${head}, because the project's rule for the label \`${label}\` chooses it.`;
+  if (by === 'triage') return `${head}. Why it fits:\n\n${(why ?? '').trim()}`;
+  return `${head}, the project's default, because no workflow fitted.${why?.trim() ? `\n\n${why.trim()}` : ''}`;
+}
+
+/**
+ * What made a triage fail, as far as the ticket is told. Other reasons go to `wozka watch` only. `workflow` is left
+ * out when the agent named it: its text is never repeated outside the reason.
+ */
+export type FailureShown = { labels: string[] } | { workflow?: string | undefined; listed: string[] } | undefined;
+
+export function failedComment(shown: FailureShown): string {
+  const lines = ['Triage of this ticket did not finish, so no work starts yet. A comment from someone who can start work on it tries again.'];
+  if (shown !== undefined && 'labels' in shown) {
+    lines.push(`These labels each ask for a workflow: ${names(shown.labels)}. Keep one of them.`);
+  } else if (shown !== undefined) {
+    const which = shown.workflow === undefined ? 'The workflow that triage picked' : `The workflow \`${shown.workflow}\``;
+    lines.push(`${which} cannot be chosen. ${shown.listed.length === 0 ? 'None can be.' : `Those that can: ${names(shown.listed)}.`}`);
+  }
+  return lines.join('\n\n');
+}
+
+export const NOT_APPROVED_COMMENT =
+  "The factory waits for the developer to approve this repo's files on their machine. Once they are approved, a comment from someone who can start work on this ticket starts it again.";
+
+export const HELD_BACK_COMMENT = 'Text from people who cannot start work on this ticket is held back, and the factory does not read it, until someone who can start work comments.';
+
+const names = (all: readonly string[]): string => all.map(name => `\`${name}\``).join(', ');

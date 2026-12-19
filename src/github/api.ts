@@ -173,6 +173,7 @@ interface Answer {
 export class GitHub {
   private readonly path: string;
   private readonly owner: string;
+  private id: Promise<string> | undefined;
 
   constructor(private readonly options: GitHubOptions) {
     const [, owner, name] = checkedRepo(options.repo).split('/') as [string, string, string];
@@ -324,7 +325,8 @@ export class GitHub {
 
   /**
    * Reads a list of the repo, such as `/issues/events?per_page=100`, page by page. Only the first page is asked for
-   * conditionally. Follows a next page only on GitHub's own address and below the repo.
+   * conditionally. Follows a next page only on GitHub's own address and below the repo, named by its owner and name or,
+   * as GitHub does for some lists, by the repo's own id.
    */
   async list(path: string, { etag, pages = MAX_PAGES, enough }: ListOptions = {}): Promise<Listed> {
     const what = `Reading ${path.split('?')[0]} of ${this.options.repo}`;
@@ -340,22 +342,45 @@ export class GitHub {
       const next = nextPage(answer.headers.get('link'));
       if (next === undefined || enough?.(answer.answer)) return { modified: true, items, etag: first.headers.get('etag') ?? undefined, more: false, date: dateOf(first.headers), pollAfterMs };
       if (page >= pages) return { modified: true, items, etag: first.headers.get('etag') ?? undefined, more: true, date: dateOf(first.headers), pollAfterMs };
-      answer = await this.call('GET', this.below(next, what), { what, right });
+      answer = await this.call('GET', await this.below(next, what), { what, right });
     }
   }
 
-  /** The part of a next page's address below the repo. Refuses any other place: the token goes along. */
-  private below(next: string, what: string): string {
+  /**
+   * The part of a next page's address below the repo. Refuses any other place: the token goes along, and a page of
+   * another repo would be read as one of this repo. `/repositories/<id>/` counts only with this repo's id.
+   */
+  private async below(next: string, what: string): Promise<string> {
     const { address = ADDRESS } = this.options;
     const base = new URL(`${address}${this.path}`);
+    const byId = new URL(`${address}/repositories/`);
     let url: URL;
     try {
       url = new URL(next);
     } catch {
       throw unreadable(what);
     }
-    if (url.origin !== base.origin || !url.pathname.startsWith(`${base.pathname}/`)) throw new GitHubError(`${what}: GitHub named a next page elsewhere, so it was not read`);
-    return `${url.pathname.slice(base.pathname.length)}${url.search}`;
+    const elsewhere = new GitHubError(`${what}: GitHub named a next page elsewhere, so it was not read`);
+    if (url.origin !== base.origin) throw elsewhere;
+    if (url.pathname.startsWith(`${base.pathname}/`)) return `${url.pathname.slice(base.pathname.length)}${url.search}`;
+    const named = url.pathname.startsWith(byId.pathname) ? /^([1-9]\d{0,18})(\/.*)$/.exec(url.pathname.slice(byId.pathname.length)) : null;
+    if (named === null || named[1] !== (await this.repoId(what))) throw elsewhere;
+    return `${named[2]}${url.search}`;
+  }
+
+  /** This repo's id, as GitHub names it in some addresses. Asked once. */
+  private async repoId(what: string): Promise<string> {
+    this.id ??= this.call('GET', '', { what, right: 'Metadata: read' }).then(({ answer }) => {
+      const id = (answer as Record<string, unknown> | undefined)?.id;
+      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) throw unreadable(what);
+      return String(id);
+    });
+    try {
+      return await this.id;
+    } catch (error) {
+      this.id = undefined;
+      throw error;
+    }
   }
 
   private get fullName(): string {

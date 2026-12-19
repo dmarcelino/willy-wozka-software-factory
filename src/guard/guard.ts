@@ -6,7 +6,7 @@ import type { Store } from '../state/store.ts';
 import type { Ref } from '../state/tickets.ts';
 import type { Clone } from '../worktree/clone.ts';
 import { visibleName } from '../visible.ts';
-import { type Content, type Found, isProblem, readCommit, readContent } from './content.ts';
+import { type Content, type ContentFile, type Found, isProblem, readCommit, readContent } from './content.ts';
 import { changedNames, keptTree, writeTree } from './kept.ts';
 
 /** Something of a repo that the developer has not approved. */
@@ -98,6 +98,16 @@ export async function missingOnBase(options: GuardOptions, commit: string): Prom
   } catch (error) {
     return [...archon, { where: 'base branch', kind: 'sandbox', files: [EXTRAS_FILE], problem: (error as Error).message.replace(/\.$/, '') }];
   }
+}
+
+/**
+ * The files of the `.archon/` folder of the base branch at `commit`, when the developer approved exactly that content.
+ * Otherwise none: content that changed since the approval, or that was never approved, gives nothing to use.
+ */
+export async function approvedOnBase(options: GuardOptions, commit: string): Promise<ContentFile[]> {
+  const found = await readCommit(options.clone, commit, options.layout);
+  if (found === undefined || isProblem(found)) return [];
+  return isApproved(options.store, options.clone.repo, 'archon', found.fingerprint) ? found.files : [];
 }
 
 /** What is not approved of the `.archon/` in the worktree `folder`. Nothing may run in the sandbox meanwhile. */

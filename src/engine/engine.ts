@@ -1,4 +1,5 @@
-import type { TicketWish } from '../sandbox/ticket-sandbox.ts';
+import type { Database } from 'bun:sqlite';
+import type { TicketWish, Triage } from '../sandbox/ticket-sandbox.ts';
 import type { Paused } from '../state/breaker.ts';
 import type { RecordedEvent } from '../state/events.ts';
 import type { RunRecord } from '../state/runs.ts';
@@ -9,14 +10,51 @@ import type { Ref } from '../state/tickets.ts';
 
 export type { Outcome, Reason, RunRecord, RunState } from '../state/runs.ts';
 
-export interface StartRequest {
+/** The name of the workflow that triages a ticket. It runs in the ticket's triage sandbox, never in a worktree. */
+export const TRIAGE_WORKFLOW = 'triage';
+
+interface Request {
   /** The recorded event the run is for. The ticket is the event's. */
   event: number;
-  /** The name of a workflow of the factory or of the developer's `workflows` folder. */
+  /** The name of a workflow of the factory, of the developer's `workflows` folder, or of the repo's approved `.archon/`. */
   workflow: string;
+  /** Other new comment events of the ticket that this run answers too: done with its admission. */
+  covers?: readonly number[] | undefined;
+  /** The run of the same event that this one continues: a triage that routed to `workflow`, or one that was stopped. */
+  continues?: number | undefined;
+  /** Called with the run's id once it is admitted, before anything of it runs. */
+  admitted?: ((run: number) => void) | undefined;
+}
+
+/** A run for work, in the ticket's worktree. */
+export interface WorkRequest extends Request {
   /** The repo and branch of the ticket's worktree, and the names of the secrets its sandbox gets. */
   wish: TicketWish;
+  triage?: undefined;
 }
+
+/** Where a triage run is: its copy of the base branch, its input and answer folders, and the folder of its workflows. */
+export interface TriagePlace extends Triage {
+  source: string;
+}
+
+/** A triage, in the ticket's triage sandbox: design of triage-and-routing, decision 4. */
+export interface TriageRequest extends Request {
+  triage: {
+    repo: string;
+    base?: string | undefined;
+    /** Writes the input, while the triage sandbox is stopped. */
+    prepare?: ((place: TriagePlace) => void | Promise<void>) | undefined;
+    /**
+     * After Archon's run succeeded and the sandbox was stopped, before the end is recorded. What it throws makes the
+     * run failed, with that error. What it returns is written in the transaction that records the end.
+     */
+    answered?: ((place: TriagePlace, run: number) => Promise<((db: Database) => void) | undefined>) | undefined;
+  };
+  wish?: undefined;
+}
+
+export type StartRequest = WorkRequest | TriageRequest;
 
 export type StartResult =
   /** A run was admitted and has ended: its record says how. `error` is why it was refused or failed, when the factory knows. */

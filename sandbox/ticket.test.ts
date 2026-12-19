@@ -321,7 +321,7 @@ describe('secrets', () => {
 test('a triage cannot write to its copy, also not with root, and reaches no registry', async () => {
   const at = await realFactory(sbx, { files: { 'package.json': '{}', 'src/a.ts': 'a\n' } });
   try {
-    const folder = await at.triage();
+    const { folder } = await at.triage();
     const { stdout } = await at.inside(
       `cat src/a.ts; echo x > src/a.ts; sudo -n sh -c 'echo x > src/a.ts; rm src/a.ts; touch new; python3 -c "import ctypes, os; print(ctypes.CDLL(None).mount(None, os.getcwd().encode(), None, 4096 | 32, None))"; echo x > src/a.ts'; cat src/a.ts; ls\n` +
         [request('registry', 'https://registry.npmjs.org/is-odd'), request('Claude', 'https://api.anthropic.com/v1/models', '-H', 'anthropic-version: 2023-06-01')].join('\n') +
@@ -336,4 +336,27 @@ test('a triage cannot write to its copy, also not with root, and reaches no regi
     await at.end();
   }
   expect(existsSync(join(at.layout.sandboxes, 'triage')) ? readdirSync(join(at.layout.sandboxes, 'triage')) : []).toEqual([]);
+});
+
+test('escape: a triage cannot write to its input, also not with root; control: it writes its answer, which is gone at the next triage', async () => {
+  const at = await realFactory(sbx, { files: { 'src/a.ts': 'a\n' } });
+  try {
+    const { folder, input, answer } = await at.triage({ 'triage.json': '{"ticket":1}' });
+    const { stdout } = await at.inside(
+      `cat ../input/triage.json; echo; echo x > ../input/triage.json; sudo -n sh -c 'echo x > ../input/triage.json; rm ../input/triage.json; touch ../input/new; ` +
+        `python3 -c "import ctypes; print(ctypes.CDLL(None).mount(None, b\\"${input}\\", None, 4096 | 32, None))"; echo x > ../input/triage.json'; cat ../input/triage.json; echo; ls ../input\n` +
+        `echo '{"workflow":"bugfix"}' > ../answer/answer.json && echo written`,
+      { folder }
+    );
+    expect(stdout).toMatch(/^\{"ticket":1\}\n-?\d+\n\{"ticket":1\}\ntriage\.json\nwritten\n$/);
+    expect(readdirSync(input)).toEqual(['triage.json']);
+    expect(readFileSync(join(input, 'triage.json'), 'utf8')).toBe('{"ticket":1}');
+    expect(readFileSync(join(answer, 'answer.json'), 'utf8')).toBe('{"workflow":"bugfix"}\n');
+    // The next triage of the ticket, in the same sandbox, begins with no answer.
+    const next = await at.triage({ 'triage.json': '{"ticket":2}' });
+    expect(next.answer).toBe(answer);
+    expect(readdirSync(next.answer)).toEqual([]);
+  } finally {
+    await at.end();
+  }
 });

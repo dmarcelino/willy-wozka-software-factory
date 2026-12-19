@@ -1,3 +1,4 @@
+import type { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Archon, type ArchonPlace, type RunningArchon } from '../archon.ts';
@@ -5,19 +6,19 @@ import { readRunSettings, type RunSettings } from '../config/machine.ts';
 import type { Author } from '../git.ts';
 import { GitHub } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
-import { NotApproved } from '../guard/guard.ts';
+import { approvedOnBase, NotApproved } from '../guard/guard.ts';
 import { type HostStepOptions, noticePause } from '../host-steps/host-steps.ts';
 import { SandboxLocks } from '../sandbox/locks.ts';
-import { duringRun, TicketBusy } from '../sandbox/ticket-sandbox.ts';
+import { duringRun, duringTriage, TicketBusy, triageCopyOf, type Triage } from '../sandbox/ticket-sandbox.ts';
 import { admitRun } from '../state/admission.ts';
 import { eventIn } from '../state/events.ts';
 import { askCancel, endRun, latestRun, type Outcome, type Reason, type RunRecord, runningRuns, runOf, setEngineId } from '../state/runs.ts';
 import type { Ref } from '../state/tickets.ts';
 import { findWorktree } from '../state/worktrees.ts';
 import { visibleName } from '../visible.ts';
-import type { Worktree } from '../worktree/worktrees.ts';
-import { type CancelResult, type Engine, EngineRefused, type StartRequest, type StartResult } from './engine.ts';
-import { checkWorkflow, WorkflowRefused, writeSource } from './workflows.ts';
+import { Clone, fetchBase } from '../worktree/clone.ts';
+import { type CancelResult, type Engine, EngineRefused, type StartRequest, type StartResult, TRIAGE_WORKFLOW, type TriagePlace } from './engine.ts';
+import { checkWorkflow, type RepoFile, WorkflowRefused, writeSource } from './workflows.ts';
 
 // The engine on Archon: docs/engine.md. The only file that starts, cancels and reads Archon's runs of tickets. A run
 // is held in the foreground by the process that started it, with the ticket's `active` lock, from its admission until
@@ -45,6 +46,11 @@ export interface ArchonEngineOptions extends HostStepOptions {
   sbx?: string | undefined;
   /** Lines for the developer that change nothing, such as files of the `workflows` folder that are not used. */
   warn?: ((line: string) => void) | undefined;
+  /**
+   * Whether the engine raises a signal again once its last run has ended, which ends the process with it. False for an
+   * owner that ends on the signal itself, such as `wozka watch`. True by default.
+   */
+  raiseAgain?: boolean | undefined;
   /** Only tests set these lower. */
   timeLimitMs?: number | undefined;
   pollMs?: number | undefined;
@@ -77,8 +83,10 @@ export class ArchonEngine implements Engine {
 
   constructor(private readonly options: ArchonEngineOptions) {}
 
-  async start({ event: eventId, workflow, wish }: StartRequest): Promise<StartResult> {
+  async start(request: StartRequest): Promise<StartResult> {
+    const { event: eventId, workflow } = request;
     const { store, layout } = this.options;
+    const repo = request.triage?.repo ?? request.wish!.repo;
     const event = store.transaction(db => eventIn(db, eventId));
     if (event === undefined) throw new EngineRefused('event', `There is no event ${eventId}, so no run was started.`);
     const ticket = event.ticket;
@@ -92,48 +100,65 @@ export class ArchonEngine implements Engine {
     }
     await this.cleanUp();
     await this.assertNoUpdate();
-    if (await new SandboxLocks(layout, ticket, 'work').isActive()) throw new EngineRefused('active', new TicketBusy(ticket).message);
+    if (await isActive(layout, ticket)) throw new EngineRefused('active', new TicketBusy(ticket).message);
     try {
-      await new GitHub({ repo: wish.repo, tokens: this.options.tokens ?? keychainTokens(), signal: this.options.signal, address: this.options.address }).checkToken();
+      await new GitHub({ repo, tokens: this.options.tokens ?? keychainTokens(), signal: this.options.signal, address: this.options.address }).checkToken();
     } catch (error) {
       throw new EngineRefused('token', (error as Error).message);
     }
-    const source = this.writeSource(workflow);
+    // A triage reads the base branch it names, or the default one: it has no worktree.
+    const base = request.triage !== undefined ? request.triage.base : (findWorktree(store, ticket)?.base ?? request.wish.base);
+    const source = this.writeSource(workflow, await this.repoFiles(ticket, repo, base));
 
     let run: number | undefined;
     let ended: Ended | undefined;
+    let within: ((db: Database) => void) | undefined;
+    const hooks = {
+      begin: () => {
+        // Within the lock: an update that began meanwhile has its journal by now.
+        if (existsSync(layout.journal)) throw new EngineRefused('update', UPDATE);
+        // Asked to stop meanwhile: the event stays new for the next start.
+        if (this.stopping !== undefined) throw new EngineRefused('stopping', STOPPING);
+        const admission = admitRun(store, eventId, settings.limits, { workflow, parallel: settings.parallel, continues: request.continues, covers: request.covers });
+        if (!admission.admitted) throw new NotAdmitted(admission);
+        run = admission.run;
+        this.admit();
+        request.admitted?.(run);
+        try {
+          renameSync(source, this.folderOf(run));
+        } catch (error) {
+          endRun(store, run, 'failed');
+          throw error;
+        }
+      },
+      end: (result: { error?: Error | undefined }) => {
+        // A throw of `duringRun` wins over how Archon ended: the check after the run did not pass.
+        ended = result.error === undefined ? (ended ?? { outcome: 'failed' }) : endedBy(result.error);
+        endRun(store, run!, ended.outcome, ended.reason, ended.outcome === 'succeeded' ? within : undefined);
+      },
+    };
     try {
-      await duringRun(
-        this.options,
-        ticket,
-        wish,
-        async worktree => {
-          ended = await this.runIn(run!, worktree, workflow, settings.author);
-        },
-        {
-          begin: () => {
-            // Within the lock: an update that began meanwhile has its journal by now.
-            if (existsSync(layout.journal)) throw new EngineRefused('update', UPDATE);
-            // Asked to stop meanwhile: the event stays new for the next start.
-            if (this.stopping !== undefined) throw new EngineRefused('stopping', STOPPING);
-            const admission = admitRun(store, eventId, settings.limits, { workflow, parallel: settings.parallel });
-            if (!admission.admitted) throw new NotAdmitted(admission);
-            run = admission.run;
-            this.admit();
+      if (request.triage === undefined) {
+        await duringRun(this.options, ticket, request.wish, async worktree => {
+          ended = await this.runIn(run!, worktree.folder, workflow, settings.author);
+        }, hooks);
+      } else {
+        const { prepare, answered } = request.triage;
+        const placeOf = (triage: Triage): TriagePlace => ({ ...triage, source: this.folderOf(run!) });
+        await duringTriage(this.options, ticket, { repo, base }, prepare && (triage => prepare(placeOf(triage))), async triage => {
+          ended = await this.runIn(run!, triage.folder, workflow, settings.author, true);
+        }, {
+          ...hooks,
+          stopped: async triage => {
+            if (ended?.outcome !== 'succeeded' || answered === undefined) return;
             try {
-              renameSync(source, this.folderOf(run));
+              within = await answered(placeOf(triage), run!);
             } catch (error) {
-              endRun(store, run, 'failed');
-              throw error;
+              ended = { outcome: 'failed', error: error as Error };
             }
           },
-          end: result => {
-            // A throw of `duringRun` wins over how Archon ended: the check after the run did not pass.
-            ended = result.error === undefined ? (ended ?? { outcome: 'failed' }) : endedBy(result.error);
-            endRun(store, run!, ended.outcome, ended.reason);
-          },
-        }
-      );
+        });
+      }
     } catch (error) {
       if (run === undefined) {
         rmSync(source, { recursive: true, force: true });
@@ -156,17 +181,24 @@ export class ArchonEngine implements Engine {
     const asked = askCancel(store, ticket);
     if (asked === undefined) return { cancelled: false };
     this.holding.get(asked.id)?.('cancel');
-    const locks = new SandboxLocks(layout, ticket, 'work');
     // The holder records the end while it still holds the lock, so a lock that is gone with the run still running
     // means that the holder was killed.
     while (runOf(store, asked.id)?.state === 'running') {
-      if (!this.holding.has(asked.id) && !(await locks.isActive()) && runOf(store, asked.id)?.state === 'running') {
+      if (!this.holding.has(asked.id) && !(await isActive(layout, ticket)) && runOf(store, asked.id)?.state === 'running') {
         await this.endLeftBehind(asked);
         break;
       }
       await Bun.sleep(Math.min(this.pollMs, 500));
     }
     return { cancelled: true, run: runOf(store, asked.id)! };
+  }
+
+  /**
+   * Ends the runs this process holds as a signal would, and refuses every start from now on. For an owner that handles
+   * the signal itself and passed `raiseAgain: false`.
+   */
+  stop(): void {
+    this.onSignal('SIGINT');
   }
 
   status(ticket: Ref): RunRecord | undefined {
@@ -178,7 +210,7 @@ export class ArchonEngine implements Engine {
     const { store, layout } = this.options;
     const ended: RunRecord[] = [];
     for (const run of runningRuns(store)) {
-      if (this.holding.has(run.id) || (await new SandboxLocks(layout, run.ticket, 'work').isActive())) continue;
+      if (this.holding.has(run.id) || (await isActive(layout, run.ticket))) continue;
       await this.endLeftBehind(run);
       ended.push(runOf(store, run.id)!);
     }
@@ -190,13 +222,14 @@ export class ArchonEngine implements Engine {
     return this.options.pollMs ?? POLL_MS;
   }
 
-  private async runIn(run: number, worktree: Worktree, workflow: string, author: Author | undefined): Promise<Ended> {
+  /** `plain`: the folder is no git repository, but a triage's copy, which Archon then runs in as a folder project. */
+  private async runIn(run: number, folder: string, workflow: string, author: Author | undefined, plain = false): Promise<Ended> {
     // Asked while the ticket was opened, which can take minutes for a new sandbox.
     if (this.stopping !== undefined) return { outcome: 'cancelled', reason: 'stopped' };
     if (runOf(this.options.store, run)?.cancelAsked) return { outcome: 'cancelled' };
     if (existsSync(this.options.layout.journal)) return { outcome: 'refused', reason: 'update' };
     const archon = this.archon(author);
-    const held = await this.hold(run, archon, archon.start(['workflow', 'run', workflow, '--cwd', worktree.folder, '--no-worktree', '--workflow-source', this.folderOf(run)]), worktree.folder);
+    const held = await this.hold(run, archon, archon.start(['workflow', 'run', workflow, '--cwd', folder, '--no-worktree', '--workflow-source', this.folderOf(run), ...(plain ? ['--folder'] : [])]), folder);
     // Under Archon's hold of an update, the run waits as pending until the hold is lifted: the update refuses while a
     // run is pending, and lifts its hold.
     const ended = outcomeOf(held);
@@ -264,7 +297,7 @@ export class ArchonEngine implements Engine {
    */
   private async endLeftBehind(run: RunRecord): Promise<void> {
     const archon = this.archon(undefined);
-    const folder = findWorktree(this.options.store, run.ticket)?.folder;
+    const folder = run.workflow === TRIAGE_WORKFLOW ? triageCopyOf(this.options, run.ticket) : findWorktree(this.options.store, run.ticket)?.folder;
     for (const { id, pid } of await openRuns(archon, run.engineId, folder)) {
       if (pid !== undefined && isProgram(pid, this.options.archon.program)) await endGroup(pid, this.options.graceMs ?? GRACE_MS);
       const status = await statusOf(archon, id);
@@ -290,13 +323,27 @@ export class ArchonEngine implements Engine {
     if (hold !== undefined) throw new EngineRefused('update', UPDATE);
   }
 
+  /**
+   * The workflows and commands of the repo's `.archon/` folder on the latest base branch, when the developer approved
+   * exactly that content. Content that is not approved gives none here, and the guard refuses it after the admission.
+   */
+  private async repoFiles(ticket: Ref, repo: string, base: string | undefined): Promise<RepoFile[]> {
+    const { layout, store } = this.options;
+    try {
+      const { commit } = await fetchBase(layout, repo, this.options, base);
+      return await approvedOnBase({ layout, store, clone: Clone.reader(layout, repo, this.options) }, commit);
+    } catch (error) {
+      throw new EngineRefused('workflow', `The workflows of ${repo} for ticket ${ticket.key} could not be read, so nothing was started: ${(error as Error).message}`);
+    }
+  }
+
   /** Writes the source for a run into a new folder, and checks the workflow in it. */
-  private writeSource(workflow: string): string {
+  private writeSource(workflow: string, repo: readonly RepoFile[] = []): string {
     const { layout, warn } = this.options;
     mkdirSync(layout.runs, { recursive: true, mode: 0o700 });
     const folder = mkdtempSync(join(layout.runs, 'new-'));
     try {
-      for (const line of writeSource(layout, folder)) warn?.(line);
+      for (const line of writeSource(layout, folder, undefined, repo)) warn?.(line);
       checkWorkflow(folder, workflow);
       return folder;
     } catch (error) {
@@ -321,7 +368,7 @@ export class ArchonEngine implements Engine {
     if (--this.admitted > 0) return;
     for (const signal of SIGNALS) process.off(signal, this.onSignal);
     const signal = this.stopping;
-    if (signal !== undefined) process.kill(process.pid, signal);
+    if (signal !== undefined && this.options.raiseAgain !== false) process.kill(process.pid, signal);
   }
 
   private archon(author: Author | undefined): Archon {
@@ -341,6 +388,11 @@ export class ArchonEngine implements Engine {
       if (name.startsWith('new-') && Date.now() - statSync(path).mtimeMs > UNUSED_SOURCE_MS) rmSync(path, { recursive: true, force: true });
     }
   }
+}
+
+/** Whether a run of the ticket is active, for work or for triage. */
+async function isActive(layout: ArchonEngineOptions['layout'], ticket: Ref): Promise<boolean> {
+  return (await new SandboxLocks(layout, ticket, 'work').isActive()) || (await new SandboxLocks(layout, ticket, 'triage').isActive());
 }
 
 const STOPPING = 'The factory is stopping, so nothing was started. The event waits for the next start.';

@@ -77,6 +77,7 @@ const secretsFile = join(state, 'secrets.json');
 const secrets = () => (existsSync(secretsFile) ? (JSON.parse(readFileSync(secretsFile, 'utf8')) as CustomSecret[]) : []);
 
 /** Takes the options that are known from the arguments. The rest has to be as many as expected. */
+/** `expected` is the number of other arguments, or the least number of them when it is negative. */
 function options(given: string[], known: Record<string, 'flag' | 'value'>, expected: number) {
   const values: Record<string, string> = {};
   const all: Record<string, string[]> = {};
@@ -88,7 +89,7 @@ function options(given: string[], known: Record<string, 'flag' | 'value'>, expec
     else if (known[arg] === 'value') (all[arg] ??= []).push((values[arg] = given[++i]!));
     else unknown(arg);
   }
-  if (rest.length !== expected) unknown(`${command} ${given.join(' ')}`);
+  if (expected >= 0 ? rest.length !== expected : rest.length < -expected) unknown(`${command} ${given.join(' ')}`);
   return { values, all, rest };
 }
 
@@ -397,7 +398,7 @@ switch (command) {
   case 'create': {
     const { values, rest } = options(args, {
       '--name': 'value', '--skills': 'value', '--static-mcp': 'value', '--deny-network': 'value', '--no-input': 'flag', '--no-progress': 'flag',
-    }, args[2]?.startsWith('-') ? 2 : 3);
+    }, -2);
     const [image = '', ...workspaces] = rest;
     if (image !== 'shell' && !image.startsWith('docker.io/sbx/claude@sha256:')) unknown(`create ${image}`);
     if ((values['--skills'] ?? 'off') !== 'off' || (values['--static-mcp'] ?? 'none') !== 'none' || (values['--deny-network'] ?? '**') !== '**') unknown('a value of an option');

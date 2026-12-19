@@ -38,17 +38,17 @@ Read before you type `yes`: what is in `.archon/` can run with your rights, outs
 
 ### `wozka watch`
 
-`wozka watch` listens to GitHub for the repos of your machine configuration, `~/.wozka/config.yaml` ([docs/configuration.md](docs/configuration.md)). It records what it sees as events; nothing acts on them yet. Who counts, and what is held back: [docs/poller.md](docs/poller.md).
+`wozka watch` listens to GitHub for the repos of your machine configuration, `~/.wozka/config.yaml` ([docs/configuration.md](docs/configuration.md)). It records what it sees as events, and starts the runs they call for: a triggered ticket is triaged, and then gets the workflow that triage chose ([docs/triage.md](docs/triage.md)). Who counts, and what is held back: [docs/poller.md](docs/poller.md).
 
 ```
 Listen to GitHub for work, in this terminal, until Ctrl-C
 
-Reads the repos of the machine configuration every 30 seconds, or at its interval, and records what counts as an event: a ticket labelled and assigned to you, comments, approvals, reviews, merges and closes, each only from people who can start work. Each event is a line on standard output; what was ignored or held back is a line on standard error, never with its text. It only reads GitHub. Only one runs per factory folder. More: docs/poller.md.
+Reads the repos of the machine configuration every 30 seconds, or at its interval, and records what counts as an event: a ticket labelled and assigned to you, comments, approvals, reviews, merges and closes, each only from people who can start work. Each event is a line on standard output; what was ignored or held back is a line on standard error, never with its text. It starts the runs the events call for, such as the triage of a ticket, and a line says when each starts and ends. Ctrl-C ends the runs, and the next start continues them; a second Ctrl-C ends wozka watch at once. Only one runs per factory folder. More: docs/poller.md.
 
 Usage: wozka watch [options]
 
 Options:
-  --once       Read each repo once, then end
+  --once       Read each repo once, start no run, then end
   --json       With --once: print the events as one JSON document
   -h, --help   Show this help
 ```

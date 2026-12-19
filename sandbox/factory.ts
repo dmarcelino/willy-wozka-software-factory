@@ -1,5 +1,5 @@
 // A factory in a temporary folder that uses the real sbx, driven through a compiled program as a release is.
-import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { AUTOLOAD_OFF, buildFactory } from '../scripts/build-factory.ts';
 import { exec, type ExecResult } from '../src/exec.ts';
@@ -74,7 +74,8 @@ export async function realFactory(sbx: string, { files = { 'README.md': 'example
       await ok('end');
       await ok('endTriage');
     },
-    triage: async () => realpathSync((await ok('triage', { wanted: { repo: REPO } })).trim()),
+    /** Opens the triage, with the input files given. Returns the copy, the input and the folder for the answer. */
+    triage: async (input: Record<string, string> = {}) => JSON.parse(await ok('triage', { wanted: { repo: REPO }, input })) as { folder: string; input: string; answer: string },
     /** Runs a script in the sandbox as a step of the factory would, and returns what it said. */
     inside: async (script: string, more: Record<string, unknown> = {}) => JSON.parse(await ok('script', { script, ...more })) as ExecResult,
     name: (kind: 'work' | 'triage' = 'work') => {

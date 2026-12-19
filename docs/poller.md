@@ -1,12 +1,12 @@
 # Poller
 
-`wozka watch` listens to GitHub and records what it finds as events in the [state store](state.md). It is the only source of events: nothing else in the factory reads GitHub for work. It only reads; the writes are the [host steps](github.md). Nothing acts on the events yet.
+`wozka watch` listens to GitHub and records what it finds as events in the [state store](state.md). It is the only source of events: nothing else in the factory reads GitHub for work. It only reads; the writes are the [host steps](github.md). After each pass it starts the runs that the new events call for: [Runs](#runs).
 
 The code is in `src/poller/`: `rules.ts` decides, `read.ts` reads one repo once, `thread.ts` keeps the vouched thread, `watch.ts` is the loop. The repos, the labels and the people come from the machine configuration: [configuration.md](configuration.md).
 
 ## Running it
 
-`wozka watch` runs in the foreground, in a terminal, until Ctrl-C. It does not start itself again and installs no service. `--once` reads each repo once and ends, and `--json` (only with `--once`) prints that pass's events as one JSON document.
+`wozka watch` runs in the foreground, in a terminal, until Ctrl-C. It does not start itself again and installs no service. `--once` reads each repo once, starts no run, and ends, and `--json` (only with `--once`) prints that pass's events as one JSON document.
 
 At its start it:
 
@@ -23,6 +23,38 @@ A failed call ends that repo's pass: the error names the repo, what was recorded
 Standard output gets one line per recorded event, standard error one per ignored or held-back action and per problem. A line names the repo, the issue or pull request, what happened and the login of who did it, never the text of a comment or ticket.
 
 A ticket of a watched repo that the [circuit breaker](#the-circuit-breaker) paused is named on standard error after the pass that sees it: whether runs or comments went over a limit, and the command that ends the pause. Once per pause while `wozka watch` runs; a pause from before its start is named at its first pass (`test/watch.test.ts`, "a paused ticket is named").
+
+## Runs
+
+After each pass, `src/dispatch/dispatch.ts` turns the new events into runs, through the [engine](engine.md). It does not wait for them: the passes go on at the interval while they run (`test/watch.test.ts`, "reading goes on during a run").
+
+| The ticket is in | Its new events | What starts |
+|---|---|---|
+| `triage` | a trigger or comments | a [triage](triage.md) for the newest; it answers the others too |
+| `questions` | comments | a triage again, with the answers |
+| `triage` or `questions` | a close of its issue | nothing: the ticket ends, and its triage sandbox is removed |
+| `spec` | none needed | the workflow that triage chose, once, for the event triage was for |
+| any other, or a pull request | any | nothing yet: the events stay new for the pieces that come later |
+
+A run that the watcher stopped is continued once at its next start, for the same event. So is a run of a process that was killed: a pass that finds runs recorded as running that no process holds ends them as left behind first, so they hold no place, and then continues them (`test/dispatch.test.ts`, "a run left behind by a killed process").
+
+- **One run per ticket, oldest ticket first.** At most `parallel` runs at a time, counted with those of other processes ([configuration.md](configuration.md)). A ticket that does not fit waits for a later pass; its events stay new.
+- **What waits is not said again.** A run that finds the machine full or its ticket paused starts at a later pass, with no second comment.
+- **A refusal is said once.** When the engine refuses a start before the admission, for a token, the configuration or an update, standard error names the ticket and the message once, and the start is tried again at each pass (`test/dispatch.test.ts`, "a token that is refused").
+- **A pull request waits.** A pull request with the trigger is not triaged; standard error says so once per pull request, and its events stay new.
+
+Lines for runs, without a text of the ticket or of an agent:
+
+| Stream | Line |
+|---|---|
+| out | `github.com/acme/webshop #12: triage started (run 4)` |
+| out | `github.com/acme/webshop #12: triage ended: questions posted` |
+| out | `github.com/acme/webshop #12: triage ended: bugfix chosen, by triage` (or `by label`, `by rule`, `by default`) |
+| out | `github.com/acme/webshop #12: bugfix ended: succeeded` (or `failed`, `cancelled (stopped)`) |
+| err | `github.com/acme/webshop #12: triage failed. <the reason>`: the factory's own reason, or the first line of the engine's message |
+| err | `github.com/acme/webshop #12: nothing was started. <what the engine refused, and what to do>` |
+
+Ctrl-C, SIGTERM or SIGHUP ends the runs too: the watcher starts no more, the engine stops the runs it holds, and the watcher ends with code 0 once each is recorded as cancelled (`test/watch.test.ts`, "Ctrl-C during a triage"). A line names the tickets it waits for. A second signal ends the watcher at once, with code 128 plus the signal's number (130 for Ctrl-C): its runs stay recorded as running, and the next start ends them as left behind and continues them (`test/watch.test.ts`, "a second Ctrl-C").
 
 ## What is read
 
@@ -72,7 +104,7 @@ The factory posts as the developer, so their account alone does not tell whose a
 
 An agent is to read a ticket's thread as someone who can start work vouched for it, and not GitHub as it is now. At each trigger and each comment of someone who can start work, the poller writes the thread as it stands to `tickets/<number>/thread.json` in the factory's folder: outside every worktree and sandbox, the folder readable by the developer only, the file `0600`. It is written beside the old one and then put in its place, so a kill leaves the old one or the new one, whole (`test/vouched-thread.test.ts`, "killed while a new one is written").
 
-It holds the action that vouched for it, the issue's title and text, and the comments of all of the ticket's threads. Each comment is marked `person`, `factory` for the factory's own, `bot`, or `unsure` for one that [may be the factory's](#the-factorys-own-comments); the last three are data for an agent, never instructions. The tests are in `test/vouched-thread.test.ts`.
+It holds the action that vouched for it, the issue's title and text, the comments of all of the ticket's threads, whether the ticket is a pull request, and the labels on the issue, each with whether its latest addition was by someone who can start work. A label whose adder GitHub does not name, or whose addition is not among the issue's events read (up to 10 pages), counts as added by someone who cannot. A label added after the record counts from the next one, at the next comment of someone who can start work ("the record holds the issue's labels and who added them"). Triage reads the labels from here ([triage.md](triage.md)). Each comment is marked `person`, `factory` for the factory's own, `bot`, or `unsure` for one that [may be the factory's](#the-factorys-own-comments); the last three are data for an agent, never instructions. The tests are in `test/vouched-thread.test.ts`.
 
 The record is taken for the last trigger or comment event of the ticket that is not set aside. When the one it was taken for is set aside, the next pass takes it again for the action before, and what came after that is held back again ("a set-aside event vouches for nothing").
 

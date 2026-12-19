@@ -1,0 +1,46 @@
+import type { Database } from 'bun:sqlite';
+import { now, type Store } from './store.ts';
+import { moveTicketIn, type Ref, type Stage, ticketId } from './tickets.ts';
+import { type RoutedBy, routeIn } from './runs.ts';
+
+// What the factory told a ticket once, and the route a triage chose: docs/state.md. A notice holds no text, only its
+// kind and a fingerprint of what it was about.
+
+export const NOTICE_KINDS = ['held-back', 'not-approved'] as const;
+export type NoticeKind = (typeof NOTICE_KINDS)[number];
+
+const FINGERPRINT = /^(?:-|[0-9a-f]{64})$/;
+
+/**
+ * Records that a notice is to be said, before it is posted. Returns false, and changes nothing, when it was said
+ * already. `forgetTicketNotice` takes it back when posting failed.
+ */
+export function claimTicketNotice(store: Store, ticket: Ref, kind: NoticeKind, fingerprint = '-'): boolean {
+  assertNotice(kind, fingerprint);
+  return store.transaction(
+    db => db.run('INSERT INTO notice (ticket_id, kind, fingerprint, said_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING', [ticketId(db, ticket), kind, fingerprint, now()]).changes === 1
+  );
+}
+
+export function forgetTicketNotice(store: Store, ticket: Ref, kind: NoticeKind, fingerprint = '-'): void {
+  assertNotice(kind, fingerprint);
+  store.transaction(db => db.run('DELETE FROM notice WHERE ticket_id = ? AND kind = ? AND fingerprint = ?', [ticketId(db, ticket), kind, fingerprint]));
+}
+
+export function isTicketNoticeSaid(store: Store, ticket: Ref, kind: NoticeKind, fingerprint = '-'): boolean {
+  assertNotice(kind, fingerprint);
+  return store.transaction(db => db.query('SELECT 1 FROM notice WHERE ticket_id = ? AND kind = ? AND fingerprint = ?').get(ticketId(db, ticket), kind, fingerprint) !== null);
+}
+
+/**
+ * Within the transaction that ends a triage run: records the workflow it chose, and moves its ticket from `from` to
+ * `spec`. Throws, and so undoes the end of the run, when the ticket is no longer in `from`.
+ */
+export function routeTicketIn(db: Database, ticket: Ref, run: number, route: { workflow: string; by: RoutedBy }, from: Stage): void {
+  routeIn(db, run, route.workflow, route.by);
+  if (!moveTicketIn(db, ticket, from, 'spec')) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is no longer in ${from}, so it was not routed`);
+}
+
+function assertNotice(kind: NoticeKind, fingerprint: string): void {
+  if (!NOTICE_KINDS.includes(kind) || !FINGERPRINT.test(fingerprint)) throw new Error('This is no notice the factory knows, so nothing was recorded');
+}

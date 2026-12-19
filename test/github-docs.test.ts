@@ -50,5 +50,7 @@ test('it names the right for ticket statuses, that it is optional, and what it r
   expect(doc).toContain('"Read and write" to **Projects**');
   expect(doc).toContain('GitHub grants it for every Project of that organization, not for one repo or one Project');
   expect(doc).toContain('Without it, everything else works');
-  expect(doc).toMatch(/\*\*\(unverified\)\*\* What GitHub answers then exactly, and whether a fine-grained token can change a Project of a personal account/);
+  // What was tried, and what was not yet.
+  expect(doc).toContain("GitHub's `projectItems` answers no item and no error");
+  expect(doc).toMatch(/\*\*\(unverified\)\*\* What GitHub answers for a Project of the repo's own account or organization when the token lacks the right, and whether a fine-grained token can change a Project of a personal account/);
 });

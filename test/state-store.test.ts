@@ -14,6 +14,7 @@ import { copyStore, openStore, STEPS, type Store } from '../src/state/store.ts';
 import { findTicket, moveTicket, openTickets, recordTicket } from '../src/state/tickets.ts';
 import { recordUsage, usageOf } from '../src/state/usage.ts';
 import { askCancel, endRun, latestRun, recordRunIn, runOf, runningRuns, setEngineId } from '../src/state/runs.ts';
+import { claimTicketNotice, forgetTicketNotice, isTicketNoticeSaid, routeTicketIn } from '../src/state/notices.ts';
 import { eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn, setAsideIn } from '../src/state/events.ts';
 import { findThread, openPullRequestsIn, recordThread, setThreadOpen, threadsOf } from '../src/state/threads.ts';
 import { tempDir } from './helpers.ts';
@@ -1085,3 +1086,91 @@ describe('runs', () => {
     expect(() => runOf(store, id)).toThrow('a state this version does not know: paused');
   });
 });
+
+describe('triage and routing', () => {
+  const started = (store: Store, workflow = 'triage') => {
+    if (findTicket(store, TICKET) === undefined) recordTicket(store, TICKET);
+    return store.transaction(db => recordRunIn(db, TICKET, null, workflow));
+  };
+
+  test('a store of the previous form and one of none open with the new step, and a run is continued at most once', () => {
+    const layout = place();
+    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    recordTicket(before, TICKET);
+    // As the release before wrote it.
+    const old = before.transaction(
+      db => db.query<{ id: number }, []>("INSERT INTO run (ticket_id, workflow, state, started_at) VALUES (1, 'triage', 'succeeded', '2026-01-05T08:00:00Z') RETURNING id").get()!.id
+    );
+    before.close();
+    const store = openStore(layout);
+    expect(runOf(store, old)).toMatchObject({ continues: null, routedTo: null, routedBy: null });
+    expect(openStore(place())).toBeDefined();
+    const first = store.transaction(db => recordRunIn(db, TICKET, null, 'bugfix', old));
+    expect(runOf(store, first)!.continues).toBe(old);
+    expect(() => store.transaction(db => recordRunIn(db, TICKET, null, 'bugfix', old))).toThrow('UNIQUE');
+  });
+
+  test('routing and the stage are recorded with the end of the run, or neither', () => {
+    const store = openStore(place());
+    const run = started(store);
+    expect(endRun(store, run, 'succeeded', undefined, db => routeTicketIn(db, TICKET, run, { workflow: 'bugfix', by: 'triage' }, 'triage'))).toBe(true);
+    expect(runOf(store, run)).toMatchObject({ state: 'succeeded', routedTo: 'bugfix', routedBy: 'triage' });
+    expect(findTicket(store, TICKET)!.stage).toBe('spec');
+  });
+
+  test('killed between the end of the run and the route: neither half is recorded', async () => {
+    const layout = place();
+    const store = openStore(layout);
+    const run = started(store);
+    const result = await runCode(layout.home, `const store = openStore(layout);
+      endRun(store, ${run}, 'succeeded', undefined, db => { routeIn(db, ${run}, 'bugfix', 'label'); process.kill(process.pid, 'SIGKILL'); });`);
+    expect(result.stdout).toBe('');
+    expect(runOf(store, run)).toMatchObject({ state: 'running', routedTo: null });
+    expect(findTicket(store, TICKET)!.stage).toBe('triage');
+  });
+
+  test('a ticket that left its stage meanwhile: the run is not ended and not routed', () => {
+    const store = openStore(place());
+    const run = started(store);
+    moveTicket(store, TICKET, 'triage', 'ended');
+    expect(() => endRun(store, run, 'succeeded', undefined, db => routeTicketIn(db, TICKET, run, { workflow: 'bugfix', by: 'rule' }, 'triage'))).toThrow('no longer in triage');
+    expect(runOf(store, run)).toMatchObject({ state: 'running', routedTo: null });
+  });
+
+  test('a route that is no plain name, or chosen in a way that is no way, is refused', () => {
+    const store = openStore(place());
+    const run = started(store);
+    expect(() => endRun(store, run, 'succeeded', undefined, db => routeTicketIn(db, TICKET, run, { workflow: '../bugfix', by: 'triage' }, 'triage'))).toThrow('no workflow');
+    expect(() => endRun(store, run, 'succeeded', undefined, db => routeTicketIn(db, TICKET, run, { workflow: 'bugfix', by: 'agent' as never }, 'triage'))).toThrow('no workflow');
+    expect(runOf(store, run)!.state).toBe('running');
+  });
+
+  test('a notice of the same ticket, kind and fingerprint is said once, and can be taken back when posting failed', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    recordTicket(store, PR);
+    const content = sha('.archon/config.yaml');
+    expect(claimTicketNotice(store, TICKET, 'held-back')).toBe(true);
+    expect(claimTicketNotice(store, TICKET, 'held-back')).toBe(false);
+    expect(claimTicketNotice(store, PR, 'held-back')).toBe(true);
+    expect(claimTicketNotice(store, TICKET, 'not-approved', content)).toBe(true);
+    expect(claimTicketNotice(store, TICKET, 'not-approved', sha('other'))).toBe(true);
+    expect(isTicketNoticeSaid(store, TICKET, 'not-approved', content)).toBe(true);
+    forgetTicketNotice(store, TICKET, 'not-approved', content);
+    expect(isTicketNoticeSaid(store, TICKET, 'not-approved', content)).toBe(false);
+    expect(() => claimTicketNotice(store, TICKET, 'hello' as never)).toThrow('no notice');
+    expect(() => claimTicketNotice(store, TICKET, 'held-back', 'Some text')).toThrow('no notice');
+  });
+});
+
+/** Runs code in a process of its own, with the store, runs and notices in scope and the folder as `layout`. */
+async function runCode(home: string, code: string) {
+  const src = join(import.meta.dir, '..', 'src');
+  const script = `
+    import { layoutOf } from '${src}/layout.ts';
+    import { openStore } from '${src}/state/store.ts';
+    import { endRun, routeIn } from '${src}/state/runs.ts';
+    const layout = layoutOf(${JSON.stringify(home)});
+    ${code}`;
+  return await exec(process.execPath, ['--no-env-file', '-e', script], { cwd: '/', env: {}, timeoutMs: 20_000 });
+}

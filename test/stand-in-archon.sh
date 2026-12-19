@@ -68,6 +68,8 @@ case "$1 ${2:-}" in
       reason="$(sed -n 's/^hold=//p' "$db")"
       [ -z "$reason" ] || { echo "Archon is held for an update: $reason"; exit 1; }
       [ -f "$8/.archon/workflows/$3.yaml" ] || { echo "There is no workflow $3"; exit 1; }
+      # As the real Archon: a folder that is no git repository only with --folder.
+      [ -e "$repo/.git" ] || [[ "$args " == *" --folder "* ]] || { echo "Error: Not in a git repository."; exit 1; }
       id=""
       # Ended by a signal, Archon records the run as failed, and its steps end too.
       trap 'trap - INT TERM; [ -z "$id" ] || locked set_status "$id" failed; kill -KILL -- -$$' INT TERM

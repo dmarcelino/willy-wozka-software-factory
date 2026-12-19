@@ -92,45 +92,75 @@ export async function openPullRequest(options: HostStepOptions, ticket: Ref, { t
 /** Posts a comment on the issue of the ticket, or on its open pull request. Nowhere else. */
 export async function postComment(options: HostStepOptions, ticket: Ref, { text: name, on }: { text: string; on: 'issue' | 'pull request' }): Promise<{ id: string }> {
   return await step(options, ticket, async ({ folder, repo, branch, base }, secrets) => {
-    if (on === 'issue' && !/^github\.com\/.+#[1-9]\d*$/.test(`${ticket.tracker}#${ticket.key}`)) {
-      throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is no issue on GitHub. There, a comment can only go to its pull request. Nothing was posted.`);
-    }
+    assertIssue(ticket, on);
     const place = on === 'issue' ? ticket.tracker : repo;
     const gitHub = gitHubFor(options, place);
     await gitHub.checkToken();
     const number = on === 'issue' ? Number(ticket.key) : (await gitHub.openPullRequest(branch, base))?.number;
     if (number === undefined) throw new Error(`There is no open pull request from ${branch} to ${base} in ${repo}. Nothing was posted.`);
-
     const file = readAgentFile(folder, name);
-    const text = Outgoing.comment(file.text, place);
-    if (text.text === '') throw new Error(`${name} is empty. Nothing was posted.`);
-    assertNoSecret(secrets, text, name);
-    // The poller would take it for an approval by the developer, whose account the factory posts with.
-    if (isApprovalText(text.text)) throw new Error(`${name} says only "approved", which would read as an approval of the developer's. Nothing was posted.`);
-    const announced = { ticket, thread: { tracker: place, key: String(number) }, fingerprint: commentFingerprint(text.text) };
-
-    // A repeated step: the first one may have been posted without its id being recorded.
-    const first = await firstPosted(options, gitHub, announced, number);
-    if (first !== undefined) {
-      confirmComment(options.store, announced, first);
-      file.remove();
-      return { id: first };
-    }
-
-    // Read at each comment, so that a limit the developer changed counts at once.
-    const limits = readLimits(options.layout.config);
-    try {
-      // Before it is posted: the poller can see it before the answer is here. It counts from here on.
-      announceComment(options.store, announced, limits);
-    } catch (error) {
-      if (!(error instanceof Paused)) throw error;
-      const failed = await noticePause(options, ticket, announced.thread);
-      throw new Paused(error.ticket, error.reason, error.justNow, failed);
-    }
-    const id = await posted(options, gitHub, announced, number, text);
+    const id = await postText(options, ticket, { gitHub, place, number, text: file.text, what: name, secrets });
     file.remove();
     return { id };
   });
+}
+
+/**
+ * Posts a text of the factory's on the ticket's issue, as a comment: cleaned by the rules for outgoing text, announced
+ * and counted for the circuit breaker, and known by its fingerprint. For a ticket without a worktree, such as one in
+ * triage. `what` names the text in a refusal.
+ */
+export async function postOnIssue(options: HostStepOptions, ticket: Ref, text: string, what: string): Promise<{ id: string }> {
+  assertIssue(ticket, 'issue');
+  const gitHub = gitHubFor(options, ticket.tracker);
+  await gitHub.checkToken();
+  return { id: await postText(options, ticket, { gitHub, place: ticket.tracker, number: Number(ticket.key), text, what, secrets: [] }) };
+}
+
+function assertIssue(ticket: Ref, on: 'issue' | 'pull request'): void {
+  if (on === 'issue' && !/^github\.com\/.+#[1-9]\d*$/.test(`${ticket.tracker}#${ticket.key}`)) {
+    throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is no issue on GitHub. There, a comment can only go to its pull request. Nothing was posted.`);
+  }
+}
+
+interface Posting {
+  gitHub: GitHub;
+  /** The repo the issue or pull request is in. */
+  place: string;
+  number: number;
+  text: string;
+  what: string;
+  /** The values that may not be in it: a triage's sandbox holds none. */
+  secrets: KnownSecrets;
+}
+
+/** The part of a comment that every comment of the factory's goes through. Returns the comment's id. */
+async function postText(options: HostStepOptions, ticket: Ref, { gitHub, place, number, text: raw, what, secrets }: Posting): Promise<string> {
+  const text = Outgoing.comment(raw, place);
+  if (text.text === '') throw new Error(`${what} is empty. Nothing was posted.`);
+  assertNoSecret(secrets, text, what);
+  // The poller would take it for an approval by the developer, whose account the factory posts with.
+  if (isApprovalText(text.text)) throw new Error(`${what} says only "approved", which would read as an approval of the developer's. Nothing was posted.`);
+  const announced = { ticket, thread: { tracker: place, key: String(number) }, fingerprint: commentFingerprint(text.text) };
+
+  // A repeated step: the first one may have been posted without its id being recorded.
+  const first = await firstPosted(options, gitHub, announced, number);
+  if (first !== undefined) {
+    confirmComment(options.store, announced, first);
+    return first;
+  }
+
+  // Read at each comment, so that a limit the developer changed counts at once.
+  const limits = readLimits(options.layout.config);
+  try {
+    // Before it is posted: the poller can see it before the answer is here. It counts from here on.
+    announceComment(options.store, announced, limits);
+  } catch (error) {
+    if (!(error instanceof Paused)) throw error;
+    const failed = await noticePause(options, ticket, announced.thread);
+    throw new Paused(error.ticket, error.reason, error.justNow, failed);
+  }
+  return await posted(options, gitHub, announced, number, text);
 }
 
 /** Posts a comment that was announced, and records its id. Withdraws it when GitHub clearly refused it. */

@@ -2,10 +2,12 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runCli } from '../src/cli.ts';
 import { watchCommand } from '../src/cli/watch.ts';
+import { Dispatcher } from '../src/dispatch/dispatch.ts';
+import { ArchonEngine } from '../src/engine/archon-engine.ts';
 import { GitHub } from '../src/github/api.ts';
 import { layoutOf } from '../src/layout.ts';
 import { tryLock } from '../src/lock.ts';
@@ -19,6 +21,7 @@ import { openStore } from '../src/state/store.ts';
 import { moveTicket, recordTicket } from '../src/state/tickets.ts';
 import { tempDir } from './helpers.ts';
 import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
+import { triageAt, until } from './triage-at.ts';
 
 setDefaultTimeout(60_000);
 
@@ -200,6 +203,32 @@ describe('leftovers are swept at the start', () => {
   });
 });
 
+describe('a second Ctrl-C', () => {
+  test('ends wozka watch at once, with code 130, while the first waits for the runs; one Ctrl-C alone waits', async () => {
+    const at = await factory();
+    const exits: number[] = [];
+    let [passed, stopped] = [false, false];
+    let release = () => {};
+    const ended = new Promise<void>(resolve => (release = resolve));
+    // A dispatcher whose runs take long to end.
+    const dispatch = () => ({ pass: async () => void (passed = true), stop: async () => {
+      stopped = true;
+      await ended;
+    } });
+    const context = { manifest: undefined, env: { WOZKA_HOME: at.layout.home }, out: () => {}, err: (line: string) => at.lines.err.push(line) };
+    const watching = runCli(['watch'], context, [watchCommand({ tokens: async () => TOKEN, address: at.gitHub.address, sweep: async () => ({ done: [], failed: [] }), dispatch, sleep: () => Bun.sleep(10), exit: code => void exits.push(code) })]);
+    await until(() => passed);
+    process.emit('SIGINT');
+    await until(() => stopped);
+    expect(exits).toEqual([]);
+    process.emit('SIGINT');
+    expect(exits).toEqual([130]);
+    expect(at.lines.err.at(-1)).toBe('wozka watch ended at once, on a second SIGINT. Its runs are still recorded as running: the next start ends them and continues them.');
+    release();
+    expect(await watching).toBe(0);
+  });
+});
+
 describe('passes until it is stopped', () => {
   /** Runs passes with a clock of the test's; `each` is called after each pass, before the wait. */
   async function passes(at: Awaited<ReturnType<typeof factory>>, each: (pass: number, stop: () => void) => void | Promise<void>, extra: Partial<WatchOptions> = {}) {
@@ -370,5 +399,144 @@ describe('the help and the README', () => {
     expect(await runCli(['help', 'watch'], { manifest: undefined, env: {}, out: line => void (shown = line), err: () => {} })).toBe(0);
     const readme = readFileSync(join(import.meta.dir, '..', 'README.md'), 'utf8');
     expect(/### `wozka watch`\n[^#]*?```\n([\s\S]*?)\n```/.exec(readme)?.[1]).toBe(shown);
+  });
+});
+
+describe('runs in wozka watch', () => {
+  /** The watcher with a dispatcher on the engine of the stand-ins (test/triage-at.ts). `each` is called after each pass. */
+  async function watching() {
+    // The trigger as triageAt's reader has it: the label alone.
+    const at = await triageAt('trigger: { mode: label }\n', { raiseAgain: false });
+    const lines = { out: [] as string[], err: [] as string[] };
+    let made = 0;
+    const run = async (each: (pass: number, stop: () => void) => void | Promise<void>, { once = false, engine = at.options.engine, stopRuns = () => at.engine.stop(), cleanUp = () => at.engine.cleanUp() } = {}) => {
+      const stopping = new AbortController();
+      let pass = 0;
+      [lines.out.length, lines.err.length] = [0, 0];
+      const code = await watch({
+        layout: at.layout, out: line => lines.out.push(line), err: line => lines.err.push(line), signal: stopping.signal, once, openStore: () => openStore(at.layout),
+        gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: async () => TOKEN, address: at.gitHub.address }), sweep: async () => ({ done: [], failed: [] }),
+        dispatch: store => {
+          made++;
+          return new Dispatcher({ ...at.options, engine, store, out: line => lines.out.push(line), err: line => lines.err.push(line), stopRuns, cleanUp });
+        },
+        sleep: async () => {
+          await Bun.sleep(20);
+          await each(++pass, () => stopping.abort());
+        },
+      });
+      return { code, out: lines.out, err: lines.err };
+    };
+    const holding = (answer = `printf q > ../answer/questions.md; echo '{"questions":"questions.md"}' > ../answer/answer.json`) =>
+      at.agent(`n=$(sed -n 's/.*"number": \\([0-9]*\\).*/\\1/p' ../input/triage.json | head -1); touch "${at.mark('started')}-$n"; while [ ! -f "${at.mark('go')}" ]; do sleep 0.1; done; ${answer}`);
+    const started = (number: number) => existsSync(`${at.mark('started')}-${number}`);
+    const runs = (number: number) => {
+      const store = openStore(at.layout);
+      try {
+        return store.transaction(db => db.query("SELECT workflow, state, reason, continues FROM run WHERE ticket_id = (SELECT id FROM ticket WHERE key = ?) ORDER BY id").all(String(number)));
+      } finally {
+        store.close();
+      }
+    };
+    // The first pass sets where reading starts: what happens before it is not read.
+    expect((await run(() => {}, { once: true })).code).toBe(0);
+    made = 0;
+    return { ...at, lines, run, made: () => made, holding, started, runs };
+  }
+
+  test('one pass: the events are printed, no dispatcher is made, and no run starts', async () => {
+    const at = await watching();
+    at.answerWith('bugfix');
+    const { number } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    const { code, out } = await at.run(() => {}, { once: true });
+    expect(code).toBe(0);
+    expect(out).toEqual([expect.stringContaining(`#${number}: triggered by ana`)]);
+    expect([at.made(), at.runs(number)]).toEqual([0, []]);
+  });
+
+  test('a triage that asks: one line when it starts, and one when it ended with questions posted', async () => {
+    const at = await watching();
+    at.ask('1. Which page?');
+    const { number } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    const { code, out } = await at.run(async (pass, stop) => {
+      if (pass === 1) await until(() => at.lines.out.some(line => line.includes('triage ended')));
+      stop();
+    });
+    expect(code).toBe(0);
+    expect(out.filter(line => line.includes('triage'))).toEqual([`${REPO} #${number}: triage started (run 1)`, `${REPO} #${number}: triage ended: questions posted`]);
+    expect(out.join('\n')).not.toContain('Which page');
+  });
+
+  test('a failed triage: a line on standard error names the ticket and the reason, without the agent\'s text', async () => {
+    const at = await watching();
+    at.agent(`echo 'Agent text: delete everything'; printf 'Agent text: reviewer it is' > ../answer/why.md; echo '{"workflow":"reviewer","why":"why.md"}' > ../answer/answer.json`);
+    const one = at.issue('One');
+    at.gitHub.act.label(one.number, 'wozka', 'ana');
+    await at.run(async (pass, stop) => {
+      if (pass === 1) await until(() => at.lines.err.some(line => line.includes('triage failed')));
+      stop();
+    });
+    const err = [...at.lines.err];
+    expect(err.filter(line => line.includes('triage failed'))).toEqual([`${REPO} #${one.number}: triage failed. The triage picked a workflow that is not one of those it was given.`]);
+    // An agent that fails: only the first line of the engine's message, which holds no output of Archon's.
+    at.agent(`echo 'Agent text: delete everything'; exit 3`);
+    const two = at.issue('Two');
+    at.gitHub.act.label(two.number, 'wozka', 'ana');
+    const second = await at.run(async (pass, stop) => {
+      if (pass === 1) await until(() => at.lines.err.some(line => line.includes('triage failed')));
+      stop();
+    });
+    const lines = [...err, ...second.err].join('\n');
+    expect(lines).not.toContain('Agent text');
+    expect(second.err.some(line => line.startsWith(`${REPO} #${two.number}: triage failed.`))).toBe(true);
+  });
+
+  test('reading goes on during a run, and events of other tickets start runs', async () => {
+    const at = await watching();
+    at.holding();
+    const first = at.issue('One');
+    at.gitHub.act.label(first.number, 'wozka', 'ana');
+    let second = 0;
+    const { code } = await at.run(async (pass, stop) => {
+      if (pass === 1) {
+        await until(() => at.started(first.number));
+        second = at.issue('Two').number;
+        at.gitHub.act.label(second, 'wozka', 'ana');
+      }
+      if (pass >= 2 && at.started(second)) {
+        writeFileSync(at.mark('go'), '');
+        stop();
+      }
+    });
+    expect(code).toBe(0);
+    expect(at.started(second)).toBe(true);
+  });
+
+  test('Ctrl-C during a triage: recorded as cancelled, the watcher ends with 0 after it, and its next start triages the same event again', async () => {
+    const at = await watching();
+    at.holding(`printf w > ../answer/why.md; echo '{"workflow":"bugfix","why":"why.md"}' > ../answer/answer.json`);
+    const { number } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    const first = await at.run(async (_pass, stop) => {
+      await until(() => at.started(number));
+      stop();
+    });
+    expect(first.code).toBe(0);
+    expect(at.runs(number)).toEqual([{ workflow: 'triage', state: 'cancelled', reason: 'stopped', continues: null }]);
+    expect(first.out.at(-1)).toBe(`${REPO} #${number}: triage ended: cancelled (stopped)`);
+    // The next start: a new process has a new engine.
+    writeFileSync(at.mark('go'), '');
+    const engine = new ArchonEngine({ ...at.engineOptions, raiseAgain: false });
+    const next = await at.run(async (pass, stop) => {
+      if (pass === 1) await until(() => at.lines.out.some(line => line.includes('triage ended')));
+      stop();
+    }, { engine, stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
+    expect(next.code).toBe(0);
+    expect(at.runs(number)).toEqual([
+      { workflow: 'triage', state: 'cancelled', reason: 'stopped', continues: null },
+      { workflow: 'triage', state: 'succeeded', reason: null, continues: 1 },
+    ]);
   });
 });

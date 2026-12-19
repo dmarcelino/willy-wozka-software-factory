@@ -159,6 +159,20 @@ export const STEPS: readonly string[] = [
    ) STRICT;
    CREATE INDEX run_by_state ON run (state);
    CREATE INDEX run_by_ticket ON run (ticket_id, id);`,
+  // Triage and routing: docs/state.md. A run continues at most one other, and the workflow a triage chose is a plain
+  // name. A notice holds no text: its kind and a fingerprint.
+  `ALTER TABLE run ADD COLUMN continues INTEGER REFERENCES run (id);
+   CREATE UNIQUE INDEX run_by_continued ON run (continues) WHERE continues IS NOT NULL;
+   CREATE INDEX run_by_event ON run (event_id, id);
+   ALTER TABLE run ADD COLUMN routed_to TEXT;
+   ALTER TABLE run ADD COLUMN routed_by TEXT;
+   CREATE TABLE notice (
+     ticket_id INTEGER NOT NULL REFERENCES ticket (id),
+     kind TEXT NOT NULL,
+     fingerprint TEXT NOT NULL,
+     said_at TEXT NOT NULL,
+     PRIMARY KEY (ticket_id, kind, fingerprint)
+   ) STRICT;`,
 ];
 
 export interface StoreOptions {

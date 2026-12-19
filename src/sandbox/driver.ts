@@ -6,8 +6,8 @@ export interface BoxSpec {
   name: string;
   /** The folder of the host it gets, at the same path inside. Programs in the sandbox can write to it. */
   folder: string;
-  /** One more folder, at the same path inside. Nobody in the sandbox can write to it, also not with root. */
-  readOnly?: string;
+  /** More folders, each at the same path inside. Nobody in the sandbox can write to them, also not with root. */
+  readOnly?: readonly string[];
   /** A file of the host that is shown in the place of `.git` in the folder. Nobody can write to it without root. */
   gitFile?: string;
 }

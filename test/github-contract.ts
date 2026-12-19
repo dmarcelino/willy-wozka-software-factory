@@ -94,7 +94,8 @@ export function describeGitHub(place: () => GitHubPlace): void {
     expect(await refusal(gitHub().createPullRequest(wanted))).toMatchObject({ status: 422, refused: true });
     await push(await commit('start', 'one'), branch);
     const made = await gitHub().createPullRequest(wanted);
-    expect(await gitHub().openPullRequest(branch, main)).toEqual(made);
+    // The same pull request; the time is GitHub's of each answer, which can be a second later.
+    expect(await gitHub().openPullRequest(branch, main)).toEqual({ ...made, answeredAt: expect.any(String) });
     expect(await gitHub().openPullRequest(`${branch}-x`, main)).toBeUndefined();
     const again = await refusal(gitHub().createPullRequest(wanted));
     expect(again).toMatchObject({ status: 422 });
@@ -138,6 +139,9 @@ export function describeGitHub(place: () => GitHubPlace): void {
       const first = await gitHub().list('/issues/events?per_page=100', { pages: 1 });
       if (!first.modified) throw new Error('A first call is never "not modified"');
       expect(await gitHub().list('/issues/events?per_page=100', { pages: 1, etag: first.etag })).toMatchObject({ modified: false });
+      // A next page is followed where GitHub names it: for this list, by the repo's id.
+      const two = await gitHub().list('/issues/events?per_page=1', { pages: 2 });
+      expect(two.modified && two.items.length).toBe(2);
     } finally {
       await acts.close(number);
     }

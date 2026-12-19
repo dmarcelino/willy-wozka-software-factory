@@ -30,7 +30,14 @@ const options: SandboxOptions = {
 if (call === 'open') await openTicket(options, ticket, wanted);
 else if (call === 'update') console.log(JSON.stringify(await updateTicket(options, ticket, AUTHOR)));
 else if (call === 'end') await endTicket(options, ticket);
-else if (call === 'triage') console.log((await openTriage(options, ticket, wanted)).folder);
+else if (call === 'triage') {
+  // Writes the input given, as the factory writes its own, and prints where the three folders are.
+  const { input = {} } = JSON.parse(json) as { input?: Record<string, string> };
+  const triage = await openTriage(options, ticket, wanted, ({ input: folder }) => {
+    for (const [name, text] of Object.entries(input)) writeFileSync(`${folder}/${name}`, text);
+  });
+  console.log(JSON.stringify(triage));
+}
 else if (call === 'script') {
   // What a step would do: the script runs in the sandbox with the variables of a step.
   const result = await useSandbox(options, findPlace(options, realpathSync(folder))!, ({ name, env, folder }) =>

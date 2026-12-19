@@ -8,7 +8,7 @@ import { openStore } from '../src/state/store.ts';
 import { TOKEN } from './stand-in-github.ts';
 
 const [call, killAt, json] = process.argv.slice(2) as [string, string, string];
-const { home, place, sbx, archon, request, ticket, pollMs, graceMs, timeLimitMs } = JSON.parse(json);
+const { home, place, sbx, archon, request, ticket, pollMs, graceMs, timeLimitMs, raiseAgain } = JSON.parse(json);
 const layout = layoutOf(home);
 const store = openStore(layout);
 const engine = new ArchonEngine({
@@ -23,6 +23,7 @@ const engine = new ArchonEngine({
   pollMs,
   graceMs,
   timeLimitMs,
+  raiseAgain,
   onStep: step => {
     if (step === killAt) process.kill(process.pid, 'SIGKILL');
   },

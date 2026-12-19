@@ -144,6 +144,46 @@ describe('calls', () => {
     expect((await refusal(as().comment(12, text('x')))).message).toContain('cannot be read');
   });
 
+  describe('the next page of a list', () => {
+    /** Three events, one a page. */
+    const threeEvents = () => {
+      const { number } = gitHub.act.issue({ by: 'ana' });
+      for (const label of ['a', 'b', 'c']) gitHub.act.label(number, label, 'ana');
+    };
+    const sent = (part: string) => gitHub.requests.filter(request => request.includes(part));
+
+    test('control: named by the repo\'s own id, as GitHub does, it is followed below the repo\'s name, and the id is asked once', async () => {
+      threeEvents();
+      const listed = await as().list('/issues/events?per_page=1', { pages: 3 });
+      expect(listed.modified && listed.items.length).toBe(3);
+      expect(new Set(listed.modified ? listed.items.map(item => (item as { id: number }).id) : []).size).toBe(3);
+      expect(sent('/issues/events')).toEqual(Array(3).fill('GET /api/repos/acme/webshop/issues/events'));
+      expect(sent('/repositories/')).toEqual([]);
+      expect(gitHub.requests.filter(request => request === 'GET /api/repos/acme/webshop')).toHaveLength(1);
+    });
+
+    test('control: named by the repo\'s owner and name, it is followed', async () => {
+      threeEvents();
+      gitHub.pageAt = `${new URL(gitHub.address).origin}/api/repos/acme/webshop`;
+      const listed = await as().list('/issues/events?per_page=1', { pages: 3 });
+      expect(listed.modified && listed.items.length).toBe(3);
+    });
+
+    test.each([
+      ['the id of another repo', (origin: string) => `${origin}/api/repositories/${gitHub.repoId + 1}`],
+      ['another repo by name', (origin: string) => `${origin}/api/repos/acme/backoffice`],
+      ['the own id, and then up and into another', (origin: string) => `${origin}/api/repositories/${gitHub.repoId}/../${gitHub.repoId + 1}`],
+      ['the own id with digits after it', (origin: string) => `${origin}/api/repositories/${gitHub.repoId}0`],
+      ['another address, with the own id', () => `http://elsewhere.example/api/repositories/${gitHub.repoId}`],
+    ])('escape: named by %s, it is refused and not asked for', async (_, at) => {
+      threeEvents();
+      gitHub.pageAt = at(new URL(gitHub.address).origin);
+      const error = await refusal(as().list('/issues/events?per_page=1', { pages: 3 }));
+      expect(error.message).toContain('GitHub named a next page elsewhere, so it was not read');
+      expect(sent('/issues/events')).toEqual(['GET /api/repos/acme/webshop/issues/events']);
+    });
+  });
+
   test('a list that GitHub did not filter gives no pull request of another branch', async () => {
     answerWith(200, [{ number: 1, html_url: 'x', head: { ref: 'other', repo: { full_name: 'acme/webshop' } }, base: { ref: 'main' } }, { number: 2, html_url: 'x', head: { ref: 'mine', repo: { full_name: 'eve/webshop' } }, base: { ref: 'main' } }]);
     expect(await as().openPullRequest('mine', 'main')).toBeUndefined();

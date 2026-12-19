@@ -1,48 +1,80 @@
+import { constants } from 'node:os';
 import type { GitHubOptions } from '../github/api.ts';
 import { GitHub } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
+import { Dispatcher } from '../dispatch/dispatch.ts';
+import { ArchonEngine } from '../engine/archon-engine.ts';
+import { findGitLfs } from '../git.ts';
+import { archonProgram, claudeProgram, type Layout } from '../layout.ts';
 import { watch, type WatchOptions } from '../poller/watch.ts';
 import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { sweep } from '../sandbox/ticket-sandbox.ts';
 import { findSbx } from '../sbx.ts';
-import { openStore } from '../state/store.ts';
+import { openStore, type Store } from '../state/store.ts';
 import { factoryIn } from './approvals.ts';
 import { type Command, command, UsageError } from './command.ts';
 
 const NAME = 'watch';
 
-/** Only tests take GitHub from elsewhere, and another sweeper. */
-export const watchCommand = (elsewhere: Partial<Pick<GitHubOptions, 'tokens' | 'address'>> & Partial<Pick<WatchOptions, 'sweep' | 'sleep' | 'now'>> = {}): Command => command({
+/** Only tests take GitHub from elsewhere, another sweeper, another engine or none, and another way to end the process. */
+export const watchCommand = (
+  elsewhere: Partial<Pick<GitHubOptions, 'tokens' | 'address'>> & Partial<Pick<WatchOptions, 'sweep' | 'sleep' | 'now' | 'dispatch'>> & { exit?: (code: number) => void } = {}
+): Command => command({
   name: NAME,
   summary: 'Listen to GitHub for work, in this terminal, until Ctrl-C',
   details:
     'Reads the repos of the machine configuration every 30 seconds, or at its interval, and records what counts as an event: ' +
     'a ticket labelled and assigned to you, comments, approvals, reviews, merges and closes, each only from people who can start work. ' +
     'Each event is a line on standard output; what was ignored or held back is a line on standard error, never with its text. ' +
-    'It only reads GitHub. Only one runs per factory folder. More: docs/poller.md.',
+    'It starts the runs the events call for, such as the triage of a ticket, and a line says when each starts and ends. ' +
+    'Ctrl-C ends the runs, and the next start continues them; a second Ctrl-C ends wozka watch at once. Only one runs per factory folder. More: docs/poller.md.',
   options: {
-    once: { type: 'boolean', help: 'Read each repo once, then end' },
+    once: { type: 'boolean', help: 'Read each repo once, start no run, then end' },
     json: { type: 'boolean', help: 'With --once: print the events as one JSON document' },
   },
   async run({ values, context: { env, out, err } }) {
     if (values.json && !values.once) throw new UsageError('--json works only with --once', NAME);
     const layout = factoryIn(env);
     const stopping = new AbortController();
-    const stop = () => stopping.abort();
-    for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(name, stop);
+    const exit = elsewhere.exit ?? ((code: number) => process.exit(code));
+    // The first signal ends the runs and waits for them; a second ends the process at once.
+    const stop = (signal: NodeJS.Signals) => {
+      if (!stopping.signal.aborted) return stopping.abort();
+      err(`wozka watch ended at once, on a second ${signal}. Its runs are still recorded as running: the next start ends them and continues them.`);
+      exit(128 + constants.signals[signal]);
+    };
+    const handlers = (['SIGINT', 'SIGTERM', 'SIGHUP'] as const).map(name => [name, () => stop(name)] as const);
+    for (const [name, handler] of handlers) process.on(name, handler);
     try {
       return await watch({
         layout, out, err, signal: stopping.signal, once: values.once, json: values.json,
         openStore: () => openStore(layout),
         gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: elsewhere.tokens ?? keychainTokens(), address: elsewhere.address }),
         sweep: elsewhere.sweep ?? (store => sweep({ layout, store, driver: new SbxDriver({ program: findSbx(env.PATH) }) })),
+        dispatch: elsewhere.dispatch ?? (store => dispatcherFor(layout, store, env, { out, err, tokens: elsewhere.tokens, address: elsewhere.address })),
         ...(elsewhere.sleep !== undefined && { sleep: elsewhere.sleep }),
         ...(elsewhere.now !== undefined && { now: elsewhere.now }),
       });
     } finally {
-      for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(name, stop);
+      for (const [name, handler] of handlers) process.off(name, handler);
     }
   },
 });
 
 export const watchCli = watchCommand();
+
+/** The engine of the active release, and the dispatcher on it, as `wozka watch` runs them. */
+function dispatcherFor(
+  layout: Layout,
+  store: Store,
+  env: Readonly<Record<string, string | undefined>>,
+  { out, err, tokens, address }: { out: (line: string) => void; err: (line: string) => void; tokens: GitHubOptions['tokens'] | undefined; address: string | undefined }
+): Dispatcher {
+  const sbx = findSbx(env.PATH);
+  const shared = { layout, store, driver: new SbxDriver({ program: sbx }), gitLfs: findGitLfs(env.PATH), tokens: tokens ?? keychainTokens(), address };
+  const engine = new ArchonEngine({
+    ...shared, sbx, warn: err, raiseAgain: false,
+    archon: { program: archonProgram(layout.current), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) },
+  });
+  return new Dispatcher({ ...shared, engine, say: err, out, err, stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
+}
