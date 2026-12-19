@@ -109,6 +109,29 @@ export function routeIn(db: Database, run: number, workflow: string, by: RoutedB
   }
 }
 
+/** The latest triage run of a ticket that routed it to a workflow, or undefined when none did. */
+export function routedRun(store: Store, ticket: Ref): RunRecord | undefined {
+  return store.transaction(db => {
+    const id = db.query<{ id: number }, [string, string]>('SELECT id FROM ticket WHERE tracker = ? AND key = ?').get(ticket.tracker, ticket.key)?.id;
+    return id === undefined ? undefined : select(db, 'WHERE r.ticket_id = ? AND r.routed_to IS NOT NULL ORDER BY r.id DESC LIMIT 1', [id])[0];
+  });
+}
+
+/**
+ * The latest run of each ticket in `spec` or `build`, where it is a run for work, not of `triage`, that failed, reached
+ * its time limit or was refused for files that wait for approval. Oldest first.
+ */
+export function failedWorkRuns(store: Store, triage: string): RunRecord[] {
+  return store.transaction(db =>
+    select(
+      db,
+      `WHERE r.id = (SELECT max(o.id) FROM run o WHERE o.ticket_id = r.ticket_id) AND t.stage IN ('spec', 'build') AND r.workflow != ?
+         AND (r.state = 'failed' OR (r.state = 'interrupted' AND r.reason = 'time-limit') OR (r.state = 'refused' AND r.reason = 'not-approved')) ORDER BY r.id`,
+      [triage]
+    )
+  );
+}
+
 /** How many runs are recorded as running, of every ticket. */
 export function runningCountIn(db: Database): number {
   return db.query<{ n: number }, []>("SELECT count(*) AS n FROM run WHERE state = 'running'").get()!.n;

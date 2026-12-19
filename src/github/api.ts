@@ -31,6 +31,8 @@ export class GitHubError extends Error {
 export interface PullRequest {
   number: number;
   url: string;
+  /** Whether GitHub has it as a draft. */
+  draft?: boolean | undefined;
   /** GitHub's time of the answer that found or made it, to the second, when GitHub said it. */
   answeredAt?: string | undefined;
 }
@@ -511,9 +513,9 @@ function messageOf(answer: unknown): string | undefined {
 }
 
 function pullRequestOf(answer: unknown): PullRequest {
-  const { number, html_url: url } = (answer ?? {}) as { number?: unknown; html_url?: unknown };
+  const { number, html_url: url, draft } = (answer ?? {}) as { number?: unknown; html_url?: unknown; draft?: unknown };
   if (typeof number !== 'number' || typeof url !== 'string') throw unreadable('A call about a pull request');
-  return { number, url };
+  return { number, url, ...(typeof draft === 'boolean' && { draft }) };
 }
 
 /** An item as GitHub gives it, or undefined when it is not shown. */

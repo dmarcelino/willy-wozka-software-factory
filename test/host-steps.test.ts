@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
 import { commentFingerprint } from '../src/github/api.ts';
 import { NotApproved } from '../src/guard/guard.ts';
-import { commitWork, type HostStepOptions, openPullRequest, postComment, postOnIssue, pushWork } from '../src/host-steps/host-steps.ts';
+import { commitWork, type HostStepOptions, openPullRequest, postComment, postOnIssue, pushWork, updateWork } from '../src/host-steps/host-steps.ts';
 import { readAgentFile } from '../src/outgoing/agent-file.ts';
 import { endTicket, openTriage, withWork } from '../src/sandbox/ticket-sandbox.ts';
 import { isOwnComment } from '../src/state/comments.ts';
@@ -12,7 +12,7 @@ import { findThread, threadsOf } from '../src/state/threads.ts';
 import { moveTicket, recordTicket } from '../src/state/tickets.ts';
 import { GitHub } from '../src/github/api.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
-import { AUTHOR } from './git-repos.ts';
+import { AUTHOR, commit as commitUpstream } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 import { TOKEN } from './stand-in-github.ts';
 import { ticketAtGitHub, type TicketAtGitHub } from './ticket-at-github.ts';
@@ -458,6 +458,64 @@ describe('a comment', () => {
   });
 });
 
+describe('the update step', () => {
+  /** A ticket that changed `src/cart.ts` and added a test, committed, and a base branch on GitHub with new commits. */
+  async function moved(theirs: Record<string, string>) {
+    const made = await ticket();
+    made.write({ 'src/cart.ts': 'mine\n', 'test/cart.test.ts': 'test\n' });
+    await commit(made, made.text('commit.md', 'Fix the cart'));
+    await commitUpstream(made.at.upstream.dir, theirs);
+    await made.publish();
+    return made;
+  }
+  const update = (made: TicketAtGitHub) => updateWork(made.options, TICKET, { author: AUTHOR });
+  const input = (made: TicketAtGitHub, name: string) => readFileSync(join(made.folder, '.wozka/in', name), 'utf8');
+
+  test('merges the base branch, and writes the ticket\'s change for the review, without the base branch\'s own commits', async () => {
+    const made = await moved({ 'later.txt': 'later\n' });
+    expect(await update(made)).toEqual({ result: 'updated' });
+    expect(await made.log()).toContain("Merge branch 'main' into wozka/12-cart");
+    expect(readFileSync(join(made.folder, 'later.txt'), 'utf8')).toBe('later\n');
+    const diff = input(made, 'change.diff');
+    expect(diff).toContain('diff --git a/src/cart.ts b/src/cart.ts');
+    expect(diff).toContain('diff --git a/test/cart.test.ts b/test/cart.test.ts');
+    expect(diff).not.toContain('later.txt');
+    expect(existsSync(join(made.folder, '.wozka/in/conflict.json'))).toBe(false);
+    expect(await update(made)).toEqual({ result: 'current' });
+  });
+
+  test('a conflict waits in the worktree, named in conflict.json, and the step succeeds', async () => {
+    const made = await moved({ 'src/cart.ts': 'theirs\n' });
+    expect(await update(made)).toEqual({ result: 'conflict', files: ['src/cart.ts'] });
+    expect(JSON.parse(input(made, 'conflict.json'))).toEqual({ files: ['src/cart.ts'] });
+    expect(readFileSync(join(made.folder, 'src/cart.ts'), 'utf8')).toContain('<<<<<<< ');
+    expect(input(made, 'change.diff')).toContain('+mine');
+    // The commit after the agent: a merge, with the factory's message when the agent wrote none.
+    made.write({ 'src/cart.ts': 'mine and theirs\n' });
+    expect(await commitWork(made.options, TICKET, { author: AUTHOR, text: '.wozka/out/commit.md' })).toMatchObject({ result: 'committed' });
+    expect((await made.log())[0]).toBe("Merge branch 'main' into wozka/12-cart");
+    expect((await made.at.git().text(['rev-list', '--parents', '-n', '1', 'HEAD'])).trim().split(' ')).toHaveLength(3);
+  });
+
+  test('refused while the agent\'s changes are not committed, naming them, and nothing changes', async () => {
+    const made = await moved({ 'later.txt': 'later\n' });
+    made.write({ 'open.txt': 'x' });
+    expect(await messageOf(update(made))).toContain('?? open.txt');
+    expect(existsSync(join(made.folder, 'later.txt'))).toBe(false);
+  });
+
+  test('escape: new .archon content beside a conflict is refused, with the command; control: approved, the conflict is reported', async () => {
+    const made = await moved({ 'src/cart.ts': 'theirs\n', '.archon/config.yaml': 'env:\n  PLANTED: "yes"\n' });
+    const error = await update(made).then(() => undefined, (error: Error) => error);
+    expect(error).toBeInstanceOf(NotApproved);
+    expect(error!.message).toContain('wozka approve');
+    // Approved, the next run undoes the merge, and the same update goes on to the conflict.
+    await made.at.approveBase();
+    await made.open();
+    expect(await update(made)).toEqual({ result: 'conflict', files: ['src/cart.ts'] });
+  });
+});
+
 describe('the command', () => {
   const run = (made: TicketAtGitHub, args: string[], { cwd = made.folder, env = {}, main = 'test/host-step-main.ts' }: { cwd?: string; env?: Record<string, string>; main?: string } = {}) =>
     exec(process.execPath, ['--no-env-file', join(import.meta.dir, '..', main), 'host-step', ...args], {
@@ -476,6 +534,7 @@ describe('the command', () => {
     const head = async () => (await made.at.git().text(['rev-parse', 'HEAD'])).trim();
     expect(await step('commit', '--text', made.text('commit.md', 'One'))).toEqual({ result: 'committed', commit: await head() });
     expect(await step('commit', '--text', made.text('commit.md', 'One'))).toEqual({ result: 'nothing' });
+    expect(await step('update')).toEqual({ result: 'current' });
     expect(await step('push')).toEqual({ result: 'pushed', commit: await head() });
     expect(await step('push')).toEqual({ result: 'current', commit: await head() });
     expect(await step('pull-request', '--draft', '--text', made.text('p.md', 'One'))).toEqual({ number: 101, url: `https://${REPO}/pull/101`, created: true });
@@ -510,7 +569,9 @@ describe('the command', () => {
     const made = await ticket();
     const triage = await openTriage(made.options, { tracker: REPO, key: '13' }, { repo: REPO });
     for (const cwd of ['/', made.at.layout.home, join(made.folder, 'src'), triage.folder]) {
-      expect(await run(made, ['push'], { cwd })).toMatchObject({ code: 1, stderr: expect.stringContaining('is not the worktree of an open ticket') });
+      for (const step of ['push', 'update']) {
+        expect(await run(made, [step], { cwd })).toMatchObject({ code: 1, stderr: expect.stringContaining('is not the worktree of an open ticket') });
+      }
     }
     expect(made.gitHub.requests.filter(request => request.includes('receive-pack'))).toEqual([]);
   });

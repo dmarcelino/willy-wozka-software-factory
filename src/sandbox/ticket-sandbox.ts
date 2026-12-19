@@ -14,7 +14,7 @@ import { Clone, fetchBase } from '../worktree/clone.ts';
 import { copyCommit } from '../worktree/copy.ts';
 import { checkedRepo } from '../worktree/names.ts';
 import {
-  deleteFolder, ensureWorktree, removeWorktree, type Step as WorktreeStep, type UpdateResult, updateWorktree, type Wanted, type Worktree, type WorktreeOptions,
+  deleteFolder, ensureWorktree, removeWorktree, type Step as WorktreeStep, type UpdateOptions, type UpdateResult, updateWorktree, type Wanted, type Worktree, type WorktreeOptions,
 } from '../worktree/worktrees.ts';
 import type { SandboxDriver } from './driver.ts';
 import { describeExtras, EXTRAS_FILE, type Extras, readExtras } from './extras.ts';
@@ -147,8 +147,9 @@ export async function openTicket(options: SandboxOptions, ticket: Ref, wanted: T
     await settle(options, ticket, 'work');
     const known = findWorktree(store, ticket);
     const worktree = await ensureWorktree(options, ticket, wanted);
-    // A new one was just fetched. For another one, the base branch can ask for other tools and sites by now.
-    if (known?.state === 'ready') await Clone.use(layout, known.repo, options, clone => clone.fetch(known.base));
+    // A new one was just fetched. For another one, the base branch can ask for other tools and sites by now: also for
+    // one whose merge waited and was just undone.
+    if (known?.state === 'ready' || known?.state === 'merging') await Clone.use(layout, known.repo, options, clone => clone.fetch(known.base));
     const { repo, base } = findWorktree(store, ticket)!;
     const clone = Clone.reader(layout, repo, options);
     const missing = [...(await missingOnBase({ layout, store, clone }, await clone.fetched(base))), ...(await missingInWorktree({ layout, store, clone }, worktree.folder))];
@@ -162,13 +163,21 @@ export async function openTicket(options: SandboxOptions, ticket: Ref, wanted: T
  * Stops the sandbox of the ticket, and merges the latest commit of the base branch into its branch. Throws a `NotApproved`
  * when the worktree then has files that the developer has to approve. The merge stays, so the tests have to run again.
  */
-export async function updateTicket(options: SandboxOptions, ticket: Ref, author: Author): Promise<UpdateResult> {
+export async function updateTicket(options: SandboxOptions, ticket: Ref, author: Author, update: UpdateOptions = {}): Promise<UpdateResult> {
   return await exclusively(options, ticket, 'work', async () => {
     await settle(options, ticket, 'work');
-    const result = await updateWorktree(options, ticket, author);
-    await assertWorktree(options, ticket, 'What was merged stays in the worktree.');
-    return result;
+    return await updateWithin(options, ticket, author, update);
   });
+}
+
+/**
+ * The same, for a step that holds the worktree already with `withWork`: merges, and then checks the worktree's `.archon/`
+ * against the approvals, also when a conflict was left in it.
+ */
+export async function updateWithin(options: SandboxOptions, ticket: Ref, author: Author, update: UpdateOptions = {}): Promise<UpdateResult> {
+  const result = await updateWorktree(options, ticket, author, update);
+  await assertWorktree(options, ticket, result.result === 'conflict' && result.waiting ? 'What was merged stays in the worktree until the next run undoes it.' : 'What was merged stays in the worktree.');
+  return result;
 }
 
 /**
@@ -513,7 +522,8 @@ async function exclusively<T>(options: SandboxOptions, ticket: Ref, kind: Sandbo
 function placeOf({ layout, store }: Pick<SandboxOptions, 'layout' | 'store'>, ticket: Ref): Place {
   const known = findWorktree(store, ticket);
   if (known === undefined) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no worktree`);
-  if (known.state !== 'ready') throw new Error(`The worktree of ticket ${ticket.key} of ${ticket.tracker} is not complete (${known.state}). The next run finishes that.`);
+  // One where a merge waits for its commit is complete: an agent resolves it, and the next run undoes what is left.
+  if (known.state !== 'ready' && known.state !== 'merging') throw new Error(`The worktree of ticket ${ticket.key} of ${ticket.tracker} is not complete (${known.state}). The next run finishes that.`);
   const { repo, base, branch } = known;
   return { ticket, kind: 'work', folder: realpathSync(join(layout.worktrees, known.folder)), work: { repo, base, branch } };
 }

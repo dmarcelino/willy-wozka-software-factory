@@ -110,7 +110,8 @@ describe('triage with the real Archon', () => {
       `${REPO} #${issue.number}: bugfix started (run ${run.id})`,
       `${REPO} #${issue.number}: bugfix ended: succeeded`,
     ]);
-    expect(at.err).toEqual([]);
+    // This bugfix of the developer's opens no pull request.
+    expect(at.err).toEqual([`${REPO} #${issue.number}: bugfix succeeded, but the ticket did not reach review: no pull request that is ready for review was opened.`]);
     expect(readFileSync(join(worktree, 'bugfix-ran'), 'utf8').trim()).not.toBe('');
   });
 

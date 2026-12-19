@@ -59,20 +59,28 @@ export function triageInput(record: ThreadRecord, repo: string, workflows: reado
   return capped(input);
 }
 
-function commentOf({ by, from, createdAt, text }: VouchedComment): InputComment {
+/** A vouched comment as an agent reads it, a bot's cut at its cap. */
+export function commentOf({ by, from, createdAt, text }: VouchedComment): InputComment {
   const comment: InputComment = { author: by?.login ?? null, mark: from, at: createdAt, text };
   if (from !== 'bot' || text.length <= BOT_COMMENT_CHARACTERS) return comment;
   return { ...comment, text: text.slice(0, BOT_COMMENT_CHARACTERS), note: `Cut at ${BOT_COMMENT_CHARACTERS} of its ${text.length} characters.` };
 }
 
-const sizeOf = (input: TriageInput): number => JSON.stringify(input).length;
+/** What every input of an agent about a ticket holds, and what the cap cuts. */
+interface Cappable {
+  text: string;
+  comments: InputComment[];
+  notes: string[];
+}
+
+const sizeOf = (input: Cappable): number => JSON.stringify(input).length;
 
 /** Leaves out the oldest comments first, then cuts the text, until the whole fits. */
-function capped(input: TriageInput): TriageInput {
-  const fits = (candidate: TriageInput) => sizeOf(candidate) <= INPUT_CHARACTERS;
+export function capped<T extends Cappable>(input: T): T {
+  const fits = (candidate: T) => sizeOf(candidate) <= INPUT_CHARACTERS;
   if (fits(input)) return input;
   const total = input.comments.length;
-  const leaving = (left: number): TriageInput => ({
+  const leaving = (left: number): T => ({
     ...input,
     comments: input.comments.slice(left),
     notes: [...input.notes, `The ${left} oldest of the ${total} comments were left out, to keep the input under ${INPUT_CHARACTERS} characters.`],
@@ -81,7 +89,7 @@ function capped(input: TriageInput): TriageInput {
   const left = least(1, total, left => fits(leaving(left)));
   if (left !== undefined) return leaving(left);
   const without = total > 0 ? leaving(total) : input;
-  const cutting = (kept: number): TriageInput => ({
+  const cutting = (kept: number): T => ({
     ...without,
     text: input.text.slice(0, kept),
     notes: [...without.notes, `The text was cut at ${kept} of its ${input.text.length} characters.`],

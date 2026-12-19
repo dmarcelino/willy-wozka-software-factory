@@ -1,0 +1,59 @@
+import { type HostStepOptions, postOnIssue } from '../host-steps/host-steps.ts';
+import { claimTicketNotice, forgetTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
+import type { RunRecord } from '../state/runs.ts';
+import { findTicket, type Ref } from '../state/tickets.ts';
+import { NOT_APPROVED_COMMENT } from '../triage/notices.ts';
+
+// What the ticket is told when its work did not finish, or was refused because files wait for the developer's approval:
+// docs/workflows.md. Fixed texts, with nothing of the run's reason, which `wozka watch` shows.
+
+export const WORK_FAILED_COMMENT = 'The work on this ticket did not finish. A comment from someone who can start work on it starts it again.';
+
+/** A run for work that failed, or that the time limit ended. Not one that was stopped, cancelled or refused. */
+export function workFailed(run: Pick<RunRecord, 'state' | 'reason'>): boolean {
+  return run.state === 'failed' || (run.state === 'interrupted' && run.reason === 'time-limit');
+}
+
+/** A run for work refused because the repo has files that wait for the developer's approval. */
+export function workRefused(run: Pick<RunRecord, 'state' | 'reason'>): boolean {
+  return run.state === 'refused' && run.reason === 'not-approved';
+}
+
+/** A run for work that ended without finishing, in a way that the ticket is told and a comment starts it again. */
+export function workStopped(run: Pick<RunRecord, 'state' | 'reason'>): boolean {
+  return workFailed(run) || workRefused(run);
+}
+
+/** Whether the comment was posted for this run, or is being posted. */
+export function isWorkFailedTold({ store }: Pick<HostStepOptions, 'store'>, run: RunRecord): boolean {
+  return isTicketNoticeSaid(store, run.ticket, 'work-failed', fingerprintOf(run));
+}
+
+/**
+ * Posts the comment on the ticket's issue, once per run that failed, reached its time limit or was refused for files that
+ * wait for approval, while the ticket is in `spec` or `build`. Returns what to say in `wozka watch` when it could not be
+ * posted: then a later call tries again.
+ */
+export async function tellWorkFailed(options: HostStepOptions, run: RunRecord): Promise<string | undefined> {
+  const { ticket } = run;
+  if (!workStopped(run) || !stillAtWork(options, ticket)) return undefined;
+  const fingerprint = fingerprintOf(run);
+  const refused = workRefused(run);
+  const what = refused ? 'the notice that files wait for approval' : 'the notice that the work did not finish';
+  if (!claimTicketNotice(options.store, ticket, 'work-failed', fingerprint)) return undefined;
+  try {
+    await postOnIssue(options, ticket, refused ? NOT_APPROVED_COMMENT : WORK_FAILED_COMMENT, what);
+    return undefined;
+  } catch (error) {
+    forgetTicketNotice(options.store, ticket, 'work-failed', fingerprint);
+    return `Ticket ${ticket.key} of ${ticket.tracker}: ${what} could not be posted. ${(error as Error).message}`;
+  }
+}
+
+/** The notice store takes a SHA-256: of the run's id. */
+const fingerprintOf = (run: RunRecord): string => new Bun.CryptoHasher('sha256').update(`run ${run.id}`).digest('hex');
+
+function stillAtWork({ store }: HostStepOptions, ticket: Ref): boolean {
+  const stage = findTicket(store, ticket)?.stage;
+  return stage === 'spec' || stage === 'build';
+}

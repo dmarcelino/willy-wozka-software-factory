@@ -14,6 +14,7 @@ import { checkedRepo, newBranch, ticketFolder } from './names.ts';
 export type Step =
   | 'recorded' | 'added' | 'ready'
   | 'merged' | 'updating' | 'moved' | 'updated'
+  | 'merge kept' | 'merging' | 'conflict written' | 'merge undone'
   | 'removing' | 'folder gone' | 'data gone' | 'branch gone';
 
 export interface WorktreeOptions extends CloneOptions {
@@ -45,8 +46,28 @@ export interface Worktree {
 
 export type UpdateResult =
   | { result: 'current' | 'updated' }
-  /** `updated` as in `Worktree`. The conflict itself changed nothing. */
-  | { result: 'conflict'; files: string[]; updated: boolean };
+  /**
+   * `updated` as in `Worktree`. Without `leaveConflict` the conflict itself changed nothing. With it, `waiting` is true:
+   * the merged files are in the worktree, and the merge waits for its commit.
+   */
+  | { result: 'conflict'; files: string[]; updated: boolean; waiting?: boolean };
+
+export interface UpdateOptions {
+  /** On a conflict, leave the merged files with their conflict markers in the worktree, for an agent to resolve. */
+  leaveConflict?: boolean | undefined;
+}
+
+/** A merge with a conflict that waits for its commit: docs/worktrees.md. */
+export interface WaitingMerge {
+  /** The branch's last commit when the merge was made. */
+  ours: string;
+  /** The commit of the base branch that is merged. */
+  theirs: string;
+  /** A commit of the files as merged, with their markers, whose parents are the two above. Never on a branch. */
+  merged: string;
+  /** The conflicting files, as git finds them again from the two commits. */
+  files: string[];
+}
 
 /**
  * Returns the worktree of a recorded ticket with everything in it, or makes it when there is none. Every
@@ -67,6 +88,8 @@ export async function ensureWorktree(options: WorktreeOptions, ticket: Ref, want
       const path = existingFolder(options, ticket, known);
       const updated = known.state === 'updating';
       if (updated) await finishUpdate(options, clone, ticket, known);
+      // A run that ended while a merge waited: its files go back to the branch's last commit, and the next update merges again.
+      if (known.state === 'merging') await undoMerge(options, clone, ticket, known);
       return { folder: path, branch: known.branch, base: known.base, baseCommit: await clone.fetched(known.base), updated };
     }
     return await create(options, clone, ticket, folder, wanted);
@@ -74,10 +97,10 @@ export async function ensureWorktree(options: WorktreeOptions, ticket: Ref, want
 }
 
 /**
- * Merges the latest commit of the base branch into the ticket's branch. A conflict changes nothing. No
- * program may be running in the ticket's sandbox.
+ * Merges the latest commit of the base branch into the ticket's branch. A conflict changes nothing, unless
+ * `leaveConflict` asks for it to be left in the worktree. No program may be running in the ticket's sandbox.
  */
-export async function updateWorktree(options: WorktreeOptions, ticket: Ref, author: Author): Promise<UpdateResult> {
+export async function updateWorktree(options: WorktreeOptions, ticket: Ref, author: Author, { leaveConflict = false }: UpdateOptions = {}): Promise<UpdateResult> {
   const { layout, store, onStep } = options;
   const { repo } = recorded(ticket, findWorktree(store, ticket));
   return await Clone.use(layout, repo, options, async clone => {
@@ -88,6 +111,7 @@ export async function updateWorktree(options: WorktreeOptions, ticket: Ref, auth
       await undoCreation(options, clone, ticket, known);
       throw noWorktree(ticket);
     }
+    if (known.state === 'merging') throw mergeWaits(ticket, 'it was not updated again');
     const folder = existingFolder(options, ticket, known);
     const { branch, base } = known;
     // An interrupted update is continued from its commit, and finished last. When something fails before
@@ -116,7 +140,10 @@ export async function updateWorktree(options: WorktreeOptions, ticket: Ref, auth
     const [tree, ...files] = merge.stdout.split('\0').filter(part => part !== '');
     if (merge.code === 1) {
       if (interrupted) await finishUpdate(options, clone, ticket, known);
-      return { result: 'conflict', files, updated: interrupted };
+      if (!leaveConflict) return { result: 'conflict', files, updated: interrupted };
+      // `ours` is the branch's last commit by now, also after a finished update.
+      await leave(options, clone, ticket, known, { mine: ours, theirs, tree: tree!, author, message: `Merge branch '${base}' into ${branch}` });
+      return { result: 'conflict', files, updated: interrupted, waiting: true };
     }
     const message = `Merge branch '${base}' into ${branch}`;
     const commit = (await clone.git.text(['commit-tree', tree!, '-p', ours, '-p', theirs, '-m', message], { author })).trim();
@@ -208,6 +235,83 @@ async function create(options: WorktreeOptions, clone: Clone, ticket: Ref, folde
   return { folder: path, branch, base, baseCommit: await clone.fetched(base), updated: false };
 }
 
+/**
+ * Keeps the merged files as a commit under a ref of the factory's, and then writes them into the worktree without moving
+ * the branch. The index holds the merged files, so that what an agent changes after them is what differs from the index,
+ * and every file of the merge reaches its commit: also one that the repo ignores but keeps, and a submodule's commit.
+ */
+async function leave(
+  options: WorktreeOptions,
+  clone: Clone,
+  ticket: Ref,
+  known: WorktreeRecord,
+  { mine, theirs, tree, author, message }: { mine: string; theirs: string; tree: string; author: Author; message: string }
+): Promise<void> {
+  const merged = (await clone.git.text(['commit-tree', tree, '-p', mine, '-p', theirs, '-m', message], { author })).trim();
+  await clone.assertNamesFit(merged);
+  await clone.fetchLfs(merged);
+  const { store, onStep } = options;
+  await clone.git.text(['update-ref', pendingMerge(known), merged]);
+  onStep?.('merge kept');
+  setWorktreeState(store, ticket, 'merging');
+  onStep?.('merging');
+  const folder = existingFolder(options, ticket, known);
+  const worktree = clone.worktree(folder);
+  await assertOnBranch(worktree, folder, known.branch);
+  await worktree.text(['read-tree', '--reset', '-u', merged]);
+  onStep?.('conflict written');
+}
+
+/**
+ * The merge that waits in a worktree in the state `merging`, or undefined when it was committed already: the branch then
+ * has the merge as its last commit, and only the state is left to finish.
+ */
+export async function waitingMerge(clone: Clone, known: WorktreeRecord): Promise<WaitingMerge | undefined> {
+  if (known.state !== 'merging') return undefined;
+  const merged = await clone.commitOf(pendingMerge(known));
+  const [ours, theirs] = (await clone.git.text(['rev-list', '--parents', '-n', '1', merged])).trim().split(' ').slice(1) as [string, string];
+  const head = await clone.commitOf(`refs/heads/${known.branch}`);
+  if (head !== ours) return undefined;
+  const found = await clone.git.run(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', ours, theirs], { accept: [0, 1], attributesFrom: ours });
+  const files = found.stdout.split('\0').filter(part => part !== '').slice(1);
+  return { ours, theirs, merged, files };
+}
+
+/** Ends the state `merging` once its merge was committed or undone. Doing it again gives the same. */
+export async function forgetMerge({ store, onStep }: Pick<WorktreeOptions, 'store' | 'onStep'>, clone: Clone, ticket: Ref, known: WorktreeRecord): Promise<void> {
+  setWorktreeState(store, ticket, 'ready');
+  onStep?.('updated');
+  await clone.deleteRef(pendingMerge(known));
+}
+
+/** Brings the files of the branch's last commit back, and removes those that only the merge added. Doing it again gives the same. */
+async function undoMerge(options: WorktreeOptions, clone: Clone, ticket: Ref, known: WorktreeRecord): Promise<void> {
+  const folder = existingFolder(options, ticket, known);
+  const worktree = clone.worktree(folder);
+  await assertOnBranch(worktree, folder, known.branch);
+  const waiting = await waitingMerge(clone, known);
+  if (waiting !== undefined) {
+    const added = (await clone.git.text(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', waiting.ours, waiting.merged])).split('\0').filter(name => name !== '');
+    await worktree.text(['reset', '--quiet', '--hard', waiting.ours]);
+    // Each by its name in the worktree, a link removed as a link. Git has reset what it tracks. Nothing behind a link that
+    // an agent put in the place of a folder: that would remove a file outside the worktree.
+    for (const name of added) {
+      if (!/(^|\/)\.\.?(\/|$)/.test(name) && inFolders(folder, name)) rmSync(join(folder, name), { force: true, recursive: true });
+    }
+  }
+  options.onStep?.('merge undone');
+  await forgetMerge(options, clone, ticket, known);
+}
+
+/** Whether every folder on the way to this name in the worktree is a folder, and none is a link or missing. */
+export function inFolders(folder: string, name: string): boolean {
+  const parts = name.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    if (lstatSync(join(folder, ...parts.slice(0, i)), { throwIfNoEntry: false })?.isDirectory() !== true) return false;
+  }
+  return true;
+}
+
 /** Nothing was given to an agent yet, and neither folder nor branch was there before. */
 async function undoCreation(options: WorktreeOptions, clone: Clone, ticket: Ref, known: WorktreeRecord): Promise<void> {
   await deleteAll({ ...options, onStep: undefined }, clone, ticket, known);
@@ -235,7 +339,7 @@ async function deleteAll({ layout, store, onStep }: WorktreeOptions, clone: Clon
   // Git does this only once the folder is gone. Before that it wants the .git file an agent may have changed.
   if (clone.worktreeData(folder) !== undefined) await clone.git.text(['worktree', 'remove', '--force', '--force', folder]);
   onStep?.('data gone');
-  for (const ref of [`refs/heads/${known.branch}`, pendingUpdate(known)]) await clone.deleteRef(ref);
+  for (const ref of [`refs/heads/${known.branch}`, pendingUpdate(known), pendingMerge(known)]) await clone.deleteRef(ref);
   onStep?.('branch gone');
   forgetWorktree(store, ticket);
 }
@@ -252,6 +356,7 @@ export async function deleteFolder(folder: string): Promise<void> {
 }
 
 const pendingUpdate = ({ ticket }: WorktreeRecord): string => `refs/wozka/update/${ticket}`;
+const pendingMerge = ({ ticket }: WorktreeRecord): string => `refs/wozka/merge/${ticket}`;
 
 async function checkBranchName(clone: Clone, name: string): Promise<void> {
   const answer = await clone.git.run(['check-ref-format', '--branch', name], { accept: [0, 1, 128] });
@@ -286,8 +391,8 @@ function clash(one: string, other: string): boolean {
   return a.startsWith(b) || b.startsWith(a);
 }
 
-/** In whatever spelling, because the disk of a Mac takes them for one. */
-const FOR_HOST_STEPS = /^\.wozka\/out(?:\/|$)/i;
+/** In whatever spelling, because the disk of a Mac takes them for one. The texts for host steps, and the factory's input. */
+const FOR_HOST_STEPS = /^\.wozka\/(?:out|in)(?:\/|$)/i;
 
 /**
  * What was changed in a worktree and not committed, in the form of git's short status. Git also shows files that
@@ -367,4 +472,6 @@ export function assertIn(clone: Clone, { tracker, key }: Ref, { repo }: Worktree
 }
 
 const noWorktree = ({ tracker, key }: Ref) => new Error(`Ticket ${key} of ${tracker} has no worktree`);
+export const mergeWaits = ({ tracker, key }: Ref, what: string) =>
+  new Error(`A merge of the base branch waits for its commit in the worktree of ticket ${key} of ${tracker}, so ${what}. Commit it first.`);
 const beingRemoved = ({ tracker, key }: Ref) => new Error(`The worktree of ticket ${key} of ${tracker} is being removed. Remove it again to finish that.`);

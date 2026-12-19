@@ -34,7 +34,13 @@ After each pass, `src/dispatch/dispatch.ts` turns the new events into runs, thro
 | `questions` | comments | a triage again, with the answers |
 | `triage` or `questions` | a close of its issue | nothing: the ticket ends, and its triage sandbox is removed |
 | `spec` | none needed | the workflow that triage chose, once, for the event triage was for |
+| `spec` or `build`, and its latest run for work failed, reached its time limit, or was refused for files that wait for approval | comments recorded after that run ended | the workflow triage chose, again, for the newest comment; it answers the others too. Its other events stay new |
+| `spec` or `build`, the same, and its notice could not be posted | none needed | the notice, tried again at each pass; that it failed is said once |
 | any other, or a pull request | any | nothing yet: the events stay new for the pieces that come later |
+
+Every run for work first gets the ticket in `.wozka/in/ticket.json` of its worktree ([workflows.md](workflows.md#what-the-agent-reads)).
+
+**Work that failed is started again by a comment, never by itself.** When a run for work fails or reaches its time limit and the ticket is still in `spec` or `build`, standard error says why, and the issue gets one comment that a comment starts it again ([workflows.md](workflows.md#when-a-run-fails)). A comment from someone who can start work, recorded after that, starts the workflow triage chose again, in the same worktree, as a new run for that comment. A comment written during the work does not; it stays new for the review loop. Only for such tickets are the events of `spec` and `build` read, so the comments that wait there do not fill the window of 1000 new events (`test/dispatch.test.ts`, "the work on a routed ticket").
 
 A run that the watcher stopped is continued once at its next start, for the same event. So is a run of a process that was killed: a pass that finds runs recorded as running that no process holds ends them as left behind first, so they hold no place, and then continues them (`test/dispatch.test.ts`, "a run left behind by a killed process").
 
@@ -52,6 +58,10 @@ Lines for runs, without a text of the ticket or of an agent:
 | out | `github.com/acme/webshop #12: triage ended: bugfix chosen, by triage` (or `by label`, `by rule`, `by default`) |
 | out | `github.com/acme/webshop #12: bugfix ended: succeeded` (or `failed`, `cancelled (stopped)`) |
 | err | `github.com/acme/webshop #12: triage failed. <the reason>`: the factory's own reason, or the first line of the engine's message |
+| err | `github.com/acme/webshop #12: bugfix failed. <the reason>` (or `interrupted. It reached the time limit.`): the first line of the engine's message |
+| err | `github.com/acme/webshop #12: bugfix refused: files wait for your approval. See it, and approve it, with: wozka approve github.com/acme/webshop` |
+| err | `github.com/acme/webshop #12: bugfix succeeded, but the ticket did not reach review: no pull request that is ready for review was opened.` |
+| err | `Ticket 12 of github.com/acme/webshop: the notice that the work did not finish could not be posted. <why>` (or `the notice that files wait for approval`) |
 | err | `github.com/acme/webshop #12: nothing was started. <what the engine refused, and what to do>` |
 
 Ctrl-C, SIGTERM or SIGHUP ends the runs too: the watcher starts no more, the engine stops the runs it holds, and the watcher ends with code 0 once each is recorded as cancelled (`test/watch.test.ts`, "Ctrl-C during a triage"). A line names the tickets it waits for. A second signal ends the watcher at once, with code 128 plus the signal's number (130 for Ctrl-C): its runs stay recorded as running, and the next start ends them as left behind and continues them (`test/watch.test.ts`, "a second Ctrl-C").

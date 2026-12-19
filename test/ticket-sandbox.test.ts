@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import pins from '../pins.json';
 import { runSbx } from '../src/sbx.ts';
 import { EXTRAS_FILE } from '../src/sandbox/extras.ts';
-import { endTriage, findPlace, openTriage, sweep, useSandbox } from '../src/sandbox/ticket-sandbox.ts';
+import { endTriage, findPlace, openTriage, sweep, updateTicket, useSandbox } from '../src/sandbox/ticket-sandbox.ts';
 import { approve } from '../src/state/approvals.ts';
 import { openStore } from '../src/state/store.ts';
 import { moveTicket } from '../src/state/tickets.ts';
@@ -417,6 +417,19 @@ describe('tools', () => {
     expect(await at.sbx.sandboxes()).toEqual([at.name()]);
     expect(await shown(at, 'node')).toBe('v22');
     expect(readFileSync(join(at.folder(), 'work.ts'), 'utf8')).toBe('work');
+  });
+
+  test('a worktree whose merge waits: the next run reads the latest base branch too', async () => {
+    const at = await withTools({ ...FILES, 'src/cart.ts': 'one\n' });
+    await at.open();
+    writeFiles(at.folder(), { 'src/cart.ts': 'mine\n' });
+    await at.git().text(['commit', '--quiet', '--all', '--message', 'work'], { author: AUTHOR });
+    await commit(at.upstream.dir, { 'src/cart.ts': 'theirs\n' });
+    expect(await updateTicket(at.options, TICKET, AUTHOR, { leaveConflict: true })).toMatchObject({ result: 'conflict', waiting: true });
+    expect(findWorktree(at.store, TICKET)?.state).toBe('merging');
+    await commit(at.upstream.dir, { '.nvmrc': '22' });
+    await at.open();
+    expect(await shown(at, 'node')).toBe('v22');
   });
 
   test("a stack that only the ticket's branch has does not count", async () => {

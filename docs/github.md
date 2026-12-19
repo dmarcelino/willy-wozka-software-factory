@@ -87,10 +87,11 @@ The step `status` also reads, and writes only the Status of the ticket's own iss
 | Function | Does | Result |
 |---|---|---|
 | `commitWork` | Commits what changed in the worktree: [worktrees.md](worktrees.md#commit-and-push) | `committed` or `nothing` |
+| `updateWork` | Merges the latest base branch into the ticket's branch, leaves a conflict for an agent, and writes the change for the review into `.wozka/in/`: [workflows.md](workflows.md#what-the-agent-reads) | `current`, `updated` or `conflict` with `files` |
 | `pushWork` | Pushes the ticket's branch | `pushed`, `current` or `moved` |
-| `openPullRequest` | Opens a pull request from the ticket's branch to its base branch. When there is an open one, returns that one as it is | `number`, `url`, `created` |
+| `openPullRequest` | Opens a pull request from the ticket's branch to its base branch. When there is an open one, returns that one as it is. One that is no draft moves the ticket from `build` to `review` | `number`, `url`, `created` |
 | `postComment` | Comments on the issue of the ticket, or on its open pull request | `id` |
-| `moveStatus` | Moves the Status of the ticket's issue on its Projects: [ticket statuses](#ticket-statuses) | per Project, `result` |
+| `moveStatus` | Moves the Status of the ticket's issue on its Projects: [ticket statuses](#ticket-statuses). At `started` also the ticket from `spec` to `build` | per Project, `result` |
 
 Workflows call them as a command: [sandboxes.md](sandboxes.md#steps-for-github). From code:
 
@@ -130,6 +131,7 @@ A workflow calls `wozka host-step status --to started` when it starts executing 
 - **Only the ticket's own issue.** The issue comes from the factory's records, and the names from your machine configuration. Nothing in the worktree, the repo or what an agent wrote chooses the issue, the Project or the status. An item in GitHub's answer that holds another issue is left alone and named (`other-issue`).
 - **When a call fails**, the step fails and names the Project. What was moved before stays moved; repeat the step for the rest.
 - Only tickets that are GitHub issues. For a pull request handed to the factory as its ticket, and for a ticket in Jira, the step sends nothing and says `not-an-issue`; Jira comes later.
+- **The factory's own stage follows.** After `started`, also when nothing fits or the ticket is no issue, the ticket moves from `spec` to `build` in the factory's records; after a move that failed it does not. When `pull-request` has opened or found a pull request that is no draft on GitHub, it moves the ticket from `build` to `review`, in the same transaction that records the pull request. A draft leaves it in `build` until the step finds it marked ready. Neither ever moves a ticket back: [workflows.md](workflows.md#the-stage). Tests: `test/ticket-work.test.ts`, "the stage of a ticket at work".
 
 **The right "Projects: Read and write"** is the token's only right that reaches beyond the repo: GitHub grants it per organization, so the token can then change every Project of that organization that your account can change. Add it only if you want statuses moved. Without it, GitHub is expected not to show the token the issue's Projects, either by leaving them out or by refusing the whole list; the step then says that the issue is on no Project the token can see, with what GitHub said (`refused`), moves nothing, and succeeds.
 

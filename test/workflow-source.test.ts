@@ -74,7 +74,7 @@ describe('built-in and the developer\'s own', () => {
   test('every workflow the factory comes with passes the check', () => {
     const { layout, run } = ready();
     writeSource(layout, run);
-    expect(Object.keys(BUILT_IN.workflows)).toContain('triage.yaml');
+    expect(Object.keys(BUILT_IN.workflows).sort()).toEqual(['bugfix.yaml', 'triage.yaml', 'trivial.yaml']);
     for (const file of Object.keys(BUILT_IN.workflows)) checkWorkflow(run, file.replace(/\.yaml$/, ''));
   });
 
@@ -90,6 +90,31 @@ describe('built-in and the developer\'s own', () => {
     writeSource(own.layout, own.run);
     expect(readFileSync(join(own.archon, 'workflows', 'triage.yaml'), 'utf8')).toBe(workflow('triage', 'The developer triages.'));
     checkWorkflow(own.run, 'triage');
+  });
+});
+
+describe('the workflows for a ticket\'s work', () => {
+  test('triage can choose bugfix and trivial, each with its description, on a machine with no workflows of its own', () => {
+    const { layout, run } = ready();
+    writeSource(layout, run);
+    expect(listedWorkflows(run)).toEqual([
+      { name: 'bugfix', description: expect.stringMatching(/^Use this when the ticket reports something that does not work/) },
+      { name: 'trivial', description: expect.stringMatching(/^Use this when the ticket asks for a small, clear change/) },
+    ]);
+  });
+
+  test('their commands are there, and the developer\'s bugfix.yaml replaces the factory\'s', () => {
+    const { layout, run, archon } = ready();
+    writeSource(layout, run);
+    expect(list(join(archon, 'commands'))).toEqual(['bugfix.md', 'review-change.md', 'triage.md', 'trivial.md']);
+    const own = ready();
+    mkdirSync(own.layout.workflows, { recursive: true });
+    writeFileSync(join(own.layout.workflows, 'bugfix.yaml'), `${workflow('bugfix', 'The developer fixes it.')}description: For our bugs.\ntags: [ticket]\n`);
+    writeSource(own.layout, own.run);
+    expect(readFileSync(join(own.archon, 'workflows', 'bugfix.yaml'), 'utf8')).toContain('The developer fixes it.');
+    checkWorkflow(own.run, 'bugfix');
+    // Listed once, with the developer's description.
+    expect(listedWorkflows(own.run).filter(({ name }) => name === 'bugfix')).toEqual([{ name: 'bugfix', description: 'For our bugs.' }]);
   });
 });
 

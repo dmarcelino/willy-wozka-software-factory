@@ -178,7 +178,7 @@ A secret for a site needs a name in upper case and at least 8 characters. It wor
 
 ## Steps for GitHub
 
-A workflow commits, pushes, opens the pull request, comments and moves the ticket's status with the factory's own program. It finds the ticket by the folder it runs in. An agent writes the texts, and never the command:
+A workflow commits, merges the base branch, pushes, opens the pull request, comments and moves the ticket's status with the factory's own program. It finds the ticket by the folder it runs in. An agent writes the texts, and never the command:
 
 ```yaml
 name: example
@@ -203,18 +203,20 @@ nodes:
 
 | Step | Prints as JSON |
 |---|---|
-| `commit --text <file>` | `result`: `committed` or `nothing`. With the first also `commit` |
+| `commit --text <file>` | `result`: `committed` or `nothing`. With the first also `commit`. While a merge of `update` waits, the commit is that merge, refused while a file still holds conflict markers; without the file its message is `Merge branch '<base>' into <branch>` |
+| `update` | `result`: `current`, `updated` or `conflict`, and with `conflict` the `files`. Merges the latest base branch into the ticket's branch, as `wozka update` does, but leaves a conflict in the worktree for an agent to resolve, and succeeds. Writes `.wozka/in/change.diff`, the ticket's change against that base, and with a conflict `.wozka/in/conflict.json`: [workflows.md](workflows.md#what-the-agent-reads) |
 | `push` | `result`: `pushed`, `current` or `moved`, and `commit` |
-| `pull-request --text <file> [--draft]` | `number`, `url`, and `created`: false when there was an open one already. That one is not changed |
+| `pull-request --text <file> [--draft]` | `number`, `url`, and `created`: false when there was an open one already. That one is not changed. One that is no draft on GitHub moves the ticket from `build` to `review` |
 | `comment --text <file> [--pull-request]` | `id`. On the issue of the ticket, or on its pull request |
-| `status --to started\|review` | `moment`, `looked` (the status names), and per Project of the issue `title`, `url`, `result` and the statuses `from` and `to`; or `nothing` with why. Call it with `started` when the workflow starts executing the spec, and with `review` once it opened the code pull request: [github.md](github.md#ticket-statuses) |
+| `status --to started\|review` | `moment`, `looked` (the status names), and per Project of the issue `title`, `url`, `result` and the statuses `from` and `to`; or `nothing` with why. Call it with `started` when the workflow starts executing the spec, and with `review` once it opened the code pull request: [github.md](github.md#ticket-statuses). `started` also moves the ticket from `spec` to `build`, when the moves on the Projects did not fail |
 
 - A step that is refused ends with exit code 1 and says why, and so does a push with `moved`. Archon then does not run the steps that depend on it.
+- `.wozka/in/` is the factory's input to the agents. It is not committed, and no step reads it back.
 - A text has to be directly in `.wozka/out/`, as a plain file in UTF-8 of at most 10 MB. A link is refused. The file is removed once its step has succeeded, so that no later step posts it again.
 - **Put nothing an agent wrote into a command**, also not between quotes. Name the file.
 - The ticket, its branch and its repo come from the factory's records. No option names another one.
 - Every step refuses to run from a triage's copy, which is not the worktree of a ticket, and does nothing (`test/host-steps.test.ts`, "escape: a triage that reaches for a host step").
-- Whoever starts Archon names the author of the commits, as `author` of `ArchonPlace` in `src/archon.ts`. Without one, `commit` is refused. `gitLfs` there is the path of `git-lfs`, which repos with Git LFS need: Archon does not have your `PATH`.
+- Whoever starts Archon names the author of the commits, as `author` of `ArchonPlace` in `src/archon.ts`. Without one, `commit` and `update` are refused. `gitLfs` there is the path of `git-lfs`, which repos with Git LFS need: Archon does not have your `PATH`.
 
 ## `wozka shell`
 

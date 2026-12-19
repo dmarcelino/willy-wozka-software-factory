@@ -1,7 +1,7 @@
 // Which events start which runs (spec ticket-dispatch), with the poller, the engine on the stand-ins and triage, as
 // `wozka watch` runs them after each pass. People: ana is the developer, bob can not start work.
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { DEFAULT_LIMITS } from '../src/config/machine.ts';
 import { Dispatcher } from '../src/dispatch/dispatch.ts';
 import { ArchonEngine } from '../src/engine/archon-engine.ts';
@@ -13,7 +13,10 @@ import { admitRun } from '../src/state/admission.ts';
 import { findSandbox } from '../src/state/sandboxes.ts';
 import { findTicket, type Ref } from '../src/state/tickets.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
+import { NOT_APPROVED_COMMENT } from '../src/triage/notices.ts';
+import { WORK_FAILED_COMMENT } from '../src/work/notices.ts';
 import { TOKEN } from './stand-in-github.ts';
+import { commit } from './git-repos.ts';
 import { REPO } from './ticket-factory.ts';
 import { triageAt, until } from './triage-at.ts';
 
@@ -280,5 +283,168 @@ describe('runs end with the watcher', () => {
     expect(at.workflows(ref)).toEqual([{ workflow: 'triage', state: 'cancelled' }, { workflow: 'triage', state: 'succeeded' }]);
     expect(latestRun(at.store, ref)).toMatchObject({ continues: 1, routedTo: 'bugfix' });
     expect(findTicket(at.store, ref)?.stage).toBe('spec');
+  });
+});
+
+describe('the work on a routed ticket', () => {
+  /** Ticket routed to bugfix by triage, and its first run of bugfix ended with the step given. */
+  async function worked(step: string) {
+    const at = await dispatchAt();
+    at.answerWith('bugfix');
+    const made = at.issue();
+    at.gitHub.act.label(made.number, 'wozka', 'ana');
+    await at.pass();
+    at.step('bugfix', step);
+    await at.pass();
+    const at12 = `${REPO} #${made.number}`;
+    const failedNotices = () => at.comments(made.number).filter(body => body.startsWith(WORK_FAILED_COMMENT));
+    return { ...at, ...made, at12, failedNotices };
+  }
+
+  test('every run for work gets the ticket in .wozka/in/ticket.json, with the workflow and how it was chosen', async () => {
+    const at = await dispatchAt();
+    at.answerWith('bugfix');
+    const { number } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.pass();
+    at.step('bugfix', `cp .wozka/in/ticket.json "${at.mark('ticket')}"`);
+    await at.pass();
+    expect(JSON.parse(readFileSync(at.mark('ticket'), 'utf8'))).toMatchObject({
+      ticket: { repo: REPO, number }, title: 'Cart total wrong', text: 'The total is off by one.', workflow: { name: 'bugfix', by: 'triage' },
+    });
+  });
+
+  test('a failed run: said with the workflow and why, the issue told once, and nothing starts by itself', async () => {
+    const at = await worked('echo left > left.txt; exit 1');
+    expect(at.workflows(at.ref).map(({ workflow, state }) => `${workflow} ${state}`)).toEqual(['triage succeeded', 'bugfix failed']);
+    expect(at.out.at(-1)).toBe(`${at.at12}: bugfix ended: failed`);
+    expect(at.err.filter(line => line.startsWith(`${at.at12}: bugfix failed. `))).toHaveLength(1);
+    expect(at.failedNotices()).toHaveLength(1);
+    // The factory's own comment starts nothing, and nothing is tried again.
+    await at.pass();
+    await at.pass();
+    expect(at.workflows(at.ref)).toHaveLength(2);
+    expect(at.failedNotices()).toHaveLength(1);
+  });
+
+  test('a notice that GitHub refused is posted at a later pass, once', async () => {
+    const at = await dispatchAt();
+    at.answerWith('bugfix');
+    const made = at.issue();
+    at.gitHub.act.label(made.number, 'wozka', 'ana');
+    await at.pass();
+    at.gitHub.intercept = request => (request.method === 'POST' && /\/issues\/\d+\/comments$/.test(new URL(request.url).pathname) ? Response.json({ message: 'Server Error' }, { status: 500 }) : undefined);
+    at.step('bugfix', 'exit 1');
+    await at.pass();
+    const notices = () => at.comments(made.number).filter(body => body.startsWith(WORK_FAILED_COMMENT));
+    expect(notices()).toEqual([]);
+    expect(at.err.filter(line => line.includes('the notice that the work did not finish could not be posted'))).toHaveLength(1);
+    await at.pass();
+    expect(at.err.filter(line => line.includes('the notice that the work did not finish could not be posted'))).toHaveLength(1);
+    at.gitHub.intercept = undefined;
+    await at.pass();
+    await at.pass();
+    expect(notices()).toHaveLength(1);
+    expect(at.workflows(made.ref).map(({ workflow, state }) => `${workflow} ${state}`)).toEqual(['triage succeeded', 'bugfix failed']);
+  });
+
+  test('refused for files that wait for approval: told once, and after the approval a comment starts it again', async () => {
+    const at = await dispatchAt();
+    at.answerWith('bugfix');
+    const made = at.issue();
+    at.gitHub.act.label(made.number, 'wozka', 'ana');
+    await at.pass();
+    await commit(at.at.upstream.dir, { '.archon/config.yaml': 'env: {}\n' });
+    await at.publish();
+    at.step('bugfix', 'echo done');
+    await at.pass();
+    const states = () => at.workflows(made.ref).map(({ workflow, state }) => `${workflow} ${state}`);
+    expect(states()).toEqual(['triage succeeded', 'bugfix refused']);
+    expect(at.comments(made.number).filter(body => body.startsWith(NOT_APPROVED_COMMENT))).toHaveLength(1);
+    expect(at.err.filter(line => line.startsWith(`${REPO} #${made.number}: bugfix refused: files wait for your approval. See it, and approve it, with: wozka approve ${REPO}`))).toHaveLength(1);
+    await at.pass();
+    expect(states()).toHaveLength(2);
+    await at.at.approveBase();
+    at.gitHub.act.comment(made.number, 'Approved now', 'ana');
+    await at.pass();
+    expect(states()).toEqual(['triage succeeded', 'bugfix refused', 'bugfix succeeded']);
+  });
+
+  test('a comment of someone who cannot start work starts nothing', async () => {
+    const at = await worked('exit 1');
+    at.gitHub.act.comment(at.number, 'try again', 'bob');
+    await at.pass();
+    expect(at.workflows(at.ref)).toHaveLength(2);
+  });
+
+  test('two comments of the developer: one run of the routed workflow, in the same worktree, and both events done', async () => {
+    const at = await worked('echo left > left.txt; exit 1');
+    const folder = findWorktree(at.store, at.ref)!.folder;
+    at.gitHub.act.comment(at.number, 'try again', 'ana');
+    at.gitHub.act.comment(at.number, 'please', 'ana');
+    at.step('bugfix', `cat left.txt > "${at.mark('left')}"`);
+    await at.pass();
+    expect(at.workflows(at.ref).map(({ workflow, state }) => `${workflow} ${state}`)).toEqual(['triage succeeded', 'bugfix failed', 'bugfix succeeded']);
+    expect(latestRun(at.store, at.ref)).toMatchObject({ continues: null, event: eventsOf(at.store, at.ref).filter(({ kind }) => kind === 'comment').at(-1)!.id });
+    expect(eventsOf(at.store, at.ref).filter(({ kind }) => kind === 'comment').map(({ state }) => state)).toEqual(['done', 'done']);
+    expect(findWorktree(at.store, at.ref)!.folder).toBe(folder);
+    expect(readFileSync(at.mark('left'), 'utf8')).toBe('left\n');
+  });
+
+  test('a comment during the work: nothing more starts, and the event stays new', async () => {
+    const at = await worked('exit 1');
+    at.step('bugfix', `touch "${at.mark('working')}"; while [ ! -f "${at.mark('go')}" ]; do sleep 0.1; done; exit 1`);
+    at.gitHub.act.comment(at.number, 'try again', 'ana');
+    await at.start();
+    await until(() => existsSync(at.mark('working')));
+    at.gitHub.act.comment(at.number, 'Also the checkout', 'ana');
+    await at.start();
+    expect(at.workflows(at.ref).map(({ state }) => state)).toEqual(['succeeded', 'failed', 'running']);
+    writeFileSync(at.mark('go'), '');
+    await at.dispatcher.settled();
+    expect(eventsOf(at.store, at.ref).at(-1)).toMatchObject({ kind: 'comment', state: 'new' });
+    // Recorded before that run failed: it does not start the work again, and the second failure is told too.
+    await at.pass();
+    expect(at.workflows(at.ref).map(({ state }) => state)).toEqual(['succeeded', 'failed', 'failed']);
+    expect(at.failedNotices()).toHaveLength(2);
+  });
+
+  test('a run that succeeded without reaching review: said, and nothing is posted', async () => {
+    const at = await worked('echo done');
+    expect(at.err).toContain(`${at.at12}: bugfix succeeded, but the ticket did not reach review: no pull request that is ready for review was opened.`);
+    expect(at.failedNotices()).toEqual([]);
+  });
+
+  test('a thousand events of other kinds after the failure do not hide a comment that starts it again, and stay new', async () => {
+    const at = await worked('exit 1');
+    await Bun.sleep(5);
+    const ana = at.gitHub.people.get('ana')!.id;
+    for (let n = 0; n < 1_000; n++) {
+      recordEvent(at.store, { tracker: REPO, key: `triggered-${90_000 + n}`, ticket: at.ref, thread: at.ref.key, kind: 'triggered', actor: ana, happenedAt: at.gitHub.now(), via: 'label' });
+    }
+    at.gitHub.act.comment(at.number, 'try again', 'ana');
+    at.step('bugfix', 'exit 1');
+    await at.pass();
+    expect(at.workflows(at.ref).map(({ workflow, state }) => `${workflow} ${state}`)).toEqual(['triage succeeded', 'bugfix failed', 'bugfix failed']);
+    expect(new Set(eventsOf(at.store, at.ref).filter(({ key }) => key.startsWith('triggered-')).map(({ state }) => state))).toEqual(new Set(['new']));
+  });
+
+  test('a ticket in build with a thousand comments that wait does not hide a new trigger of another ticket', async () => {
+    const at = await dispatchAt();
+    at.answerWith('bugfix');
+    const routed = at.issue();
+    at.gitHub.act.label(routed.number, 'wozka', 'ana');
+    await at.pass();
+    await at.pass();
+    at.store.transaction(db => db.run("UPDATE ticket SET stage = 'build' WHERE key = ?", [routed.ref.key]));
+    const ana = at.gitHub.people.get('ana')!.id;
+    for (let n = 0; n < 1_000; n++) {
+      recordEvent(at.store, { tracker: REPO, key: `comment-${90_000 + n}`, ticket: routed.ref, thread: routed.ref.key, kind: 'comment', actor: ana, happenedAt: at.gitHub.now(), via: 'comment', comment: `comment-${90_000 + n}` });
+    }
+    const { number, ref } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.pass();
+    expect(at.workflows(ref).map(({ workflow }) => workflow)).toEqual(['triage']);
+    expect(at.workflows(routed.ref)).toHaveLength(2);
   });
 });

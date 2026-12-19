@@ -6,14 +6,16 @@ import { macKeychain } from '../keychain.ts';
 import { type AgentFile, MissingFile, readAgentFile, removeAgentFile } from '../outgoing/agent-file.ts';
 import { assertNoSecret, type KnownSecrets, secretsIn } from '../outgoing/secrets.ts';
 import { Outgoing } from '../outgoing/text.ts';
-import { type SandboxOptions, type Work, withWork } from '../sandbox/ticket-sandbox.ts';
+import { type SandboxOptions, updateWithin, type Work, withWork } from '../sandbox/ticket-sandbox.ts';
 import { commentOf } from '../poller/items.ts';
 import { isApprovalText, UNSURE_AFTER_MS, UNSURE_BEFORE_MS } from '../poller/rules.ts';
 import { claimNotice, Paused, pauseOf } from '../state/breaker.ts';
 import { type Announcement, announceComment, confirmComment, isOwnIn, pendingAnnouncements, seenUnconfirmed, withdrawComment } from '../state/comments.ts';
-import { findThread, recordThread } from '../state/threads.ts';
-import type { Ref } from '../state/tickets.ts';
-import { type CommitResult, commitWorktree, hasChanges } from '../worktree/commit.ts';
+import { findThread, recordThreadIn } from '../state/threads.ts';
+import { moveTicket, moveTicketIn, type Ref } from '../state/tickets.ts';
+import { CHANGE_FILE, CONFLICT_FILE, writeInputFile } from '../work/input.ts';
+import { Clone } from '../worktree/clone.ts';
+import { type CommitResult, commitWorktree, hasChanges, mergeIsWaiting } from '../worktree/commit.ts';
 import { type PushResult, pushWorktree } from '../worktree/push.ts';
 import { visible } from '../visible.ts';
 import { decide, type ProjectResult, type StatusResult } from './status.ts';
@@ -30,20 +32,53 @@ export interface HostStepOptions extends SandboxOptions {
 
 /** Commits what changed in the worktree. The text holds the message. */
 export async function commitWork(options: HostStepOptions, ticket: Ref, { author, text: name }: { author: Author; text: string }): Promise<CommitResult> {
-  return await step(options, ticket, async ({ folder }, secrets) => {
-    let file: AgentFile;
+  return await step(options, ticket, async ({ folder, branch, base }, secrets) => {
+    let file: AgentFile | undefined;
     try {
       file = readAgentFile(folder, name);
     } catch (error) {
+      if (!(error instanceof MissingFile)) throw error;
       // Gone with the commit, when the step was killed at its very end and is repeated.
-      if (error instanceof MissingFile && !(await hasChanges({ ...options, onStep: undefined }, ticket))) return { result: 'nothing' };
-      throw error;
+      if (!(await hasChanges({ ...options, onStep: undefined }, ticket))) return { result: 'nothing' };
+      // A merge that waits has a message of the factory's when the agent wrote none.
+      if (!mergeIsWaiting(options.store, ticket)) throw error;
     }
-    const message = Outgoing.message(file.text);
+    const message = Outgoing.message(file?.text ?? `Merge branch '${base}' into ${branch}`);
     assertNoSecret(secrets, message, name);
     const result = await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message, secrets });
-    file.remove();
+    file?.remove();
     return result;
+  });
+}
+
+/** What the step `update` prints. `files` only for a conflict, which then waits in the worktree for an agent. */
+export interface UpdateStepResult {
+  result: 'current' | 'updated' | 'conflict';
+  files?: string[] | undefined;
+}
+
+/** The change of a ticket against its base is cut at this many bytes, with a note. */
+export const CHANGE_BYTES = 1_000_000;
+
+/**
+ * Merges the latest base branch into the ticket's branch, and leaves a conflict in the worktree for an agent. Then writes
+ * the ticket's change against that base into `.wozka/in/`, and on a conflict the conflicting files: docs/workflows.md.
+ * Takes no text of an agent's. Throws a `NotApproved` when the merge brought content the developer has not approved.
+ */
+export async function updateWork(options: HostStepOptions, ticket: Ref, { author }: { author: Author }): Promise<UpdateStepResult> {
+  return await step(options, ticket, async ({ folder, repo, branch, base }) => {
+    await gitHubFor(options, repo).checkToken();
+    const update = await updateWithin(options, ticket, author, { leaveConflict: true });
+    const change = await Clone.use(options.layout, repo, options, async clone => {
+      const [theirs, ours] = [await clone.fetched(base), await clone.commitOf(`refs/heads/${branch}`)];
+      // The factory's own git, from its clone: no program of the repo's runs for a diff.
+      return await clone.git.text(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', `${theirs}...${ours}`]);
+    });
+    const cut = Buffer.byteLength(change) > CHANGE_BYTES;
+    writeInputFile(folder, CHANGE_FILE, cut ? `${Buffer.from(change).subarray(0, CHANGE_BYTES).toString('utf8')}\n\n[The change was cut at ${CHANGE_BYTES} bytes.]\n` : change);
+    if (update.result !== 'conflict') return { result: update.result };
+    writeInputFile(folder, CONFLICT_FILE, `${JSON.stringify({ files: update.files }, null, 2)}\n`);
+    return { result: 'conflict', files: update.files };
   });
 }
 
@@ -68,9 +103,9 @@ export async function openPullRequest(options: HostStepOptions, ticket: Ref, { t
     const open = await gitHub.openPullRequest(branch, base);
     // Before the text is read: it is gone when the step was killed at its very end and is repeated.
     if (open !== undefined) {
-      const { answeredAt, ...found } = open;
+      const { answeredAt, draft: _, ...found } = open;
       // From GitHub's time of this answer on: what happened in it before starts nothing.
-      recordThread(options.store, { tracker: repo, key: String(open.number) }, ticket, 'pull-request', answeredAt ?? secondOf(Date.now()));
+      recordPullRequest(options, ticket, { repo, number: open.number, at: answeredAt, draft: open.draft === true });
       removeAgentFile(folder, name);
       return { ...found, created: false };
     }
@@ -82,10 +117,21 @@ export async function openPullRequest(options: HostStepOptions, ticket: Ref, { t
     for (const part of [title, text]) assertNoSecret(secrets, part, name);
     const made = await gitHub.createPullRequest({ branch, base, title, text, draft });
     // So that the poller follows its comments, reviews, merge and close. Killed before this, the repeated step finds it.
-    const { answeredAt, ...opened } = made;
-    recordThread(options.store, { tracker: repo, key: String(made.number) }, ticket, 'pull-request', answeredAt ?? secondOf(Date.now()));
+    const { answeredAt, draft: _, ...opened } = made;
+    recordPullRequest(options, ticket, { repo, number: made.number, at: answeredAt, draft });
     file.remove();
     return { ...opened, created: true };
+  });
+}
+
+/**
+ * Records the pull request as a thread of the ticket, and moves the ticket from `build` to `review` in the same
+ * transaction, unless it is a draft: docs/workflows.md.
+ */
+function recordPullRequest({ store }: HostStepOptions, ticket: Ref, { repo, number, at, draft }: { repo: string; number: number; at: string | undefined; draft: boolean }): void {
+  store.transaction(db => {
+    recordThreadIn(db, { tracker: repo, key: String(number) }, ticket, 'pull-request', at ?? secondOf(Date.now()));
+    if (!draft) moveTicketIn(db, ticket, 'build', 'review');
   });
 }
 
@@ -208,6 +254,13 @@ async function firstPosted(options: HostStepOptions, gitHub: GitHub, { thread, f
  * or of an agent. Posts no comment. Throws when a call fails; what was moved before stays moved.
  */
 export async function moveStatus(options: HostStepOptions, ticket: Ref, moment: Moment): Promise<StatusResult> {
+  const result = await moveOnProjects(options, ticket, moment);
+  // Whatever the Projects had: the factory's own stage follows the moment. Only after the moves did not fail.
+  if (moment === 'started') moveTicket(options.store, ticket, 'spec', 'build');
+  return result;
+}
+
+async function moveOnProjects(options: HostStepOptions, ticket: Ref, moment: Moment): Promise<StatusResult> {
   return await step(options, ticket, async () => {
     // A pull request handed to the factory is a ticket with the same kind of key; the poller records which it is.
     const issue = /^github\.com\/[^/]+\/[^/]+$/.test(ticket.tracker) && /^[1-9]\d*$/.test(ticket.key) && findThread(options.store, ticket)?.kind !== 'pull-request';

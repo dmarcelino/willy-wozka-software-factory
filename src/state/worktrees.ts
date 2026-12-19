@@ -2,8 +2,11 @@ import type { Database } from 'bun:sqlite';
 import { now, type Store } from './store.ts';
 import { type Ref, ticketId } from './tickets.ts';
 
-/** What the factory is doing with a worktree. In any state but `ready`, that has to be finished or undone first. */
-const STATES = ['creating', 'ready', 'updating', 'removing'] as const;
+/**
+ * What the factory is doing with a worktree. In any state but `ready`, that has to be finished or undone first, except
+ * `merging`: a merge with a conflict that waits for an agent to resolve it, and for its commit, within one run.
+ */
+const STATES = ['creating', 'ready', 'updating', 'merging', 'removing'] as const;
 export type WorktreeState = (typeof STATES)[number];
 
 export interface WorktreeRecord {

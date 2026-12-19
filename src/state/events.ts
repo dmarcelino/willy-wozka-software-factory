@@ -85,6 +85,25 @@ export function newEvents(store: Store, limit = 100, stages?: readonly Stage[]):
   return store.transaction(db => select(db, `WHERE event.state = 'new'${of} ORDER BY event.id LIMIT ?`, [...(stages ?? []), limit]));
 }
 
+/**
+ * The new comments of tickets in `spec` or `build` whose latest run is a run for work that failed, reached its time
+ * limit or was refused for files that wait for approval, recorded after that run ended: what can start that work again (docs/poller.md, "Runs"). Oldest first. The
+ * other events of those tickets, and the events of other tickets in those stages, wait for later steps, and do not fill
+ * the window.
+ */
+export function newCommentsAfterFailedWork(store: Store, limit: number, triage: string): RecordedEvent[] {
+  return store.transaction(db =>
+    select(
+      db,
+      `JOIN run ON run.id = (SELECT max(o.id) FROM run o WHERE o.ticket_id = ticket.id)
+       WHERE event.state = 'new' AND event.kind = 'comment' AND ticket.stage IN ('spec', 'build') AND run.workflow != ?
+         AND (run.state = 'failed' OR (run.state = 'interrupted' AND run.reason = 'time-limit') OR (run.state = 'refused' AND run.reason = 'not-approved')) AND event.recorded_at > run.ended_at
+       ORDER BY event.id LIMIT ?`,
+      [triage, limit]
+    )
+  );
+}
+
 /** All events of a ticket, oldest first. */
 export function eventsOf(store: Store, ticket: Ref): RecordedEvent[] {
   return store.transaction(db => select(db, 'WHERE event.ticket_id = ? ORDER BY event.id', [ticketId(db, ticket)]));

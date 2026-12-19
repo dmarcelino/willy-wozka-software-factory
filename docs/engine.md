@@ -51,12 +51,20 @@ Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paus
 6. Check the GitHub token of the repo.
 7. Write the folder of the run and check the workflow (see [The workflows of a run](#the-workflows-of-a-run)).
 8. Take the ticket's lock, refuse when an update began or a signal came meanwhile, and admit the run. The admission checks the event, the pause and `parallel`, and records the run, all in one transaction of the [state](state.md).
-9. Open the ticket's sandbox and worktree, and run Archon in the foreground: `workflow run <name> --cwd <worktree> --no-worktree --workflow-source <folder of the run>`. A triage opens its triage sandbox in their place, and adds `--folder`: its copy has no `.git`, and Archon runs in a folder that is no git repository only as a project of the kind `folder`. [A triage start](#a-triage-start).
+9. Open the ticket's sandbox and worktree, call the request's `prepare` when it has one ([below](#what-a-run-for-work-is-given)), and run Archon in the foreground: `workflow run <name> --cwd <worktree> --no-worktree --workflow-source <folder of the run>`. A triage opens its triage sandbox in their place, and adds `--folder`: its copy has no `.git`, and Archon runs in a folder that is no git repository only as a project of the kind `folder`. [A triage start](#a-triage-start).
 10. Check the worktree after the run, record the outcome while the lock is still held, and remove the folder of the run.
 
 Steps 1 to 7 refuse with an `EngineRefused`, and nothing is counted. From step 8 on, every start has a record.
 
 Archon gets only the factory's own environment, the place of `git-lfs` and `sbx`, and the `author` of `config.yaml` for a host step that commits. Nothing else of yours reaches it. Without an `author`, a run starts, and a step that commits fails with a message that names the key. Tests: "what every run gets".
+
+## What a run for work is given
+
+```ts
+await engine.start({ event, workflow: 'bugfix', wish, prepare: worktree => prepareWork(options, ticket, worktree.folder, 'bugfix') });
+```
+
+`prepare` gets the opened worktree after `openTicket`, with the sandbox stopped, and before Archon starts. It writes what the run's agents read; the dispatcher writes the ticket into `.wozka/in/` with it ([workflows.md](workflows.md#what-the-agent-reads)). What it throws records the run as `failed` with that error, and Archon does not start. Tests: `test/engine.test.ts`, "a prepare for a run for work".
 
 ## A triage start
 

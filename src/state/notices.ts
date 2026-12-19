@@ -6,7 +6,7 @@ import { type RoutedBy, routeIn } from './runs.ts';
 // What the factory told a ticket once, and the route a triage chose: docs/state.md. A notice holds no text, only its
 // kind and a fingerprint of what it was about.
 
-export const NOTICE_KINDS = ['held-back', 'not-approved'] as const;
+export const NOTICE_KINDS = ['held-back', 'not-approved', 'work-failed'] as const;
 export type NoticeKind = (typeof NOTICE_KINDS)[number];
 
 const FINGERPRINT = /^(?:-|[0-9a-f]{64})$/;

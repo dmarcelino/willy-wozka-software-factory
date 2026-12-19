@@ -69,6 +69,8 @@ export async function realFactory(sbx: string, { files = { 'README.md': 'example
     upstream, layout, folder, call,
     open: () => ok('open'),
     update: () => ok('update'),
+    /** Commits what changed in the worktree, as the step `commit` does. */
+    commit: () => ok('commit'),
     /** Ends the ticket and its triage, so that nothing is left. */
     end: async () => {
       await ok('end');

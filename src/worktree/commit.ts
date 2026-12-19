@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, type Stats, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, type Stats, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Author, Git } from '../git.ts';
 import type { Layout } from '../layout.ts';
@@ -9,7 +9,7 @@ import type { Ref } from '../state/tickets.ts';
 import { findWorktree, type WorktreeRecord } from '../state/worktrees.ts';
 import { visibleName } from '../visible.ts';
 import { Clone } from './clone.ts';
-import { assertIn, assertOnBranch, changesIn, existingFolder, recorded, type WorktreeOptions } from './worktrees.ts';
+import { assertIn, assertOnBranch, changesIn, existingFolder, forgetMerge, inFolders, mergeWaits, recorded, waitingMerge, type WorktreeOptions } from './worktrees.ts';
 
 /** The points at which a test can interrupt a commit. */
 export type CommitStep = 'files staged' | 'commit made' | 'index replaced' | 'branch moved';
@@ -30,7 +30,8 @@ export type CommitResult = { result: 'committed'; commit: string } | { result: '
 
 /**
  * Commits what changed in the worktree of a ticket to its branch. Throws, and changes nothing, when that holds something the
- * factory never commits. No program may be running in the ticket's sandbox.
+ * factory never commits. No program may be running in the ticket's sandbox. A merge that waits is committed as a merge,
+ * with the base commit as its second parent, once no conflicting file holds a conflict marker.
  */
 export async function commitWorktree(options: CommitOptions, ticket: Ref, { author, message, secrets }: Commit): Promise<CommitResult> {
   const { layout, store, onStep } = options;
@@ -38,9 +39,16 @@ export async function commitWorktree(options: CommitOptions, ticket: Ref, { auth
   if (author.name.trim() === '' || author.email.trim() === '') throw new Error('A commit needs a name and an email address for its author. Nothing was committed.');
   if (message.text === '') throw new Error('The message of the commit is empty. Nothing was committed.');
   return await Clone.use(layout, repo, options, async clone => {
-    const { folder, worktree, branch, changes } = await toCommit(options, clone, ticket);
+    const { folder, worktree, branch, changes, merge } = await toCommit(options, clone, ticket);
+    if (merge !== undefined) {
+      // The files come from the factory's own records, never from a file an agent can write.
+      const marked = withMarkers(folder, merge.files);
+      if (marked.length > 0) {
+        throw new Error(`These files still hold conflict markers, so nothing was committed and the merge still waits:\n${marked.map(name => `  ${visibleName(name)}`).join('\n')}`);
+      }
+    }
     await assertAllowed(worktree, folder, changes.map(({ name }) => name));
-    if (changes.length === 0) return { result: 'nothing' };
+    if (changes.length === 0 && merge === undefined) return { result: 'nothing' };
 
     const index = join(worktree.dir, 'index');
     const next = join(worktree.dir, 'wozka-index');
@@ -65,16 +73,18 @@ export async function commitWorktree(options: CommitOptions, ticket: Ref, { auth
       const tree = (await worktree.text(['write-tree'], { index: next })).trim();
       onStep?.('files staged');
       const before = await clone.commitOf(branch);
-      if (tree === (await clone.git.text(['rev-parse', '--verify', `${before}^{tree}`])).trim()) {
+      // A merge is made also when its files are those of the branch: its second parent is what counts.
+      if (merge === undefined && tree === (await clone.git.text(['rev-parse', '--verify', `${before}^{tree}`])).trim()) {
         renameSync(next, index);
         return { result: 'nothing' };
       }
       mkdirSync(layout.tmp, { recursive: true, mode: 0o700 });
       writeFileSync(text, `${message.text}\n`, { mode: 0o600 });
-      const commit = (await clone.git.text(['commit-tree', tree, '-p', before, '-F', text], { author })).trim();
+      const parents = merge === undefined ? [before] : [before, merge.theirs];
+      const commit = (await clone.git.text(['commit-tree', tree, ...parents.flatMap(parent => ['-p', parent]), '-F', text], { author })).trim();
       // Without git-lfs, the content itself would be in the commit.
       await clone.usesLfs(commit);
-      const missing = await missingInLfs(clone, commit, [before], await searchCommits(clone, commit, [before], secrets));
+      const missing = await missingInLfs(clone, commit, parents, await searchCommits(clone, commit, parents, secrets));
       // Once it is in a commit, no push would go through any more.
       if (missing.length > 0) throw new Error(`The repo keeps these files in Git LFS, but they hold only a pointer to content that is not there, so nothing was committed:\n${missing.map(name => `  ${visibleName(name)}`).join('\n')}`);
       onStep?.('commit made');
@@ -82,6 +92,7 @@ export async function commitWorktree(options: CommitOptions, ticket: Ref, { auth
       onStep?.('index replaced');
       await clone.git.text(['update-ref', branch, commit, before]);
       onStep?.('branch moved');
+      if (merge !== undefined) await forgetMerge({ store }, clone, ticket, findWorktree(store, ticket)!);
       return { result: 'committed', commit };
     } finally {
       for (const file of [next, text]) rmSync(file, { force: true });
@@ -89,23 +100,46 @@ export async function commitWorktree(options: CommitOptions, ticket: Ref, { auth
   });
 }
 
+/** Whether a merge of the base branch waits for its commit in the ticket's worktree. */
+export function mergeIsWaiting(store: WorktreeOptions['store'], ticket: Ref): boolean {
+  return findWorktree(store, ticket)?.state === 'merging';
+}
+
 /** Whether there is something to commit. Throws for a changed submodule, which the changes do not show. */
 export async function hasChanges(options: CommitOptions, ticket: Ref): Promise<boolean> {
   const { repo } = recorded(ticket, findWorktree(options.store, ticket));
   return await Clone.use(options.layout, repo, options, async clone => {
-    const { folder, worktree, changes } = await toCommit(options, clone, ticket);
+    const { folder, worktree, changes, merge } = await toCommit(options, clone, ticket);
     if (changes.length === 0) await assertAllowed(worktree, folder, []);
-    return changes.length > 0;
+    return changes.length > 0 || merge !== undefined;
   });
 }
 
 async function toCommit(options: CommitOptions, clone: Clone, ticket: Ref) {
-  const known = readyWorktree(clone, ticket, findWorktree(options.store, ticket));
+  const known = readyWorktree(clone, ticket, findWorktree(options.store, ticket), { merging: true });
   const folder = existingFolder(options, ticket, known);
   const worktree = clone.worktree(folder);
   await assertOnBranch(worktree, folder, known.branch);
-  const changes = (await changesIn(worktree, folder)).map(line => ({ name: line.slice(3), gone: line.slice(0, 2).includes('D') }));
-  return { folder, worktree, branch: `refs/heads/${known.branch}`, changes };
+  const merge = await waitingMerge(clone, known);
+  // Killed after the branch moved to the merge: only the state was left.
+  if (merge === undefined && known.state === 'merging') await forgetMerge({ store: options.store }, clone, ticket, known);
+  // While a merge waits, its files are in the index: only what changed after them is the agent's.
+  const lines = (await changesIn(worktree, folder)).filter(line => merge === undefined || line[1] !== ' ');
+  const changes = lines.map(line => ({ name: line.slice(3), gone: line.slice(0, 2).includes('D') }));
+  return { folder, worktree, branch: `refs/heads/${known.branch}`, changes, merge };
+}
+
+/** A line that git writes where a conflict begins or ends. A line of `=======` alone is no sign: Markdown underlines headings with it. */
+const MARKER = /^(?:<{7}|>{7})(?: |\r?$)/m;
+
+/** The text files among these that still hold a conflict marker. A binary file or a link is the agent's word. */
+function withMarkers(folder: string, files: readonly string[]): string[] {
+  return files.filter(name => {
+    const found = lookAt(folder, name);
+    if (found?.isFile() !== true) return false;
+    const content = readFileSync(join(folder, name));
+    return !content.includes(0) && MARKER.test(content.toString('utf8'));
+  });
 }
 
 /**
@@ -125,11 +159,12 @@ export async function missingInLfs(clone: Clone, commit: string, known: readonly
   return [...missing];
 }
 
-/** The record of a worktree that is complete and of this clone. */
-export function readyWorktree(clone: Clone, ticket: Ref, found: WorktreeRecord | undefined): WorktreeRecord {
+/** The record of a worktree that is complete and of this clone. With `merging`, also one in which a merge waits for its commit. */
+export function readyWorktree(clone: Clone, ticket: Ref, found: WorktreeRecord | undefined, { merging = false }: { merging?: boolean } = {}): WorktreeRecord {
   const known = recorded(ticket, found);
   assertIn(clone, ticket, known);
-  if (known.state !== 'ready') throw new Error(`The worktree of ticket ${ticket.key} of ${ticket.tracker} is not complete (${known.state}). The next run finishes that.`);
+  if (known.state === 'merging' && !merging) throw mergeWaits(ticket, 'nothing was pushed');
+  if (known.state !== 'ready' && known.state !== 'merging') throw new Error(`The worktree of ticket ${ticket.key} of ${ticket.tracker} is not complete (${known.state}). The next run finishes that.`);
   return known;
 }
 
@@ -140,11 +175,7 @@ function isThere(folder: string, name: string): boolean {
 }
 
 function lookAt(folder: string, name: string): Stats | undefined {
-  const parts = name.split('/');
-  for (let i = 1; i < parts.length; i++) {
-    if (lstatSync(join(folder, ...parts.slice(0, i)), { throwIfNoEntry: false })?.isDirectory() !== true) return undefined;
-  }
-  return lstatSync(join(folder, name), { throwIfNoEntry: false });
+  return inFolders(folder, name) ? lstatSync(join(folder, name), { throwIfNoEntry: false }) : undefined;
 }
 
 async function assertAllowed(worktree: Git, folder: string, names: readonly string[]): Promise<void> {

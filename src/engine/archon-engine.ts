@@ -139,7 +139,10 @@ export class ArchonEngine implements Engine {
     };
     try {
       if (request.triage === undefined) {
+        const { prepare } = request;
         await duringRun(this.options, ticket, request.wish, async worktree => {
+          // The sandbox is stopped here: `openTicket` leaves it so.
+          await prepare?.(worktree);
           ended = await this.runIn(run!, worktree.folder, workflow, settings.author);
         }, hooks);
       } else {

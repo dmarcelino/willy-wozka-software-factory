@@ -19,6 +19,8 @@ Whatever chose it, the workflow has to be one that can be chosen, or the triage 
 
 A workflow can be chosen when it is tagged `ticket` and has a `description`. The description tells triage when to use it. A workflow without the tag, such as a worker that other workflows start, is never chosen.
 
+The factory comes with two: `bugfix`, for something that does not work as it should, and `trivial`, for a small, clear change that needs no new test of its own. What they do: [workflows.md](workflows.md). A workflow of yours with the same name replaces the factory's.
+
 ```yaml
 name: hotfix
 description: Use this when production is broken and the fix is small.

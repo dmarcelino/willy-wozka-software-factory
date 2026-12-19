@@ -15,7 +15,7 @@ What the factory remembers between runs and restarts is in one SQLite file, `sta
 | `breaker.ts` | The circuit breaker: when each run and each comment of a ticket was counted, whether the ticket is paused and why, the claim on the notice of a pause, and when the last pause ended |
 | `admission.ts` | The check before a run: `admitRun` |
 | `runs.ts` | The runs of the [engine](engine.md): ticket, event, workflow, Archon's id, when each began and ended, how, and whether a cancel was asked. The run each one continues, and for a triage the workflow it chose and how ([triage.md](triage.md)) |
-| `notices.ts` | What the factory told a ticket once: that text is held back, that the repo's files wait for an approval. A kind and a SHA-256, never text. And routing a ticket |
+| `notices.ts` | What the factory told a ticket once: that text is held back, that the repo's files wait for an approval, that a run for work did not finish or was refused for files that wait for approval (the SHA-256 of the run's id). A kind and a SHA-256, never text. And routing a ticket |
 | `store.ts` | Opening the file, its form, and transactions |
 
 It does not hold text of tickets or comments, content of repos, or credentials. Keep it that way: record an id or a SHA-256. `assertSha256` refuses anything else.

@@ -280,6 +280,39 @@ describe('what every run gets', () => {
   });
 });
 
+describe('a prepare for a run for work', () => {
+  test('is called in the opened worktree, with the sandbox stopped, before Archon starts', async () => {
+    const at = await engineAt();
+    at.step('build', `cat .wozka/in/note > "${at.mark('read')}"`);
+    const seen: { folder: string; running: string[] }[] = [];
+    const result = await at.engine.start({
+      event: at.event(), workflow: 'build', wish: { repo: REPO, title: 'Cart' },
+      prepare: async worktree => {
+        seen.push({ folder: worktree.folder, running: await running(at) });
+        mkdirSync(join(worktree.folder, '.wozka/in'), { recursive: true });
+        writeFileSync(join(worktree.folder, '.wozka/in/note'), 'for the agent\n');
+      },
+    });
+    expect(result).toMatchObject({ started: true, run: { state: 'succeeded' } });
+    expect(seen).toEqual([{ folder: join(at.layout.worktrees, findWorktree(at.store, TICKET)!.folder), running: [] }]);
+    // Archon ran after it: its step read what it wrote.
+    expect(readFileSync(at.mark('read'), 'utf8')).toBe('for the agent\n');
+  });
+
+  test('one that throws records the run as failed with its error, and Archon does not start', async () => {
+    const at = await engineAt();
+    at.step('build', `echo ran > "${at.mark('ran')}"`);
+    const result = await at.engine.start({
+      event: at.event(), workflow: 'build', wish: { repo: REPO, title: 'Cart' },
+      prepare: () => { throw new Error('No record to give the agent.'); },
+    });
+    expect(result).toMatchObject({ started: true, run: { state: 'failed' } });
+    expect(result.started && result.error?.message).toContain('No record to give the agent.');
+    expect(existsSync(at.mark('ran'))).toBe(false);
+    expect(at.archonDb()).not.toContain('run=');
+  });
+});
+
 describe('the status of a ticket\'s runs', () => {
   test('a ticket without runs', async () => {
     const at = await engineAt();
@@ -515,7 +548,8 @@ describe('a triage start', () => {
       },
     });
     expect(result).toMatchObject({ started: true, run: { state: 'succeeded', workflow: 'triage', routedTo: 'build', routedBy: 'triage' } });
-    expect(source).toBe('build.yaml,triage.yaml');
+    // The developer's build, and the factory's own workflows.
+    expect(source).toBe('bugfix.yaml,build.yaml,triage.yaml,trivial.yaml');
     expect(readFileSync(at.mark('input'), 'utf8')).toBe('{"title":"Other"}');
     expect(answer).toBe('{"workflow":"build","why":"why.md"}\n');
     // The copy: the repo's files, and no .git.

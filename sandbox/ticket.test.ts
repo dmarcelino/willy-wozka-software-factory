@@ -9,6 +9,7 @@ import { rulesOf } from '../src/sandbox-defaults.ts';
 import { PRESETS, registriesOf } from '../src/sandbox/presets.ts';
 import { EVERYTHING, rulesFor, type SiteRule } from '../src/sandbox/sites.ts';
 import { runSbx } from '../src/sbx.ts';
+import { CHANGE_FILE, TICKET_FILE, writeInputFile } from '../src/work/input.ts';
 import { tempDir, writeProgram } from '../test/helpers.ts';
 import { sandboxNames } from '../test/stand-ins.ts';
 import { policy, type RealFactory, realFactory } from './factory.ts';
@@ -236,6 +237,25 @@ sudo -n python3 /tmp/again.py '${then}' && echo changed`;
       writeFileSync(join(at.folder, '.git'), `gitdir: ${at.folder}/planted/.git\n`);
       await carelessGit(at.folder, ['status']);
       expect(existsSync(mark)).toBe(true);
+    } finally {
+      await at.end();
+    }
+  });
+
+  test('an agent reads the factory\'s input in .wozka/in/, and what it writes there is not committed', async () => {
+    const at = await realFactory(sbx);
+    try {
+      await at.open();
+      // As the factory writes them while the sandbox is stopped: the ticket before a run, the change after `update`.
+      writeInputFile(at.folder, TICKET_FILE, '{"title": "Cart total wrong"}\n');
+      writeInputFile(at.folder, CHANGE_FILE, 'diff --git a/cart.ts b/cart.ts\n');
+      const { stdout } = await at.inside(`cat .wozka/in/${TICKET_FILE} .wozka/in/${CHANGE_FILE}
+        echo planted > .wozka/in/notes.md; echo changed > .wozka/in/${TICKET_FILE}; echo planted > notes.md; echo two >> README.md`);
+      expect(stdout).toBe('{"title": "Cart total wrong"}\ndiff --git a/cart.ts b/cart.ts\n');
+      expect(JSON.parse(await at.commit())).toMatchObject({ result: 'committed' });
+      const committed = await carelessGit(at.folder, ['show', '--name-only', '--format=', 'HEAD']);
+      // Control: the same file in the root of the worktree is committed.
+      expect(committed.stdout.trim().split('\n').sort()).toEqual(['README.md', 'notes.md']);
     } finally {
       await at.end();
     }

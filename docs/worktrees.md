@@ -16,7 +16,7 @@ Your own checkouts are not used or touched.
 
 | Call | Does | The caller then |
 |---|---|---|
-| `ensureWorktree` | Returns the ticket's worktree, or makes it. Also finishes or undoes what was interrupted, so call it before every run | Runs the tests again when `updated` is true: an interrupted update was finished |
+| `ensureWorktree` | Returns the ticket's worktree, or makes it. Also finishes or undoes what was interrupted, and undoes a merge that waits ([A conflict left for an agent](#a-conflict-left-for-an-agent)), so call it before every run | Runs the tests again when `updated` is true: an interrupted update was finished |
 | `updateWorktree` | Merges the latest commit of the base branch into the ticket's branch | See below |
 | `removeWorktree` | Deletes the folder and the local branch, with everything that was not pushed. Deletes nothing on GitHub | |
 
@@ -26,7 +26,7 @@ Your own checkouts are not used or touched.
 |---|---|---|
 | `current` | There was nothing new | Goes on |
 | `updated` | The files have changed | Runs the tests again |
-| `conflict` | Both sides changed the same. The conflict changed nothing, and `files` names the files. When `updated` is true, an interrupted update was finished before it | Has to decide. Who resolves a conflict is still open. Runs the tests again when `updated` is true |
+| `conflict` | Both sides changed the same, and `files` names the files. The conflict changed nothing, unless the caller passed `leaveConflict`: then `waiting` is true and the merge waits in the worktree ([below](#a-conflict-left-for-an-agent)). When `updated` is true, an interrupted update was finished before it | Without `leaveConflict`, has to decide. With it, lets an agent resolve the files, and commits. Runs the tests again |
 
 For example, before a pull request is opened:
 
@@ -57,11 +57,24 @@ What a caller has to do:
 
 A call waits up to 30 minutes for another ticket that uses the same clone, and then fails without having changed anything.
 
+### A conflict left for an agent
+
+`updateWorktree(options, ticket, author, { leaveConflict: true })` leaves a conflict in the worktree for an agent to resolve, as the workflows `bugfix` and `trivial` do with the host step `update` ([workflows.md](workflows.md)). Without the option, a conflict changes nothing, as above.
+
+- **The files.** Every file of the merge is in the worktree. A conflicting text file holds both versions between git's markers, `<<<<<<< <the branch's commit>` and `>>>>>>> <the base commit>`. A conflicting binary file holds the branch's version, and a file that one side changed and the other deleted holds the changed one: an agent has to choose for these. The branch keeps its last commit, and git's index holds the merged files. What an agent changes is what differs from them, so the checks of `commitWorktree` look only at that, and every file of the merge reaches the merge commit: also one the repo ignores but keeps, and a submodule's commit. A change to CI that came from the base branch stops no merge.
+- **The record.** The worktree's state is `merging`, and the merge is kept as a commit under `refs/wozka/merge/<ticket>` in the clone: the merged files, with the branch's last commit and the base commit as its parents. The conflicting files are found again from those two commits whenever the factory needs them, never from a file in the worktree.
+- **While it waits,** another update is refused, and so is a push.
+- **`commitWorktree`** then makes the merge commit: both parents, also when the resolved files are the branch's own. It refuses, names the files and changes nothing while a conflicting text file still holds a line that starts with `<<<<<<<` or `>>>>>>>`. A line of `=======` alone does not count, because Markdown underlines headings with it.
+- **The next run undoes it** when it was not committed: it fetches the base branch, as for a worktree without a waiting merge, and `ensureWorktree` brings back the files of the branch's last commit and removes those that only the merge added, but none behind a link that an agent put in the place of a folder. Other files an agent left stay, as after any run. The next update merges again.
+- **A kill** at any point is finished by the next call: before the state was `merging`, nothing was given to anybody; during the undo, the undo is repeated; after the merge commit, only the state is ended.
+
+Tests: `test/worktree.test.ts`, "a conflict left for an agent"; `test/commit-push.test.ts`, "a merge that waits".
+
 ## Commit and push
 
 Both are in `src/worktree/`, and no other code of the factory calls them than the steps in [github.md](github.md). Those stop the sandbox first and look for secrets.
 
-`commitWorktree` commits every new, changed and deleted file that git does not ignore, with the author and the message the caller gives. The result is `committed` or `nothing`. A link is committed as a link. Files in `.wozka/out/` are never in a commit.
+`commitWorktree` commits every new, changed and deleted file that git does not ignore, with the author and the message the caller gives. The result is `committed` or `nothing`. A link is committed as a link. Files in `.wozka/out/`, the texts for host steps, and in `.wozka/in/`, the factory's input for agents, are never in a commit and never stop an update (`test/commit-push.test.ts`, "escape: what an agent writes in .wozka/in/ is never committed"). In a worktree where a merge waits, it makes the merge commit ([above](#a-conflict-left-for-an-agent)).
 
 It refuses, names the files and changes nothing when the worktree has
 
@@ -71,7 +84,7 @@ It refuses, names the files and changes nothing when the worktree has
 - a pointer of Git LFS to a file that is not there, under a name that the repo keeps in LFS
 - one of the secrets that were passed into the ticket's sandbox
 
-`pushWorktree` pushes the commits to the branch that is recorded for the ticket, and nothing else: no tag, no other branch, never by force. The files in Git LFS are uploaded first. When one is missing, nothing is pushed. A file that only looks like a pointer to one, and that the repo does not keep in LFS, is an ordinary file.
+`pushWorktree` pushes the commits to the branch that is recorded for the ticket, and nothing else: no tag, no other branch, never by force. It refuses while a merge waits for its commit. The files in Git LFS are uploaded first. When one is missing, nothing is pushed. A file that only looks like a pointer to one, and that the repo does not keep in LFS, is an ordinary file.
 
 | `result` | Means | The caller then |
 |---|---|---|

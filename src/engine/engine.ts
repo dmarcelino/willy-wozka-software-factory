@@ -4,6 +4,7 @@ import type { Paused } from '../state/breaker.ts';
 import type { RecordedEvent } from '../state/events.ts';
 import type { RunRecord } from '../state/runs.ts';
 import type { Ref } from '../state/tickets.ts';
+import type { Worktree } from '../worktree/worktrees.ts';
 
 // The one interface to the engine: docs/engine.md. The factory starts, cancels and reads the runs of tickets only
 // through it. `archon-engine.ts` is the one implementation, and the only file that starts Archon's runs.
@@ -30,6 +31,11 @@ interface Request {
 export interface WorkRequest extends Request {
   /** The repo and branch of the ticket's worktree, and the names of the secrets its sandbox gets. */
   wish: TicketWish;
+  /**
+   * Writes what the run's agents read into the worktree, after it was opened and while its sandbox is stopped, before
+   * Archon starts. What it throws makes the run failed, with that error.
+   */
+  prepare?: ((worktree: Worktree) => void | Promise<void>) | undefined;
   triage?: undefined;
 }
 

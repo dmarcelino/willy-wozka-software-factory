@@ -1,11 +1,14 @@
 import { readRunSettings } from '../config/machine.ts';
 import { EngineRefused, type StartResult, TRIAGE_WORKFLOW } from '../engine/engine.ts';
+import { NotApproved } from '../guard/guard.ts';
 import { readRecord } from '../poller/thread.ts';
-import { eventIn, newEvents, type RecordedEvent } from '../state/events.ts';
+import { eventIn, newEvents, newCommentsAfterFailedWork, type RecordedEvent } from '../state/events.ts';
 import { isTicketNoticeSaid } from '../state/notices.ts';
-import { latestRun, type RunRecord, runningRuns, waitingRuns } from '../state/runs.ts';
+import { failedWorkRuns, latestRun, routedRun, type RunRecord, runningRuns, waitingRuns } from '../state/runs.ts';
 import { findTicket, type Ref, ticketId } from '../state/tickets.ts';
 import { endClosed, tellHeldBack, triage, type Triaged, type TriageOptions } from '../triage/triage.ts';
+import { prepareWork } from '../work/input.ts';
+import { isWorkFailedTold, tellWorkFailed, workFailed, workRefused, workStopped } from '../work/notices.ts';
 
 // Which event of which ticket starts which run: docs/poller.md, "Runs". Called after each pass of `wozka watch`. It
 // starts runs without waiting for them, at most one per ticket, and as many as `parallel` allows.
@@ -25,8 +28,10 @@ export interface DispatchOptions extends TriageOptions {
 type Step =
   | { kind: 'triage'; event: RecordedEvent; covers: number[]; continues?: number | undefined }
   | { kind: 'continue'; run: RunRecord; workflow: string }
+  | { kind: 'again'; event: RecordedEvent; covers: number[]; workflow: string }
   | { kind: 'close'; event: RecordedEvent }
-  | { kind: 'held-back' };
+  | { kind: 'held-back' }
+  | { kind: 'work-failed'; run: RunRecord };
 
 const NEW_EVENTS = 1_000;
 
@@ -85,7 +90,7 @@ export class Dispatcher {
         continue;
       }
       if (step === undefined) continue;
-      const run = step.kind === 'triage' || step.kind === 'continue';
+      const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again';
       if (run && runs() + others >= parallel) continue;
       this.launch(ticket, step, run);
     }
@@ -123,7 +128,11 @@ export class Dispatcher {
     };
     // Only the stages the table acts on: the events of later stages wait for later steps, and would fill the window.
     for (const event of newEvents(store, NEW_EVENTS, ['triage', 'questions'])) add(event.ticket).events.push(event);
+    // In `spec` and `build` only for tickets whose work failed: a comment there starts it again.
+    for (const event of newCommentsAfterFailedWork(store, NEW_EVENTS, TRIAGE_WORKFLOW)) add(event.ticket).events.push(event);
     for (const { run } of waitingRuns(store)) add(run.ticket);
+    // A failed run whose notice could not be posted: it is tried again.
+    for (const run of failedWorkRuns(store, TRIAGE_WORKFLOW)) if (!isWorkFailedTold(this.options, run)) add(run.ticket);
     return [...found.values()].sort((a, b) => a.id - b.id).map(({ ticket, events }) => [ticket, events.sort((a, b) => a.id - b.id)]);
   }
 
@@ -156,6 +165,17 @@ export class Dispatcher {
     }
     // A routed ticket, or a run for work that was stopped: the same event, continued.
     if (waiting !== undefined && waiting.workflow !== TRIAGE_WORKFLOW) return { kind: 'continue', ...waiting };
+    if ((stage !== 'spec' && stage !== 'build') || latest === undefined || latest.workflow === TRIAGE_WORKFLOW || !workStopped(latest)) return undefined;
+    // Work that failed, or was refused for files that wait for approval: the newest comment since starts the routed workflow again, for all of them.
+    const comments = events.filter(({ kind }) => kind === 'comment');
+    if (comments.length > 0) {
+      const workflow = routedRun(store, ticket)?.routedTo;
+      if (workflow === null || workflow === undefined) throw new Error('No triage routed it to a workflow');
+      const event = comments.at(-1)!;
+      return { kind: 'again', event, covers: comments.slice(0, -1).map(({ id }) => id), workflow };
+    }
+    // Its notice, when it could not be posted after the run.
+    if (!isWorkFailedTold(this.options, latest)) return { kind: 'work-failed', run: latest };
     return undefined;
   }
 
@@ -183,6 +203,10 @@ export class Dispatcher {
       if (record !== undefined) await tellHeldBack(this.options, ticket, record);
       return;
     }
+    if (step.kind === 'work-failed') {
+      await this.tellFailed(step.run);
+      return;
+    }
     const workflow = step.kind === 'triage' ? TRIAGE_WORKFLOW : step.workflow;
     const admitted = (run: number) => {
       this.forget(ticket);
@@ -196,13 +220,38 @@ export class Dispatcher {
       return;
     }
     const record = readRecord(this.options, ticket);
-    const { run } = step;
+    const { store, layout } = this.options;
+    const which = step.kind === 'continue' ? { event: step.run.event!, continues: step.run.id } : { event: step.event.id, covers: step.covers };
     const start = await this.options.engine.start({
-      event: run.event!, workflow, continues: run.id, admitted, wish: { repo: ticket.tracker, title: record?.title ?? `Ticket ${ticket.key}` },
+      ...which, workflow, admitted, wish: { repo: ticket.tracker, title: record?.title ?? `Ticket ${ticket.key}` },
+      // What the run's agents read: the ticket as last vouched. A throw fails the run before Archon starts.
+      prepare: worktree => prepareWork({ store, layout }, ticket, worktree.folder, workflow),
     });
     const line = endedLine(workflow, start);
     if (line !== undefined) out(`${at}: ${line}`);
-    if (start.started && start.error !== undefined) err(`${at}: ${workflow} ${start.run.state}. ${start.error.message.split('\n')[0]}`);
+    if (!start.started) return;
+    const { run } = start;
+    if (workFailed(run)) {
+      const why = start.error?.message.split('\n')[0] ?? (run.reason === 'time-limit' ? 'It reached the time limit.' : 'No reason was given.');
+      err(`${at}: ${workflow} ${run.state}. ${why}`);
+      await this.tellFailed(run);
+    } else if (workRefused(run)) {
+      const { error } = start;
+      const how = error instanceof NotApproved && error.command !== undefined ? `See it, and approve it, with: ${error.command}` : (error?.message.split('\n')[0] ?? '');
+      err(`${at}: ${workflow} refused: files wait for your approval. ${how}`.trimEnd());
+      await this.tellFailed(run);
+    } else if (start.error !== undefined) {
+      err(`${at}: ${workflow} ${run.state}. ${start.error.message.split('\n')[0]}`);
+    }
+    if (run.state === 'succeeded' && findTicket(store, ticket)?.stage !== 'review') {
+      err(`${at}: ${workflow} succeeded, but the ticket did not reach review: no pull request that is ready for review was opened.`);
+    }
+  }
+
+  /** Posts the notice of a failed run. When it cannot be posted, that is said once, and the next passes try again. */
+  private async tellFailed(run: RunRecord): Promise<void> {
+    const notPosted = await tellWorkFailed(this.options, run);
+    if (notPosted !== undefined) this.sayOnce(`${keyOf(run.ticket)} work-failed ${run.id}`, notPosted);
   }
 
   private sayOnce(key: string, line: string): void {

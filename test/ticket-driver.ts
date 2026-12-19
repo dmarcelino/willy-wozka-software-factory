@@ -1,6 +1,6 @@
 // Runs one call for the sandbox of a ticket from source, and kills itself at the given step, as a crash would.
 // The sandbox suite compiles it, as a release is.
-// Usage: ticket-driver.ts <open|update|end|triage|endTriage|sweep|use|script|run> <step or -> <JSON with home, url, sbx, ticket, wanted>
+// Usage: ticket-driver.ts <open|update|commit|end|triage|endTriage|sweep|use|script|run> <step or -> <JSON with home, url, sbx, ticket, wanted>
 import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { layoutOf } from '../src/layout.ts';
 import { SbxDriver } from '../src/sandbox/sbx-driver.ts';
@@ -8,6 +8,8 @@ import { duringRun, endTicket, endTriage, findPlace, openTicket, openTriage, typ
 import { approve } from '../src/state/approvals.ts';
 import { openStore } from '../src/state/store.ts';
 import { recordTicket } from '../src/state/tickets.ts';
+import { Outgoing } from '../src/outgoing/text.ts';
+import { commitWorktree } from '../src/worktree/commit.ts';
 import { AUTHOR } from './git-repos.ts';
 
 const [call, killAt, json] = process.argv.slice(2) as [string, string, string];
@@ -29,6 +31,10 @@ const options: SandboxOptions = {
 };
 if (call === 'open') await openTicket(options, ticket, wanted);
 else if (call === 'update') console.log(JSON.stringify(await updateTicket(options, ticket, AUTHOR)));
+else if (call === 'commit') {
+  // As the step `commit` does, with the sandbox stopped.
+  console.log(JSON.stringify(await commitWorktree({ ...options, onStep: undefined }, ticket, { author: AUTHOR, message: Outgoing.message('Work of an agent'), secrets: [] })));
+}
 else if (call === 'end') await endTicket(options, ticket);
 else if (call === 'triage') {
   // Writes the input given, as the factory writes its own, and prints where the three folders are.

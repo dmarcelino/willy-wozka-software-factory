@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { MOMENTS, type Moment } from '../config/machine.ts';
-import { commitWork, type HostStepOptions, moveStatus, openPullRequest, postComment, pushWork } from '../host-steps/host-steps.ts';
+import { commitWork, type HostStepOptions, moveStatus, openPullRequest, postComment, pushWork, updateWork } from '../host-steps/host-steps.ts';
 import { OUT } from '../outgoing/agent-file.ts';
 import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { findPlace } from '../sandbox/ticket-sandbox.ts';
@@ -14,6 +14,7 @@ const NAME = 'host-step';
 /** The options that each step knows, and whether it needs a text. */
 const STEPS: Record<string, { text: boolean; options: readonly string[] }> = {
   commit: { text: true, options: ['text'] },
+  update: { text: false, options: [] },
   push: { text: false, options: [] },
   'pull-request': { text: true, options: ['text', 'draft'] },
   comment: { text: true, options: ['text', 'pull-request'] },
@@ -23,7 +24,7 @@ const STEPS: Record<string, { text: boolean; options: readonly string[] }> = {
 /** Only tests take a repo from elsewhere than GitHub. */
 export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tokens' | 'address'> = {}): Command => command({
   name: NAME,
-  summary: 'Commit, push, open the pull request, comment or move the status, for the ticket whose folder this is started in',
+  summary: 'Commit, update with the base branch, push, open the pull request, comment or move the status, for the ticket whose folder this is started in',
   details: `The steps are ${Object.keys(STEPS).join(', ')}. Each prints its result as JSON, and fails with exit code 1 when it was refused. Workflows call it: docs/sandboxes.md.`,
   internal: true,
   arguments: [{ name: 'step', help: Object.keys(STEPS).join(', ') }],
@@ -56,8 +57,8 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
       };
       const author = { name: env.WOZKA_AUTHOR_NAME ?? '', email: env.WOZKA_AUTHOR_EMAIL ?? '' };
       // The engine passes the author of the machine configuration: docs/engine.md.
-      if (step === 'commit' && (author.name === '' || author.email === '')) {
-        throw new Error('The factory has no author for its commits. Name one with `author` (a name and an email address) in ~/.wozka/config.yaml: docs/configuration.md. Nothing was committed.');
+      if ((step === 'commit' || step === 'update') && (author.name === '' || author.email === '')) {
+        throw new Error(`The factory has no author for its commits. Name one with \`author\` (a name and an email address) in ~/.wozka/config.yaml: docs/configuration.md. Nothing was ${step === 'commit' ? 'committed' : 'merged'}.`);
       }
       const result = await run(step!, options, place.ticket, values, author);
       out(JSON.stringify(result));
@@ -76,6 +77,7 @@ async function run(step: string, options: HostStepOptions, ticket: Ref, values: 
   const text = values.text ?? '';
   if (step === 'commit') return await commitWork(options, ticket, { author, text });
   if (step === 'push') return await pushWork(options, ticket);
+  if (step === 'update') return await updateWork(options, ticket, { author });
   if (step === 'pull-request') return await openPullRequest(options, ticket, { text, draft: values.draft });
   if (step === 'status') return await moveStatus(options, ticket, values.to as Moment);
   return await postComment(options, ticket, { text, on: values['pull-request'] ? 'pull request' : 'issue' });

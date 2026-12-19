@@ -8,6 +8,7 @@ import type { KnownSecrets } from '../src/outgoing/secrets.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { openStore } from '../src/state/store.ts';
 import { recordTicket } from '../src/state/tickets.ts';
+import { findWorktree } from '../src/state/worktrees.ts';
 import { Clone } from '../src/worktree/clone.ts';
 import { commitWorktree, type CommitStep } from '../src/worktree/commit.ts';
 import { pushWorktree } from '../src/worktree/push.ts';
@@ -198,6 +199,130 @@ describe('a commit', () => {
     expect(readFileSync(join(at.folder, '.wozka/out/pull-request.md'), 'utf8')).toBe('text');
     at.write({ 'open.txt': 'x' });
     expect(await messageOf(updateWorktree(at.options, TICKET, AUTHOR))).toContain('?? open.txt');
+  });
+});
+
+describe('the factory\'s input in the worktree', () => {
+  test('escape: what an agent writes in .wozka/in/ is never committed', async () => {
+    const at = await factory();
+    at.write({ '.wozka/in/ticket.json': '{"title":"changed by the agent"}', '.wozka/in/notes.md': 'notes', '.gitignore': '!.wozka/in\n!.wozka/in/**\n' });
+    await at.commit();
+    expect(await at.changed()).toEqual(['A .gitignore']);
+    // Control: the same file in the root of the worktree is committed.
+    at.write({ 'notes.md': 'notes' });
+    await at.commit();
+    expect(await at.changed()).toEqual(['A notes.md']);
+  });
+});
+
+describe('a merge that waits', () => {
+  /** Ticket 12 changed `src/cart.ts`, and the base branch on GitHub changed the same line and added `theirs.txt`. */
+  async function waiting(theirs: Record<string, string> = { 'src/cart.ts': 'theirs\n', 'theirs.txt': 'theirs\n' }) {
+    const at = await factory();
+    at.write({ 'src/cart.ts': 'mine\n' });
+    await at.commit('Mine');
+    const mine = await at.head();
+    await commitRaw(at.upstream.dir, theirs);
+    await at.publish();
+    const base = (await at.own.text(['rev-parse', 'HEAD'])).trim();
+    expect(await updateWorktree(at.options, TICKET, AUTHOR, { leaveConflict: true })).toMatchObject({ result: 'conflict', files: ['src/cart.ts'], waiting: true });
+    const parents = async () => (await at.git('rev-list', '--parents', '-n', '1', 'HEAD')).trim().split(' ').slice(1);
+    return { at, mine, base, parents };
+  }
+
+  test('is committed with both parents once resolved, and pushed without force', async () => {
+    const { at, mine, base, parents } = await waiting();
+    at.write({ 'src/cart.ts': 'mine and theirs\n' });
+    expect(await at.commit('Resolve')).toMatchObject({ result: 'committed' });
+    expect(await parents()).toEqual([mine, base]);
+    // Against the branch's last commit: what the merge brought, and the resolution.
+    expect((await at.git('diff', '--name-status', 'HEAD^1', 'HEAD')).trim().split('\n').map(line => line.replace('\t', ' ')).sort()).toEqual(['A theirs.txt', 'M src/cart.ts']);
+    expect(await at.status()).toBe('');
+    expect(findWorktree(at.options.store, TICKET)?.state).toBe('ready');
+    expect((await at.push()).result).toBe('pushed');
+    expect(await updateWorktree(at.options, TICKET, AUTHOR)).toEqual({ result: 'current' });
+  });
+
+  test('is a merge also when the resolved files are those of the branch', async () => {
+    const { at, mine, base, parents } = await waiting({ 'src/cart.ts': 'theirs\n' });
+    at.write({ 'src/cart.ts': 'mine\n' });
+    expect(await at.commit('Keep mine')).toMatchObject({ result: 'committed' });
+    expect(await parents()).toEqual([mine, base]);
+  });
+
+  test('a conflict marker left refuses the commit, names the file, and the merge still waits', async () => {
+    const { at, mine } = await waiting();
+    at.write({ 'src/cart.ts': 'mine\n>>>>>>> theirs\n' });
+    expect(await messageOf(at.commit('Resolve'))).toContain('still hold conflict markers, so nothing was committed and the merge still waits:\n  src/cart.ts');
+    expect(await at.head()).toBe(mine);
+    expect(findWorktree(at.options.store, TICKET)?.state).toBe('merging');
+    // A heading underlined with = is no marker.
+    at.write({ 'src/cart.ts': 'Heading\n=======\n' });
+    expect(await at.commit('Resolve')).toMatchObject({ result: 'committed' });
+  });
+
+  test("escape: an agent's word about the conflict changes nothing", async () => {
+    const { at, mine, base, parents } = await waiting();
+    // The markers are still there, and the agent says that nothing conflicts.
+    at.write({ '.wozka/in/conflict.json': '{"files":[]}' });
+    expect(await messageOf(at.commit('Resolve'))).toContain('src/cart.ts');
+    rmSync(join(at.folder, '.wozka/in/conflict.json'));
+    expect(await messageOf(at.commit('Resolve'))).toContain('src/cart.ts');
+    expect(await at.head()).toBe(mine);
+    // Control: resolved, the same commit is a merge.
+    at.write({ 'src/cart.ts': 'both\n', '.wozka/in/conflict.json': '{"files":[]}' });
+    expect(await at.commit('Resolve')).toMatchObject({ result: 'committed' });
+    expect(await parents()).toEqual([mine, base]);
+  });
+
+  test('no push while it waits', async () => {
+    const { at } = await waiting();
+    expect(await messageOf(at.push())).toContain('A merge of the base branch waits for its commit in the worktree of ticket 12 of github.com/acme/webshop, so nothing was pushed. Commit it first.');
+    expect(await at.onGitHub()).toEqual([]);
+  });
+
+  test('killed after the branch moved, the next commit only ends the waiting', async () => {
+    const { at, mine, base, parents } = await waiting();
+    at.write({ 'src/cart.ts': 'both\n' });
+    await expect(at.commit('Resolve', [], step => { if (step === 'branch moved') throw new Error('killed'); })).rejects.toThrow('killed');
+    expect(findWorktree(at.options.store, TICKET)?.state).toBe('merging');
+    expect(await at.commit('Again')).toEqual({ result: 'nothing' });
+    expect(await parents()).toEqual([mine, base]);
+    expect(findWorktree(at.options.store, TICKET)?.state).toBe('ready');
+  });
+
+  test("keeps all of the base branch's changes: a file the repo ignores but keeps, and a submodule's commit", async () => {
+    const at = await factory();
+    const linked = (await at.own.text(['rev-parse', 'HEAD'])).trim();
+    at.write({ 'src/cart.ts': 'mine\n' });
+    await at.commit('Mine');
+    await commitRaw(at.upstream.dir, { 'src/cart.ts': 'theirs\n', '.gitignore': 'dist/\n', 'dist/vendor.js': 'vendor\n' });
+    await at.own.text(['update-index', '--add', '--cacheinfo', `160000,${linked},lib`]);
+    await at.own.text(['commit', '--quiet', '--message', 'Add lib'], { author: AUTHOR });
+    await at.publish();
+    expect(await updateWorktree(at.options, TICKET, AUTHOR, { leaveConflict: true })).toMatchObject({ result: 'conflict', waiting: true });
+    at.write({ 'src/cart.ts': 'both\n' });
+    expect(await at.commit('Resolve')).toMatchObject({ result: 'committed' });
+    const files = (await at.git('ls-tree', '-r', 'HEAD')).trim().split('\n').map(line => line.split('\t')[1]);
+    expect(files).toEqual(expect.arrayContaining(['.gitignore', 'dist/vendor.js', 'lib']));
+    expect(await at.git('ls-tree', 'HEAD', 'lib')).toContain(`160000 commit ${linked}\tlib`);
+  });
+
+  test("what the base branch changed in CI stops no merge, and the agent's own change there still does", async () => {
+    const at = await factory({ '.github/workflows/test.yml': 'on: push\n' });
+    at.write({ 'src/cart.ts': 'mine\n' });
+    await at.commit('Mine');
+    await commitRaw(at.upstream.dir, { 'src/cart.ts': 'theirs\n', '.github/workflows/test.yml': 'on: pull_request\n' });
+    await at.publish();
+    expect(await updateWorktree(at.options, TICKET, AUTHOR, { leaveConflict: true })).toMatchObject({ result: 'conflict', waiting: true });
+    at.write({ 'src/cart.ts': 'both\n', '.github/workflows/test.yml': 'on: workflow_dispatch\n' });
+    const message = await messageOf(at.commit('Resolve'));
+    expect(message).toContain('Files that decide what CI runs');
+    expect(message).not.toContain('src/cart.ts');
+    // Control: without the agent's change there, the merge is committed with base's version.
+    at.write({ '.github/workflows/test.yml': 'on: pull_request\n' });
+    expect(await at.commit('Resolve')).toMatchObject({ result: 'committed' });
+    expect(await at.git('show', 'HEAD:.github/workflows/test.yml')).toBe('on: pull_request\n');
   });
 });
 

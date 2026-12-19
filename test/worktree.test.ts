@@ -43,6 +43,8 @@ async function factory(upstream?: Upstream, lfs?: Lfs) {
     clone,
     ensure: (ticket: Ref = TICKET, wanted: Partial<Wanted> = {}) => ensureWorktree(options, ticket, { ...WANTED, ...wanted }),
     update: (ticket: Ref = TICKET) => updateWorktree(options, ticket, AUTHOR),
+    /** An update that leaves a conflict for an agent. */
+    leave: (ticket: Ref = TICKET) => updateWorktree(options, ticket, AUTHOR, { leaveConflict: true }),
     remove: (ticket: Ref = TICKET) => removeWorktree(options, ticket),
     /** Git on a worktree, the way the factory calls it. Finds the data by its usual name. */
     git: (ticket: Ref = TICKET) =>
@@ -437,6 +439,114 @@ describe('update', () => {
   test('needs a worktree', async () => {
     const at = await factory();
     await expect(at.update()).rejects.toThrow(`Ticket 12 of ${REPO} has no worktree`);
+  });
+});
+
+describe('a conflict left for an agent', () => {
+  /** Ticket 12 changed `src/cart.ts`, `img.bin` and `gone.txt`; the base branch changed the same, deleted `gone.txt` and added two files. */
+  async function conflicting() {
+    const at = await factory(await newUpstream({ 'src/cart.ts': 'one\ntwo\nthree\n', 'img.bin': '\0\u0001base', 'gone.txt': 'here\n' }));
+    await at.ensure();
+    const mine = await commitAll(at, { 'src/cart.ts': 'one\nmine\nthree\n', 'img.bin': '\0\u0002mine', 'gone.txt': 'changed\n' });
+    rmSync(join(at.upstream.dir, 'gone.txt'));
+    const theirs = await commit(at.upstream.dir, { 'src/cart.ts': 'one\ntheirs\nthree\n', 'img.bin': '\0\u0003theirs', 'added.txt': 'added\n', 'new/deep.txt': 'deep\n' });
+    return { at, mine, theirs };
+  }
+
+  test('what git leaves: markers in a text file, the branch side of a binary one, and the changed side of a deleted one', async () => {
+    const { at, mine, theirs } = await conflicting();
+    const result = await at.leave();
+    expect(result).toEqual({ result: 'conflict', files: ['gone.txt', 'img.bin', 'src/cart.ts'], updated: false, waiting: true });
+    expect(readFileSync(join(at.folder(), 'src/cart.ts'), 'utf8')).toBe(`one\n<<<<<<< ${mine}\nmine\n=======\ntheirs\n>>>>>>> ${theirs}\nthree\n`);
+    expect(readFileSync(join(at.folder(), 'img.bin'), 'latin1')).toBe('\0\u0002mine');
+    expect(readFileSync(join(at.folder(), 'gone.txt'), 'utf8')).toBe('changed\n');
+  });
+
+  test('leaves the merged files, keeps the branch, and records that the merge waits', async () => {
+    const { at, mine, theirs } = await conflicting();
+    await at.leave();
+    expect(readFileSync(join(at.folder(), 'added.txt'), 'utf8')).toBe('added\n');
+    expect(readFileSync(join(at.folder(), 'new/deep.txt'), 'utf8')).toBe('deep\n');
+    expect(await head(at)).toBe(mine);
+    // The index is the merge's: what an agent changes after it is what differs from it.
+    expect((await at.git().text(['diff', '--cached', '--name-only'])).trim().split('\n')).toEqual(['added.txt', 'new/deep.txt', 'src/cart.ts']);
+    expect(await at.git().text(['diff', '--name-only'])).toBe('');
+    expect(findWorktree(at.store, TICKET)?.state).toBe('merging');
+    const kept = (await at.branches()).find(ref => ref.startsWith('refs/wozka/merge/'))!;
+    expect((await at.clone().text(['rev-list', '--parents', '-n', '1', kept])).trim().split(' ').slice(1)).toEqual([mine, theirs]);
+  });
+
+  test('a second update while it waits is refused, and nothing changes', async () => {
+    const { at } = await conflicting();
+    await at.leave();
+    const before = snapshot(at.folder());
+    for (const update of [at.leave, at.update]) await expect(update()).rejects.toThrow('A merge of the base branch waits for its commit');
+    expect(snapshot(at.folder())).toEqual(before);
+  });
+
+  test('without the option, a conflict still changes nothing', async () => {
+    const { at, mine } = await conflicting();
+    const before = snapshot(at.folder());
+    expect(await at.update()).toEqual({ result: 'conflict', files: ['gone.txt', 'img.bin', 'src/cart.ts'], updated: false });
+    expect(snapshot(at.folder())).toEqual(before);
+    expect(await head(at)).toBe(mine);
+    expect(findWorktree(at.store, TICKET)?.state).toBe('ready');
+  });
+
+  test('the next run undoes it: the files of the last commit, without what the merge added, and the next update merges again', async () => {
+    const { at, mine } = await conflicting();
+    await at.leave();
+    writeFileSync(join(at.folder(), 'src/cart.ts'), 'one\nresolved halfway\nthree\n');
+    expect((await at.ensure()).updated).toBe(false);
+    expect(readFileSync(join(at.folder(), 'src/cart.ts'), 'utf8')).toBe('one\nmine\nthree\n');
+    for (const name of ['added.txt', 'new/deep.txt']) expect(existsSync(join(at.folder(), name))).toBe(false);
+    expect(await at.git().text(['status', '--porcelain'])).toBe('');
+    expect(await head(at)).toBe(mine);
+    expect(findWorktree(at.store, TICKET)?.state).toBe('ready');
+    expect(await at.branches()).toEqual([`refs/heads/${BRANCH}`]);
+    expect((await at.leave()).result).toBe('conflict');
+  });
+
+  test.each(['merge kept', 'merging', 'conflict written'])('killed while leaving it (%s), the next run has the files of the last commit', async step => {
+    const { at, mine } = await conflicting();
+    expect((await at.drive('leave', step)).code).toBeNull();
+    await at.ensure();
+    expect(readFileSync(join(at.folder(), 'src/cart.ts'), 'utf8')).toBe('one\nmine\nthree\n');
+    expect(existsSync(join(at.folder(), 'added.txt'))).toBe(false);
+    expect(await at.git().text(['status', '--porcelain'])).toBe('');
+    expect(await head(at)).toBe(mine);
+    // Killed before the state said so, the merge was never given to anybody: its ref is cleared with the next one.
+    expect((await at.leave()).result).toBe('conflict');
+  });
+
+  test("escape: undoing it removes nothing behind a link that an agent put in the place of the merge's folder", async () => {
+    const { at } = await conflicting();
+    await at.leave();
+    const outside = tempDir();
+    writeFileSync(join(outside, 'deep.txt'), 'the developer\'s\n');
+    rmSync(join(at.folder(), 'new'), { recursive: true });
+    symlinkSync(outside, join(at.folder(), 'new'));
+    await at.ensure();
+    expect(readFileSync(join(outside, 'deep.txt'), 'utf8')).toBe('the developer\'s\n');
+    expect(existsSync(join(at.folder(), 'added.txt'))).toBe(false);
+    expect(findWorktree(at.store, TICKET)?.state).toBe('ready');
+  });
+
+  test('killed while undoing it, the next run finishes the undo with every commit there', async () => {
+    const { at, mine } = await conflicting();
+    await at.leave();
+    expect((await at.drive('ensure', 'merge undone')).code).toBeNull();
+    await at.ensure();
+    expect(findWorktree(at.store, TICKET)?.state).toBe('ready');
+    expect(readFileSync(join(at.folder(), 'src/cart.ts'), 'utf8')).toBe('one\nmine\nthree\n');
+    expect(await head(at)).toBe(mine);
+  });
+
+  test('removing the worktree takes the waiting merge too', async () => {
+    const { at } = await conflicting();
+    await at.leave();
+    await at.remove();
+    expect(await at.branches()).toEqual([]);
   });
 });
 
