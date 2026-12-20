@@ -19,6 +19,15 @@ schema: spec-driven
 #     tasks:
 #       - Break tasks into chunks of max 2 hours
 
+rules:
+  proposal:
+    - Ask the maintainer the open questions while you write the proposal, and write the answers in it as decisions. Do not leave a table of choices for the maintainer to confirm later
+    - A choice the proposal makes without the maintainer's answer is a decision of the proposal. Give its reason; the apply run takes it as written
+  tasks:
+    - Do not add a task that asks the maintainer to confirm the proposal's choices. Ask during the proposal instead
+    - Ask the maintainer during the run only for what only they can do or allow, such as access, credentials or cost on their own plan. When there is a fallback, name it in the task
+    - When a trial can show that the design is wrong, say to fix it within the specs and record the deviation; ask only when a spec must change
+
 # Per-operation guidance (optional)
 # Add advisory guidance for how apply and archive work should be conducted.
 # This is separate from artifact rules above.

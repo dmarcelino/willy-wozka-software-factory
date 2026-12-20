@@ -42,9 +42,11 @@ On completion, report:
 How to apply this policy:
 
 - **It wins over the steps below** where they differ. It does not win over the project's own instructions (such as `AGENTS.md` or `CLAUDE.md`) or over what the user says.
-- **Undecided points are not yours to decide.** If a task depends on something the project marks as open, proposed or unverified, or says to ask about first, treat it as a blocker that cannot be resolved autonomously.
-- **Before pausing, finish what you can.** Complete the remaining tasks that do not depend on the blocked one, then pause once with everything that needs an answer. Pause immediately for a significant security risk, or when continuing could make the problem worse.
-- **Where to document:** add significant decisions, assumptions and deviations, each with its reason, to the change's design file (from `contextFiles`) under the heading `## Decisions during implementation`, as you make them. If the schema has no design file, put them in the report only. Do not edit the specs: if a spec has to change, that is a reason to pause.
+- **The change's own choices are decided.** When the user starts an unattended run, they accept the change as written: its proposal, specs, design and tasks. This includes a table of choices that waits for the user's confirmation. A task that tells you to ask the user to confirm such choices becomes a decision that you record: next to the choices, write "taken as written when the unattended run started on <date>". Never write "confirmed" or "answered by the user". Then mark the task done and list it under Decided for you. Markers such as **(proposed)**, **(open)** or **(unverified)** in the project's other documents are about those documents, not about the change that you apply.
+- **Points that the change leaves undecided are not yours to decide.** If a task depends on something that the project marks as open, proposed or unverified, or says to ask about first, and the change itself does not decide it, it needs the user's answer.
+- **Look for an answer that already exists before you ask.** Look in the specs, the design, the project's docs, decisions that the user made earlier, and your memory. For example, a test repo that the user already allowed, or a task with its own fallback ("when no test repo is available, done when …"). If you use a fallback, record it and list what was not done under Outstanding issues.
+- **Ask once, at the end.** Do not ask questions during the run, and do not use a question tool for them. Collect each question, do all the tasks that do not depend on it, and ask them together in the final report. Stop at once only for a significant security risk that grows if you continue, or before a destructive or irreversible operation.
+- **Where to document:** add each decision, assumption and deviation to the change's design file (from `contextFiles`) under the heading `## Decisions during implementation`, as you make it. Give it its number (D1, D2, …) and write it as the same paragraph that the report shows (see "How to write a decision or a deviation" in step 7). If the schema has no design file, put them in the report only. Do not edit the specs: if a spec has to change, the user must answer.
 - **Never commit, push or archive** unless the user asked for it. Being unattended is not permission.
 
 **Store selection:** If the user names a store (a store is a standalone OpenSpec repo registered on this machine) or the work lives in one, run `openspec store list --json` to discover registered store ids, then pass `--store <id>` on the commands that read or write specs and changes (`new change`, `status`, `instructions`, `list`, `show`, `validate`, `archive`, `doctor`, `context`, `schemas`, `view`). Once selected, treat `--store <id>` as sticky for the rest of the workflow. Every unscoped example of those commands below is shorthand: before running it, append the flag. For example, run `openspec status --change "<name>" --json --store "<id>"`, not the unscoped form shown below. Other commands do not take the flag. Hints printed by commands already carry the flag; keep it on follow-ups. Without a store, commands act on the nearest local `openspec/` root.
@@ -152,15 +154,30 @@ In both branches, never create the root as a side effect: do not run `openspec i
    **Resolve yourself and record:**
    - Task is unclear → choose the reading that fits the specs, the project context and existing conventions best
    - Implementation reveals a design issue → make the smallest design adjustment that preserves the requirements
+   - A trial or a test shows that the design is wrong, also when the task says "stop and ask" → if a fix keeps every spec requirement, make it, record it as a deviation and continue. Only a change to a spec needs the user's answer
    - A task needs work beyond what the tasks describe → do it if a specified requirement needs it; otherwise leave it out and list it under outstanding issues
    - Error encountered → diagnose the cause and fix it; do not get past it by skipping, weakening or deleting a test or check
 
-   **Pause only if:**
-   - A blocker cannot be resolved autonomously, for example missing access, a decision that is the user's to make, or an error that remains after several different attempts to fix it
-   - A material change to functional requirements is necessary, which includes dropping, narrowing, deferring or accepting exceptions to specified behavior
-   - A significant security risk is identified
-   - A destructive or irreversible operation requires approval
-   - User interrupts
+   **Decide it** when your recommendation is clear, the user can undo it in one step, and nothing in the list "Needs the user's answer" applies. This is the case when:
+   - the specs, the design, the proposal or an earlier decision of the user gives the answer;
+   - only one option is reasonable: each other option leaves a problem, is much larger, or has a defect that you can name;
+   - the recommendation keeps what the code or the design does now;
+   - it is the same choice as one that you already made in this run.
+
+   Nothing is committed, so an unwanted decision costs the user one "revert D2". A question costs them a round of reading, and the run stops.
+
+   **Needs the user's answer** only when:
+   - the specs contradict each other;
+   - a requirement is impossible, or very difficult, after several real attempts;
+   - a spec requirement must be dropped, made smaller, deferred or changed, or must accept an exception;
+   - a check, a guard or an isolation becomes weaker, or a significant security risk is identified;
+   - the point is open in the project's documents and the change does not decide it;
+   - only the user can do or allow it: missing access, credentials, accounts, cost on the user's own plan or account, a write outside what the project already allows, or a destructive or irreversible operation;
+   - an error remains after several different attempts to fix it.
+
+   A last check before each question: if you can name a recommended option that meets the conditions of "Decide it", it is a decision, not a question. Decide it and record it.
+
+   **Stop the run** when no task is left that can be done without an answer, or when the user interrupts.
 
    **When no task is left that can be done, validate the whole change:**
    - Run the project's own checks, such as type check, linter, build and tests, and fix what this change broke
@@ -172,14 +189,28 @@ In both branches, never create the root as a side effect: do not run `openspec i
    Display:
    - Overall progress: "N/M tasks complete"
    - Tasks completed this session
-   - Decisions made autonomously and their rationale
-   - Deviations from the original design
+   - Decided for you: one paragraph per decision, as described below
+   - Deviations from the original design: one paragraph per deviation, as described below
    - Test and validation results
    - Outstanding issues
    - If all done: suggest review or verification as appropriate before archiving
-   - If paused: explain why, what you already tried, and what you need from the user
+   - If paused: for each question, numbered and most pressing first: which condition of "Needs the user's answer" applies, what happened, what you already tried, the options, your recommendation and why, and what happens if it stays open
 
    Write "None" for an empty part instead of leaving it out.
+
+   **How to write a decision or a deviation.** The user reads it without the context you have, so give that context and do not be terse. Write one paragraph of about 3 to 6 sentences:
+   - **Title:** its number and a short title in plain words. Decisions and deviations share one sequence of numbers (D1, D2, …), so each one can be undone with "revert D<n>". The number stays the same in the design file and in later reports.
+   - **Context:** what the task, the spec or the design needed, and what was unclear or wrong. For a deviation, what the design said.
+   - **Decision:** what you did, and what the user or a developer will notice because of it.
+   - **Rejected:** each other option, and why you did not choose it.
+   - **Source and likelihood:** what gave the answer (spec, design, proposal, convention or an earlier decision of the user), and, for a problem that it handles, how often the problem occurs: **Always**, **Common**, **Rare** (name the unusual input, timing or failure) or **Not today** (nothing reaches it now; name the future change that would).
+   - **Undo:** what "revert D<n>" changes.
+
+   Use the same plain language for the questions. Write in ASD-STE100 Simplified Technical English: short sentences, one idea in each sentence, and common words. When you use the name of a function, a table, a file or a setting, say in words what it does the first time you use it.
+
+   **Order by impact.** Put first the entries that change the design or the security and that are **Always** or **Common**. Then put the other entries that change the design or the security, then the remaining entries. Put the **Rare** and **Not today** entries last. The numbers keep the order in which you made the decisions, so the report can show D4 before D1.
+
+   **After the report**, stop and wait. The user may answer briefly, for example "1: A, revert D2". Apply the answers in the same way: record them in the design file, run the relevant checks, do not commit. Then report again, only on what changed, and continue with the tasks that the answers unblock.
 
 **Output During Implementation**
 
@@ -209,11 +240,11 @@ Working on task 4/7: <task description>
 - [x] Task 2
 ...
 
-### Decisions Made Autonomously
-- <decision>: <rationale>
+### Decided for You
+**D<n>. <short title in plain words>.** <Context: what was needed, and what was unclear or wrong.> <Decision: what I did, and what you will notice.> <Rejected: each other option, and why not.> <Source and likelihood.> To undo: "revert D<n>", which <what changes>.
 
 ### Deviations From the Design
-- <deviation>: <reason>
+**D<n>. <short title in plain words>.** <What the design said, and why it did not work.> <What I did instead, and what you will notice.> <Rejected: each other option, and why not.> <Likelihood, for a problem.> To undo: "revert D<n>", which <what changes>.
 
 ### Test and Validation Results
 - <command>: <result>
@@ -235,14 +266,15 @@ before archiving. You can archive this change with `openspec-archive-change`.
 **Progress:** 4/7 tasks complete
 
 ### Needs Your Answer
-<which pause reason applies, what happened, and what was already tried>
-
-**Options:**
-1. <option 1> (recommended)
-2. <option 2>
+1. <title>
+   - Why it needs you: <which condition of "Needs the user's answer" applies>
+   - What happened: <what happened, and what was already tried>
+   - Options: A: <option>. B: <option>
+   - Recommendation: <option, and why>
+   - If it stays open: <what happens>
 
 ### Completed This Session
-### Decisions Made Autonomously
+### Decided for You
 ### Deviations From the Design
 ### Test and Validation Results
 ### Outstanding Issues
@@ -254,7 +286,8 @@ before archiving. You can archive this change with `openspec-archive-change`.
 - If a task is ambiguous, or implementation reveals issues, resolve it within the specified requirements and record the decision
 - Keep code changes minimal and scoped to each task
 - Update task checkbox immediately after completing each task
-- Pause only for the reasons in the policy, and at the moment the policy describes
+- Ask only for the reasons in "Needs the user's answer", all together in the final report, never during the run
+- Decide and record what meets "Decide it", including a task that only asks the user to confirm the change's own choices
 - Base every decision on the specs, the project context or existing conventions, and say which
 - Never silently narrow, defer, or simplify away specified behavior
 - Only mark a task `- [x]` when its specified behavior is fully implemented, not when it is partially done or deferred
