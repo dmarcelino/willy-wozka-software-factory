@@ -15,7 +15,10 @@ import { count, pauseOf } from '../src/state/breaker.ts';
 import { eventsOf, recordEvent } from '../src/state/events.ts';
 import { findTicket, moveTicket } from '../src/state/tickets.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
+import { findSandbox } from '../src/state/sandboxes.ts';
 import { engineAt } from './engine-at.ts';
+import { pullAt } from './pull-at.ts';
+import { until } from './triage-at.ts';
 import { AUTHOR } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 import { OTHER, REPO, TICKET, writeFiles } from './ticket-factory.ts';
@@ -498,5 +501,103 @@ describe('a story at the end, through the dispatcher', () => {
     await at.pass();
     expect(at.stage()).toBe('ended');
     expect(await at.gitHub.git.run(['rev-parse', '--verify', '--quiet', `refs/heads/${findSpec(at.store, at.ref)!.branch}`], { accept: [0, 1] })).toMatchObject({ code: 1 });
+  });
+});
+
+describe('a pull request ticket ends without a start over', () => {
+  /** A handed-over pull request whose pr-check ran, in `review` as its steps would leave it. */
+  async function pullInReview(script?: string) {
+    const at = await pullAt();
+    if (script !== undefined) at.copying('pr-fix', script);
+    const made = await at.pull();
+    at.trigger(made.number);
+    return { ...at, ...made };
+  }
+  const projectsOf = (home: string) => ['_local', '_folder'].flatMap(kind => (existsSync(join(home, 'workspaces', kind)) ? readdirSync(join(home, 'workspaces', kind)).map(name => `${kind}/${name}`) : []));
+
+  test('closed after a verdict: no comment, the ticket ended and not in questions, and what was removed is said', async () => {
+    const at = await pullInReview();
+    await at.pass();
+    moveTicket(at.store, at.ref, 'spec', 'review');
+    const worktree = at.folder(at.ref);
+    expect(projectsOf(at.archon.home)).toContain(`_local/${at.number}`);
+    expect(findSandbox(at.store, at.ref, 'work')).toBeDefined();
+    at.gitHub.act.close(at.number, 'ana');
+    await at.pass();
+    expect(at.stage(at.ref)).toBe('ended');
+    expect(at.commentsOn(at.number)).toEqual([]);
+    expect(existsSync(worktree)).toBe(false);
+    expect(findWorktree(at.store, at.ref)).toBeUndefined();
+    expect(projectsOf(at.archon.home)).not.toContain(`_local/${at.number}`);
+    expect(findSandbox(at.store, at.ref, 'work')).toBeUndefined();
+    expect(eventsOf(at.store, at.ref).map(({ state }) => state)).not.toContain('new');
+    expect(at.out).toContain(`${REPO} #${at.number}: its pull request was closed without a merge, so the ticket ended: its sandbox, worktree and Archon's folders were removed, and its branch is left to GitHub`);
+    // A comment afterwards starts nothing: the ticket ended.
+    at.gitHub.act.comment(at.number, 'Why?', 'ana');
+    await at.pass();
+    expect(at.workflows(at.ref)).toHaveLength(1);
+  });
+
+  test("escape: the pull request's branch stays on GitHub after its merge; control: the branch of an issue's ticket is deleted", async () => {
+    const at = await pullInReview();
+    await at.pass();
+    moveTicket(at.store, at.ref, 'spec', 'review');
+    const head = await at.headOf('deps/lodash');
+    at.gitHub.act.merge(at.number, 'ana');
+    await at.pass();
+    expect(at.stage(at.ref)).toBe('ended');
+    expect(await at.headOf('deps/lodash')).toBe(head);
+    // Fetches only: nothing written, deleted or posted.
+    expect(at.gitHub.requests.filter(call => !call.startsWith('GET') && !call.endsWith('/git-upload-pack'))).toEqual([]);
+    // Control.
+    const issue = await reviewed();
+    issue.gitHub.act.merge(issue.pull, 'ana');
+    expect(await closeTicket(issue.close, TICKET, [issue.happens('merged')])).toMatchObject({ result: 'ended', branch: 'deleted' });
+    expect(await issue.onGitHub(issue.branch)).toBe(false);
+  });
+
+  test('merged during a pr-fix run: the run is cancelled, and the ticket ends once it has ended', async () => {
+    const at = await pullInReview(`while [ ! -f "${join(tempDir(), 'never')}" ]; do sleep 0.1; done`);
+    at.gitHub.ci.check(at.sha, { name: 'test', conclusion: 'failure' });
+    await at.start();
+    await until(() => existsSync(at.mark('pr-fix-0')));
+    at.gitHub.act.merge(at.number, 'ana');
+    await at.pass();
+    await at.pass();
+    expect(at.workflows(at.ref)).toEqual([{ workflow: 'pr-fix', state: 'cancelled' }]);
+    expect(at.stage(at.ref)).toBe('ended');
+    expect(at.commentsOn(at.number)).toEqual([]);
+    expect(at.err).toContain(`${REPO} #${at.number}: closed on GitHub, so its run is cancelled`);
+  });
+
+  test('closed while CI waits: the ticket ends from triage, nothing starts, and nothing is posted', async () => {
+    const at = await pullAt();
+    const { number, ref, sha } = await at.pull();
+    at.gitHub.ci.check(sha, { name: 'test', status: 'queued' });
+    at.trigger(number);
+    await at.pass();
+    expect(at.stage(ref)).toBe('triage');
+    at.gitHub.act.close(number, 'ana');
+    await at.pass();
+    expect(at.stage(ref)).toBe('ended');
+    expect(at.workflows(ref)).toEqual([]);
+    expect(at.commentsOn(number)).toEqual([]);
+    expect(findWorktree(at.store, ref)).toBeUndefined();
+  });
+
+  test('killed during the end, after the worktree was removed: the next try ends the ticket, with nothing posted', async () => {
+    const at = await pullInReview();
+    await at.pass();
+    moveTicket(at.store, at.ref, 'spec', 'review');
+    at.gitHub.act.merge(at.number, 'ana');
+    await at.poll();
+    const merged = eventsOf(at.store, at.ref).filter(({ kind }) => kind === 'merged');
+    await at.engine.forget([realpathSync(at.folder(at.ref))]);
+    await endTicket(at.options, at.ref);
+    const close: CloseOptions = { ...at.options, engine: at.engine, say: () => {} };
+    expect(await closeTicket(close, at.ref, merged, { pull: true })).toMatchObject({ result: 'ended', branch: 'none' });
+    expect(at.stage(at.ref)).toBe('ended');
+    expect(at.commentsOn(at.number)).toEqual([]);
+    expect(await at.headOf('deps/lodash')).toBe(at.sha);
   });
 });

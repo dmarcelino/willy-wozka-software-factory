@@ -10,6 +10,8 @@ import { isApproved } from '../state/approvals.ts';
 import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox, type SandboxKind, type SandboxRecord, type SecretName } from '../state/sandboxes.ts';
 import { findTicket, type Ref } from '../state/tickets.ts';
 import { findWorktree, ticketIn } from '../state/worktrees.ts';
+import { restoreInstructions, swapInstructions, type Swapped } from '../pull/instructions.ts';
+import { visibleName } from '../visible.ts';
 import { Clone, fetchBase } from '../worktree/clone.ts';
 import { copyCommit } from '../worktree/copy.ts';
 import { checkedRepo } from '../worktree/names.ts';
@@ -33,7 +35,7 @@ import { BOX_HOME, installSites, installTools, RECIPE, type ToolchainOptions, to
 /** The points at which a test can interrupt a call, besides those of a worktree. */
 export type BoxStep =
   | 'sandbox recorded' | 'sandbox made' | 'tools installed' | 'sites set' | 'sandbox ready' | 'sandbox tested' | 'sandbox stopped' | '.git file checked'
-  | 'sandbox removed' | 'sandbox forgotten' | 'copy made';
+  | 'sandbox removed' | 'sandbox forgotten' | 'copy made' | 'instructions swapped' | 'instructions restored';
 
 export interface SandboxOptions extends Omit<WorktreeOptions, 'layout' | 'onStep'> {
   layout: Layout;
@@ -342,12 +344,15 @@ export async function useSandbox<T>(
   options: SandboxOptions,
   place: Place,
   work: (sandbox: OpenSandbox) => Promise<T>,
-  { waitMs }: { waitMs?: number | undefined } = {}
+  { waitMs, say }: { waitMs?: number | undefined; say?: ((line: string) => void) | undefined } = {}
 ): Promise<T> {
   const use = async () => {
     await options.driver.assertReady();
-    await settle(options, place.ticket, place.kind);
-    return await inSandbox(options, place, work, { checked: true });
+    await settle(options, place.ticket, place.kind, { say });
+    // On a pull request ticket, the agent reads the base branch's instruction files: docs/sandboxes.md.
+    const swapped = place.kind === 'work' ? await swapInstructions(options, place.ticket) : undefined;
+    if (swapped !== undefined) options.onStep?.('instructions swapped');
+    return await inSandbox(options, place, work, { checked: true, swapped, say });
   };
   return await exclusively(options, place.ticket, place.kind, use, waitMs);
 }
@@ -538,7 +543,12 @@ function placeOfTriage({ layout, store }: Pick<SandboxOptions, 'layout' | 'store
  * Ends whatever still runs in the sandbox, and restores the `.git` file of the worktree. Returns whether an agent
  * had changed that. Its sandbox is then removed, because a program there got past what hides the file.
  */
-async function settle(options: SandboxOptions, ticket: Ref, kind: SandboxKind): Promise<boolean> {
+/**
+ * Stops the sandbox, and checks the `.git` file of the worktree. On a pull request ticket, puts the branch's instruction
+ * files back too: after a step, and after a kill between the swap and the restore. `swapped` is what the swap before the
+ * step left, so that what an agent changed is said with `say`. Returns whether the `.git` file was changed.
+ */
+async function settle(options: SandboxOptions, ticket: Ref, kind: SandboxKind, { swapped, say }: Instructions = {}): Promise<boolean> {
   const { driver, store, layout, onStep } = options;
   const record = findSandbox(store, ticket, kind);
   if (record !== undefined) await driver.stop(record.name);
@@ -552,6 +562,16 @@ async function settle(options: SandboxOptions, ticket: Ref, kind: SandboxKind): 
   if (data === undefined) return false;
   const result = await restoreGitFile(folder, gitFileFor(data), layout.tmp);
   onStep?.('.git file checked');
+  const { changed, restored } = await restoreInstructions(options, ticket, swapped);
+  if (restored) onStep?.('instructions restored');
+  if (changed.length > 0) {
+    const names = changed.map(visibleName).join(', ');
+    say?.(
+      swapped === undefined
+        ? `Ticket ${ticket.key} of ${ticket.tracker}: ${names} held what a step that did not end left in the worktree. The pull request's versions are back.`
+        : `Ticket ${ticket.key} of ${ticket.tracker}: the agent changed ${names}. During a step these hold the base branch's instruction files, so the change was not kept, and the pull request's versions are back.`
+    );
+  }
   if (result === 'same' || record === undefined) return false;
   await driver.remove(record.name);
   changeSandbox(store, ticket, kind, { state: 'making' });
@@ -568,6 +588,11 @@ async function removeSandbox({ driver, store, layout, onStep }: SandboxOptions, 
   onStep?.('sandbox forgotten');
 }
 
+interface Instructions {
+  swapped?: Swapped | undefined;
+  say?: ((line: string) => void) | undefined;
+}
+
 /** For when nobody saw during which step it was, for example because the process of that step was killed. */
 const gitFileChanged = ({ key, tracker }: Ref): string =>
   `The .git file in the worktree of ticket ${key} of ${tracker} was changed, which only a program with root in its sandbox should be able to do. It was restored, and the sandbox was removed. The other files in the worktree are as they were.`;
@@ -579,6 +604,9 @@ interface Start {
   checked?: boolean;
   /** Gets what the developer has to approve after `work`. Without it, that is thrown. */
   onMissing?: (refusal: NotApproved) => void;
+  /** What the swap of instruction files left before the step, and where to say what an agent changed of them. */
+  swapped?: Swapped | undefined;
+  say?: ((line: string) => void) | undefined;
 }
 
 /** Expects both locks to be held and the sandbox to be settled. */
@@ -593,7 +621,7 @@ async function inSandbox<T>(options: SandboxOptions, place: Place, work: (sandbo
   } catch (error) {
     failure = error as Error;
   }
-  const changed = await settle(options, ticket, kind).catch((error: Error) => {
+  const changed = await settle(options, ticket, kind, { swapped: start.swapped, say: start.say }).catch((error: Error) => {
     throw failure === undefined ? error : new Error(`${failure.message}\n${error.message}`);
   });
   if (changed) {

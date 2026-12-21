@@ -53,11 +53,16 @@ export async function runAgentStep(options: StepOptions): Promise<number> {
   let before: unknown;
   let code: number;
   try {
-    code = await useSandbox({ ...options, signal: stop }, place, async box => {
-      before = await spentBefore(options, box, args);
-      running = start(options, box, args, () => ending.abort());
-      return await untilEnd(running, stop, options.lastWordsMs ?? 10_000);
-    });
+    code = await useSandbox(
+      { ...options, signal: stop },
+      place,
+      async box => {
+        before = await spentBefore(options, box, args);
+        running = start(options, box, args, () => ending.abort());
+        return await untilEnd(running, stop, options.lastWordsMs ?? 10_000);
+      },
+      { say: line => options.error(`${line}\n`) }
+    );
   } finally {
     // Its sandbox is stopped by now. Only what it said last can still be on its way.
     await Promise.race([running?.flow.ended.catch(() => {}), Bun.sleep(5_000)]);

@@ -9,7 +9,8 @@ import { recordThread } from '../src/state/threads.ts';
 import { AUTHOR } from './git-repos.ts';
 import { decide } from '../src/host-steps/status.ts';
 import { openTicket } from '../src/sandbox/ticket-sandbox.ts';
-import { recordTicket } from '../src/state/tickets.ts';
+import { findTicket, moveTicket, recordTicket } from '../src/state/tickets.ts';
+import { recordPullIn } from '../src/pull/records.ts';
 import { tempDir } from './helpers.ts';
 import type { Board } from './stand-in-github.ts';
 import { ticketAtGitHub, type TicketAtGitHub } from './ticket-at-github.ts';
@@ -190,15 +191,60 @@ describe('the step, against the stand-in for GitHub', () => {
     expect(api()).toEqual([]);
   });
 
-  test('a pull request handed over as the ticket is not an issue: nothing is sent', async () => {
-    const made = await ticket();
-    const pull = { tracker: REPO, key: '7' };
+  /** Dependabot's pull request 51 handed to the factory: its ticket, recorded as the factory does at its decision, in `spec`. */
+  async function pullTicket(made: TicketAtGitHub) {
+    made.gitHub.act.pull({ head: 'deps/update-lodash', by: 'dependabot[bot]', number: 51 });
+    const pull = { tracker: REPO, key: '51' };
     recordTicket(made.at.store, pull);
     recordThread(made.at.store, pull, pull, 'pull-request', made.gitHub.now());
+    made.at.store.transaction(db => recordPullIn(db, pull, { number: 51, headRepo: REPO, headBranch: 'deps/update-lodash', fork: false, base: 'main' }));
+    moveTicket(made.at.store, pull, 'triage', 'spec');
     await openTicket(made.options, pull, { repo: REPO, title: 'Cart' });
-    const { api } = watch(made);
-    expect(await moveStatus(made.options, pull, 'started')).toMatchObject({ nothing: 'not-an-issue' });
-    expect(api()).toEqual([]);
+    return pull;
+  }
+
+  test('a pull request on a Project: its own item moves, and the ticket reaches review with its status step', async () => {
+    const made = await ticket();
+    const pull = await pullTicket(made);
+    const team = made.gitHub.board('Team board', BOARD);
+    made.gitHub.addToBoard(team, 51, 'Todo');
+    const { operations } = watch(made);
+    expect(await moveStatus(made.options, pull, 'started')).toMatchObject({ ticket: `${REPO}#51`, projects: [{ result: 'moved', from: 'Todo', to: 'In Progress' }] });
+    expect(operations).toEqual(['PullRequestProjects', 'MoveItem']);
+    expect(optionOf(team, 51)).toBe('In Progress');
+    expect(findTicket(made.at.store, pull)?.stage).toBe('build');
+    await moveStatus(made.options, pull, 'review');
+    expect(optionOf(team, 51)).toBe('In Review');
+    expect(findTicket(made.at.store, pull)?.stage).toBe('review');
+  });
+
+  test('escape: the issue a pull request closes is not changed; control: the item of the pull request is', async () => {
+    const made = await ticket();
+    const pull = await pullTicket(made);
+    made.gitHub.act.issue({ number: 13 });
+    const team = made.gitHub.board('Team board', BOARD);
+    made.gitHub.addToBoard(team, 51, 'Todo');
+    made.gitHub.addToBoard(team, 13, 'Todo');
+    // GitHub's answer for pull request 51 holding an item of issue 13, as the factory must not trust.
+    const shown = made.gitHub.addToBoard(team, 51, 'Todo');
+    shown.shownAs = 13;
+    const result = await moveStatus(made.options, pull, 'started');
+    expect(result.projects.map(({ result }) => result)).toEqual(['moved', 'other-issue']);
+    expect(optionOf(team, 13)).toBe('Todo');
+    expect(team.field!.options.find(option => option.id === shown.option)?.name).toBe('Todo');
+    expect(optionOf(team, 51)).toBe('In Progress');
+  });
+
+  test('a pull request ticket with no Project, or with statuses off, still reaches review', async () => {
+    const made = await ticket();
+    const pull = await pullTicket(made);
+    await moveStatus(made.options, pull, 'started');
+    expect(await moveStatus(made.options, pull, 'review')).toMatchObject({ nothing: 'no-project' });
+    expect(findTicket(made.at.store, pull)?.stage).toBe('review');
+    // An issue's ticket reaches review when its pull request is opened, not with this step.
+    moveTicket(made.at.store, TICKET, 'triage', 'build');
+    await moveStatus(made.options, TICKET, 'review');
+    expect(findTicket(made.at.store, TICKET)?.stage).toBe('build');
   });
 
   test('a ticket whose number GitHub knows only as a pull request is not an issue either', async () => {

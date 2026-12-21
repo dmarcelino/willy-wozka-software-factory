@@ -35,7 +35,8 @@ export interface WatchOptions {
 
 /** Starts runs without waiting for them, and ends them when the watcher stops. */
 export interface Dispatch {
-  pass(): Promise<void>;
+  /** `who` says, by repo in lower case, who can start work there. */
+  pass(who?: ReadonlyMap<string, Who>): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -186,7 +187,7 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
         }
       }
       if (!signal.aborted) for (const line of pausedLines(store, watched, paused)) err(line);
-      if (!signal.aborted) await dispatcher?.pass();
+      if (!signal.aborted) await dispatcher?.pass(new Map(watched.map(({ repo, who }) => [repo.toLowerCase(), who])));
       if (once) break;
       await sleep(Math.max(0, started + config.interval * 1000 - now()), signal);
     }

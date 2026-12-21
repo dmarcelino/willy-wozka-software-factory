@@ -65,7 +65,7 @@ Opening the ticket's pull request, or finding the one that is open for its branc
 - **THEN** the ticket stays in `build`
 
 ### Requirement: A failed run is told once
-When a run for work of a routed ticket fails, or reaches its time limit, and the run is not a fix run (`review-fix` or `spec-fix`) and the ticket is still in `spec`, `spec-approval` or `build`, the factory SHALL post one comment on the issue that the work did not finish and that a comment from someone who can start work starts it again. The reason SHALL be shown in `wozka watch` only. Nothing SHALL be tried again by itself.
+When a run for work of a routed ticket fails, or reaches its time limit, and the run is not a fix run (`review-fix` or `spec-fix`) and the ticket is still in `spec`, `spec-approval` or `build`, the factory SHALL post one comment on the issue, or for a pull request ticket on its pull request, that the work did not finish and that a comment from someone who can start work starts it again. The reason SHALL be shown in `wozka watch` only. Nothing SHALL be tried again by itself.
 
 #### Scenario: The tests cannot be made to pass
 - **WHEN** the agent step of a `bugfix` run fails
@@ -94,6 +94,14 @@ When a run for work of a routed ticket fails, or reaches its time limit, and the
 #### Scenario: A build that fails
 - **WHEN** the apply step of a `story-build` run fails, with the ticket in `build`
 - **THEN** the issue gets the comment once
+
+#### Scenario: A failed fix of red CI
+- **WHEN** the agent step of a `pr-fix` run of Dependabot's pull request 51 fails
+- **THEN** pull request 51 gets the comment once, and a comment from the developer starts `pr-fix` again
+
+#### Scenario: A failed check
+- **WHEN** a `pr-check` run reaches its time limit
+- **THEN** its pull request gets the comment once, and no verdict is posted
 
 ### Requirement: A run refused for files that wait for approval is told
 When a run for work of a routed ticket is refused because the repo has files that the developer has not approved, and the ticket is still in `spec`, `spec-approval` or `build`, the factory SHALL post one comment on the issue that the factory waits for the developer's approval and that a comment from someone who can start work then starts it again, and `wozka watch` SHALL say that files wait for approval, with the command that approves them. Nothing SHALL be tried again by itself.

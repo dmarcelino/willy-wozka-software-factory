@@ -3,12 +3,17 @@ import { EngineRefused, type StartResult, TRIAGE_WORKFLOW } from '../engine/engi
 import { NotApproved } from '../guard/guard.ts';
 import { readRecord } from '../poller/thread.ts';
 import { closedWithoutMerge, closeTicket, type Closed, ENDING, endsTicket, startOver, STARTING_OVER } from '../close/close.ts';
+import { canStart, type Who } from '../poller/rules.ts';
+import { decidePull, type PullDecision, type SpecMemory } from '../pull/decide.ts';
+import { askedForFork, type ForRun, isPullTicket, preparePull, pullWish, readForRun, tellCiUnreadable, tellFork } from '../pull/tickets.ts';
+import type { CiRead } from '../github/ci.ts';
+import { recordPullIn, type PullRecord } from '../pull/records.ts';
 import { eventIn, eventsOf, finishEventIn, newEvents, newCommentsAfterFailedWork, newEventsOfReview, type RecordedEvent } from '../state/events.ts';
 import { isTicketNoticeSaid } from '../state/notices.ts';
 import { failedWorkRuns, latestRun, type RunRecord, runningRuns, waitingRuns } from '../state/runs.ts';
 import type { Store } from '../state/store.ts';
 import { threadsOf } from '../state/threads.ts';
-import { findTicket, moveTicketIn, type Ref, type Stage, ticketId } from '../state/tickets.ts';
+import { findTicket, moveTicket, moveTicketIn, type Ref, type Stage, ticketId } from '../state/tickets.ts';
 import { prepareReviewFix } from '../review/input.ts';
 import { REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
 import { endClosed, tellHeldBack, triage, type Triaged, type TriageOptions } from '../triage/triage.ts';
@@ -31,6 +36,11 @@ export interface DispatchOptions extends TriageOptions {
   stopRuns: () => void;
   /** Ends the runs that are recorded as running but that no process holds, such as those of a watcher that was killed. */
   cleanUp: () => Promise<unknown>;
+  /**
+   * Who can start work, by repo in lower case, as the poller read it. A review on a pull request the factory did not
+   * open counts only from them. Unknown for a repo: no such review counts. `pass` can give it anew.
+   */
+  who?: ReadonlyMap<string, Who> | undefined;
 }
 
 /** What the table says to do for one ticket. */
@@ -39,8 +49,8 @@ type Step =
   | { kind: 'continue'; run: RunRecord; workflow: string }
   | { kind: 'again'; event: RecordedEvent; covers: number[]; workflow: string }
   | { kind: 'close'; event: RecordedEvent }
-  /** A merge or a close of the issue of a ticket at work: the close stage. */
-  | { kind: 'end'; events: RecordedEvent[] }
+  /** A merge or a close of the issue of a ticket at work, or of the pull request of a pull request ticket: the close stage. */
+  | { kind: 'end'; events: RecordedEvent[]; pull?: boolean | undefined }
   /** A pull request closed without a merge: the ticket starts over. */
   | { kind: 'over'; event: RecordedEvent }
   /** Events that start nothing and are done: a draft marked ready moves the ticket from `build` to `review`. `line` is said. */
@@ -52,7 +62,13 @@ type Step =
   /** The newest of the events is an approval for an earlier version of the spec: told, and they are done. */
   | { kind: 'stale-approval'; event: RecordedEvent; events: RecordedEvent[] }
   | { kind: 'held-back' }
-  | { kind: 'work-failed'; run: RunRecord };
+  | { kind: 'work-failed'; run: RunRecord }
+  /** A pull request ticket whose CI chose `workflow`: its pull request is recorded, and the run is admitted for `event`. */
+  | { kind: 'pull'; event: RecordedEvent; covers: number[]; workflow: string; pull: PullRecord; ci: CiRead }
+  /** A pull request ticket whose CI cannot be read: the pull request is told once, and the events are done. */
+  | { kind: 'ci-unreadable'; event: RecordedEvent; events: RecordedEvent[]; reason: string }
+  /** A fork's pull request asked for a change: told once that the factory cannot push to a fork, and the events are done. */
+  | { kind: 'fork'; event: RecordedEvent; events: RecordedEvent[] };
 
 const NEW_EVENTS = 1_000;
 
@@ -64,8 +80,13 @@ export class Dispatcher {
   /** The tickets whose active run was asked to end because the ticket closed. */
   private readonly cancelled = new Set<string>();
   private stopping = false;
+  private who: ReadonlyMap<string, Who> | undefined;
+  /** Whether a pull request ticket's head commit changes only a spec, so that the clone fetches it once: decidePull. */
+  private readonly specs: SpecMemory = new Map();
 
-  constructor(private readonly options: DispatchOptions) {}
+  constructor(private readonly options: DispatchOptions) {
+    this.who = options.who;
+  }
 
   /** How many tickets have something running. */
   get size(): number {
@@ -73,7 +94,8 @@ export class Dispatcher {
   }
 
   /** Starts what the new events and the runs that wait call for, oldest ticket first. Waits for none of the runs. */
-  async pass(): Promise<void> {
+  async pass(who?: ReadonlyMap<string, Who>): Promise<void> {
+    if (who !== undefined) this.who = who;
     if (this.stopping) return;
     const { layout } = this.options;
     let parallel: number;
@@ -108,7 +130,12 @@ export class Dispatcher {
       }
       let step: Step | undefined;
       try {
-        step = this.stepFor(ticket, events);
+        // A triggered pull request ticket: what GitHub says of it and of its CI, read for this pass only. With no run slot
+        // free it waits unread: a decision that a run would use is not read, nor the logs of its CI, only to be dropped.
+        const wants = this.wantsDecision(ticket, events);
+        if (wants && runs() + others >= parallel) continue;
+        const decided = wants ? await decidePull(this.options, ticket, this.specs) : undefined;
+        step = this.stepFor(ticket, events, decided);
       } catch (error) {
         // One ticket whose records cannot be read stops no other.
         const message = (error as Error).message.replace(/\.$/, '');
@@ -116,7 +143,7 @@ export class Dispatcher {
         continue;
       }
       if (step === undefined) continue;
-      const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again' || step.kind === 'fix' || step.kind === 'build';
+      const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again' || step.kind === 'fix' || step.kind === 'build' || step.kind === 'pull';
       if (run && runs() + others >= parallel) continue;
       this.launch(ticket, step, run);
     }
@@ -168,19 +195,24 @@ export class Dispatcher {
     return [...found.values()].sort((a, b) => a.id - b.id).map(({ ticket, events }) => [ticket, events.sort((a, b) => a.id - b.id)]);
   }
 
-  /** The table of design decision 3 of triage-and-routing. */
-  private stepFor(ticket: Ref, events: RecordedEvent[]): Step | undefined {
+  /** Whether the ticket is a pull request in `triage` with a trigger or comment that waits, and no run to continue. */
+  private wantsDecision(ticket: Ref, events: RecordedEvent[]): boolean {
+    const { store } = this.options;
+    if (!isPullTicket(this.options, ticket) || findTicket(store, ticket)?.stage !== 'triage') return false;
+    if (closingOfPull(ticket, events).length > 0 || waitingOf(store, ticket) !== undefined) return false;
+    return events.some(({ kind }) => kind === 'triggered' || kind === 'comment');
+  }
+
+  /** The table of design decision 3 of triage-and-routing, and for a pull request ticket design decision 2 of existing-pull-requests. */
+  private stepFor(ticket: Ref, events: RecordedEvent[], decided?: PullDecision): Step | undefined {
     const { store } = this.options;
     const stage = findTicket(store, ticket)?.stage;
     const record = readRecord(this.options, ticket);
-    if (record?.pullRequest) {
-      this.sayOnce(`pull request ${keyOf(ticket)}`, `${ticket.tracker} #${ticket.key}: a pull request. The factory does not work on pull requests yet, so its events wait.`);
-      return undefined;
-    }
     // An ended ticket starts nothing, also not a run that waited when it ended.
     if (stage === undefined || stage === 'ended') return undefined;
     const latest = latestRun(store, ticket);
-    const waiting = latest === undefined ? undefined : waitingRuns(store).find(({ run }) => run.id === latest.id);
+    const waiting = waitingOf(store, ticket);
+    if (isPullTicket(this.options, ticket)) return this.pullStep(ticket, events, stage, latest, waiting, decided);
     if (stage === 'triage' || stage === 'questions') {
       const closed = events.find(({ kind }) => kind === 'ticket-closed');
       if (closed !== undefined) return { kind: 'close', event: closed };
@@ -215,6 +247,69 @@ export class Dispatcher {
       if (approvals.length > 0) return { kind: 'done', events: approvals, ready: false };
       // The newest review or comment, for all of them: the agent reads them all in the record.
       const asked = events.filter(({ kind }) => kind === 'review' || kind === 'comment');
+      if (asked.length > 0) return { kind: 'fix', event: asked.at(-1)!, covers: asked.slice(0, -1).map(({ id }) => id), workflow: REVIEW_FIX_WORKFLOW };
+      if (latest?.workflow === REVIEW_FIX_WORKFLOW && workFailed(latest) && !isWorkFailedTold(this.options, latest)) return { kind: 'work-failed', run: latest };
+      return undefined;
+    }
+    if ((stage !== 'spec' && stage !== 'build') || latest === undefined || latest.workflow === TRIAGE_WORKFLOW || !workStopped(latest)) return undefined;
+    return this.againStep(events, latest);
+  }
+
+  /**
+   * The rows of a pull request ticket: design decision 2 of existing-pull-requests. A merge or a close of its pull request
+   * ends it in any stage. In `triage`, its trigger or a comment is decided by what GitHub says of the pull request and its
+   * CI. From `spec` on, the rows of a routed ticket, apart from three: a draft marked ready moves nothing, a review of
+   * someone who cannot start work is done, and a fork's pull request that is asked for a change is told that the factory
+   * cannot push to a fork.
+   */
+  private pullStep(ticket: Ref, events: RecordedEvent[], stage: Stage, latest: RunRecord | undefined, waiting: { run: RunRecord; workflow: string } | undefined, decided: PullDecision | undefined): Step | undefined {
+    const at = `${ticket.tracker} #${ticket.key}`;
+    const closes = closingOfPull(ticket, events);
+    if (closes.length > 0) return { kind: 'end', events: closes, pull: true };
+    if (stage === 'triage' || stage === 'questions') {
+      // Admitted, and killed before the ticket moved on: the same run, continued.
+      if (waiting !== undefined && waiting.workflow !== TRIAGE_WORKFLOW) return { kind: 'continue', ...waiting };
+      const asked = events.filter(({ kind }) => kind === 'triggered' || kind === 'comment');
+      if (asked.length === 0 || decided === undefined) return undefined;
+      const event = asked.find(({ kind }) => kind === 'triggered') ?? asked.at(-1)!;
+      const covers = asked.filter(({ id }) => id !== event.id).map(({ id }) => id);
+      switch (decided.result) {
+        case 'closed':
+          // Its close event ends the ticket, once the poller has read it.
+          return undefined;
+        case 'own':
+          this.sayOnce(`${keyOf(ticket)} own`, `${at}: a pull request of the factory's, for ticket ${decided.of.key} of ${decided.of.tracker}. A trigger on it starts nothing, and its events wait.`);
+          return undefined;
+        case 'spec':
+          this.sayOnce(`${keyOf(ticket)} spec`, `${at}: every change of this pull request is under openspec/changes/. A developer's spec is not worked on yet, so its events wait.`);
+          return undefined;
+        case 'unreadable':
+          return { kind: 'ci-unreadable', event, events: asked, reason: decided.reason };
+        case 'waiting':
+          this.sayOnce(
+            `${keyOf(ticket)} waiting ${decided.commit}`,
+            decided.forPerson
+              ? `${at}: its CI waits for an approval on GitHub. Nothing starts until it has run and finished.`
+              : `${at}: its CI has not finished. Nothing starts until it has, and the factory looks again at each pass.`
+          );
+          return undefined;
+        case 'run':
+          return { kind: 'pull', event, covers, workflow: decided.workflow, pull: decided.read.record, ci: decided.ci };
+      }
+    }
+    // A draft of the author's marked ready says nothing of the factory's work.
+    const ready = events.filter(({ kind }) => kind === 'ready');
+    if (ready.length > 0) return { kind: 'done', events: ready, ready: false };
+    if (waiting !== undefined && waiting.workflow !== TRIAGE_WORKFLOW) return { kind: 'continue', ...waiting };
+    if (stage === 'review') {
+      const approvals = events.filter(({ kind }) => kind === 'approval' || kind === 'triggered');
+      if (approvals.length > 0) return { kind: 'done', events: approvals, ready: false };
+      // A colleague's review is meant for the pull request's author, who is not the factory.
+      const who = this.who?.get(ticket.tracker.toLowerCase());
+      const others = events.filter(event => event.kind === 'review' && (who === undefined || !canStart(who, event.actor === null ? null : { id: event.actor })));
+      if (others.length > 0) return { kind: 'done', events: others, ready: false, line: `${others.length === 1 ? 'a review' : `${others.length} reviews`} of someone who cannot start work started nothing: on a pull request the factory did not open, only those who can start work ask it for changes` };
+      const asked = events.filter(({ kind }) => kind === 'review' || kind === 'comment');
+      if (asked.length > 0 && askedForFork(this.options, ticket)) return { kind: 'fork', event: asked.at(-1)!, events: asked };
       if (asked.length > 0) return { kind: 'fix', event: asked.at(-1)!, covers: asked.slice(0, -1).map(({ id }) => id), workflow: REVIEW_FIX_WORKFLOW };
       if (latest?.workflow === REVIEW_FIX_WORKFLOW && workFailed(latest) && !isWorkFailedTold(this.options, latest)) return { kind: 'work-failed', run: latest };
       return undefined;
@@ -300,10 +395,22 @@ export class Dispatcher {
     }
     if (step.kind === 'end' || step.kind === 'over') {
       const close = { ...this.options, say: (line: string) => this.options.err(line) };
-      const closed = step.kind === 'end' ? await closeTicket(close, ticket, step.events) : await startOver(close, ticket, step.event);
+      const closed = step.kind === 'end' ? await closeTicket(close, ticket, step.events, { pull: step.pull === true }) : await startOver(close, ticket, step.event);
       const line = closedLine(step, closed);
       if (line !== undefined) out(`${at}: ${line}`);
       this.cancelled.delete(keyOf(ticket));
+      return;
+    }
+    if (step.kind === 'ci-unreadable' || step.kind === 'fork') {
+      const { store } = this.options;
+      const notPosted = step.kind === 'fork' ? await tellFork(this.options, ticket, step.event) : await tellCiUnreadable(this.options, ticket, step.event);
+      // Not posted: the events stay new, and the next pass tries again.
+      if (notPosted !== undefined) return this.sayOnce(`${keyOf(ticket)} ${step.kind} ${step.event.id}`, notPosted);
+      store.transaction(db => {
+        for (const event of step.events) finishEventIn(db, event.id);
+      });
+      if (step.kind === 'fork') out(`${at}: a fork's pull request was asked for a change, which starts nothing: it was told that the factory cannot push to a fork`);
+      else err(`${at}: its CI cannot be read, so nothing started. ${step.reason} The pull request was told which rights the token needs.`);
       return;
     }
     if (step.kind === 'done') {
@@ -339,10 +446,13 @@ export class Dispatcher {
       }
     }
     const workflow = step.kind === 'triage' ? TRIAGE_WORKFLOW : step.workflow;
+    const pulling = step.kind !== 'triage' && isPullTicket(this.options, ticket);
     const admitted = (run: number) => {
       // The admission finishes the comments and reviews a run covers; a revision or a build of a spec covers approvals
       // and triggers as well.
       if (step.kind === 'fix' || step.kind === 'build') finishCovered(this.options.store, step.covers);
+      // A pull request ticket is routed by the admission of its run, as a triage routes a ticket.
+      if (pulling) moveTicket(this.options.store, ticket, 'triage', 'spec');
       this.forget(ticket);
       out(`${at}: ${workflow} started (run ${run})`);
     };
@@ -355,6 +465,18 @@ export class Dispatcher {
     }
     const record = readRecord(this.options, ticket);
     const { store, layout } = this.options;
+    // A pull request ticket: recorded at the decision, before its run is admitted; for a later run, its pull request and
+    // CI read again, and its record brought up to date.
+    let forRun: ForRun | undefined;
+    try {
+      forRun = !pulling ? undefined : step.kind === 'pull' ? { pull: this.recordPull(ticket, step.pull), ci: step.ci } : await readForRun(this.options, ticket);
+    } catch (error) {
+      // Tried again at each pass, and said once, as a refusal of the engine is: a close ends the ticket, a refusal of
+      // GitHub may pass.
+      const message = (error as Error).message;
+      this.sayOnce(`${keyOf(ticket)} ${message}`, `${at}: nothing was started. ${message}`);
+      return;
+    }
     const which = step.kind === 'continue' ? { event: step.run.event!, continues: step.run.id } : { event: step.event.id, covers: step.covers };
     // A fix run's agent, and a spec fix's, is told what started it: the events it is for and covers, by the ids of what caused them.
     const fixing = workflow === REVIEW_FIX_WORKFLOW || workflow === SPEC_FIX_WORKFLOW;
@@ -362,12 +484,19 @@ export class Dispatcher {
       step.kind === 'fix' ? [step.event, ...step.covers.map(id => store.transaction(db => eventIn(db, id)))] : fixing && step.kind === 'continue' ? coveredBy(store, ticket, step.run) : [];
     // Only reviews and comments are answered: an approval or a trigger it covers is not.
     const started = startedBy.flatMap(event => (event?.comment === undefined || (event.kind !== 'review' && event.kind !== 'comment') ? [] : [event.comment]));
+    const title = record?.title ?? `Ticket ${ticket.key}`;
     const start = await this.options.engine.start({
-      ...which, workflow, admitted, wish: { repo: ticket.tracker, title: record?.title ?? `Ticket ${ticket.key}` },
+      ...which, workflow, admitted, wish: forRun === undefined ? { repo: ticket.tracker, title } : pullWish(ticket, title, forRun.pull, { continuing: step.kind === 'continue' }),
       // What the run's agents read: the ticket as last vouched. A throw fails the run before Archon starts.
-      prepare: worktree => {
+      prepare: async worktree => {
         if (fixing) prepareReviewFix({ store, layout }, ticket, worktree.folder, workflow, started);
         else prepareWork({ store, layout }, ticket, worktree.folder, workflow);
+        // A pull request ticket: its CI, and for a check its change: docs/pull-requests.md. Commits that following its
+        // branch dropped were of an earlier run that never pushed them.
+        if (forRun !== undefined) {
+          if ((worktree.dropped ?? []).length > 0) err(`${at}: the run starts from the pull request's branch as GitHub has it, so ${droppedLine(worktree.dropped!)}`);
+          await preparePull(this.options, ticket, worktree.folder, workflow, forRun);
+        }
         // Which spec it works on, from the factory's record: docs/stories.md.
         const continuing = step.kind === 'continue';
         if (readsSpec(store, ticket, workflow, { continuing })) prepareSpec(store, ticket, worktree.folder, { continuing });
@@ -406,7 +535,8 @@ export class Dispatcher {
     const stage = findTicket(this.options.store, ticket)?.stage;
     const spec = findSpec(this.options.store, ticket);
     const { current } = ofLatestPull(this.options.store, ticket, events, stage, spec);
-    if (this.cancelled.has(key) || closingStep(stage, current, spec) === undefined) return;
+    const closing = isPullTicket(this.options, ticket) ? closingOfPull(ticket, events).length > 0 : closingStep(stage, current, spec) !== undefined;
+    if (this.cancelled.has(key) || !closing) return;
     this.cancelled.add(key);
     this.options.err(`${ticket.tracker} #${ticket.key}: closed on GitHub, so its run is cancelled`);
     this.options.engine.cancel(ticket).catch((error: Error) => {
@@ -427,6 +557,11 @@ export class Dispatcher {
     this.options.err(line);
   }
 
+  /** Records the pull request of a pull request ticket at the decision, and returns the record as it is then. */
+  private recordPull(ticket: Ref, pull: PullRecord): PullRecord {
+    return this.options.store.transaction(db => recordPullIn(db, ticket, pull));
+  }
+
   /** Once a run of a ticket is admitted, a refusal of it later is said again. */
   private forget(ticket: Ref): void {
     const prefix = `${keyOf(ticket)} `;
@@ -435,6 +570,24 @@ export class Dispatcher {
 }
 
 const keyOf = ({ tracker, key }: Ref): string => `${tracker}#${key}`;
+
+/** The run of the ticket that waits to be continued, when its latest run is one. */
+function waitingOf(store: Store, ticket: Ref): { run: RunRecord; workflow: string } | undefined {
+  const latest = latestRun(store, ticket);
+  return latest === undefined ? undefined : waitingRuns(store).find(({ run }) => run.id === latest.id);
+}
+
+/** The commits that following a pull request's branch dropped, in words: by their short ids, newest first. */
+function droppedLine(commits: readonly string[]): string {
+  const ids = commits.slice(0, 10).map(commit => commit.slice(0, 12)).join(', ');
+  const more = commits.length > 10 ? ` and ${commits.length - 10} more` : '';
+  return `${commits.length === 1 ? 'the commit' : `${commits.length} commits`} ${ids}${more} of an earlier run that ${commits.length === 1 ? 'was' : 'were'} never pushed ${commits.length === 1 ? 'was' : 'were'} dropped`;
+}
+
+/** A merge or a close of a pull request ticket's own pull request, among its events. */
+function closingOfPull(ticket: Ref, events: readonly RecordedEvent[]): RecordedEvent[] {
+  return events.filter(({ kind, thread, tracker }) => (kind === 'merged' || kind === 'closed' || kind === 'ticket-closed') && thread === ticket.key && tracker === ticket.tracker);
+}
 
 /** Marks the covered approvals and triggers done that are still new. */
 function finishCovered(store: Store, covers: readonly number[]): void {
@@ -495,11 +648,16 @@ function closingStep(stage: Stage | undefined, events: RecordedEvent[], spec: Sp
 }
 
 /** The end of a ticket, or its start over, in words. */
-function closedLine(step: { kind: 'end'; events: RecordedEvent[] } | { kind: 'over' }, closed: Closed): string | undefined {
+function closedLine(step: { kind: 'end'; events: RecordedEvent[]; pull?: boolean | undefined } | { kind: 'over'; pull?: undefined }, closed: Closed): string | undefined {
   if (closed.result === 'nothing') return undefined;
   const removed = 'its sandbox, worktree and Archon\'s folders were removed';
   if (step.kind === 'over') return `its pull request was closed without a merge, so ${removed}, and the ticket starts over in questions`;
-  const why = step.events.some(({ kind }) => kind === 'merged') ? 'merged' : 'its issue was closed';
+  const merged = step.events.some(({ kind }) => kind === 'merged');
+  if (step.pull === true) {
+    const what = closed.branch === 'none' ? 'nothing had started for it' : `${removed}, and its branch is left to GitHub`;
+    return `${merged ? 'its pull request was merged' : 'its pull request was closed without a merge'}, so the ticket ended: ${what}`;
+  }
+  const why = merged ? 'merged' : 'its issue was closed';
   const pulls = closed.closedPullRequests.length === 0 ? '' : `, pull request ${closed.closedPullRequests.map(n => `#${n}`).join(', ')} closed`;
   return `${why}, so the ticket ended${pulls}: ${removed}`;
 }

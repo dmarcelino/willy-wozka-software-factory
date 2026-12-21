@@ -2,6 +2,7 @@
 import { expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
 import { commentFingerprint, GitHub, type GitHubError } from '../src/github/api.ts';
+import { readCi } from '../src/github/ci.ts';
 import { headOf } from '../src/poller/items.ts';
 import type { Tokens } from '../src/github/token.ts';
 import { Git, initRepo } from '../src/git.ts';
@@ -287,7 +288,7 @@ export function describeGitHub(place: () => GitHubPlace): void {
   });
 }
 
-/** An issue of the place's repo that is on a Project whose field `Status` has at least two options, and has one of them. */
+/** An issue, or a pull request, of the place's repo that is on a Project whose field `Status` has at least two options, and has one of them. */
 export interface ProjectPlace {
   repo: string;
   tokens: Tokens;
@@ -297,23 +298,87 @@ export interface ProjectPlace {
 
 /** The two GraphQL operations for ticket statuses. The Status of the item is put back at the end. */
 export function describeGitHubProjects(place: () => ProjectPlace): void {
-  test('GraphQL IssueProjects and MoveItem: the issue is found on its Project, with the options in order, and its Status moves', async () => {
-    const { repo, tokens, address, issue } = place();
-    const gitHub = new GitHub({ repo, tokens, address });
-    await gitHub.checkToken();
-    const before = await gitHub.issueProjects(issue);
-    if (before === undefined) throw new Error(`#${issue} of ${repo} is no issue`);
-    const item = before.items.find(one => (one.field?.options.length ?? 0) >= 2 && one.current !== undefined);
-    if (item === undefined) throw new Error(`Issue ${issue} of ${repo} is on no Project the token can see whose Status has two options and is set: ${JSON.stringify(before)}`);
-    expect(item.content).toEqual({ repo: repo.slice('github.com/'.length), number: issue });
-    const [field, current, project] = [item.field!, item.current!, item.project];
-    const target = field.options.find(option => option.id !== current)!;
-    try {
-      await gitHub.moveItem({ project: project.id, item: item.id, field: field.id, option: target.id });
-      const after = await gitHub.issueProjects(issue);
-      expect(after?.items.find(one => one.id === item.id)?.current).toBe(target.id);
-    } finally {
-      await gitHub.moveItem({ project: project.id, item: item.id, field: field.id, option: current });
+  test('GraphQL IssueProjects and MoveItem: the issue is found on its Project, with the options in order, and its Status moves', () => moveAndBack(place(), 'issue'));
+}
+
+/** The same for a pull request handed to the factory: design decision 8 of existing-pull-requests. `issue` is its number. */
+export function describeGitHubPullProjects(place: () => ProjectPlace): void {
+  test('GraphQL PullRequestProjects and MoveItem: the pull request is found on its Project as a pull request, and its Status moves', () => moveAndBack(place(), 'pull-request'));
+}
+
+async function moveAndBack({ repo, tokens, address, issue }: ProjectPlace, kind: 'issue' | 'pull-request'): Promise<void> {
+  const gitHub = new GitHub({ repo, tokens, address });
+  await gitHub.checkToken();
+  const read = () => (kind === 'issue' ? gitHub.issueProjects(issue) : gitHub.pullRequestProjects(issue));
+  const before = await read();
+  if (before === undefined) throw new Error(`#${issue} of ${repo} is no ${kind === 'issue' ? 'issue' : 'pull request'}`);
+  const item = before.items.find(one => (one.field?.options.length ?? 0) >= 2 && one.current !== undefined);
+  if (item === undefined) throw new Error(`#${issue} of ${repo} is on no Project the token can see whose Status has two options and is set: ${JSON.stringify(before)}`);
+  expect(item.content).toEqual({ repo: repo.slice('github.com/'.length), number: issue, kind });
+  const [field, current, project] = [item.field!, item.current!, item.project];
+  const target = field.options.find(option => option.id !== current)!;
+  try {
+    await gitHub.moveItem({ project: project.id, item: item.id, field: field.id, option: target.id });
+    const after = await read();
+    expect(after?.items.find(one => one.id === item.id)?.current).toBe(target.id);
+  } finally {
+    await gitHub.moveItem({ project: project.id, item: item.id, field: field.id, option: current });
+  }
+}
+
+/**
+ * Where the CI of a commit is read. `ciRights` says what the developer gave the token: `none` on a private repo without
+ * the rights to read commit statuses and Actions, `read` with them. The commit read is the head of the default branch.
+ */
+export type CiPlace = GitHubPlace & { ciRights: 'none' | 'read' };
+
+/**
+ * Reading CI: design decision 4 of existing-pull-requests. Only reads; nothing is written. `log` is a line that the log
+ * of a failed job of GitHub Actions on the head of the default branch holds: without it, the test of the log is skipped.
+ */
+export function describeGitHubCi(place: () => CiPlace, { log }: { log?: string | undefined } = {}): void {
+  const head = async () => {
+    const { git } = await cloned(place());
+    return (await git.text(['rev-parse', 'start'])).trim();
+  };
+  const gitHub = () => {
+    const { repo, tokens, address } = place();
+    return new GitHub({ repo, tokens, address });
+  };
+
+  test('GET check-runs, status and actions/runs of a commit: refused with 403 without the rights, statuses and runs read with them; check runs always refused', async () => {
+    const { ciRights } = place();
+    const commit = await head();
+    const [checkRuns, ...rest] = await Promise.all([
+      gitHub().listIn(`/commits/${commit}/check-runs?per_page=100`, 'check_runs', { what: 'Check runs', right: 'Checks: read' }),
+      gitHub().listIn(`/commits/${commit}/status?per_page=100`, 'statuses', { what: 'Statuses', right: 'Commit statuses: read' }),
+      gitHub().listIn(`/actions/runs?head_sha=${commit}&per_page=100`, 'workflow_runs', { what: 'Workflow runs', right: 'Actions: read' }),
+    ]);
+    // A fine-grained token has no right for check runs ("Checks"), so a private repo refuses them also with the rights.
+    expect(checkRuns).toMatchObject({ refused: 403 });
+    for (const answer of rest) {
+      if (ciRights === 'none') expect(answer).toMatchObject({ refused: 403 });
+      else expect(answer).toMatchObject({ items: expect.any(Array), more: false });
     }
+  });
+
+  test('readCi: without the rights the CI cannot be read, and the rights are named; with them it is read, with the jobs of Actions for the check runs', async () => {
+    const { ciRights } = place();
+    const found = await readCi(gitHub(), await head());
+    if (ciRights === 'none') {
+      expect(found).toEqual({ readable: false, reason: expect.stringContaining('"Commit statuses: Read" and "Actions: Read"') });
+    } else {
+      expect(found).toMatchObject({ readable: true, ci: { checkRuns: expect.any(Array), statuses: expect.any(Array), workflowRuns: expect.any(Array) } });
+      // The check runs refused, the jobs of GitHub Actions stand in for them: design decision D3 of existing-pull-requests.
+      if (found.readable) expect(found.ci.notes).toContainEqual(expect.stringContaining('so the jobs of GitHub Actions were read in their place'));
+    }
+  });
+
+  (log === undefined ? test.skip : test)(`readCi with logs: the log of a failed job is read through GitHub's redirect, whole${log === undefined ? ' (no line of such a log is named)' : ''}`, async () => {
+    const found = await readCi(gitHub(), await head(), { logs: true });
+    if (!found.readable) throw new Error(found.reason);
+    const failed = found.ci.checkRuns.filter(run => run.jobId !== undefined && run.conclusion === 'failure');
+    expect(failed).not.toEqual([]);
+    expect(failed.map(run => found.ci.logs.get(run.id))).toContainEqual({ text: expect.stringContaining(log!), cut: false });
   });
 }

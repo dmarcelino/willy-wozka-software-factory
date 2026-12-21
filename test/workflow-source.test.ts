@@ -7,6 +7,7 @@ import { checkWorkflow, SOURCE_SETTINGS, WorkflowRefused, writeSource } from '..
 import { approvedOnBase } from '../src/guard/guard.ts';
 import { layoutOf } from '../src/layout.ts';
 import { listedWorkflows } from '../src/triage/input.ts';
+import { PR_CHECK_WORKFLOW, PR_FIX_WORKFLOW } from '../src/pull/notices.ts';
 import { revoke } from '../src/state/approvals.ts';
 import { Clone, fetchBase } from '../src/worktree/clone.ts';
 import { commit } from './git-repos.ts';
@@ -74,7 +75,9 @@ describe('built-in and the developer\'s own', () => {
   test('every workflow the factory comes with passes the check', () => {
     const { layout, run } = ready();
     writeSource(layout, run);
-    expect(Object.keys(BUILT_IN.workflows).sort()).toEqual(['bugfix.yaml', 'review-fix.yaml', 'spec-fix.yaml', 'story-build.yaml', 'story.yaml', 'triage.yaml', 'trivial.yaml']);
+    expect(Object.keys(BUILT_IN.workflows).sort()).toEqual([
+      'bugfix.yaml', 'pr-check.yaml', 'pr-fix.yaml', 'review-fix.yaml', 'spec-fix.yaml', 'story-build.yaml', 'story.yaml', 'triage.yaml', 'trivial.yaml',
+    ]);
     for (const file of Object.keys(BUILT_IN.workflows)) checkWorkflow(run, file.replace(/\.yaml$/, ''));
   });
 
@@ -125,7 +128,8 @@ describe('the workflows for a ticket\'s work', () => {
     const { layout, run, archon } = ready();
     writeSource(layout, run);
     expect(list(join(archon, 'commands'))).toEqual([
-      'bugfix.md', 'openspec-setup.md', 'review-change.md', 'review-fix.md', 'spec-fix.md', 'story-apply.md', 'story-propose.md', 'story-review.md', 'triage.md', 'trivial.md',
+      'bugfix.md', 'openspec-setup.md', 'pr-check.md', 'pr-fix-review.md', 'pr-fix.md', 'review-change.md', 'review-fix.md', 'spec-fix.md', 'story-apply.md', 'story-propose.md',
+      'story-review.md', 'triage.md', 'trivial.md',
     ]);
     const own = ready();
     mkdirSync(own.layout.workflows, { recursive: true });
@@ -159,6 +163,34 @@ describe('a story', () => {
     checkWorkflow(own.run, 'story-build');
     // The factory's story still names it.
     expect(readFileSync(join(own.archon, 'workflows', 'story.yaml'), 'utf8')).toContain('--then story-build');
+  });
+});
+
+describe('the workflows for a pull request', () => {
+  test('pr-fix and pr-check pass the check, are tagged nothing, and triage can choose neither', () => {
+    const { layout, run, archon } = ready();
+    writeSource(layout, run);
+    for (const name of [PR_FIX_WORKFLOW, PR_CHECK_WORKFLOW]) {
+      checkWorkflow(run, name);
+      expect(Bun.YAML.parse(BUILT_IN.workflows[`${name}.yaml`]!)).not.toHaveProperty('tags');
+    }
+    const listed = listedWorkflows(run).map(({ name }) => name);
+    expect(listed).not.toContain(PR_FIX_WORKFLOW);
+    expect(listed).not.toContain(PR_CHECK_WORKFLOW);
+    expect(listed).toEqual(['bugfix', 'story', 'trivial']);
+    for (const command of ['pr-fix.md', 'pr-fix-review.md', 'pr-check.md']) expect(existsSync(join(archon, 'commands', command))).toBe(true);
+  });
+
+  test("the developer's pr-check.yaml replaces the factory's, and is still not offered to triage", () => {
+    const own = ready();
+    mkdirSync(own.layout.workflows, { recursive: true });
+    writeFileSync(join(own.layout.workflows, 'pr-check.yaml'), workflow('pr-check', 'The developer checks it.'));
+    writeSource(own.layout, own.run);
+    expect(readFileSync(join(own.archon, 'workflows', 'pr-check.yaml'), 'utf8')).toBe(workflow('pr-check', 'The developer checks it.'));
+    checkWorkflow(own.run, 'pr-check');
+    expect(listedWorkflows(own.run).map(({ name }) => name)).not.toContain('pr-check');
+    // The factory's pr-fix stays.
+    expect(readFileSync(join(own.archon, 'workflows', 'pr-fix.yaml'), 'utf8')).toBe(BUILT_IN.workflows['pr-fix.yaml']!);
   });
 });
 

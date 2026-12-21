@@ -41,6 +41,8 @@ export interface Pull {
   body: string;
   head: string;
   base: string;
+  /** The repo of a fork its branch is in, as `owner/name`. Its head is then only at `refs/pull/<n>/head` of this repo. */
+  fork?: string | undefined;
   draft: boolean;
   state: 'open' | 'closed';
   merged: boolean;
@@ -118,8 +120,13 @@ export interface Acts {
   merge(number: number, by: string): void;
   close(number: number, by: string): void;
   reopen(number: number, by: string): void;
-  /** A pull request from a branch that is there, as the factory would open it, without the checks of `POST /pulls`. */
-  pull(fields: { head: string; base?: string; by?: string; title?: string; draft?: boolean }): Pull;
+  /**
+   * A pull request from a branch that is there, as the factory would open it, without the checks of `POST /pulls`. With
+   * `fork`, from that repo's branch `head`, whose `commit` (already in this repo) GitHub keeps at `refs/pull/<n>/head`.
+   */
+  pull(fields: { head: string; base?: string; by?: string; title?: string; draft?: boolean; fork?: string; commit?: string; number?: number }): Pull;
+  /** The fork's author pushes: the head of pull request `number` from a fork moves to `commit`, which is in this repo. */
+  pushToFork(number: number, commit: string): void;
 }
 
 /** A Project of GitHub's current kind. Its field `Status`, when it has one, has its options in the order of the board. */
@@ -133,7 +140,7 @@ export interface Board {
   hidden?: boolean;
 }
 
-/** An item of a Project that holds an issue. `repo` is `owner/name`, the stand-in's own repo by default. */
+/** An item of a Project that holds an issue, or a pull request of that number. `repo` is `owner/name`, the stand-in's own repo by default. */
 export interface BoardItem {
   id: string;
   issue: number;
@@ -141,8 +148,56 @@ export interface BoardItem {
   /** The id of its current option. */
   option?: string | undefined;
   archived?: boolean;
-  /** Listed for `issue`, but shown as holding this issue: an answer of GitHub's that the factory must not trust. */
+  /** Listed for `issue`, but shown as holding this issue or pull request: an answer of GitHub's that the factory must not trust. */
   shownAs?: number;
+}
+
+/** A check run of a commit. Of GitHub Actions by default: its id is then that of its job, whose log `log` is. */
+export interface StandInCheck {
+  id: number;
+  sha: string;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  /** The slug of the app that made it: `github-actions` by default. */
+  app: string;
+  summary?: string | undefined;
+  completed_at?: string | undefined;
+  /** The workflow run whose job it is. */
+  run?: number | undefined;
+}
+
+/** A commit status, as another service sets it. */
+export interface StandInStatus {
+  id: number;
+  sha: string;
+  context: string;
+  state: 'pending' | 'success' | 'failure' | 'error';
+  description?: string | undefined;
+}
+
+/** A workflow run of GitHub Actions for a commit. */
+export interface StandInRun {
+  id: number;
+  sha: string;
+  name: string;
+  status: string;
+  conclusion: string | null;
+}
+
+/** The CI of commits: check runs, commit statuses, workflow runs and the logs of jobs, which another host keeps. */
+export interface StandInCi {
+  checks: StandInCheck[];
+  statuses: StandInStatus[];
+  runs: StandInRun[];
+  /** The logs of jobs by their id, on the host that stores them. That host gets no token and records whether it got one. */
+  logs: Map<number, string | Uint8Array>;
+  /** Adds a check run, with the log of its job when `log` is given. Completed with `success` unless the fields say otherwise. */
+  check(sha: string, fields: { name: string; status?: string; conclusion?: string | null; app?: string; summary?: string; log?: string | Uint8Array; run?: number }): StandInCheck;
+  status(sha: string, fields: { context: string; state: StandInStatus['state']; description?: string }): StandInStatus;
+  run(sha: string, fields?: { name?: string; status?: string; conclusion?: string | null }): StandInRun;
+  /** Refuses the reads that need this right, with 403 or 404, as GitHub does for a token without it. */
+  refuse: { checks?: 403 | 404 | undefined; statuses?: 403 | 404 | undefined; actions?: 403 | 404 | undefined };
 }
 
 export interface StandInGitHub {
@@ -182,7 +237,7 @@ export interface StandInGitHub {
   boards: Board[];
   /** Adds a Project with a field `Status` that has these options, in this order, or without the field when there are none. */
   board(title: string, options?: string[]): Board;
-  /** Adds an issue to a Project, with the option of this name, and returns the item. */
+  /** Adds an issue or a pull request to a Project, with the option of this name, and returns the item. */
   addToBoard(board: Board, issue: number, option?: string, repo?: string): BoardItem;
   /** Answers the list of an issue's Projects with one refusal for the whole list, as GitHub may for a token without the right. */
   refuseProjects: boolean;
@@ -196,6 +251,8 @@ export interface StandInGitHub {
   answered: string[];
   /** Answers this request in another way, until it is undefined again. Undefined as its result leaves the request alone. */
   intercept: ((request: Request, body: string) => Response | undefined | Promise<Response | undefined>) | undefined;
+  /** CI of commits: the calls of `src/github/ci.ts`. */
+  ci: StandInCi;
   stop(): Promise<void>;
 }
 
@@ -261,7 +318,11 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     events.push({ id: ++eventId, event, actor, number: n, created_at: at, ...more });
     thread(n).updated_at = at;
   };
-  const headOf = (pull: Pull) => commitOf(`refs/heads/${pull.head}`);
+  const headOf = (pull: Pull) => commitOf(pull.fork === undefined ? `refs/heads/${pull.head}` : `refs/pull/${pull.number}/head`);
+  const setRef = (ref: string, commit: string) => {
+    const done = Bun.spawnSync(['/usr/bin/git', '--git-dir', dir, 'update-ref', ref, commit], { env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
+    if (done.exitCode !== 0) throw new Error(`The stand-in for GitHub could not set ${ref}: ${done.stderr.toString()}`);
+  };
   const shownIssue = (item: Issue | Pull) => ({
     id: item.id, number: item.number, title: item.title, body: item.body, state: item.state, user: userOf(item.user),
     labels: item.labels.map(name => ({ name })), assignees: item.assignees.map(userOf), created_at: item.created_at, updated_at: item.updated_at,
@@ -373,13 +434,21 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       thread(n).state = 'open';
       happen(n, 'reopened', who(by));
     },
-    pull({ head, base = 'main', by = 'ana', title = 'A pull request', draft = false }) {
+    pull({ head, base = 'main', by = 'ana', title = 'A pull request', draft = false, fork, commit, number: wanted }) {
+      if (fork !== undefined && commit === undefined) throw new Error('A pull request from a fork needs the commit of its head');
       const at = tick();
       const pull: Pull = {
-        number: ++number, id: ++issueId, title, body: '', head, base, draft, state: 'open', merged: false, labels: [], assignees: [], user: who(by), created_at: at, updated_at: at,
+        number: wanted ?? ++number, id: ++issueId, title, body: '', head, base, ...(fork !== undefined && { fork }), draft, state: 'open', merged: false, labels: [], assignees: [], user: who(by), created_at: at, updated_at: at,
       };
+      if (fork !== undefined) setRef(`refs/pull/${pull.number}/head`, commit!);
       pulls.push(pull);
       return pull;
+    },
+    pushToFork(n, commit) {
+      const pull = pulls.find(other => other.number === n && other.fork !== undefined);
+      if (pull === undefined) throw new Error(`The stand-in for GitHub has no pull request ${n} from a fork`);
+      setRef(`refs/pull/${n}/head`, commit);
+      pull.updated_at = tick();
     },
   };
   const refusal = (status: number, message: string, more = {}) => Response.json({ message, ...more }, { status });
@@ -408,7 +477,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   const signedIn = (request: Request) => [`Bearer ${TOKEN}`, `Basic ${Buffer.from(`x-access-token:${TOKEN}`).toString('base64')}`].includes(request.headers.get('authorization') ?? '');
   const shown = (pull: Pull, sha = '') => ({
     id: pull.id, number: pull.number, html_url: `https://github.com/${name}/pull/${pull.number}`, state: pull.state, draft: pull.draft, title: pull.title, body: pull.body,
-    merged: pull.merged, head: { ref: pull.head, sha, repo: { full_name: name } }, base: { ref: pull.base },
+    merged: pull.merged, head: { ref: pull.head, sha, repo: { full_name: pull.fork ?? name } }, base: { ref: pull.base },
   });
 
   /** The calls that only read, or undefined for another. */
@@ -449,6 +518,85 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     return undefined;
   }
 
+  // CI of commits, for `src/github/ci.ts`. Its ids are those of check runs, which a job of GitHub Actions shares.
+  let ciId = 60_000;
+  const ci: StandInCi = {
+    checks: [], statuses: [], runs: [], logs: new Map(), refuse: {},
+    check(sha, { name, status = 'completed', conclusion, app = 'github-actions', summary, log, run }) {
+      const done = status === 'completed';
+      const made: StandInCheck = { id: ++ciId, sha, name, status, conclusion: conclusion === undefined ? (done ? 'success' : null) : conclusion, app, summary, ...(done && { completed_at: tick() }), run };
+      ci.checks.push(made);
+      if (log !== undefined) ci.logs.set(made.id, log);
+      return made;
+    },
+    status(sha, { context, state, description }) {
+      const made: StandInStatus = { id: ++ciId, sha, context, state, description };
+      ci.statuses.push(made);
+      tick();
+      return made;
+    },
+    run(sha, { name = 'CI', status = 'completed', conclusion } = {}) {
+      const made: StandInRun = { id: ++ciId, sha, name, status, conclusion: conclusion === undefined ? (status === 'completed' ? 'success' : null) : conclusion };
+      ci.runs.push(made);
+      return made;
+    },
+  };
+  /** A list that GitHub gives inside an object, with pages as `listed` has them. */
+  const listedIn = (request: Request, path: string, query: URLSearchParams, key: string, items: unknown[], more: Record<string, unknown> = {}): Response => {
+    const size = Math.min(Number(query.get('per_page') ?? 30) || 30, 100);
+    const page = Number(query.get('page') ?? 1) || 1;
+    const headers: Record<string, string> = {};
+    if (page * size < items.length) {
+      const next = new URLSearchParams(query);
+      next.set('page', String(page + 1));
+      headers.link = `<${pageAt ?? `${new URL(request.url).origin}/api/repositories/${repoId}`}${path.slice(`/repos/${name}`.length)}?${next}>; rel="next"`;
+    }
+    return Response.json({ total_count: items.length, ...more, [key]: items.slice((page - 1) * size, page * size) }, { headers });
+  };
+  const notAllowed = (status: 403 | 404) => (status === 403 ? refusal(403, 'Resource not accessible by personal access token') : refusal(404, 'Not Found'));
+  /** The latest of each check by its name and app, unless all are asked for, as GitHub's `filter` does. */
+  const latestChecks = (checks: StandInCheck[], query: URLSearchParams) =>
+    query.get('filter') === 'all' ? checks : checks.filter(check => !checks.some(other => other.name === check.name && other.app === check.app && other.id > check.id));
+  const shownCheck = (check: StandInCheck) => ({
+    id: check.id, name: check.name, head_sha: check.sha, status: check.status, conclusion: check.conclusion, app: { slug: check.app },
+    output: { title: null, summary: check.summary ?? null }, completed_at: check.completed_at ?? null,
+    details_url: check.app === 'github-actions' && check.run !== undefined ? `https://github.com/${name}/actions/runs/${check.run}/job/${check.id}` : null,
+  });
+  async function ciRead(request: Request, path: string, call: string, query: URLSearchParams): Promise<Response | undefined> {
+    const checks = /^GET \/commits\/([0-9a-f]{40})\/check-runs$/.exec(call);
+    if (checks !== null) {
+      if (ci.refuse.checks !== undefined) return notAllowed(ci.refuse.checks);
+      return listedIn(request, path, query, 'check_runs', latestChecks(ci.checks.filter(check => check.sha === checks[1]), query).map(shownCheck));
+    }
+    const status = /^GET \/commits\/([0-9a-f]{40})\/status$/.exec(call);
+    if (status !== null) {
+      if (ci.refuse.statuses !== undefined) return notAllowed(ci.refuse.statuses);
+      const own = ci.statuses.filter(one => one.sha === status[1]).reverse();
+      const latest = own.filter((one, index) => own.findIndex(other => other.context === one.context) === index);
+      const state = latest.some(one => one.state === 'failure' || one.state === 'error') ? 'failure' : latest.some(one => one.state === 'pending') || latest.length === 0 ? 'pending' : 'success';
+      return listedIn(request, path, query, 'statuses', latest.map(({ id, context, state: was, description }) => ({ id, context, state: was, description: description ?? null })), { state, sha: status[1] });
+    }
+    if (call === 'GET /actions/runs') {
+      if (ci.refuse.actions !== undefined) return notAllowed(ci.refuse.actions);
+      const runs = ci.runs.filter(run => run.sha === query.get('head_sha'));
+      return listedIn(request, path, query, 'workflow_runs', runs.map(({ id, sha, name: workflow, status: was, conclusion }) => ({ id, name: workflow, head_sha: sha, status: was, conclusion })));
+    }
+    const jobs = /^GET \/actions\/runs\/(\d+)\/jobs$/.exec(call);
+    if (jobs !== null) {
+      if (ci.refuse.actions !== undefined) return notAllowed(ci.refuse.actions);
+      const own = ci.checks.filter(check => check.run === Number(jobs[1]) && check.app === 'github-actions');
+      return listedIn(request, path, query, 'jobs', latestChecks(own, query).map(({ id, name: job, status: was, conclusion, completed_at, run }) => ({ id, run_id: run, name: job, status: was, conclusion, completed_at: completed_at ?? null })));
+    }
+    const log = /^GET \/actions\/jobs\/(\d+)\/logs$/.exec(call);
+    if (log !== null) {
+      if (ci.refuse.actions !== undefined) return notAllowed(ci.refuse.actions);
+      if (!ci.logs.has(Number(log[1]))) return refusal(404, 'Not Found');
+      // As GitHub does: a redirect to the host that stores it, for a short time.
+      return new Response(null, { status: 302, headers: { location: `${store.url.origin}/logs/${log[1]}` } });
+    }
+    return undefined;
+  }
+
   async function api(request: Request, path: string, query: URLSearchParams, text: string): Promise<Response> {
     const body = text === '' ? {} : (JSON.parse(text) as Record<string, any>);
     if (!signedIn(request)) return refusal(401, 'Bad credentials');
@@ -468,13 +616,15 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     if (!path.startsWith(own)) return refusal(404, 'Not Found');
     const call = `${request.method} ${path.slice(own.length)}`;
     const comment = /^POST \/issues\/(\d+)\/comments$/.exec(call);
+    const ciAnswer = await ciRead(request, path, call, query);
+    if (ciAnswer !== undefined) return ciAnswer;
     const reading = await read(request, path, call, query);
     if (reading !== undefined) return reading;
     if (call === 'GET ') return Response.json({ id: repoId, full_name: name, default_branch: (await git.text(['symbolic-ref', '--short', 'HEAD'])).trim() });
     if (call === 'GET /actions/permissions') return isAdmin ? Response.json({ enabled: true }) : refusal(403, 'Resource not accessible by personal access token');
     if (call === 'GET /pulls') {
       const [owner, head] = (query.get('head') ?? '').split(/:(.*)/);
-      return Response.json(pulls.filter(pull => pull.state === query.get('state') && owner === name.split('/')[0] && pull.head === head && pull.base === query.get('base')).map(pull => shown(pull)));
+      return Response.json(pulls.filter(pull => pull.state === query.get('state') && owner === name.split('/')[0] && pull.fork === undefined && pull.head === head && pull.base === query.get('base')).map(pull => shown(pull)));
     }
     if (call === 'POST /pulls') {
       const invalid = (error: object) => refusal(422, 'Validation Failed', { errors: [{ resource: 'PullRequest', ...error }] });
@@ -521,31 +671,36 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   // GraphQL: only the factory's two operations, by name, and what of them the factory reads.
   function graphql({ operationName: operation, variables: given = {} }: Record<string, any>): Response {
     const error = (type: string, message: string, path: (string | number)[]) => ({ type, message, path, locations: [] });
-    if (operation === 'IssueProjects') {
+    if (operation === 'IssueProjects' || operation === 'PullRequestProjects') {
+      // The items of an issue, or of a pull request: GitHub knows a number as one or the other.
+      const field = operation === 'IssueProjects' ? 'issue' : 'pullRequest';
+      const isPull = (n: number) => pulls.some(pull => pull.number === n);
       if (`${given.owner}/${given.name}`.toLowerCase() !== name.toLowerCase()) {
         return Response.json({ data: { repository: null }, errors: [error('NOT_FOUND', `Could not resolve to a Repository with the name '${given.owner}/${given.name}'.`, ['repository'])] });
       }
-      if (pulls.some(pull => pull.number === given.number)) {
-        return Response.json({ data: { repository: { issue: null } }, errors: [error('NOT_FOUND', `Could not resolve to an Issue with the number of ${given.number}.`, ['repository', 'issue'])] });
+      if (isPull(given.number) !== (field === 'pullRequest')) {
+        const what = field === 'issue' ? 'an Issue' : 'a PullRequest';
+        return Response.json({ data: { repository: { [field]: null } }, errors: [error('NOT_FOUND', `Could not resolve to ${what} with the number of ${given.number}.`, ['repository', field])] });
       }
       if (made.refuseProjects) {
-        return Response.json({ data: { repository: { issue: { projectItems: null } } }, errors: [error('FORBIDDEN', 'Resource not accessible by personal access token', ['repository', 'issue', 'projectItems'])] });
+        return Response.json({ data: { repository: { [field]: { projectItems: null } } }, errors: [error('FORBIDDEN', 'Resource not accessible by personal access token', ['repository', field, 'projectItems'])] });
       }
       const found = boards.flatMap(board => board.items.filter(item => item.issue === given.number && (item.repo ?? name).toLowerCase() === name.toLowerCase() && !item.archived).map(item => ({ board, item })));
       const errors: unknown[] = [];
       const nodes = found.slice(0, 20).map(({ board, item }, index) => {
         if (board.hidden) {
-          errors.push(error('FORBIDDEN', 'Resource not accessible by personal access token', ['repository', 'issue', 'projectItems', 'nodes', index]));
+          errors.push(error('FORBIDDEN', 'Resource not accessible by personal access token', ['repository', field, 'projectItems', 'nodes', index]));
           return null;
         }
+        const shownNumber = item.shownAs ?? item.issue;
         return {
           id: item.id,
-          content: { __typename: 'Issue', number: item.shownAs ?? item.issue, repository: { nameWithOwner: item.repo ?? name } },
+          content: { __typename: isPull(shownNumber) ? 'PullRequest' : 'Issue', number: shownNumber, repository: { nameWithOwner: item.repo ?? name } },
           project: { id: board.id, title: board.title, url: board.url, field: board.field === undefined ? null : { __typename: 'ProjectV2SingleSelectField', id: board.field.id, options: board.field.options } },
           fieldValueByName: item.option === undefined ? null : { __typename: 'ProjectV2ItemFieldSingleSelectValue', optionId: item.option },
         };
       });
-      return Response.json({ data: { repository: { issue: { projectItems: { totalCount: found.length, nodes } } } }, ...(errors.length > 0 && { errors }) });
+      return Response.json({ data: { repository: { [field]: { projectItems: { totalCount: found.length, nodes } } } }, ...(errors.length > 0 && { errors }) });
     }
     if (operation === 'MoveItem') {
       const board = boards.find(other => other.id === given.project && !other.hidden);
@@ -609,6 +764,11 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     async fetch(request) {
       const { pathname } = new URL(request.url);
       requests.push(`${request.method} store${request.headers.has('authorization') ? ' with a token' : ''}`);
+      const log = /^\/logs\/(\d+)$/.exec(pathname);
+      if (log !== null) {
+        const found = ci.logs.get(Number(log[1]));
+        return found === undefined ? new Response('', { status: 404 }) : new Response(found, { headers: { 'content-type': 'text/plain' } });
+      }
       if (request.method === 'PUT') {
         files.set(pathname.slice(1), new Uint8Array(await request.arrayBuffer()));
         return new Response();
@@ -674,7 +834,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     set oldestFirst(value) {
       oldestFirst = value;
     },
-    files, requests, answered, intercept: undefined, refuseProjects: false,
+    files, requests, answered, intercept: undefined, refuseProjects: false, ci,
     stop: async () => {
       await Promise.all([server.stop(true), store.stop(true)]);
     },

@@ -51,7 +51,24 @@ After each pass, `src/dispatch/dispatch.ts` turns the new events into runs, thro
 | `review` | reviews or comments | a run of `review-fix` for the newest; it answers the others too ([review.md](review.md)) |
 | `review`, its latest run a `review-fix` that failed, and its notice could not be posted | none needed | the notice on the pull request, tried again at each pass |
 | `ended` | any | nothing, also not a run that waited |
-| any other, or a pull request | any | nothing yet: the events stay new for the pieces that come later |
+| any other | any | nothing yet: the events stay new for the pieces that come later |
+
+A pull request that the factory did not open is a ticket of its own, with no triage ([pull-requests.md](pull-requests.md)). Its rows come before those above:
+
+| The pull request ticket is in | Its new events | What starts |
+|---|---|---|
+| any stage up to `review` | a merge or a close of its pull request | nothing: the ticket ends, with no start over. Its branch is left to GitHub ([review.md](review.md#a-pull-request-ticket)) |
+| `triage` | a trigger or comments, and the pull request is the factory's own, or changes only `openspec/changes/` | nothing: said once, and the events stay new |
+| `triage` | the same, and GitHub refuses to show its CI for a missing right | nothing: the pull request gets one comment that names the rights, and the events are done |
+| `triage` | the same, and its CI waits | nothing: said once per head commit; the factory looks again at each pass |
+| `triage` | the same, otherwise | `pr-fix` for red CI of a branch of the repo, `pr-check` for green CI, no CI or a fork, for the trigger; it answers the comments too. The ticket moves to `spec` when the run is admitted |
+| `spec` or `build` | as for any ticket | as for any ticket: a run that waits is continued, and a comment after a failed run starts its workflow again |
+| `build` or `review` | its pull request marked ready | nothing; it is done, and the ticket stays |
+| `review` | reviews of people who cannot start work | nothing; they are done |
+| `review`, a fork's pull request | reviews or comments | nothing: one comment that the factory cannot push to a fork, and they are done |
+| `review` | reviews or comments | a run of `review-fix` for the newest, as for any ticket |
+
+The tests are in `test/pull-request-tickets.test.ts`, the close in `test/ticket-close.test.ts`, and the rows above with the poller and the engine in `test/dispatch.test.ts`, "a pull request ticket".
 
 Every run for work first gets the ticket in `.wozka/in/ticket.json` of its worktree ([workflows.md](workflows.md#what-the-agent-reads)).
 
@@ -66,7 +83,7 @@ A run that the watcher stopped is continued once at its next start, for the same
 - **One run per ticket, oldest ticket first.** At most `parallel` runs at a time, counted with those of other processes ([configuration.md](configuration.md)). A ticket that does not fit waits for a later pass; its events stay new.
 - **What waits is not said again.** A run that finds the machine full or its ticket paused starts at a later pass, with no second comment.
 - **A refusal is said once.** When the engine refuses a start before the admission, for a token, the configuration or an update, standard error names the ticket and the message once, and the start is tried again at each pass (`test/dispatch.test.ts`, "a token that is refused").
-- **A pull request waits.** A pull request with the trigger is not triaged; standard error says so once per pull request, and its events stay new.
+- **A pull request is decided by its CI.** A pull request with the trigger is not triaged. Before the rows, the dispatcher reads it and its CI, for that pass only. Once a run of it is admitted, a refusal is said again, as for any ticket.
 
 Lines for runs, without a text of the ticket or of an agent:
 
@@ -93,6 +110,14 @@ Lines for runs, without a text of the ticket or of an agent:
 | err | `github.com/acme/webshop #12: closed on GitHub, so its run is cancelled` |
 | err | `Ticket 12 of github.com/acme/webshop: the notice that the changes for the review did not finish could not be posted. <why>` (or `the changes to the spec`) |
 | err | `Ticket 12 of github.com/acme/webshop: the spec branch wozka/12-export-orders-spec was deleted on GitHub.` (or as for the branch) |
+| err | `github.com/acme/webshop #51: its CI has not finished. Nothing starts until it has, and the factory looks again at each pass.` (or `its CI waits for an approval on GitHub. …`) |
+| err | `github.com/acme/webshop #51: its CI cannot be read, so nothing started. <GitHub's refusal> The pull request was told which rights the token needs.` |
+| err | `github.com/acme/webshop #41: a pull request of the factory's, for ticket 12 of github.com/acme/webshop. A trigger on it starts nothing, and its events wait.` |
+| err | `github.com/acme/webshop #53: every change of this pull request is under openspec/changes/. A developer's spec is not worked on yet, so its events wait.` |
+| err | `github.com/acme/webshop #51: the run starts from the pull request's branch as GitHub has it, so the commit 3f2a… of an earlier run that was never pushed was dropped` |
+| out | `github.com/acme/webshop #52: a fork's pull request was asked for a change, which starts nothing: it was told that the factory cannot push to a fork` |
+| out | `github.com/acme/webshop #51: a review of someone who cannot start work started nothing: on a pull request the factory did not open, only those who can start work ask it for changes` |
+| out | `github.com/acme/webshop #51: its pull request was merged, so the ticket ended: its sandbox, worktree and Archon's folders were removed, and its branch is left to GitHub` (or `was closed without a merge`; `nothing had started for it` while its CI was waited for) |
 
 Ctrl-C, SIGTERM or SIGHUP ends the runs too: the watcher starts no more, the engine stops the runs it holds, and the watcher ends with code 0 once each is recorded as cancelled (`test/watch.test.ts`, "Ctrl-C during a triage"). A line names the tickets it waits for. A second signal ends the watcher at once, with code 128 plus the signal's number (130 for Ctrl-C): its runs stay recorded as running, and the next start ends them as left behind and continues them (`test/watch.test.ts`, "a second Ctrl-C").
 

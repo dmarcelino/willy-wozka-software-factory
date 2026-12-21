@@ -6,6 +6,7 @@ import { approve } from '../src/cli/approve.ts';
 import { revoke } from '../src/cli/revoke.ts';
 import { shell } from '../src/cli/shell.ts';
 import pins from '../pins.json';
+import { INSTRUCTION_FILES } from '../src/pull/instructions.ts';
 import { parseExtras } from '../src/sandbox/extras.ts';
 import { needsOf, registriesOf, TOOLS } from '../src/sandbox/presets.ts';
 import { inTerminal } from './terminal.ts';
@@ -62,4 +63,12 @@ test('the registries, tools and version files of the code are in the doc', async
 test('the options of wozka shell are in the doc', () => {
   for (const name of Object.keys(shell.options ?? {})) expect(doc).toContain(`\`--${name}\``);
   expect(shell.options?.port?.help).toContain('0.0.0.0');
+});
+
+test('the instruction files of a pull request in the doc are those of the code', () => {
+  const section = doc.slice(doc.indexOf('### Instruction files of a pull request'));
+  const listed = section.slice(0, section.indexOf('\n\n', section.indexOf('- `AGENTS.md`')));
+  const named = [...listed.matchAll(/`([^`]+)`/g)].map(([, name]) => name);
+  expect(named).toEqual([...INSTRUCTION_FILES.anyFolder, ...INSTRUCTION_FILES.root]);
+  expect(section).toContain('Not covered:** `wozka shell`');
 });

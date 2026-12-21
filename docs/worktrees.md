@@ -16,7 +16,7 @@ Your own checkouts are not used or touched.
 
 | Call | Does | The caller then |
 |---|---|---|
-| `ensureWorktree` | Returns the ticket's worktree, or makes it. Also finishes or undoes what was interrupted, and undoes a merge that waits ([A conflict left for an agent](#a-conflict-left-for-an-agent)), so call it before every run | Runs the tests again when `updated` is true: an interrupted update was finished |
+| `ensureWorktree` | Returns the ticket's worktree, or makes it. Also finishes or undoes what was interrupted, and undoes a merge that waits ([A conflict left for an agent](#a-conflict-left-for-an-agent)), so call it before every run. For a pull request it follows the branch on GitHub ([below](#a-pull-request-handed-to-the-factory)) | Runs the tests again when `updated` is true: an interrupted update was finished. Names the commits in `dropped` |
 | `updateWorktree` | Merges the latest commit of the base branch into the ticket's branch | See below |
 | `removeWorktree` | Deletes the folder and the local branch, with everything that was not pushed. Deletes nothing on GitHub | |
 
@@ -99,6 +99,28 @@ It refuses the base branch of the ticket, and the branch that is the default on 
 A new worktree starts from the latest commit of the base branch: the repo's default branch, or the one the caller names as `base`. Its branch is the key and the title of the ticket, such as `wozka/12-worktree-manager`. It keeps that name when the title changes. Everyone who can read the repo can read the title there, also that of an internal Jira ticket.
 
 With `branch`, the worktree is on that existing branch of the repo, for example of a pull request. Git cannot keep `feature` and `feature/a` side by side, so the second has to wait until the worktree on the first is removed.
+
+### A pull request handed to the factory
+
+A pull request the factory did not open is worked on in its own branch: [pull-requests.md](pull-requests.md). The caller passes `follow`, the ref of GitHub that the worktree starts from and follows, and `branch`, the worktree's own branch:
+
+| Pull request | `follow` | `branch` | Pushed to |
+|---|---|---|---|
+| From a branch of the repo, such as `deps/update-lodash` | `refs/heads/deps/update-lodash` | `deps/update-lodash` | That branch |
+| From a fork, number 52 | `refs/pull/52/head`, which GitHub keeps for every pull request | `wozka/pr-52`, only in the clone | Nowhere: the step `push` refuses a fork's pull request |
+
+A fork's branch can have the name of a branch of the repo, such as `release`. The factory never uses that name, so the repo's own `release` is not touched. A `follow` that is not the branch's own ref, or no head of a pull request, is refused before anything is made. The worktree's record says that the branch is not the factory's, so the close stage never deletes it on GitHub.
+
+The branch on GitHub is what the factory works on, not the copy in the worktree. So at the start of each run, `ensureWorktree` brings the worktree to the latest commit GitHub has at `follow`:
+
+- A merge that waits is undone, as for any ticket.
+- Files that are not committed are removed, also those the repo ignores, such as build output of an earlier check.
+- The branch moves to GitHub's commit, also when its author rebased it. No merge of the old commits is made.
+- Commits of the worktree that GitHub does not have are dropped, such as those of a run whose push failed. `ensureWorktree` returns them as `dropped`, newest first, so that the caller can name them.
+
+A run that is continued passes `continuing`, and keeps its own commits and files.
+
+The tests are in `test/worktree.test.ts`, "a pull request": a fork's pull request, the escape of a fork's branch named like one of the repo with its control, a branch rebased by its author, the leftovers of a check, a failed push, a continued run, a waiting merge, refused refs, and the stand-in for GitHub with a fork's head.
 
 The factory leaves alone what it has no record of. When there is already a folder for the ticket, or a branch of it under any title, the call fails and names it. Nothing is made until somebody has moved it away.
 

@@ -13,6 +13,7 @@ import { cloneFolder } from '../src/worktree/names.ts';
 import { ensureWorktree, removeWorktree, updateWorktree, type Wanted, type WorktreeOptions } from '../src/worktree/worktrees.ts';
 import { AUTHOR, commit, commitRaw, newUpstream, type Upstream } from './git-repos.ts';
 import { tempDir, writeProgram } from './helpers.ts';
+import { standInGitHub, TOKEN } from './stand-in-github.ts';
 import { describeLfs, type LfsServer, lfsServer } from './lfs-server.ts';
 
 setDefaultTimeout(60_000);
@@ -370,6 +371,181 @@ describe('an existing branch', () => {
     await git.text(['branch', '-D', 'feature']);
     await git.text(['branch', 'feature/a']);
     await at.ensure(TICKET, { branch: 'feature/a' });
+  });
+});
+
+describe('a pull request', () => {
+  const PULL = { branch: 'deps/update-lodash', follow: 'refs/heads/deps/update-lodash' };
+  const FORK = { branch: 'wozka/pr-52', follow: 'refs/pull/52/head' };
+  const upstreamGit = (at: Factory) => new Git(join(at.upstream.dir, '.git'), { worktree: at.upstream.dir });
+  const upstreamRefs = async (at: Factory) => (await upstreamGit(at).text(['for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/'])).split('\n').filter(Boolean);
+
+  /** A pull request of the repo's own branch, with one commit on it. */
+  async function withPull() {
+    const at = await factory();
+    const first = await commit(at.upstream.dir, { 'lodash.txt': '5' }, { branch: PULL.branch });
+    await upstreamGit(at).text(['checkout', '--quiet', 'main']);
+    return { at, first };
+  }
+
+  /** Moves the head of pull request 52 from a fork, which GitHub keeps only at `refs/pull/52/head`, to a new commit. */
+  async function forkPush(at: Factory, files: Record<string, string>, onto = 'main'): Promise<string> {
+    const git = upstreamGit(at);
+    await git.text(['branch', '--force', 'fork-scratch', onto]);
+    const made = await commit(at.upstream.dir, files, { branch: 'fork-scratch' });
+    await git.text(['checkout', '--quiet', 'main']);
+    await git.text(['branch', '--quiet', '-D', 'fork-scratch']);
+    await git.text(['update-ref', 'refs/pull/52/head', made]);
+    return made;
+  }
+
+  test('a pull request from a fork: the head GitHub keeps for it, on wozka/pr-52, and the repo\'s branches are not touched', async () => {
+    const at = await factory();
+    const head52 = await forkPush(at, { 'patch.txt': 'from a fork' });
+    const before = await upstreamRefs(at);
+    expect(await at.ensure(TICKET, FORK)).toMatchObject({ branch: 'wozka/pr-52', base: 'main' });
+    expect(await head(at)).toBe(head52);
+    expect(await at.git().text(['symbolic-ref', 'HEAD'])).toBe('refs/heads/wozka/pr-52\n');
+    expect(findWorktree(at.store, TICKET)).toMatchObject({ branch: 'wozka/pr-52', ownBranch: false });
+    expect(await upstreamRefs(at)).toEqual(before);
+    // The next run follows the fork's head when it moved.
+    const next = await forkPush(at, { 'patch.txt': 'from a fork, again' }, head52);
+    expect(await at.ensure(TICKET, FORK)).not.toHaveProperty('dropped');
+    expect(await head(at)).toBe(next);
+  });
+
+  test("escape: a fork's branch named like one of the repo is not the repo's branch", async () => {
+    const at = await factory();
+    const release = await commit(at.upstream.dir, { 'release.txt': 'the repo\'s own' }, { branch: 'release' });
+    await upstreamGit(at).text(['checkout', '--quiet', 'main']);
+    // The fork's pull request names its branch `release` too: the factory never uses that name.
+    const fork = await forkPush(at, { 'release.txt': 'the fork\'s' });
+    await at.ensure(TICKET, FORK);
+    expect(await head(at)).toBe(fork);
+    expect(readFileSync(join(at.folder(), 'release.txt'), 'utf8')).toBe('the fork\'s');
+    // Its record names wozka/pr-52, so a push could only go there, and the step push refuses a fork's before it connects.
+    expect(findWorktree(at.store, TICKET)?.branch).toBe('wozka/pr-52');
+    expect(await at.branches()).not.toContain('refs/heads/release');
+    expect((await upstreamGit(at).text(['rev-parse', 'release'])).trim()).toBe(release);
+    // Control: a pull request from the repo's own branch `release` works on that branch.
+    await at.ensure(OTHER, { branch: 'release', follow: 'refs/heads/release' });
+    expect(await head(at, OTHER)).toBe(release);
+    expect(findWorktree(at.store, OTHER)).toMatchObject({ branch: 'release', ownBranch: false });
+  });
+
+  test('rebased by its author: the next run holds the new commit, with no merge of the old one', async () => {
+    const { at, first } = await withPull();
+    await at.ensure(TICKET, PULL);
+    expect(await head(at)).toBe(first);
+    const git = upstreamGit(at);
+    await commit(at.upstream.dir, { 'later.txt': 'on main' });
+    await git.text(['branch', '--force', PULL.branch, 'main']);
+    const rebased = await commit(at.upstream.dir, { 'lodash.txt': '6' }, { branch: PULL.branch });
+    await git.text(['checkout', '--quiet', 'main']);
+    // The author's old commit is gone from GitHub, so it is named with the dropped ones.
+    expect(await at.ensure(TICKET, PULL)).toMatchObject({ dropped: [first] });
+    expect(await head(at)).toBe(rebased);
+    expect((await at.git().text(['rev-list', '--parents', '-n', '1', 'HEAD'])).trim().split(' ')).toHaveLength(2);
+    expect((await at.git().run(['merge-base', '--is-ancestor', first, 'HEAD'], { accept: [0, 1] })).code).toBe(1);
+  });
+
+  test('leftovers of a check: files that are not committed are gone at the next run, also ignored build output', async () => {
+    const at = await factory();
+    await commit(at.upstream.dir, { 'lodash.txt': '5', '.gitignore': 'dist/\n' }, { branch: PULL.branch });
+    await upstreamGit(at).text(['checkout', '--quiet', 'main']);
+    await at.ensure(TICKET, PULL);
+    mkdirSync(join(at.folder(), 'dist'));
+    writeFileSync(join(at.folder(), 'dist', 'bundle.js'), 'built');
+    writeFileSync(join(at.folder(), 'notes.txt'), 'left by an agent');
+    writeFileSync(join(at.folder(), 'lodash.txt'), 'changed and not committed');
+    mkdirSync(join(at.folder(), '.wozka', 'out'), { recursive: true });
+    writeFileSync(join(at.folder(), '.wozka', 'out', 'verdict.json'), '{}');
+    expect(await at.ensure(TICKET, PULL)).not.toHaveProperty('dropped');
+    for (const gone of ['dist', 'notes.txt', '.wozka']) expect(existsSync(join(at.folder(), gone))).toBe(false);
+    expect(readFileSync(join(at.folder(), 'lodash.txt'), 'utf8')).toBe('5');
+    expect(await at.git().text(['status', '--porcelain', '--ignored'])).toBe('');
+  });
+
+  test('a failed push: the next run starts from the branch on GitHub, and names the commit it dropped', async () => {
+    const { at, first } = await withPull();
+    await at.ensure(TICKET, PULL);
+    const unpushed = await commitAll(at, { 'fix.txt': 'a fix that was never pushed' });
+    expect(await at.ensure(TICKET, PULL)).toMatchObject({ dropped: [unpushed] });
+    expect(await head(at)).toBe(first);
+    expect(existsSync(join(at.folder(), 'fix.txt'))).toBe(false);
+    // Nothing more to drop the time after.
+    expect(await at.ensure(TICKET, PULL)).not.toHaveProperty('dropped');
+  });
+
+  test('a continued run keeps its own commits and files', async () => {
+    const { at } = await withPull();
+    await at.ensure(TICKET, PULL);
+    const own = await commitAll(at, { 'fix.txt': 'committed by this run' });
+    writeFileSync(join(at.folder(), 'notes.txt'), 'not yet committed');
+    expect(await at.ensure(TICKET, { ...PULL, continuing: true })).not.toHaveProperty('dropped');
+    expect(await head(at)).toBe(own);
+    expect(readFileSync(join(at.folder(), 'notes.txt'), 'utf8')).toBe('not yet committed');
+  });
+
+  test('a merge that waits is dropped with the rest', async () => {
+    const at = await factory();
+    const first = await commit(at.upstream.dir, { 'src/cart.ts': 'one\nTWO\nthree\n' }, { branch: PULL.branch });
+    await upstreamGit(at).text(['checkout', '--quiet', 'main']);
+    await at.ensure(TICKET, PULL);
+    await commit(at.upstream.dir, { 'src/cart.ts': 'one\n2\nthree\n' });
+    expect(await at.leave()).toMatchObject({ result: 'conflict', waiting: true });
+    await at.ensure(TICKET, PULL);
+    expect(findWorktree(at.store, TICKET)?.state).toBe('ready');
+    expect(await at.branches()).not.toContain(expect.stringMatching(/^refs\/wozka\//));
+    expect(await head(at)).toBe(first);
+    expect(readFileSync(join(at.folder(), 'src/cart.ts'), 'utf8')).toBe('one\nTWO\nthree\n');
+  });
+
+  test('the stand-in for GitHub keeps a fork\'s head as GitHub does, and its branch is no branch of the repo', async () => {
+    const gitHub = await standInGitHub();
+    try {
+      const upstream = await newUpstream();
+      const own = new Git(join(upstream.dir, '.git'), { worktree: upstream.dir, protocol: 'file' });
+      await own.text(['push', '--quiet', gitHub.dir, 'HEAD:refs/heads/main']);
+      const fork = await commit(upstream.dir, { 'patch.txt': 'from a fork' }, { branch: 'patch-1' });
+      // Its commit reaches the repo as GitHub's copy of a fork's head does, and no branch of it.
+      await own.text(['push', '--quiet', gitHub.dir, `${fork}:refs/heads/scratch`]);
+      await gitHub.git.text(['update-ref', '-d', 'refs/heads/scratch']);
+      const pull = gitHub.act.pull({ head: 'patch-1', fork: 'someone/webshop', commit: fork });
+      const answer = (await (await fetch(`${gitHub.address}/repos/acme/webshop/pulls/${pull.number}`, { headers: { authorization: `Bearer ${TOKEN}` } })).json()) as Record<string, any>;
+      expect(answer.head).toEqual({ ref: 'patch-1', sha: fork, repo: { full_name: 'someone/webshop' } });
+      const layout = layoutOf(tempDir());
+      const store = openStore(layout);
+      const ticket = { tracker: REPO, key: String(pull.number) };
+      recordTicket(store, ticket);
+      const options: WorktreeOptions = { layout, store, tokens: async () => TOKEN, remote: () => ({ url: gitHub.url, lfsUrl: gitHub.lfsUrl, protocol: 'http' }) };
+      const made = await ensureWorktree(options, ticket, { repo: REPO, title: 'A fork', branch: `wozka/pr-${pull.number}`, follow: `refs/pull/${pull.number}/head` });
+      expect((await new Git(join(cloneFolder(layout, REPO), 'worktrees', ticket.key), { worktree: made.folder }).text(['rev-parse', 'HEAD'])).trim()).toBe(fork);
+      const moved = await commit(upstream.dir, { 'patch.txt': 'again' }, { branch: 'patch-1' });
+      await own.text(['push', '--quiet', gitHub.dir, `${moved}:refs/heads/scratch`]);
+      await gitHub.git.text(['update-ref', '-d', 'refs/heads/scratch']);
+      gitHub.act.pushToFork(pull.number, moved);
+      await ensureWorktree(options, ticket, { repo: REPO, title: 'A fork', branch: `wozka/pr-${pull.number}`, follow: `refs/pull/${pull.number}/head` });
+      expect(readFileSync(join(made.folder, 'patch.txt'), 'utf8')).toBe('again');
+      expect((await gitHub.git.text(['for-each-ref', '--format=%(refname)', 'refs/heads/'])).trim()).toBe('refs/heads/main');
+    } finally {
+      await gitHub.stop();
+    }
+  });
+
+  test('a ref that is not the branch\'s own, or no head of a pull request, is refused before anything is made', async () => {
+    const { at } = await withPull();
+    for (const wanted of [
+      { branch: PULL.branch, follow: 'refs/heads/main' },
+      { branch: 'wozka/pr-53', follow: FORK.follow },
+      { branch: PULL.branch, follow: 'refs/tags/v1' },
+      { follow: FORK.follow },
+    ]) {
+      await expect(at.ensure(TICKET, wanted)).rejects.toThrow('cannot follow');
+    }
+    expect(findWorktree(at.store, TICKET)).toBeUndefined();
+    await at.ensure(TICKET, PULL);
+    await expect(at.ensure(TICKET, { ...PULL, follow: 'refs/heads/main' })).rejects.toThrow('cannot follow');
   });
 });
 

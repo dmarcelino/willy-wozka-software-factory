@@ -6,7 +6,8 @@ import { commentFingerprint, GitHub, type GitHubError, MAX_PROJECT_ITEMS } from 
 import { Git } from '../src/git.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { newUpstream } from './git-repos.ts';
-import { describeGitHub, describeGitHubProjects } from './github-contract.ts';
+import { readCi } from '../src/github/ci.ts';
+import { describeGitHub, describeGitHubCi, describeGitHubProjects, type GitHubPlace } from './github-contract.ts';
 import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 
 setDefaultTimeout(60_000);
@@ -25,7 +26,7 @@ describe('the stand-in for GitHub', () => {
   let gitHub: StandInGitHub;
   beforeAll(async () => void (gitHub = await withMain()));
   afterAll(() => gitHub.stop());
-  describeGitHub(() => ({
+  const place = (): GitHubPlace => ({
     repo: REPO, tokens: async () => TOKEN, url: gitHub.url, address: gitHub.address, protocol: 'http',
     async clean(branches) {
       for (const branch of branches) {
@@ -47,7 +48,22 @@ describe('the stand-in for GitHub', () => {
       ready: async number => gitHub.act.ready(number, 'ana'),
       draft: async number => gitHub.act.draft(number, 'ana'),
     },
-  }));
+  });
+  describeGitHub(place);
+
+  describe('CI of a private repo, with a token without the rights to read it', () => {
+    describeGitHubCi(() => ((gitHub.ci.refuse = { checks: 403, statuses: 403, actions: 403 }), { ...place(), ciRights: 'none' }));
+  });
+  describe('CI, with a token that may read it', () => {
+    // A failed job of GitHub Actions on the head of main, as a workflow that fails on purpose leaves it: docs/testing.md.
+    beforeAll(async () => {
+      const head = (await gitHub.git.text(['rev-parse', 'main'])).trim();
+      const run = gitHub.ci.run(head, { name: 'Fails on purpose', conclusion: 'failure' });
+      gitHub.ci.check(head, { name: 'fails', conclusion: 'failure', log: 'Run echo\nthis job fails on purpose\nProcess completed with exit code 1.\n', run: run.id });
+    });
+    // As the real GitHub: a fine-grained token has no right for check runs, also with the rights for statuses and Actions.
+    describeGitHubCi(() => ((gitHub.ci.refuse = { checks: 403 }), { ...place(), ciRights: 'read' }), { log: 'this job fails on purpose' });
+  });
 
   describeGitHubProjects(() => {
     const issue = gitHub.act.issue({ title: 'On a board' }).number;
@@ -295,8 +311,8 @@ describe('Projects, by GraphQL', () => {
     graphql(items([node('a', 12, 'o1'), { ...node('b'), project: { ...node('b').project, field: { __typename: 'ProjectV2Field', id: 'F' } } }]));
     expect(await as().issueProjects(12)).toEqual({
       items: [
-        { id: 'a', project: { id: 'P-a', title: 'Board a', url: 'https://github.example/p/a' }, content: { repo: 'acme/webshop', number: 12 }, field: { id: 'F-a', options: [{ id: 'o1', name: 'Todo' }, { id: 'o2', name: 'In Progress' }] }, current: 'o1' },
-        { id: 'b', project: { id: 'P-b', title: 'Board b', url: 'https://github.example/p/b' }, content: { repo: 'acme/webshop', number: 12 }, field: undefined, current: undefined },
+        { id: 'a', project: { id: 'P-a', title: 'Board a', url: 'https://github.example/p/a' }, content: { repo: 'acme/webshop', number: 12, kind: 'issue' }, field: { id: 'F-a', options: [{ id: 'o1', name: 'Todo' }, { id: 'o2', name: 'In Progress' }] }, current: 'o1' },
+        { id: 'b', project: { id: 'P-b', title: 'Board b', url: 'https://github.example/p/b' }, content: { repo: 'acme/webshop', number: 12, kind: 'issue' }, field: undefined, current: undefined },
       ],
       unseen: 0, more: false,
     });
@@ -360,6 +376,119 @@ describe('Projects, by GraphQL', () => {
     const error = await refusal(as().moveItem({ project: 'P', item: 'a', field: 'F', option: 'o2' }));
     expect(error.refused).toBe(true);
     expect(error.message).toContain('"Projects: write"');
+  });
+});
+
+describe('CI of a commit', () => {
+  const SHA = 'c'.repeat(40);
+  let gitHub: StandInGitHub;
+  beforeEach(async () => void (gitHub = await standInGitHub()));
+  afterEach(() => gitHub.stop());
+  const as = (token: string | undefined = TOKEN) => new GitHub({ repo: REPO, tokens: async () => token, address: gitHub.address });
+  const readable = async (logs = false) => {
+    const found = await readCi(as(), SHA, { logs });
+    if (!found.readable) throw new Error(found.reason);
+    return found.ci;
+  };
+
+  test('check runs over pages: every page is read, the latest per check', async () => {
+    for (let n = 0; n < 150; n++) gitHub.ci.check(SHA, { name: `job ${n}` });
+    gitHub.ci.check(SHA, { name: 'job 7', conclusion: 'failure' });
+    gitHub.ci.check('d'.repeat(40), { name: 'of another commit', conclusion: 'failure' });
+    const ci = await readable();
+    expect(ci.checkRuns).toHaveLength(150);
+    expect(ci.checkRuns.find(({ name }) => name === 'job 7')).toMatchObject({ conclusion: 'failure', jobId: expect.any(Number) });
+    expect(gitHub.requests.filter(request => request.includes('/check-runs'))).toHaveLength(2);
+  });
+
+  test('a check of another app has no job, and its summary is read', async () => {
+    gitHub.ci.check(SHA, { name: 'scan', app: 'other-ci', conclusion: 'failure', summary: 'Two findings' });
+    expect((await readable()).checkRuns).toEqual([{ id: expect.any(Number), name: 'scan', status: 'completed', conclusion: 'failure', summary: 'Two findings', completedAt: expect.any(String) }]);
+  });
+
+  test('commit statuses: the latest per context', async () => {
+    gitHub.ci.status(SHA, { context: 'ci/other', state: 'pending' });
+    gitHub.ci.status(SHA, { context: 'ci/other', state: 'error', description: 'Timed out' });
+    gitHub.ci.status(SHA, { context: 'ci/docs', state: 'success' });
+    expect((await readable()).statuses).toEqual([{ context: 'ci/docs', state: 'success' }, { context: 'ci/other', state: 'error', description: 'Timed out' }]);
+  });
+
+  test('workflow runs of the commit, such as one that waits for an approval', async () => {
+    gitHub.ci.run(SHA, { name: 'CI', status: 'completed', conclusion: 'action_required' });
+    gitHub.ci.run('d'.repeat(40), { name: 'CI' });
+    expect((await readable()).workflowRuns).toEqual([{ id: expect.any(Number), name: 'CI', status: 'completed', conclusion: 'action_required' }]);
+  });
+
+  test('a job\'s log: through GitHub\'s redirect to the host that stores it, read up to 10 MB', async () => {
+    const run = gitHub.ci.run(SHA, { conclusion: 'failure' });
+    const failed = gitHub.ci.check(SHA, { name: 'test', conclusion: 'failure', log: 'expected 3 to be 4\n', run: run.id });
+    gitHub.ci.check(SHA, { name: 'lint', log: 'fine\n', run: run.id });
+    const ci = await readable(true);
+    // Only the failed job's.
+    expect([...ci.logs]).toEqual([[failed.id, { text: 'expected 3 to be 4\n', cut: false }]]);
+    expect(await as().jobLog(failed.id, 8)).toEqual({ text: 'expected', cut: true });
+    expect(await as().jobLog(failed.id, 19)).toEqual({ text: 'expected 3 to be 4\n', cut: false });
+  });
+
+  test('escape: the token is not sent to the host that stores the log; control: it goes to GitHub with the call', async () => {
+    const failed = gitHub.ci.check(SHA, { name: 'test', conclusion: 'failure', log: 'expected 3 to be 4\n' });
+    const toGitHub: (string | null)[] = [];
+    gitHub.intercept = request => void (new URL(request.url).pathname.endsWith('/logs') && toGitHub.push(request.headers.get('authorization')));
+    expect(await as().jobLog(failed.id, 1024)).toEqual({ text: 'expected 3 to be 4\n', cut: false });
+    expect(gitHub.requests).toContain('GET store');
+    expect(gitHub.requests).not.toContain('GET store with a token');
+    // Control: the call to GitHub has it.
+    expect(toGitHub).toEqual([`Bearer ${TOKEN}`]);
+  });
+
+  test('a redirect of the host that stores it is not followed', async () => {
+    const failed = gitHub.ci.check(SHA, { name: 'test', conclusion: 'failure', log: 'x' });
+    const seen: string[] = [];
+    const other = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: request => (seen.push(request.url), new Response('elsewhere')) });
+    const store = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('', { status: 302, headers: { location: `http://127.0.0.1:${other.port}/` } }) });
+    gitHub.intercept = request => (new URL(request.url).pathname.endsWith('/logs') ? new Response(null, { status: 302, headers: { location: `http://127.0.0.1:${store.port}/log` } }) : undefined);
+    const error = await as().jobLog(failed.id, 1024).then(() => undefined, (problem: GitHubError) => problem);
+    await Promise.all([other.stop(true), store.stop(true)]);
+    expect(error?.message).toContain('the host that stores it answered 302');
+    expect(seen).toEqual([]);
+  });
+
+  test.each([403, 404] as const)('without the right for check runs (%i), the jobs of GitHub Actions are read in their place, with a note', async status => {
+    const run = gitHub.ci.run(SHA, { conclusion: 'failure' });
+    gitHub.ci.check(SHA, { name: 'test', conclusion: 'failure', run: run.id });
+    gitHub.ci.check(SHA, { name: 'scan', app: 'other-ci', conclusion: 'failure' });
+    gitHub.ci.refuse = { checks: status };
+    const ci = await readable();
+    expect(ci.checkRuns).toEqual([{ id: expect.any(Number), name: 'test', status: 'completed', conclusion: 'failure', jobId: expect.any(Number), completedAt: expect.any(String) }]);
+    expect(ci.notes).toEqual([`The check runs could not be read (GitHub answered ${status}), so the jobs of GitHub Actions were read in their place. Checks of other services are not seen.`]);
+  });
+
+  test.each([403, 404] as const)('without the rights for check runs and Actions (%i): not readable, with the rights named', async status => {
+    gitHub.ci.refuse = { checks: status, actions: status };
+    expect(await readCi(as(), SHA)).toEqual({ readable: false, reason: `GitHub refused to show the CI of ccccccc: its check runs and its workflow runs (GitHub answered ${status} and ${status}). The token needs the rights "Commit statuses: Read" and "Actions: Read".` });
+  });
+
+  test.each([403, 404] as const)('without the right for statuses (%i): not readable', async status => {
+    gitHub.ci.refuse = { statuses: status };
+    expect(await readCi(as(), SHA)).toEqual({ readable: false, reason: `GitHub refused to show the CI of ccccccc: its commit statuses (GitHub answered ${status}). The token needs the rights "Commit statuses: Read" and "Actions: Read".` });
+  });
+
+  test.each([403, 404] as const)('without the right for Actions only (%i): read, and the workflow runs and logs are notes', async status => {
+    gitHub.ci.check(SHA, { name: 'test', conclusion: 'failure', log: 'x' });
+    gitHub.ci.refuse = { actions: status };
+    const ci = await readable(true);
+    expect(ci.checkRuns).toHaveLength(1);
+    expect(ci.logs.size).toBe(0);
+    expect(ci.notes).toEqual([
+      `The workflow runs of GitHub Actions could not be read (GitHub answered ${status}): the token may lack the right "Actions: Read". A run that waits for an approval is not seen.`,
+      `The log of job ${ci.checkRuns[0]!.id} could not be read (GitHub answered ${status}): the token may lack the right "Actions: Read", or the log is gone.`,
+    ]);
+  });
+
+  test('asked to wait, or no answer: the read fails, and is not taken for a missing right', async () => {
+    gitHub.intercept = () => Response.json({ message: 'API rate limit exceeded' }, { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 60) } });
+    expect((await readCi(as(), SHA).then(() => undefined, (error: GitHubError) => error))?.waitUntil).toBeDefined();
+    await expect(readCi(as(), 'main')).rejects.toThrow('This is not a commit, so its CI was not read');
   });
 });
 

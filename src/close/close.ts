@@ -35,6 +35,8 @@ export const pullRequestClosedComment = (link: string, branchStays = false): str
 
 /** The stages a merge or a close of the issue ends. */
 export const ENDING: readonly Stage[] = ['spec', 'spec-approval', 'build', 'review'];
+/** The stages a merge or a close of its own pull request ends a pull request ticket in: also while its CI is waited for. */
+export const PULL_ENDING: readonly Stage[] = ['triage', ...ENDING];
 /** The stages a pull request closed without a merge starts over from. */
 export const STARTING_OVER: readonly Stage[] = ['spec-approval', 'build', 'review'];
 
@@ -76,18 +78,21 @@ function known(options: CloseOptions, ticket: Ref): Known {
  * factory made on the machine is removed, and the ticket moves to `ended` with all its new events done. Throws when a
  * call to GitHub got no answer: the ticket stays where it is, and the next pass repeats the end.
  */
-export async function closeTicket(options: CloseOptions, ticket: Ref, events: readonly RecordedEvent[]): Promise<Closed> {
+export async function closeTicket(options: CloseOptions, ticket: Ref, events: readonly RecordedEvent[], { pull = false }: { pull?: boolean } = {}): Promise<Closed> {
+  const ending = pull ? PULL_ENDING : ENDING;
   const first = known(options, ticket);
-  if (first.stage === undefined || !ENDING.includes(first.stage)) return { result: 'nothing', branch: 'none', closedPullRequests: [] };
-  const closedPullRequests = events.some(({ kind }) => kind === 'ticket-closed') ? await closePullRequests(options, ticket) : [];
-  await closeOpenSpec(options, ticket, first.spec);
+  if (first.stage === undefined || !ending.includes(first.stage)) return { result: 'nothing', branch: 'none', closedPullRequests: [] };
+  // A pull request ticket: its pull request was closed by a person, and its branch is the author's. Nothing is posted,
+  // closed or deleted on GitHub: docs/pull-requests.md.
+  const closedPullRequests = !pull && events.some(({ kind }) => kind === 'ticket-closed') ? await closePullRequests(options, ticket) : [];
+  if (!pull) await closeOpenSpec(options, ticket, first.spec);
   // A story that ends before its build never pushed the ticket's branch: that it is gone is no news.
-  const branch = await deleteBranch(options, ticket, first.worktree, { quietGone: first.stage === 'spec-approval' });
-  await deleteSpecBranch(options, ticket, first.spec, first.worktree);
+  const branch = pull ? (first.worktree === undefined ? 'none' : 'kept') : await deleteBranch(options, ticket, first.worktree, { quietGone: first.stage === 'spec-approval' });
+  if (!pull) await deleteSpecBranch(options, ticket, first.spec, first.worktree);
   await removeAll(options, ticket, first);
   options.store.transaction(db => {
     const stage = findTicket(options.store, ticket)?.stage;
-    if (stage !== undefined && ENDING.includes(stage)) moveTicketIn(db, ticket, stage, 'ended');
+    if (stage !== undefined && ending.includes(stage)) moveTicketIn(db, ticket, stage, 'ended');
     for (const event of eventsOf(options.store, ticket)) if (event.state === 'new') finishEventIn(db, event.id);
   });
   return { result: 'ended', branch, closedPullRequests };

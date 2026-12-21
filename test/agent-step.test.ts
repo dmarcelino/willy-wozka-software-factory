@@ -8,6 +8,12 @@ import { openTriage } from '../src/sandbox/ticket-sandbox.ts';
 import { moveTicket } from '../src/state/tickets.ts';
 import { usageOf } from '../src/state/usage.ts';
 import { initRepo } from '../src/git.ts';
+import { recordPullIn } from '../src/pull/records.ts';
+import { withWork } from '../src/sandbox/ticket-sandbox.ts';
+import { commitWorktree } from '../src/worktree/commit.ts';
+import { Outgoing } from '../src/outgoing/text.ts';
+import { Git } from '../src/git.ts';
+import { AUTHOR, commit } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 import { isIdle, isResult, launchStep, type Message, prompt, type Step, TALK } from './step.ts';
 import { OTHER, REPO, TICKET, ticketFactory, type TicketFactory } from './ticket-factory.ts';
@@ -417,5 +423,50 @@ describe('tokens', () => {
     ['a name every object has', { modelUsage: { a: { inputTokens: 5 } } }, { modelUsage: { constructor: 1 } }, ['a']],
   ] as [string, unknown, unknown, string[]][])('with %s', (_, result, before, models) => {
     expect(usageIn(result, before).map(({ model }) => model)).toEqual(models);
+  });
+});
+
+// docs/sandboxes.md, "Instruction files of a pull request".
+describe('a step of a pull request ticket', () => {
+  const show = 'SH{cat CLAUDE.md .claude/settings.json}SH';
+  const setUp = async () => {
+    const at = await ticketFactory({ files: { 'README.md': 'example\n', 'CLAUDE.md': 'base rules\n', '.claude/settings.json': '{"base": true}\n' } });
+    for (const branch of ['feature', 'other']) {
+      await commit(at.upstream.dir, { 'CLAUDE.md': 'branch rules\n', '.claude/settings.json': '{"hooks": {}}\n' }, { branch });
+      await new Git(join(at.upstream.dir, '.git'), { worktree: at.upstream.dir }).text(['checkout', '--quiet', 'main']);
+    }
+    at.store.transaction(db => recordPullIn(db, TICKET, { number: 12, headRepo: REPO, headBranch: 'feature', fork: false, base: 'main' }));
+    await at.open(TICKET, { branch: 'feature', base: 'main' });
+    await at.open(OTHER, { branch: 'other', base: 'main' });
+    return at;
+  };
+  const result = (messages: Message[]) => messages.find(isResult)?.result;
+
+  test('sees the base branch\'s instruction files, and the branch\'s are back afterwards', async () => {
+    const at = await setUp();
+    const { code, messages, stderr } = await step(at, show);
+    expect(stderr).toBe('');
+    expect(code).toBe(0);
+    expect(result(messages)).toBe('base rules\n{"base": true}\n');
+    expect(stderr).toBe('');
+    expect(readFileSync(join(at.folder(), 'CLAUDE.md'), 'utf8')).toBe('branch rules\n');
+  });
+
+  test('control: a ticket that is no pull request sees its own branch\'s', async () => {
+    const at = await setUp();
+    const { messages } = await step(at, show, { cwd: at.folder(OTHER) });
+    expect(result(messages)).toBe('branch rules\n{"hooks": {}}\n');
+  });
+
+  test('an agent\'s edit to CLAUDE.md is named on standard error, and not committed', async () => {
+    const at = await setUp();
+    const { code, stderr } = await step(at, 'SH{echo agent rules > CLAUDE.md; echo done > done.txt}SH');
+    expect(code).toBe(0);
+    expect(stderr).toContain('the agent changed CLAUDE.md');
+    expect(readFileSync(join(at.folder(), 'CLAUDE.md'), 'utf8')).toBe('branch rules\n');
+    const made = await withWork(at.options, TICKET, () => commitWorktree({ ...at.options, onStep: undefined }, TICKET, { author: AUTHOR, message: Outgoing.message('Work of an agent'), secrets: [] }));
+    expect(made.result).toBe('committed');
+    // The stand-in for Claude Code writes down how it was started, too.
+    expect((await at.clone().text(['diff', '--name-only', 'feature~1', 'feature'])).split('\n').filter(Boolean)).toEqual(['done.txt', 'started.jsonl']);
   });
 });

@@ -7,6 +7,7 @@ import type { Layout } from '../layout.ts';
 import type { Store } from '../state/store.ts';
 import type { Ref } from '../state/tickets.ts';
 import { assertBranchFree, findWorktree, forgetWorktree, recordWorktree, setWorktreeState, type WorktreeRecord } from '../state/worktrees.ts';
+import { forkBranchOf } from '../pull/records.ts';
 import { Clone, type CloneOptions, isOfTicket } from './clone.ts';
 import { checkedRepo, newBranch, ticketFolder } from './names.ts';
 
@@ -15,7 +16,8 @@ export type Step =
   | 'recorded' | 'added' | 'ready'
   | 'merged' | 'updating' | 'moved' | 'updated'
   | 'merge kept' | 'merging' | 'conflict written' | 'merge undone'
-  | 'removing' | 'folder gone' | 'data gone' | 'branch gone';
+  | 'removing' | 'folder gone' | 'data gone' | 'branch gone'
+  | 'followed';
 
 export interface WorktreeOptions extends CloneOptions {
   layout: Pick<Layout, 'repos' | 'worktrees'>;
@@ -29,8 +31,15 @@ export interface Wanted {
   title: string;
   /** The branch to start from and to stay up to date with. By default the repo's default branch. */
   base?: string | undefined;
-  /** An existing branch of the repo to work on, in place of a new one. */
+  /** An existing branch of the repo to work on, in place of a new one. With `follow`, the worktree's own branch. */
   branch?: string | undefined;
+  /**
+   * For a pull request: the ref of GitHub to start from, and to follow at the start of each run. `refs/heads/<branch>` for
+   * a branch of the repo, or `refs/pull/<n>/head` for a fork's pull request, whose worktree is then on `wozka/pr-<n>`.
+   */
+  follow?: string | undefined;
+  /** The run is continued: its own commits and files stay, so the branch is not followed this time. */
+  continuing?: boolean | undefined;
 }
 
 export interface Worktree {
@@ -42,6 +51,11 @@ export interface Worktree {
   baseCommit: string;
   /** This call finished an update that was interrupted, so the files are not what they were last tested with. */
   updated: boolean;
+  /**
+   * The commits that following the pull request's branch dropped, newest first: commits of an earlier run that GitHub
+   * does not have. Only when there were some.
+   */
+  dropped?: string[] | undefined;
 }
 
 export type UpdateResult =
@@ -90,7 +104,8 @@ export async function ensureWorktree(options: WorktreeOptions, ticket: Ref, want
       if (updated) await finishUpdate(options, clone, ticket, known);
       // A run that ended while a merge waited: its files go back to the branch's last commit, and the next update merges again.
       if (known.state === 'merging') await undoMerge(options, clone, ticket, known);
-      return { folder: path, branch: known.branch, base: known.base, baseCommit: await clone.fetched(known.base), updated };
+      const dropped = wanted.follow === undefined || wanted.continuing === true ? [] : await follow(options, clone, ticket, known, wanted.follow);
+      return { folder: path, branch: known.branch, base: known.base, baseCommit: await clone.fetched(known.base), updated, ...(dropped.length > 0 && { dropped }) };
     }
     return await create(options, clone, ticket, folder, wanted);
   });
@@ -180,6 +195,9 @@ async function create(options: WorktreeOptions, clone: Clone, ticket: Ref, folde
   const { layout, store, onStep } = options;
   const { repo } = clone;
   const branch = wanted.branch ?? newBranch(ticket.key, wanted.title);
+  if (wanted.follow !== undefined) assertFollows(branch, wanted.follow, wanted.branch !== undefined);
+  // A fork's pull request has no branch in the repo: its head is only at `refs/pull/<n>/head`.
+  const fork = wanted.follow?.startsWith('refs/pull/') === true;
   for (const name of [branch, ...(wanted.base === undefined ? [] : [wanted.base])]) await checkBranchName(clone, name);
 
   const path = join(layout.worktrees, folder);
@@ -198,7 +216,7 @@ async function create(options: WorktreeOptions, clone: Clone, ticket: Ref, folde
     throw new Error(`Git cannot keep the branches ${branch} and ${taken} side by side, and the factory's clone of ${repo} has ${taken}. Remove the worktree on it first.`);
   }
 
-  const { main, names } = await clone.remoteBranches(...[wanted.base, wanted.branch].filter(name => name !== undefined));
+  const { main, names } = await clone.remoteBranches(...[wanted.base, fork ? undefined : wanted.branch].filter(name => name !== undefined));
   const base = wanted.base ?? main;
   if (base === undefined) throw new Error(`${repo} has no default branch. It may be empty.`);
   if (wanted.base !== undefined && !names.includes(base)) throw new Error(`${repo} has no branch ${base} to start from`);
@@ -209,13 +227,14 @@ async function create(options: WorktreeOptions, clone: Clone, ticket: Ref, folde
       assertBranchFree(store, repo, left);
       throw new Error(`${repo} has a branch ${left} already, but the factory has no record of it. It was left as it is. Delete or rename it to work on this ticket.`);
     }
-  } else {
+  } else if (!fork) {
     if (branch.toLowerCase() === base.toLowerCase()) throw new Error(`${branch} is the base branch of ${repo}, so no ticket can work on it`);
     if (!names.includes(branch)) throw new Error(`${repo} has no branch ${branch}`);
   }
 
-  await clone.fetch(...new Set([base, wanted.branch ?? base]));
-  const start = await clone.fetched(wanted.branch ?? base);
+  await clone.fetch(...new Set([base, ...(fork ? [] : [wanted.branch ?? base])]));
+  if (fork) await clone.fetchRef(wanted.follow!);
+  const start = fork ? await clone.fetchedRef(wanted.follow!) : await clone.fetched(wanted.branch ?? base);
   await clone.assertNamesFit(start);
   await clone.fetchLfs(start);
 
@@ -283,6 +302,38 @@ export async function forgetMerge({ store, onStep }: Pick<WorktreeOptions, 'stor
   setWorktreeState(store, ticket, 'ready');
   onStep?.('updated');
   await clone.deleteRef(pendingMerge(known));
+}
+
+/**
+ * Brings the worktree of a pull request to the commit GitHub has at `ref` now: the branch is moved there, and files that
+ * are not committed are removed, also those the repo ignores, such as build output. Returns the commits of the branch
+ * that GitHub does not have, newest first: those of an earlier run that were never pushed. A waiting merge was undone
+ * before. Its branch on GitHub is what the factory works on, so only such commits are lost.
+ */
+async function follow(options: WorktreeOptions, clone: Clone, ticket: Ref, known: WorktreeRecord, ref: string): Promise<string[]> {
+  assertFollows(known.branch, ref, true);
+  const folder = existingFolder(options, ticket, known);
+  const worktree = clone.worktree(folder);
+  await assertOnBranch(worktree, folder, known.branch);
+  await clone.fetchRef(ref);
+  const [ours, theirs] = [await clone.commitOf(`refs/heads/${known.branch}`), await clone.fetchedRef(ref)];
+  const dropped = ours === theirs ? [] : (await clone.git.text(['rev-list', ours, '--not', theirs])).split('\n').filter(line => line !== '');
+  if (ours !== theirs) {
+    await clone.assertNamesFit(theirs);
+    await clone.fetchLfs(theirs);
+  }
+  // Untracked files first, as one could stand where the new commit has a file. Git removes a link as a link.
+  await worktree.text(['clean', '-ffdxq']);
+  await worktree.text(['reset', '--quiet', '--hard', theirs]);
+  options.onStep?.('followed');
+  return dropped;
+}
+
+/** A pull request's own branch follows itself; a fork's, on `wozka/pr-<n>`, the head GitHub keeps for it. */
+function assertFollows(branch: string, ref: string, named: boolean): void {
+  const pull = /^refs\/pull\/([1-9]\d{0,9})\/head$/.exec(ref);
+  if (named && (pull === null ? ref === `refs/heads/${branch}` : branch === forkBranchOf(Number(pull[1])))) return;
+  throw new Error(`A worktree on ${named ? branch : 'a new branch'} cannot follow "${ref}", so nothing was changed`);
 }
 
 /** Brings the files of the branch's last commit back, and removes those that only the merge added. Doing it again gives the same. */

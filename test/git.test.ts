@@ -249,3 +249,34 @@ test('only src/git.ts starts git or git-lfs', () => {
   const found = files.filter(file => startsGit(readFileSync(join(src, file), 'utf8')).length > 0);
   expect(found).toEqual(['git.ts']);
 });
+
+// Design decision 8 of existing-pull-requests: the factory's own trial merge decides whether a pull request conflicts with its base.
+describe('a trial merge', () => {
+  test('tells a conflict and its files without touching the worktree, the index or a branch', async () => {
+    const upstream = await newUpstream({ 'README.md': 'example\n', 'cart.ts': 'one\n' });
+    const git = new Git(join(upstream.dir, '.git'), { worktree: upstream.dir });
+    const branch = await commit(upstream.dir, { 'cart.ts': 'two\n' }, { branch: 'feature' });
+    await git.text(['checkout', '--quiet', 'main']);
+    const main = await commit(upstream.dir, { 'cart.ts': 'three\n', 'other.ts': 'new\n' });
+    await git.text(['checkout', '--quiet', 'feature']);
+    writeFileSync(join(upstream.dir, 'local.txt'), 'not committed\n');
+    const status = async () => await git.text(['status', '--porcelain', '--untracked-files=all']);
+    const [before, index] = [await status(), readFileSync(join(upstream.dir, '.git', 'index'))];
+
+    // As the factory's clone is: git data without a worktree.
+    const data = new Git(join(upstream.dir, '.git'));
+    const conflict = await data.run(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', branch, main], { accept: [0, 1] });
+    expect(conflict.code).toBe(1);
+    expect(conflict.stdout.split('\0').filter(Boolean).slice(1)).toEqual(['cart.ts']);
+    // Without a conflict: 0, and only the tree.
+    const clean = await data.run(['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', main, `${main}~1`], { accept: [0, 1] });
+    expect(clean.code).toBe(0);
+    expect(clean.stdout.split('\0').filter(Boolean)).toHaveLength(1);
+
+    expect(await status()).toBe(before);
+    expect(readFileSync(join(upstream.dir, '.git', 'index'))).toEqual(index);
+    expect(readFileSync(join(upstream.dir, 'cart.ts'), 'utf8')).toBe('two\n');
+    expect((await git.text(['rev-parse', 'feature', 'main'])).trim().split('\n')).toEqual([branch, main]);
+    expect(existsSync(join(upstream.dir, '.git', 'MERGE_HEAD'))).toBe(false);
+  });
+});

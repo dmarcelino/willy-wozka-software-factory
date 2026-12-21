@@ -27,6 +27,7 @@ import { AUTHOR, commit } from './git-repos.ts';
 import { writeFiles } from './ticket-factory.ts';
 import { REPO } from './ticket-factory.ts';
 import { triageAt, until } from './triage-at.ts';
+import { pullAt } from './pull-at.ts';
 
 setDefaultTimeout(120_000);
 
@@ -141,18 +142,68 @@ describe('which events start runs', () => {
   });
 });
 
-describe('tickets that are pull requests wait', () => {
-  test('a pull request that the developer labels: no run, and said once', async () => {
-    const at = await dispatchAt();
-    await at.gitHub.git.text(['update-ref', 'refs/heads/deps', 'refs/heads/main']);
-    const pull = at.gitHub.act.pull({ head: 'deps', by: 'dependabot[bot]' });
-    at.gitHub.act.label(pull.number, 'wozka', 'ana');
+describe('a pull request ticket', () => {
+  test('a pull request with red CI: pr-fix starts for the trigger, without a triage', async () => {
+    const at = await pullAt();
+    const { number, ref, sha } = await at.pull();
+    at.gitHub.ci.check(sha, { name: 'test', conclusion: 'failure' });
+    at.trigger(number);
     await at.pass();
+    expect(at.workflows(ref)).toEqual([{ workflow: 'pr-fix', state: 'succeeded' }]);
+    expect(latestRun(at.store, ref)?.event).toBe(eventsOf(at.store, ref).find(({ kind }) => kind === 'triggered')!.id);
+    expect(at.sources).toEqual([]);
+  });
+
+  test('a pull request whose CI runs: nothing starts, and the trigger stays new', async () => {
+    const at = await pullAt();
+    const { number, ref, sha } = await at.pull();
+    at.gitHub.ci.check(sha, { name: 'test', status: 'queued' });
+    at.trigger(number);
     await at.pass();
-    const ref = { tracker: REPO, key: String(pull.number) };
     expect(at.workflows(ref)).toEqual([]);
-    expect(eventsOf(at.store, ref).map(({ state }) => state)).toEqual(['new']);
-    expect(at.err.filter(line => line.includes('pull request'))).toEqual([`${REPO} #${pull.number}: a pull request. The factory does not work on pull requests yet, so its events wait.`]);
+    expect(at.events(ref, 'triggered')).toEqual(['new']);
+  });
+
+  test('a pull request closed in review: no run starts, and the ticket ends', async () => {
+    const at = await pullAt();
+    const { number, ref } = await at.pull();
+    at.trigger(number);
+    await at.pass();
+    moveTicket(at.store, ref, 'spec', 'review');
+    at.gitHub.act.comment(number, 'Also this', 'ana');
+    at.gitHub.act.close(number, 'ana');
+    await at.pass();
+    expect(at.workflows(ref).map(({ workflow }) => workflow)).toEqual(['pr-check']);
+    expect(findTicket(at.store, ref)?.stage).toBe('ended');
+  });
+
+  test('a failed fix of red CI: the pull request gets the comment once, and a comment from the developer starts pr-fix again', async () => {
+    const at = await pullAt();
+    at.copying('pr-fix', 'exit 1');
+    const { number, ref, sha } = await at.pull();
+    at.gitHub.ci.check(sha, { name: 'test', conclusion: 'failure' });
+    at.trigger(number);
+    await at.pass();
+    moveTicket(at.store, ref, 'spec', 'build');
+    await at.pass();
+    await at.pass();
+    expect(at.commentsOn(number)).toEqual([WORK_FAILED_COMMENT]);
+    at.gitHub.act.comment(number, 'Again', 'ana');
+    await at.pass();
+    expect(at.workflows(ref).map(({ workflow }) => workflow)).toEqual(['pr-fix', 'pr-fix']);
+  });
+
+  test('a check that reaches its time limit: its pull request gets the comment once, and no verdict is posted', async () => {
+    const at = await pullAt({ timeLimitMs: 1_500 });
+    at.copying('pr-check', 'sleep 30');
+    const { number, ref } = await at.pull();
+    at.trigger(number);
+    await at.pass();
+    moveTicket(at.store, ref, 'spec', 'build');
+    await at.pass();
+    await at.pass();
+    expect(latestRun(at.store, ref)).toMatchObject({ state: 'interrupted', reason: 'time-limit' });
+    expect(at.commentsOn(number)).toEqual([WORK_FAILED_COMMENT]);
   });
 });
 

@@ -76,12 +76,12 @@ export interface StatusField {
   options: { id: string; name: string }[];
 }
 
-/** An item of a Project that holds an issue, as GitHub gives it. */
+/** An item of a Project that holds an issue or a pull request, as GitHub gives it. */
 export interface ProjectItem {
   id: string;
   project: { id: string; title: string; url: string };
-  /** The issue the item holds, by the repo's `owner/name` and number. Undefined when it holds something else. */
-  content?: { repo: string; number: number } | undefined;
+  /** The issue or pull request the item holds, by the repo's `owner/name` and number. Undefined when it holds something else. */
+  content?: { repo: string; number: number; kind: 'issue' | 'pull-request' } | undefined;
   /** Undefined when the Project has no single-select field named `Status`. */
   field?: StatusField | undefined;
   /** The id of the item's current option, or undefined when its Status is empty. */
@@ -102,15 +102,16 @@ export interface IssueProjects {
 /** At most this many Projects of one issue are read. */
 export const MAX_PROJECT_ITEMS = 20;
 
-// Two operations, by name, so that the stand-in for GitHub answers them. Archived items are left out.
-const ISSUE_PROJECTS = `query IssueProjects($owner: String!, $name: String!, $number: Int!) {
+// Three operations, by name, so that the stand-in for GitHub answers them. Archived items are left out. The items of an
+// issue and of a pull request are read alike.
+const projectsQuery = (operation: string, field: 'issue' | 'pullRequest') => `query ${operation}($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
-    issue(number: $number) {
+    ${field}(number: $number) {
       projectItems(first: ${MAX_PROJECT_ITEMS}, includeArchived: false) {
         totalCount
         nodes {
           id
-          content { __typename ... on Issue { number repository { nameWithOwner } } }
+          content { __typename ... on Issue { number repository { nameWithOwner } } ... on PullRequest { number repository { nameWithOwner } } }
           project { id title url field(name: "Status") { __typename ... on ProjectV2SingleSelectField { id options { id name } } } }
           fieldValueByName(name: "Status") { __typename ... on ProjectV2ItemFieldSingleSelectValue { optionId } }
         }
@@ -118,6 +119,8 @@ const ISSUE_PROJECTS = `query IssueProjects($owner: String!, $name: String!, $nu
     }
   }
 }`;
+const ISSUE_PROJECTS = projectsQuery('IssueProjects', 'issue');
+const PULL_REQUEST_PROJECTS = projectsQuery('PullRequestProjects', 'pullRequest');
 
 const MOVE_ITEM = `mutation MoveItem($project: ID!, $item: ID!, $field: ID!, $option: String!) {
   updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) {
@@ -291,24 +294,34 @@ export class GitHub {
    * GitHub counts but does not show, or shows with an error that it may not, are counted as unseen.
    */
   async issueProjects(number: number): Promise<IssueProjects | undefined> {
+    return await this.projectsOf('issue', number);
+  }
+
+  /** The same for a pull request: the items whose content is the pull request. Undefined when there is no pull request of that number. */
+  async pullRequestProjects(number: number): Promise<IssueProjects | undefined> {
+    return await this.projectsOf('pullRequest', number);
+  }
+
+  private async projectsOf(field: 'issue' | 'pullRequest', number: number): Promise<IssueProjects | undefined> {
     const what = `Reading the Projects of #${number} of ${this.options.repo}`;
     const [owner, name] = this.fullName.split('/') as [string, string];
-    const { data, errors } = await this.graphql('IssueProjects', ISSUE_PROJECTS, { owner, name, number: positive(number) }, what);
+    const [operation, query] = field === 'issue' ? ['IssueProjects', ISSUE_PROJECTS] : ['PullRequestProjects', PULL_REQUEST_PROJECTS];
+    const { data, errors } = await this.graphql(operation, query, { owner, name, number: positive(number) }, what);
     // An error for one item, such as a Project the token may not see, leaves that item out. A refusal of the whole list
     // is the answer for a token without the right. Which of the two GitHub gives is to be tried (task 2.1 of ticket-status).
     const at = (error: GraphQLError, ...path: string[]) => path.every((part, index) => error.path?.[index] === part);
-    const ofItem = (error: GraphQLError) => at(error, 'repository', 'issue', 'projectItems', 'nodes') && typeof error.path?.[4] === 'number';
-    const ofList = (error: GraphQLError) => at(error, 'repository', 'issue', 'projectItems') && error.path?.length === 3 && REFUSALS.includes(error.type ?? '');
+    const ofItem = (error: GraphQLError) => at(error, 'repository', field, 'projectItems', 'nodes') && typeof error.path?.[4] === 'number';
+    const ofList = (error: GraphQLError) => at(error, 'repository', field, 'projectItems') && error.path?.length === 3 && REFUSALS.includes(error.type ?? '');
     const repository = (data as any)?.repository;
-    // No issue of that number: a pull request has the same numbers.
-    if (repository !== null && repository?.issue === null && errors.some(error => at(error, 'repository', 'issue') && error.path?.length === 2 && error.type === 'NOT_FOUND')) return undefined;
+    // No issue of that number: a pull request has the same numbers, and the other way round.
+    if (repository !== null && repository?.[field] === null && errors.some(error => at(error, 'repository', field) && error.path?.length === 2 && error.type === 'NOT_FOUND')) return undefined;
     const other = errors.find(error => !ofItem(error) && !ofList(error));
     if (other !== undefined) throw graphQLError(what, other, 'Projects: read');
     const list = errors.find(ofList);
-    if (list !== undefined && (repository?.issue?.projectItems ?? null) === null) {
+    if (list !== undefined && (repository?.[field]?.projectItems ?? null) === null) {
       return { items: [], unseen: 0, more: false, refused: visible(shorten(list.message ?? list.type ?? '', 500)) };
     }
-    const connection = repository?.issue?.projectItems;
+    const connection = repository?.[field]?.projectItems;
     if (typeof connection !== 'object' || connection === null || !Array.isArray(connection.nodes) || typeof connection.totalCount !== 'number') throw unreadable(what);
     const items: ProjectItem[] = [];
     let unseen = 0;
@@ -384,6 +397,74 @@ export class GitHub {
     const what = `Reading pull request #${number} of ${this.options.repo}`;
     const { answer } = await this.call('GET', `/pulls/${positive(number)}`, { what, right: 'Pull requests: read' });
     return objectOf(answer, what);
+  }
+
+  /**
+   * A list of the repo that GitHub gives inside an object, such as the check runs of a commit under `check_runs`, page by
+   * page, as `list` follows them. A 403 or a 404 is an answer, for a right the token may lack: GitHub's status and
+   * message. For `src/github/ci.ts`, which makes sense of the items.
+   */
+  async listIn(path: string, key: string, { what, right, pages = MAX_PAGES }: { what: string; right: string; pages?: number }): Promise<{ refused: number; message: string } | { items: unknown[]; more: boolean }> {
+    let answer = await this.call('GET', path, { what, right, accept: [403, 404] });
+    if (answer.status === 403 || answer.status === 404) return { refused: answer.status, message: visible(shorten(messageOf(answer.answer) ?? '', 500)) };
+    const items: unknown[] = [];
+    for (let page = 1; ; page++) {
+      const found = (answer.answer as Record<string, unknown> | undefined)?.[key];
+      if (!Array.isArray(found)) throw unreadable(what);
+      items.push(...found);
+      const next = nextPage(answer.headers.get('link'));
+      if (next === undefined) return { items, more: false };
+      if (page >= pages) return { items, more: true };
+      answer = await this.call('GET', await this.below(next, what), { what, right });
+    }
+  }
+
+  /**
+   * The log of a job of GitHub Actions. GitHub answers with a redirect to a host that stores it: that one gets no token,
+   * is asked once, and its answer is read up to `maxBytes`. `cut` when there was more. A 403, 404 or 410 of GitHub is an
+   * answer, for a right the token may lack or a log that is gone.
+   */
+  async jobLog(job: number, maxBytes: number): Promise<{ refused: number; message: string } | { text: string; cut: boolean }> {
+    const what = `Reading the log of job ${positive(job)} of ${this.options.repo}`;
+    const answer = await this.call('GET', `/actions/jobs/${job}/logs`, { what, right: 'Actions: read', accept: [302, 403, 404, 410] });
+    if (answer.status !== 302) return { refused: answer.status, message: visible(shorten(messageOf(answer.answer) ?? '', 500)) };
+    let at: URL;
+    try {
+      at = new URL(answer.headers.get('location') ?? '');
+    } catch {
+      throw unreadable(what);
+    }
+    if (at.protocol !== 'https:' && at.protocol !== 'http:') throw unreadable(what);
+    const { signal } = this.options;
+    const limit = AbortSignal.timeout(LIMIT_MS);
+    try {
+      // Without the token, and without following another redirect: GitHub names a place that needs neither.
+      const response = await fetch(at, { headers: { 'user-agent': 'willy-wozka-software-factory' }, redirect: 'manual', signal: signal === undefined ? limit : AbortSignal.any([signal, limit]) });
+      if (!response.ok || response.body === null) {
+        await response.body?.cancel();
+        throw new GitHubError(`${what} failed: the host that stores it answered ${response.status}.`, response.status);
+      }
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      let cut = false;
+      const reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (size + value.length > maxBytes) {
+          chunks.push(value.subarray(0, maxBytes - size));
+          cut = true;
+          await reader.cancel();
+          break;
+        }
+        chunks.push(value);
+        size += value.length;
+      }
+      return { text: new TextDecoder().decode(Buffer.concat(chunks)), cut };
+    } catch (error) {
+      if (error instanceof GitHubError) throw error;
+      throw new GitHubError(`${what} failed: no answer from the host that stores it (${(error as Error).message})`);
+    }
   }
 
   /**
@@ -587,11 +668,12 @@ function projectItemOf(node: unknown): ProjectItem | undefined {
   if (typeof id !== 'string' || typeof project !== 'object' || project === null) return undefined;
   const { id: projectId, title, url, field } = project as Record<string, unknown>;
   if (typeof projectId !== 'string' || typeof title !== 'string' || typeof url !== 'string') return undefined;
-  const repo = content?.__typename === 'Issue' ? content.repository?.nameWithOwner : undefined;
-  const number = content?.__typename === 'Issue' ? content.number : undefined;
+  const kind = content?.__typename === 'Issue' ? 'issue' : content?.__typename === 'PullRequest' ? 'pull-request' : undefined;
+  const repo = kind === undefined ? undefined : content.repository?.nameWithOwner;
+  const number = kind === undefined ? undefined : content.number;
   return {
     id, project: { id: projectId, title, url },
-    content: typeof repo === 'string' && typeof number === 'number' ? { repo, number } : undefined,
+    content: kind !== undefined && typeof repo === 'string' && typeof number === 'number' ? { repo, number, kind } : undefined,
     field: statusFieldOf(field),
     current: value?.__typename === 'ProjectV2ItemFieldSingleSelectValue' && typeof value.optionId === 'string' ? value.optionId : undefined,
   };

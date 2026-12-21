@@ -8,11 +8,13 @@ import type { Ref } from '../src/state/tickets.ts';
 import { standInGitHub, TOKEN } from './stand-in-github.ts';
 import { REPO, TICKET, ticketFactory, writeFiles } from './ticket-factory.ts';
 
-export async function ticketAtGitHub({ files = { 'README.md': 'example\n', 'src/cart.ts': 'one\n' }, secrets = {}, wanted = {} }: { files?: Record<string, string>; secrets?: Record<string, string>; wanted?: Partial<TicketWish> } = {}) {
+/** `branches` are made on GitHub from the first commit too, before the worktree is opened, as for a pull request's branch. */
+export async function ticketAtGitHub({ files = { 'README.md': 'example\n', 'src/cart.ts': 'one\n' }, secrets = {}, wanted = {}, branches = [] }: { files?: Record<string, string>; secrets?: Record<string, string>; wanted?: Partial<TicketWish>; branches?: string[] } = {}) {
   const at = await ticketFactory({ files });
   const gitHub = await standInGitHub();
   const publish = (branch = 'main') => new Git(join(at.upstream.dir, '.git'), { protocol: 'file' }).text(['push', '--quiet', '--force', gitHub.dir, `HEAD:refs/heads/${branch}`]);
   await publish();
+  for (const branch of branches) await publish(branch);
   const values = { ...secrets };
   const options: HostStepOptions = {
     ...at.options, tokens: async () => TOKEN, address: gitHub.address,

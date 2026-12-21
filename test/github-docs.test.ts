@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { noToken, replaceCommand, tokenCommand } from '../src/github/token.ts';
 import { DRAWN } from '../src/outgoing/text.ts';
+import { CI_RIGHTS, CI_UNREADABLE_COMMENT } from '../src/pull/notices.ts';
 import { AUTHOR } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 import { ticketAtGitHub } from './ticket-at-github.ts';
@@ -52,5 +53,20 @@ test('it names the right for ticket statuses, that it is optional, and what it r
   expect(doc).toContain('Without it, everything else works');
   // What was tried, and what was not yet.
   expect(doc).toContain("GitHub's `projectItems` answers no item and no error");
-  expect(doc).toMatch(/\*\*\(unverified\)\*\* What GitHub answers for a Project of the repo's own account or organization when the token lacks the right, and whether a fine-grained token can change a Project of a personal account/);
+  expect(doc).toContain('The settings of a fine-grained token of a personal account offer no right for Projects');
+  expect(doc).toContain('**(unverified)** What GitHub answers for a Project of an organization when the token lacks the right, and that a token with the right moves a pull request\'s item');
+});
+
+test('it names the rights for reading CI, that they are optional, and claims nothing that was not tried', () => {
+  expect(doc).toContain('Only for [pull requests you hand to the factory](#reading-ci), and optional, on a private repo: "Read-only" to **Commit statuses** and **Actions**');
+  // The rights the comment names.
+  expect(CI_RIGHTS.map(right => right.split(':')[0])).toEqual(['Commit statuses', 'Actions']);
+  expect(doc).toContain('**Only reads.** No step that writes needs these rights');
+  // What was tried with the real GitHub, and what was not.
+  expect(doc).toContain('were each refused with 403, and GitHub named the rights `checks=read`, `statuses=read` and `actions=read`');
+  expect(doc).toContain('The settings of a fine-grained token offer no right for check runs ("Checks")');
+  expect(doc).toContain('the check runs are still refused with 403, the commit statuses and the workflow runs are read');
+  expect(doc).toContain('The factory read the log of the failed job through the redirect that GitHub answers, whole and without the token');
+  // The rights the comment names are those the doc names.
+  expect(CI_UNREADABLE_COMMENT).toContain('commit statuses and Actions');
 });

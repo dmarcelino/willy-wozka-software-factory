@@ -186,6 +186,22 @@ export class Clone {
     await this.git.text(['fetch', '--quiet', '--no-tags', this.remote.url, ...refs], { network: true });
   }
 
+  /**
+   * Fetches the latest commit of one ref of the server: a branch as `refs/heads/<name>`, or the head of a pull request as
+   * `refs/pull/<n>/head`, which GitHub keeps also for one from a fork. Nothing else.
+   */
+  async fetchRef(ref: string): Promise<void> {
+    const branch = branchOf(ref);
+    if (branch !== undefined) return await this.fetch(branch);
+    await this.git.text(['fetch', '--quiet', '--no-tags', this.remote.url, `+${ref}:${pullTracking(ref)}`], { network: true });
+  }
+
+  /** The commit a ref had on the server when `fetchRef` last fetched it. */
+  fetchedRef(ref: string): Promise<string> {
+    const branch = branchOf(ref);
+    return branch === undefined ? this.commitOf(pullTracking(ref)) : this.fetched(branch);
+  }
+
   /** The commit a branch had on the server when it was last fetched. */
   fetched(branch: string): Promise<string> {
     return this.commitOf(tracking(branch));
@@ -330,6 +346,18 @@ const topOf = (names: readonly string[]): string[] => [...new Set(names.map(name
  * cannot keep `feature` and `feature/a` side by side, also when the first is long gone.
  */
 const tracking = (branch: string): string => `refs/remotes/origin/${createHash('sha256').update(branch).digest('hex')}`;
+
+/** The branch of `refs/heads/<name>`, or undefined for the head of a pull request. Throws for any other ref. */
+function branchOf(ref: string): string | undefined {
+  if (PULL_HEAD.test(ref)) return undefined;
+  if (ref.startsWith('refs/heads/') && ref.length > 'refs/heads/'.length) return ref.slice('refs/heads/'.length);
+  throw new Error(`"${ref}" is neither a branch nor the head of a pull request, so it was not fetched`);
+}
+
+const PULL_HEAD = /^refs\/pull\/([1-9]\d{0,9})\/head$/;
+
+/** Where the clone keeps the head of a pull request: apart from the branches, so that no branch name can be the same. */
+const pullTracking = (ref: string): string => `refs/remotes/pull/${PULL_HEAD.exec(ref)![1]}`;
 
 /** Whether `branch` is one the factory could have made for the ticket, with whatever title. */
 export function isOfTicket(branch: string, key: string): boolean {

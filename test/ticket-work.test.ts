@@ -15,7 +15,8 @@ import { tellWorkFailed, WORK_FAILED_COMMENT } from '../src/work/notices.ts';
 import { NOT_APPROVED_COMMENT } from '../src/triage/notices.ts';
 import { openStore } from '../src/state/store.ts';
 import { findTicket, moveTicket, recordTicket, type Ref } from '../src/state/tickets.ts';
-import { commitWork, moveStatus, openPullRequest, pushWork } from '../src/host-steps/host-steps.ts';
+import { commitWork, moveStatus, openPullRequest, postVerdict, pushWork } from '../src/host-steps/host-steps.ts';
+import { recordPullIn } from '../src/pull/records.ts';
 import { AUTHOR } from './git-repos.ts';
 import { ticketAtGitHub } from './ticket-at-github.ts';
 import { TICKET } from './ticket-factory.ts';
@@ -314,6 +315,30 @@ describe('the stage of a ticket at work', () => {
     moveTicket(made.at.store, TICKET, 'build', 'questions');
     await moveStatus(made.options, TICKET, 'started');
     expect(made.stage()).toBe('questions');
+  });
+
+  test('after the verdict: a pull request handed to the factory reaches review with its status step, and never moves back', async () => {
+    const made = await ticketAtGitHub({ branches: ['deps/update-lodash'], wanted: { branch: 'deps/update-lodash' } });
+    open.push(made.gitHub);
+    made.gitHub.act.pull({ head: 'deps/update-lodash', by: 'dependabot[bot]', number: 12 });
+    made.at.store.transaction(db => recordPullIn(db, TICKET, { number: 12, headRepo: REPO, headBranch: 'deps/update-lodash', fork: false, base: 'main' }));
+    const stage = () => findTicket(made.at.store, TICKET)!.stage;
+    moveTicket(made.at.store, TICKET, 'triage', 'spec');
+    await moveStatus(made.options, TICKET, 'started');
+    expect(stage()).toBe('build');
+    await postVerdict(made.options, TICKET, { text: made.text('verdict.json', '{"verdict": "ready", "tested": "All.", "findings": ""}') });
+    expect(stage()).toBe('build');
+    expect(await moveStatus(made.options, TICKET, 'review')).toMatchObject({ nothing: 'no-project' });
+    expect(stage()).toBe('review');
+    await moveStatus(made.options, TICKET, 'started');
+    expect(stage()).toBe('review');
+  });
+
+  test('control: an issue\'s ticket does not reach review with its status step, only with its pull request', async () => {
+    const made = await routed();
+    await moveStatus(made.options, TICKET, 'started');
+    await moveStatus(made.options, TICKET, 'review');
+    expect(made.stage()).toBe('build');
   });
 
   test('a move on a Project that fails leaves the stage', async () => {

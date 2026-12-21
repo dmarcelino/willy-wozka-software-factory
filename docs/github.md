@@ -12,6 +12,7 @@ A public repo can be read without one. Everything else needs a token for exactly
 2. Choose "Only select repositories", and only this repo.
 3. Under the permissions of the repository, give "Read and write" to **Contents**, **Pull requests** and **Issues**, and nothing more. GitHub adds reading "Metadata" by itself.
    Only for [ticket statuses](#ticket-statuses), and optional: under the permissions of the organization that owns your Projects, "Read and write" to **Projects**. GitHub grants it for every Project of that organization, not for one repo or one Project. Without it, everything else works, and the factory moves no status.
+   Only for [pull requests you hand to the factory](#reading-ci), and optional, on a private repo: "Read-only" to **Commit statuses** and **Actions**. Without them, issues are worked on as before, and a pull request you hand over gets one comment that its CI cannot be read.
 4. Choose a date on which it expires. The factory does not see that date. Once it has passed, every fetch and push with the token fails, and the error says how to replace it.
 5. Store it in the keychain of macOS. The command asks for the token, so it does not end up in the history of your shell:
 
@@ -102,12 +103,13 @@ A branch that GitHub answers with 404, or with 422 and "Reference does not exist
 | Function | Does | Result |
 |---|---|---|
 | `commitWork` | Commits what changed in the worktree: [worktrees.md](worktrees.md#commit-and-push) | `committed` or `nothing` |
-| `updateWork` | Merges the latest base branch into the ticket's branch, leaves a conflict for an agent, and writes the change for the review into `.wozka/in/`: [workflows.md](workflows.md#what-the-agent-reads) | `current`, `updated` or `conflict` with `files` |
-| `pushWork` | Pushes the ticket's branch, or with `spec` its spec branch. After a push of the spec it reads the repo (`GET /repos/{repo}`) for GitHub's time, which an approval has to be later than: [stories.md](stories.md#how-to-approve) | `pushed`, `current` or `moved` |
+| `updateWork` | Merges the latest base branch into the ticket's branch, leaves a conflict for an agent, and writes the change for the review into `.wozka/in/`: [workflows.md](workflows.md#what-the-agent-reads). For a [pull request handed to the factory](pull-requests.md), only on a conflict of a trial merge, or with `ifAsked` when the agent asked for it in `update.json` | `current`, `updated` or `conflict` with `files` |
+| `pushWork` | Pushes the ticket's branch, or with `spec` its spec branch. Refused before it connects for a pull request from a fork. After a push of the spec it reads the repo (`GET /repos/{repo}`) for GitHub's time, which an approval has to be later than: [stories.md](stories.md#how-to-approve) | `pushed`, `current` or `moved` |
 | `openPullRequest` | Opens a pull request from the ticket's branch to its base branch. When there is an open one, returns that one as it is. One that is no draft moves the ticket from `build` to `review` | `number`, `url`, `created` |
-| `postComment` | Comments on the issue of the ticket, or on its open pull request | `id` |
+| `postComment` | Comments on the issue of the ticket, or on its open pull request. For a pull request handed to the factory, both are that pull request | `id` |
+| `postVerdict` | For a pull request handed to the factory: one plain comment on it, never a review, with the verdict line from `verdict.json`, the commit judged, and the agent's texts: [sandboxes.md](sandboxes.md#steps-for-github) | `id`, `verdict`, `commit` |
 | `postReplies` | Replies in the threads of review comments of the ticket's open pull request, and posts one answer there, from the agent's `replies.json`: [below](#replies-to-review-comments) | `posted`, `unanswered`, `nothing` |
-| `moveStatus` | Moves the Status of the ticket's issue on its Projects: [ticket statuses](#ticket-statuses). At `started` also the ticket from `spec` to `build` | per Project, `result` |
+| `moveStatus` | Moves the Status of the ticket's issue, or of the pull request handed to the factory, on its Projects: [ticket statuses](#ticket-statuses). At `started` also the ticket from `spec` to `build`, and for a pull request at `review` from `build` to `review` | per Project, `result` |
 
 Workflows call them as a command: [sandboxes.md](sandboxes.md#steps-for-github). From code:
 
@@ -154,23 +156,52 @@ export async function deliver(options: HostStepOptions, ticket: Ref, author: Aut
 
 ## Ticket statuses
 
-A workflow calls `wozka host-step status --to started` when it starts executing the spec, and `--to review` once it has opened the code pull request ([sandboxes.md](sandboxes.md#steps-for-github)). For a ticket that is an issue on GitHub, the factory then sets, on each Project the issue is on, the single-select field `Status` to the first of the [configured names](configuration.md#ticket-statuses) that the field has. By default "In Progress" for `started`, and "In Review", "Review" or "Code Review" for `review`. It is in `moveStatus` in `src/host-steps/host-steps.ts`, with its rule in `src/host-steps/status.ts`; the tests are in `test/ticket-status.test.ts`.
+A workflow calls `wozka host-step status --to started` when it starts executing the spec, and `--to review` once it has opened the code pull request ([sandboxes.md](sandboxes.md#steps-for-github)). For a ticket that is an issue on GitHub, or a pull request handed to the factory, the factory then sets, on each Project the issue or pull request is on, the single-select field `Status` to the first of the [configured names](configuration.md#ticket-statuses) that the field has. By default "In Progress" for `started`, and "In Review", "Review" or "Code Review" for `review`. It is in `moveStatus` in `src/host-steps/host-steps.ts`, with its rule in `src/host-steps/status.ts`; the tests are in `test/ticket-status.test.ts`.
 
 - **Never backwards.** An item moves only when its Status is empty, or is an option before the target in the order of the board's columns. A ticket that someone moved further, to "Done" for example, stays there, and asking again changes nothing. There is no moment for "Done": GitHub closes the issue when its pull request is merged.
 - **Each Project on its own.** An issue on two Projects is moved on both, by the same rules.
 - **When nothing fits** (the issue is on no Project, a Project has no single-select field `Status`, or none of the names) nothing changes there, nothing is posted, and the step succeeds. Its result names each Project, what happened there and the names looked for.
 - **Only the ticket's own issue.** The issue comes from the factory's records, and the names from your machine configuration. Nothing in the worktree, the repo or what an agent wrote chooses the issue, the Project or the status. An item in GitHub's answer that holds another issue is left alone and named (`other-issue`).
+- **Only the pull request's own items.** For a pull request handed to the factory, the step reads that pull request's `projectItems` and moves only the items whose content is that pull request. The issue it closes is never moved: it stays where it is ("escape: the issue a pull request closes is not changed").
 - **When a call fails**, the step fails and names the Project. What was moved before stays moved; repeat the step for the rest.
-- Only tickets that are GitHub issues. For a pull request handed to the factory as its ticket, and for a ticket in Jira, the step sends nothing and says `not-an-issue`; Jira comes later.
-- **The factory's own stage follows.** After `started`, also when nothing fits or the ticket is no issue, the ticket moves from `spec`, or for a story from `spec-approval`, to `build` in the factory's records; after a move that failed it does not. When `pull-request` has opened or found a pull request that is no draft on GitHub, it moves the ticket from `build` to `review`, in the same transaction that records the pull request. A draft leaves it in `build` until the step finds it marked ready. Neither ever moves a ticket back: [workflows.md](workflows.md#the-stage). Tests: `test/ticket-work.test.ts`, "the stage of a ticket at work".
+- Only tickets on GitHub. For a ticket in Jira the step sends nothing and says `not-an-issue`; Jira comes later. A ticket whose number GitHub knows only as a pull request that is not one handed to the factory says the same.
+- **The factory's own stage follows.** After `started`, also when nothing fits or the ticket is no issue, the ticket moves from `spec`, or for a story from `spec-approval`, to `build` in the factory's records; after a move that failed it does not. For a pull request handed to the factory, `review` moves it from `build` to `review`, also when nothing fits, since it opens no pull request ("after the verdict"). When `pull-request` has opened or found a pull request that is no draft on GitHub, it moves the ticket from `build` to `review`, in the same transaction that records the pull request. A draft leaves it in `build` until the step finds it marked ready. Neither ever moves a ticket back: [workflows.md](workflows.md#the-stage). Tests: `test/ticket-work.test.ts`, "the stage of a ticket at work".
 
 **The right "Projects: Read and write"** is the token's only right that reaches beyond the repo: GitHub grants it per organization, so the token can then change every Project of that organization that your account can change. Add it only if you want statuses moved. Without it, GitHub is expected not to show the token the issue's Projects, either by leaving them out or by refusing the whole list; the step then says that the issue is on no Project the token can see, with what GitHub said (`refused`), moves nothing, and succeeds.
 
 Tried with the real GitHub: an issue of a personal account's repo, on a Project of another personal account. GitHub's `projectItems` answers no item and no error, both to the fine-grained token of the repo's owner and to a classic token of the Project's owner with the `project` scope; for that classic token the issue's `projectsV2` does name the Project. So the factory sees an issue on a Project of another account as on no Project, and the step says so and moves nothing.
 
-**(unverified)** What GitHub answers for a Project of the repo's own account or organization when the token lacks the right, and whether a fine-grained token can change a Project of a personal account at all: GitHub's documentation points to classic tokens for those, which the factory refuses. The [tests with GitHub](testing.md#the-tests-with-github) try it when you name an issue on a Project.
+Tried with the real GitHub: a pull request of a personal account's private repo, on a Project of that same account. The settings of a fine-grained token of a personal account offer no right for Projects, so a fine-grained token cannot change a Project of a personal account: the factory moves Projects of an organization only. GitHub counts the pull request's item but does not show it to that token; the factory counts it as unseen, and the step says that the pull request is on no Project the token can see.
+
+**(unverified)** What GitHub answers for a Project of an organization when the token lacks the right, and that a token with the right moves a pull request's item. The [tests with GitHub](testing.md#the-tests-with-github) try it when you name an issue or a pull request on a Project.
 
 A Project's own workflows react to a change by the factory as to one of yours, for example "Item closed" or "Status changed" automations of the board.
+
+## Reading CI
+
+For a pull request you hand to the factory, it reads the CI of the pull request's head commit, and decides from it whether to fix the pull request or to check it ([pull-requests.md](pull-requests.md)). It reads, with the repo's token:
+
+- the check runs of the commit, the latest of each check;
+- its commit statuses, the latest of each context, which other services set;
+- its workflow runs of GitHub Actions, for a run that waits for an approval and has made no check run yet;
+- before a run starts, the log of each failed job of GitHub Actions.
+
+It is in `src/github/ci.ts`. What counts as red, green and waiting, and what reaches the agent in `.wozka/in/ci.json`, is in `src/pull/ci-state.ts`. The tests are in `test/ci-results.test.ts` and in `test/github-api.test.ts`, "CI of a commit".
+
+- **Only reads.** No step that writes needs these rights, and the check before a step that writes does not ask for them.
+- **A public repo** needs no new right: GitHub shows its CI to anyone. Tried once with the real GitHub, with a fine-grained token of another repo, on a public repo with GitHub Actions: its check runs, commit statuses, workflow runs and the log of a failed job were read.
+- **A private repo** needs "Read-only" to **Commit statuses** and **Actions**. Without the one for commit statuses, or without both the one for check runs and the one for Actions, the CI cannot be read: the pull request gets one comment that names the rights, and nothing starts.
+- **Check runs.** GitHub names the right `checks=read` for them. When it refuses them, the factory reads the jobs of GitHub Actions in their place, with the right for Actions, and says so in `ci.json`: the checks of other apps are then not seen. Commit statuses of other services are still read.
+- **Without the right for Actions** only, the CI is read and decided, and `ci.json` says that the logs could not be read. A workflow run that waits for an approval, such as the first contribution from a fork, is then not seen, and the pull request can look as if it had no CI.
+- **The log of a job.** GitHub answers with a redirect to a host that stores it. The factory asks that host once, without the token and without following another redirect, and reads at most 10 MB of the log. `ci.json` keeps the last 20,000 characters of each log.
+
+Tried with the real GitHub: a private repo of a personal account, with a fine-grained token that has "Read and write" to Contents, Pull requests and Issues. The check runs, the commit statuses and the workflow runs of a commit were each refused with 403, and GitHub named the rights `checks=read`, `statuses=read` and `actions=read`. The factory then says that the CI cannot be read. The [tests with GitHub](testing.md#the-tests-with-github) try this when you say what your token may read.
+
+The settings of a fine-grained token offer no right for check runs ("Checks"), so on a private repo the factory always reads the jobs of GitHub Actions in their place.
+
+Tried with the real GitHub, on a private repo of a personal account with a fine-grained token that also has "Read-only" to Commit statuses and Actions: the check runs are still refused with 403, the commit statuses and the workflow runs are read, and the factory reads the CI with the jobs of GitHub Actions in place of the check runs, as `ci.json` notes.
+
+Tried with the real GitHub, on that repo and with that token: a workflow started by hand, with one job that fails on purpose. The factory read the log of the failed job through the redirect that GitHub answers, whole and without the token, and `ci.json` would hold its end. Without the right for Actions, a log is never asked for on a private repo: the check runs and the workflow runs are both refused first, so the CI cannot be read.
 
 ## What happens to a text
 

@@ -13,6 +13,7 @@ import { Clone } from '../src/worktree/clone.ts';
 import { commitWorktree, type CommitStep } from '../src/worktree/commit.ts';
 import { pushWorktree } from '../src/worktree/push.ts';
 import { findSpec } from '../src/spec/records.ts';
+import { recordPullIn } from '../src/pull/records.ts';
 import { ensureWorktree, updateWorktree, type Wanted } from '../src/worktree/worktrees.ts';
 import { AUTHOR, commitRaw, newUpstream } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
@@ -569,6 +570,26 @@ describe('the spec branch', () => {
 });
 
 describe('a push', () => {
+  test('escape: nothing is pushed for a fork\'s pull request, also when the repo has a branch of its name; control: the repo\'s own branch is pushed', async () => {
+    // Pull request 12 comes from a fork whose branch is called `release`, as a branch of the repo is.
+    const at = await factory({}, { wanted: { branch: 'release' } });
+    at.options.store.transaction(db => recordPullIn(db, TICKET, { number: 12, headRepo: 'github.com/someone/webshop', headBranch: 'release', fork: true, base: 'main' }));
+    at.write({ 'a.txt': 'a' });
+    await at.commit();
+    const before = await at.onGitHub();
+    at.gitHub.requests.length = 0;
+    expect(await messageOf(at.push())).toContain('is a pull request from a fork, and the factory cannot push to a fork. Nothing was pushed.');
+    expect(at.gitHub.requests).toEqual([]);
+    expect(await at.onGitHub()).toEqual(before);
+    // The same branch of the repo itself, handed over as a pull request: pushed to it.
+    const own = await factory({}, { wanted: { branch: 'release' } });
+    own.options.store.transaction(db => recordPullIn(db, TICKET, { number: 12, headRepo: REPO, headBranch: 'release', fork: false, base: 'main' }));
+    own.write({ 'a.txt': 'a' });
+    await own.commit();
+    expect(await own.push()).toMatchObject({ result: 'pushed' });
+    expect(await own.onGitHub()).toEqual([`refs/heads/release ${await own.head()}`]);
+  });
+
   test('makes the branch of the ticket and nothing else, and says when there is nothing new', async () => {
     const at = await factory();
     at.write({ 'a.txt': 'a' });

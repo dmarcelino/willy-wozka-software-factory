@@ -76,6 +76,45 @@ WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_PROJECT_ISSUE=
 
 Without `WOZKA_TEST_GITHUB_PROJECT_ISSUE` that test is reported as skipped.
 
+For a [pull request handed to the factory](pull-requests.md), name in the same way a pull request of that repo on such a Project. Both need a repo and a Project of an organization: a fine-grained token of a personal account has no right for Projects ([github.md](github.md#ticket-statuses)). The test reads the pull request's own items, expects its item to hold that pull request, and moves it to another option and back:
+
+```bash
+WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_PROJECT_PULL=4 bun run test:github
+```
+
+Without `WOZKA_TEST_GITHUB_PROJECT_PULL` that test is reported as skipped.
+
+For [reading CI](github.md#reading-ci), say what the token may read: `none` for a private repo whose token has no right to read commit statuses and Actions, `read` for one that has both. The tests then expect GitHub to refuse the reads, or to answer them; check runs are refused either way, as a fine-grained token has no right for them, and with `read` the jobs of GitHub Actions stand in for them. They read the head of the default branch, and write nothing:
+
+```bash
+WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_CI_RIGHTS=none bun run test:github
+```
+
+Without `WOZKA_TEST_GITHUB_CI_RIGHTS` those tests are reported as skipped.
+
+To also read the log of a failed job, with `read`, give the head of the default branch a failed job of GitHub Actions, and name a line that its log holds. A workflow that runs only when you start it does this; start it once, and again when GitHub has deleted the log after the repo's retention time:
+
+```yaml
+# .github/workflows/fail-on-purpose.yml
+name: Fails on purpose
+on: workflow_dispatch
+permissions: {}
+jobs:
+  fails:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: |
+          echo "this job fails on purpose"
+          exit 1
+```
+
+```bash
+WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_CI_RIGHTS=read WOZKA_TEST_GITHUB_CI_LOG="this job fails on purpose" bun run test:github
+```
+
+Without `WOZKA_TEST_GITHUB_CI_LOG` that test is reported as skipped. A commit pushed to the default branch after the run moves its head away from the failed job: start the workflow again.
+
 `github/contract.test.ts` runs the same tests as `test/github-api.test.ts` does with the stand-in. A test that fails with GitHub alone means that the stand-in is wrong, and perhaps the factory too.
 
 ## Stand-ins
@@ -84,7 +123,7 @@ The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `
 
 `test/stand-in-github.ts` is a server in the place of GitHub, for git, Git LFS and the API. It asks for a token as GitHub does. It shows no page, so it cannot tell whether GitHub loads an image, notifies somebody or closes an issue. When the factory starts to use another call, add it to `test/github-contract.ts` first, and run the tests with GitHub.
 
-For ticket statuses it keeps Projects: `gitHub.board('Team board', ['Todo', 'In Progress'])` adds one with a Status field of those options, and `gitHub.addToBoard(board, 12, 'Todo')` puts issue 12 on it. It answers GraphQL only for the factory's two operations, by their name. How GitHub answers a token without the Projects right is **(unverified)**, so it can give both forms: a Project with `hidden: true` has its item left out with an error of type `FORBIDDEN`, and `gitHub.refuseProjects = true` refuses the whole list. The number of a pull request is answered as no issue.
+For ticket statuses it keeps Projects: `gitHub.board('Team board', ['Todo', 'In Progress'])` adds one with a Status field of those options, and `gitHub.addToBoard(board, 12, 'Todo')` puts issue 12 on it. It answers GraphQL only for the factory's operations, by their name: the Projects of an issue, of a pull request, and the move. How GitHub answers a token without the Projects right is **(unverified)**, so it can give both forms: a Project with `hidden: true` has its item left out with an error of type `FORBIDDEN`, and `gitHub.refuseProjects = true` refuses the whole list. The number of a pull request is answered as no issue, and that of an issue as no pull request. `item.shownAs` makes GitHub's answer hold another number than the one asked for.
 
 For the poller it also keeps made-up people (`ana` holds the token and is the developer, `bob` has write access, `eve` read access, `ci-bot[bot]` is a bot), issues, their events, comments and reviews. A test acts as any of them with `gitHub.act`, for example `gitHub.act.label(12, 'wozka', 'bob')`. Its lists have pages, tags and "not modified" answers as GitHub's do, and its clock moves one second per action, so times never tie.
 

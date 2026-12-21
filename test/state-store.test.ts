@@ -18,6 +18,7 @@ import { claimTicketNotice, forgetTicketNotice, isTicketNoticeSaid, routeTicketI
 import { eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn, setAsideIn } from '../src/state/events.ts';
 import { findThread, openPullRequestsIn, recordThread, setThreadOpen, threadsOf } from '../src/state/threads.ts';
 import { beginSpecIn, closeSpecIn, findSpec, recordSpecPullIn, recordSpecPushedAtIn, recordSpecPushIn } from '../src/spec/records.ts';
+import { findPull, recordPullIn } from '../src/pull/records.ts';
 import { tempDir } from './helpers.ts';
 
 setDefaultTimeout(30_000);
@@ -1299,5 +1300,50 @@ describe('the spec of a story', () => {
     expect(() => store.transaction(db => recordSpecPullIn(db, TICKET, { thread: 'Some text', then: 'story-build' }))).toThrow('This is not the number of a pull request, so it was not recorded');
     expect(() => store.transaction(db => recordSpecPullIn(db, TICKET, { thread: '40', then: '../story-build' }))).toThrow('This is no workflow, so it was not recorded');
     expect(findSpec(store, TICKET)).toEqual({ repo: REPO, branch: BRANCH, ownBranch: true, closed: false });
+  });
+});
+
+describe('the pull request of a pull request ticket', () => {
+  const PULL = { tracker: 'github.com/acme/webshop', key: '51' };
+  const OWN = { number: 51, headRepo: 'github.com/acme/webshop', headBranch: 'deps/update-lodash', fork: false, base: 'main' };
+
+  test('a store of the previous form keeps what it holds, records a pull request, updates its base, and an older release refuses it', () => {
+    const layout = place();
+    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    recordTicket(before, PULL);
+    before.close();
+    const store = openStore(layout);
+    expect(findTicket(store, PULL)).toBeDefined();
+    expect(findPull(store, PULL)).toBeUndefined();
+    store.transaction(db => recordPullIn(db, PULL, OWN));
+    expect(findPull(store, PULL)).toEqual(OWN);
+    store.transaction(db => recordPullIn(db, PULL, { ...OWN, base: 'release' }));
+    expect(findPull(store, PULL)).toEqual({ ...OWN, base: 'release' });
+    store.close();
+    // A release from before this step cannot use the store any more.
+    expect(() => openStore(layout, { steps: STEPS.slice(0, -1) })).toThrow('was changed by a newer version of the factory');
+  });
+
+  test('a fork stays a fork, also when a later read says otherwise, and one without a head repo is a fork', () => {
+    const store = openStore(place());
+    recordTicket(store, PULL);
+    store.transaction(db => recordPullIn(db, PULL, { ...OWN, headRepo: 'github.com/someone/webshop', headBranch: 'patch-1', fork: true }));
+    store.transaction(db => recordPullIn(db, PULL, { ...OWN, headBranch: 'patch-1' }));
+    expect(findPull(store, PULL)).toEqual({ ...OWN, headBranch: 'patch-1', fork: true });
+    store.transaction(db => recordPullIn(db, PULL, { number: 51, headBranch: 'patch-1', fork: true, base: 'main' }));
+    expect(findPull(store, PULL)).toEqual({ number: 51, headBranch: 'patch-1', fork: true, base: 'main' });
+    expect(() => store.transaction(db => recordPullIn(db, PULL, { number: 51, headBranch: 'patch-1', fork: false, base: 'main' }))).toThrow('is a fork\'s');
+  });
+
+  test('another number, a repo or a branch that is no plain name is refused and not repeated', () => {
+    const store = openStore(place());
+    recordTicket(store, PULL);
+    expect(() => store.transaction(db => recordPullIn(db, PULL, { ...OWN, number: 52 }))).toThrow('This is not the number of the ticket\'s own pull request, so it was not recorded');
+    for (const branch of ['', '-x', 'a..b', 'a b', 'a/.hidden', 'x.lock', 'a:b', 'Some text\nmore']) {
+      expect(() => store.transaction(db => recordPullIn(db, PULL, { ...OWN, headBranch: branch }))).toThrow('This is not the name of a branch, so it was not recorded');
+      expect(() => store.transaction(db => recordPullIn(db, PULL, { ...OWN, base: branch }))).toThrow('This is not the name of a branch, so it was not recorded');
+    }
+    expect(() => store.transaction(db => recordPullIn(db, PULL, { ...OWN, headRepo: 'Some text' }))).toThrow('This is not a repo on GitHub, so it was not recorded');
+    expect(findPull(store, PULL)).toBeUndefined();
   });
 });

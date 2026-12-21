@@ -1,4 +1,5 @@
 import { type KnownSecrets, searchCommits } from '../outgoing/secrets.ts';
+import { findPull } from '../pull/records.ts';
 import { beginSpecIn, isChangeName, recordSpecPushIn, specBranchOf } from '../spec/records.ts';
 import type { Ref } from '../state/tickets.ts';
 import { findWorktree } from '../state/worktrees.ts';
@@ -33,6 +34,8 @@ export async function pushWorktree(
 ): Promise<PushResult> {
   const { layout, store } = options;
   const { repo } = recorded(ticket, findWorktree(store, ticket));
+  // Before anything connects: the token reaches only the repo, and a branch of the same name there is not the fork's.
+  if (findPull(store, ticket)?.fork === true) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is a pull request from a fork, and the factory cannot push to a fork. Nothing was pushed.`);
   return await Clone.use(layout, repo, options, async clone => {
     const { branch: own, base } = readyWorktree(clone, ticket, findWorktree(store, ticket));
     const branch = spec ? specBranchOf(own) : own;

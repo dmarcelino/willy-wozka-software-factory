@@ -6,7 +6,7 @@ Turns the events the poller recorded into runs: which event of which ticket star
 ## Requirements
 
 ### Requirement: Which events start runs
-The factory SHALL start a run only for these: a trigger event of a ticket in `triage`; a comment event of a ticket in `triage` or `questions`; the chosen workflow of a ticket in `spec` whose event was routed and not yet run; a comment event of a ticket in `spec`, `spec-approval` or `build` whose latest run, not a fix run, failed, reached its time limit, or was refused because the repo has files that wait for the developer's approval; in `spec-approval`, a valid approval of the spec pull request, or else a review or comment event, as the spec approval says; a review or comment event of a ticket in `review`. A close of the issue of a ticket in `triage` or `questions` SHALL end the ticket. A merge event of its code pull request, or a close event of the issue, of a ticket in `spec`, `spec-approval`, `build` or `review` SHALL end it. A close event without a merge of its code pull request, of a ticket in `build` or `review`, or of its spec pull request, of a ticket in `spec-approval`, SHALL start it over, as the close stage says. Every other event SHALL stay new and start nothing, apart from the events of a spec pull request that the spec approval marks done.
+The factory SHALL start a run only for these: a trigger event of a ticket in `triage`; a comment event of a ticket in `triage` or `questions`; the chosen workflow of a ticket in `spec` whose event was routed and not yet run; a comment event of a ticket in `spec`, `spec-approval` or `build` whose latest run, not a fix run, failed, reached its time limit, or was refused because the repo has files that wait for the developer's approval; in `spec-approval`, a valid approval of the spec pull request, or else a review or comment event, as the spec approval says; a review or comment event of a ticket in `review`; for a pull request ticket, its trigger in `triage` once its CI no longer waits, as the pull request tickets say. A close of the issue of a ticket in `triage` or `questions` SHALL end the ticket. A merge event of its code pull request, or a close event of the issue, of a ticket in `spec`, `spec-approval`, `build` or `review` SHALL end it. A close event without a merge of its code pull request, of a ticket in `build` or `review`, or of its spec pull request, of a ticket in `spec-approval`, SHALL start it over, as the close stage says. A merge or a close of the pull request of a pull request ticket SHALL end it in any stage, and SHALL NOT start it over. Every other event SHALL stay new and start nothing, apart from the events of a spec pull request that the spec approval marks done.
 
 #### Scenario: A review before any pull request exists
 - **WHEN** a ticket in `questions` gets an approval or review event
@@ -60,12 +60,17 @@ The factory SHALL start a run only for these: a trigger event of a ticket in `tr
 - **WHEN** an approval event of a ticket's closed spec pull request is read while the ticket is in `review`
 - **THEN** nothing starts, and the event is done
 
-### Requirement: Tickets that are pull requests wait
-A ticket whose trigger was on a pull request SHALL NOT be triaged. Its events SHALL stay new, and `wozka watch` SHALL say once per ticket that pull requests are not worked on yet.
+#### Scenario: A pull request with red CI
+- **WHEN** the developer triggers a pull request the factory did not open, and a check of its head commit failed
+- **THEN** a run of `pr-fix` starts for the trigger, without a triage
 
-#### Scenario: A Dependabot pull request
-- **WHEN** the developer labels and assigns a pull request
-- **THEN** no run starts, and `wozka watch` says once that it is left for later
+#### Scenario: A pull request whose CI runs
+- **WHEN** the developer triggers a pull request whose checks are still running
+- **THEN** nothing starts, and the trigger stays new
+
+#### Scenario: A pull request closed
+- **WHEN** the pull request of a pull request ticket in `review` is closed without a merge
+- **THEN** no run starts, and the ticket ends
 
 ### Requirement: Order and fairness
 Events SHALL be taken per ticket, oldest ticket first. A ticket SHALL have at most one run at a time. When the engine answers that the machine is full or the ticket is paused, the event SHALL stay new and be tried at a later pass.

@@ -190,6 +190,17 @@ export const STEPS: readonly string[] = [
      then_workflow TEXT,
      closed INTEGER NOT NULL DEFAULT 0
    ) STRICT;`,
+  // A pull request handed to the factory: docs/pull-requests.md. Its number, where its branch is, whether that is another
+  // repo, and its base branch, as GitHub said them when the factory decided: plain names and a number, never text. No
+  // head repo when GitHub names none, as for a fork that was deleted.
+  `CREATE TABLE pull_request_ticket (
+     ticket_id INTEGER PRIMARY KEY REFERENCES ticket (id),
+     number INTEGER NOT NULL,
+     head_repo TEXT COLLATE NOCASE,
+     head_branch TEXT NOT NULL,
+     fork INTEGER NOT NULL,
+     base TEXT NOT NULL
+   ) STRICT;`,
 ];
 
 export interface StoreOptions {

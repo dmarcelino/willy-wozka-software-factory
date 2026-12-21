@@ -1,6 +1,6 @@
 # The review loop and the end of a ticket
 
-Once a ticket's pull request is open and ready for review, the ticket is in `review`. From there the factory answers reviews, and ends the ticket when its work is done or given up. The rows that start each part are in [poller.md](poller.md#runs); the code is in `src/review/`, `src/close/close.ts` and `src/dispatch/dispatch.ts`. A story's spec pull request and spec branch have their own rows here ([stories.md](stories.md)). The tests are in `test/dispatch.test.ts` ("the review loop and the close", "a story"), `test/review-loop.test.ts`, `test/ticket-close.test.ts` and, with the real Archon, `e2e/engine.test.ts` ("Archon's project folders").
+Once a ticket's pull request is open and ready for review, the ticket is in `review`. From there the factory answers reviews, and ends the ticket when its work is done or given up. The rows that start each part are in [poller.md](poller.md#runs); the code is in `src/review/`, `src/close/close.ts` and `src/dispatch/dispatch.ts`. A story's spec pull request and spec branch have their own rows here ([stories.md](stories.md)). The tests are in `test/dispatch.test.ts` ("the review loop and the close", "a story", "a pull request ticket"), `test/review-loop.test.ts`, `test/ticket-close.test.ts`, `test/pull-request-tickets.test.ts` and, with the real Archon, `e2e/engine.test.ts` ("Archon's project folders").
 
 ## The review loop
 
@@ -50,6 +50,17 @@ When GitHub kept the factory's branch, as for a protected branch, the next run c
 ### Restoring a deleted branch
 
 The commits stay in the closed pull request. To have the branch back, open the closed pull request on GitHub and choose "Restore branch". Do that before the factory starts the ticket over with a branch of the same name, or rename the restored one. The factory does not build on a branch it deleted: a new change starts from the base branch.
+
+## A pull request ticket
+
+A pull request that you handed to the factory, such as one from Dependabot, is a ticket of its own ([pull-requests.md](pull-requests.md)). After its check or its fix it is in `review`, and the review loop applies, with these differences:
+
+- **Only those who can start work steer it.** A review or a comment from you, or from someone on the project's list, starts `review-fix` on the pull request's branch. A review of a colleague with write access who is not on the list starts nothing, and is done: it is meant for the pull request's author, not the factory (`test/review-loop.test.ts`, "escape: a colleague's review of a handed-over pull request", with its control on the factory's own pull request in the same test).
+- **The base branch is merged only when the work needs it.** The fix run's `update` merges the latest base branch only when the factory's own trial merge finds a conflict. A branch that is only behind keeps its history (`test/review-loop.test.ts`, "a pull request behind its base").
+- **A fork gets a comment, not a run.** The factory cannot push to a fork. A review or a comment on a fork's pull request in `review` gets one comment that says so, and starts nothing (`test/pull-request-tickets.test.ts`, "a fork's pull request asked for a change").
+- **A failed run** is told on the pull request itself, which is the ticket's issue (`test/pull-request-tickets.test.ts`, "a run of review-fix that failed is told on the pull request itself, once").
+
+**The end.** A merge of the pull request, or a close without a merge, ends a pull request ticket in any stage from `triage` to `review`, also while the factory waits for its CI. There is no start over: the pull request was its only thread. Nothing is posted, closed or deleted on GitHub: the branch is its author's, and stays. The sandbox, the worktree with its local branch, and Archon's folders are removed, as at any end (`test/ticket-close.test.ts`, "a pull request ticket ends without a start over": "closed after a verdict", the escape "the pull request's branch stays on GitHub after its merge" with its control, "merged during a pr-fix run", "closed while CI waits" and "killed during the end").
 
 ## What is kept
 

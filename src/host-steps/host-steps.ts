@@ -5,7 +5,7 @@ import { commentFingerprint, GitHub, GitHubError, type PullRequest, secondOf } f
 import { keychainTokens } from '../github/token.ts';
 import type { Author } from '../git.ts';
 import { macKeychain } from '../keychain.ts';
-import { type AgentFile, MissingFile, readAgentFile, removeAgentFile } from '../outgoing/agent-file.ts';
+import { type AgentFile, MissingFile, OUT, readAgentFile, removeAgentFile } from '../outgoing/agent-file.ts';
 import { assertNoSecret, type KnownSecrets, secretsIn } from '../outgoing/secrets.ts';
 import { Outgoing } from '../outgoing/text.ts';
 import { type SandboxOptions, updateWithin, type Work, withWork } from '../sandbox/ticket-sandbox.ts';
@@ -23,6 +23,11 @@ import { CHANGE_FILE, CONFLICT_FILE, writeInputFile } from '../work/input.ts';
 import { Clone } from '../worktree/clone.ts';
 import { type CommitResult, commitWorktree, hasChanges, mergeIsWaiting } from '../worktree/commit.ts';
 import { type PushResult, pushWorktree } from '../worktree/push.ts';
+import { changesIn } from '../worktree/worktrees.ts';
+import { findWorktree } from '../state/worktrees.ts';
+import { findPull } from '../pull/records.ts';
+import { FORK_COMMENT, isVerdict, VERDICTS, type Verdict } from '../pull/notices.ts';
+import type { CloneOptions } from '../worktree/clone.ts';
 import { visible } from '../visible.ts';
 import { decide, type ProjectResult, type StatusResult } from './status.ts';
 
@@ -96,25 +101,91 @@ export interface UpdateStepResult {
 /** The change of a ticket against its base is cut at this many bytes, with a note. */
 export const CHANGE_BYTES = 1_000_000;
 
+/** Where the fix agent of a pull request ticket asks for the latest base branch: docs/workflows.md. */
+export const UPDATE_FILE = `${OUT}/update.json`;
+/** `update.json` is refused from this many bytes on. It holds a reason, and nothing else is read. */
+export const UPDATE_BYTES = 4_096;
+
 /**
  * Merges the latest base branch into the ticket's branch, and leaves a conflict in the worktree for an agent. Then writes
  * the ticket's change against that base into `.wozka/in/`, and on a conflict the conflicting files: docs/workflows.md.
- * Takes no text of an agent's. Throws a `NotApproved` when the merge brought content the developer has not approved.
+ * For a pull request ticket it merges only when the factory's own trial merge conflicts, or with `ifAsked` when the
+ * agent asked for the base branch in `update.json`; otherwise it is `current`, and the branch keeps its history. Only the
+ * recorded base branch is ever merged. Takes no other text of an agent's. Throws a `NotApproved` when the merge brought
+ * content the developer has not approved.
  */
-export async function updateWork(options: HostStepOptions, ticket: Ref, { author }: { author: Author }): Promise<UpdateStepResult> {
+export async function updateWork(options: HostStepOptions, ticket: Ref, { author, ifAsked = false }: { author: Author; ifAsked?: boolean | undefined }): Promise<UpdateStepResult> {
   return await step(options, ticket, async ({ folder, repo, branch, base }) => {
+    const pull = findPull(options.store, ticket);
+    if (ifAsked && pull === undefined) throw new Error(`update --if-asked is for a pull request handed to the factory, and ticket ${ticket.key} of ${ticket.tracker} is none. Nothing was merged.`);
     await gitHubFor(options, repo).checkToken();
-    const update = await updateWithin(options, ticket, author, { leaveConflict: true });
-    const change = await Clone.use(options.layout, repo, options, async clone => {
-      const [theirs, ours] = [await clone.fetched(base), await clone.commitOf(`refs/heads/${branch}`)];
-      // The factory's own git, from its clone: no program of the repo's runs for a diff.
-      return await clone.git.text(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', `${theirs}...${ours}`]);
-    });
-    const cut = Buffer.byteLength(change) > CHANGE_BYTES;
-    writeInputFile(folder, CHANGE_FILE, cut ? `${Buffer.from(change).subarray(0, CHANGE_BYTES).toString('utf8')}\n\n[The change was cut at ${CHANGE_BYTES} bytes.]\n` : change);
+    // Read before anything is merged: a file that is not of the form fails the step, and changes nothing.
+    const asked = ifAsked ? askedForBase(folder) : undefined;
+    const merge = pull === undefined || (await mergesBase(options, ticket, { folder, repo, branch, base, asked: asked !== undefined }));
+    const update = merge ? await updateWithin(options, ticket, author, { leaveConflict: true }) : { result: 'current' as const };
+    asked?.remove();
+    await writeChange(options, { repo, branch, base, folder });
     if (update.result !== 'conflict') return { result: update.result };
     writeInputFile(folder, CONFLICT_FILE, `${JSON.stringify({ files: update.files }, null, 2)}\n`);
     return { result: 'conflict', files: update.files };
+  });
+}
+
+/**
+ * Writes `.wozka/in/change.diff` into a ticket's worktree: the ticket's branch against its merge base with the latest
+ * base branch the clone has fetched, cut at `CHANGE_BYTES`. From the factory's own git, in its clone: no program of the
+ * repo's runs for a diff. Nothing may run in the ticket's sandbox meanwhile.
+ */
+export async function writeChange(options: Pick<HostStepOptions, 'layout'> & CloneOptions, { repo, branch, base, folder }: { repo: string; branch: string; base: string; folder: string }): Promise<void> {
+  const change = await Clone.use(options.layout, repo, options, async clone => {
+    const [theirs, ours] = [await clone.fetched(base), await clone.commitOf(`refs/heads/${branch}`)];
+    return await clone.git.text(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', `${theirs}...${ours}`]);
+  });
+  const cut = Buffer.byteLength(change) > CHANGE_BYTES;
+  writeInputFile(folder, CHANGE_FILE, cut ? `${Buffer.from(change).subarray(0, CHANGE_BYTES).toString('utf8')}\n\n[The change was cut at ${CHANGE_BYTES} bytes.]\n` : change);
+}
+
+/**
+ * `update.json` of the fix agent, when it is there: a plain file, under 4 KB, JSON with a text `why`. Any other key is
+ * left alone, so that it names no branch and no commit. Throws for anything else, and says nothing of the content.
+ */
+function askedForBase(folder: string): AgentFile | undefined {
+  let file: AgentFile;
+  try {
+    file = readAgentFile(folder, UPDATE_FILE);
+  } catch (error) {
+    if (error instanceof MissingFile) return undefined;
+    throw error;
+  }
+  const wrong = (why: string) => new Error(`${UPDATE_FILE} ${why}. It has to be {"why": "..."}. Nothing was merged.`);
+  if (Buffer.byteLength(file.text) >= UPDATE_BYTES) throw wrong(`is ${UPDATE_BYTES} bytes or more`);
+  let value: unknown;
+  try {
+    value = JSON.parse(file.text);
+  } catch {
+    throw wrong('is not JSON');
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || typeof (value as { why?: unknown }).why !== 'string') throw wrong('has no reason');
+  return file;
+}
+
+/**
+ * Whether the update of a pull request ticket merges the base branch: when it is asked for, or when the factory's trial
+ * merge in its clone conflicts. Never when the branch holds the latest base branch already. Refuses changes that are not
+ * committed, as every update does. A worktree that is not `ready` is left to the update itself, which finishes or refuses.
+ */
+async function mergesBase(options: HostStepOptions, ticket: Ref, { folder, repo, branch, base, asked }: { folder: string; repo: string; branch: string; base: string; asked: boolean }): Promise<boolean> {
+  return await Clone.use(options.layout, repo, options, async clone => {
+    if (findWorktree(options.store, ticket)?.state !== 'ready') return true;
+    const changes = await changesIn(clone.worktree(folder), folder);
+    if (changes.length > 0) throw new Error(`${folder} has changes that are not committed, so it was not updated:\n${changes.join('\n')}`);
+    await clone.fetch(base);
+    const [ours, theirs] = [await clone.commitOf(`refs/heads/${branch}`), await clone.fetched(base)];
+    if ((await clone.git.run(['merge-base', '--is-ancestor', theirs, ours], { accept: [0, 1] })).code === 0) return false;
+    if (asked) return true;
+    // In the clone and not in the worktree, which it leaves as it is. The rules for merging come from the commit.
+    const trial = await clone.git.run(['merge-tree', '--write-tree', '--name-only', '--no-messages', ours, theirs], { accept: [0, 1], attributesFrom: ours });
+    return trial.code === 1;
   });
 }
 
@@ -124,6 +195,8 @@ export async function updateWork(options: HostStepOptions, ticket: Ref, { author
  */
 export async function pushWork(options: HostStepOptions, ticket: Ref, { spec = false }: { spec?: boolean | undefined } = {}): Promise<PushResult> {
   return await step(options, ticket, async ({ repo }, secrets) => {
+    // Before it connects: the token reaches only the repo, and a branch of the same name there is not the fork's.
+    if (findPull(options.store, ticket)?.fork === true) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is a pull request from a fork, and the factory cannot push to a fork. Nothing was pushed.`);
     const gitHub = gitHubFor(options, repo);
     await gitHub.checkToken();
     const pushed = await pushWorktree(options, ticket, secrets, { spec });
@@ -285,13 +358,65 @@ export async function postComment(options: HostStepOptions, ticket: Ref, { text:
     const place = on === 'issue' ? ticket.tracker : repo;
     const gitHub = gitHubFor(options, place);
     await gitHub.checkToken();
-    const number = on === 'issue' ? Number(ticket.key) : (await gitHub.openPullRequest(branch, base))?.number;
+    // A pull request handed to the factory is its own ticket: its comments go on it, whatever its branch.
+    const pull = findPull(options.store, ticket);
+    const number = on === 'issue' || pull !== undefined ? Number(ticket.key) : (await gitHub.openPullRequest(branch, base))?.number;
     if (number === undefined) throw new Error(`There is no open pull request from ${branch} to ${base} in ${repo}. Nothing was posted.`);
     const file = readAgentFile(folder, name);
     const id = await postText(options, ticket, { gitHub, place, number, text: file.text, what: name, secrets });
     file.remove();
     return { id };
   });
+}
+
+/** What the agent of `pr-check` writes for the step `verdict`: docs/workflows.md. */
+export interface VerdictFile {
+  verdict: Verdict;
+  tested: string;
+  findings: string;
+}
+
+/**
+ * Posts the verdict on a pull request handed to the factory, as one plain comment on it, never a review: the factory's
+ * line for the verdict, the commit it judged, then the agent's text under fixed headings, by the rules for every comment.
+ * A verdict off the list posts nothing. A repeated step finds the comment that an earlier try posted.
+ */
+export async function postVerdict(options: HostStepOptions, ticket: Ref, { text: name }: { text: string }): Promise<{ id: string; verdict: Verdict; commit: string }> {
+  return await step(options, ticket, async ({ folder, repo, branch }, secrets) => {
+    const pull = findPull(options.store, ticket);
+    if (pull === undefined) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is no pull request handed to the factory, so it gets no verdict. Nothing was posted.`);
+    const file = readAgentFile(folder, name);
+    const wanted = verdictOf(file.text, name);
+    // The commit the agent saw: the worktree's, from the factory's own git.
+    const commit = await Clone.use(options.layout, repo, options, clone => clone.commitOf(`refs/heads/${branch}`));
+    const gitHub = gitHubFor(options, repo);
+    await gitHub.checkToken();
+    const id = await postText(options, ticket, { gitHub, place: repo, number: pull.number, text: verdictText(wanted, commit, pull.fork), what: name, secrets });
+    file.remove();
+    return { id, verdict: wanted.verdict, commit };
+  });
+}
+
+/** The comment of a verdict. The factory's line comes first, so no agent's text can stand in its place. */
+/** For a pull request from a fork, the factory's sentence that it cannot push there follows the commit, whatever the verdict. */
+export const verdictText = ({ verdict, tested, findings }: VerdictFile, commit: string, fork = false): string =>
+  `${VERDICTS[verdict]}\n\nJudged at ${commit.slice(0, 12)}.\n\n${fork ? `${FORK_COMMENT}\n\n` : ''}### What was tested\n\n${tested.trim() === '' ? 'Nothing was said.' : tested.trim()}\n\n### Findings\n\n${findings.trim() === '' ? 'None.' : findings.trim()}\n`;
+
+/** `verdict.json`, checked: data, with a verdict from the list and nothing else. Says nothing of its content when refused. */
+function verdictOf(raw: string, name: string): VerdictFile {
+  const wrong = (why: string) => new Error(`${name} ${why}. It has to be {"verdict": "${Object.keys(VERDICTS).join('" | "')}", "tested": "...", "findings": "..."}. Nothing was posted.`);
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw wrong('is not JSON');
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw wrong('is not an object');
+  const { verdict, tested, findings, ...other } = value as Record<string, unknown>;
+  if (Object.keys(other).length > 0) throw wrong('has a key other than verdict, tested and findings');
+  if (!isVerdict(verdict)) throw wrong('has a verdict that is not on the list. The factory posts only a comment, never a review');
+  if (typeof tested !== 'string' || typeof findings !== 'string') throw wrong('has a tested or findings that is not a text');
+  return { verdict, tested, findings };
 }
 
 /**
@@ -596,17 +721,23 @@ async function firstPosted(options: HostStepOptions, gitHub: GitHub, { thread, f
 export async function moveStatus(options: HostStepOptions, ticket: Ref, moment: Moment): Promise<StatusResult> {
   const result = await moveOnProjects(options, ticket, moment);
   // Whatever the Projects had: the factory's own stage follows the moment. Only after the moves did not fail. A story
-  // starts its build after the approval of its spec.
+  // starts its build after the approval of its spec. A pull request handed to the factory opens no pull request, so its
+  // ticket reaches review here.
   if (moment === 'started') options.store.transaction(db => moveTicketIn(db, ticket, 'spec', 'build') || moveTicketIn(db, ticket, 'spec-approval', 'build'));
+  if (moment === 'review' && findPull(options.store, ticket) !== undefined) options.store.transaction(db => moveTicketIn(db, ticket, 'build', 'review'));
   return result;
 }
 
 async function moveOnProjects(options: HostStepOptions, ticket: Ref, moment: Moment): Promise<StatusResult> {
   return await step(options, ticket, async () => {
-    // A pull request handed to the factory is a ticket with the same kind of key; the poller records which it is.
-    const issue = /^github\.com\/[^/]+\/[^/]+$/.test(ticket.tracker) && /^[1-9]\d*$/.test(ticket.key) && findThread(options.store, ticket)?.kind !== 'pull-request';
+    // An issue or a pull request on GitHub. A pull request handed to the factory is a ticket with the same kind of key; the
+    // poller records which it is.
+    const onGitHub = /^github\.com\/[^/]+\/[^/]+$/.test(ticket.tracker) && /^[1-9]\d*$/.test(ticket.key);
+    const thread = findThread(options.store, ticket);
+    const ownPull = thread?.kind === 'pull-request' && thread.ticket.tracker === ticket.tracker && thread.ticket.key === ticket.key;
+    const kind = findPull(options.store, ticket) !== undefined || ownPull ? 'pull-request' : 'issue';
     const result: StatusResult = { moment, ticket: `${ticket.tracker}#${ticket.key}`, looked: [], projects: [], unseen: 0, more: false };
-    if (!issue) return { ...result, nothing: 'not-an-issue' };
+    if (!onGitHub) return { ...result, nothing: 'not-an-issue' };
     // Read at each move, so that a change counts from the next one. A mistake in the file throws before anything is sent.
     const looked = readStatusNames(options.layout.config, ticket.tracker)[moment];
     if (looked.length === 0) return { ...result, nothing: 'off' };
@@ -614,14 +745,14 @@ async function moveOnProjects(options: HostStepOptions, ticket: Ref, moment: Mom
     await gitHub.checkToken();
     const number = Number(ticket.key);
     const own = ticket.tracker.slice('github.com/'.length).toLowerCase();
-    const found = await gitHub.issueProjects(number);
+    const found = kind === 'pull-request' ? await gitHub.pullRequestProjects(number) : await gitHub.issueProjects(number);
     if (found === undefined) return { ...result, looked, nothing: 'not-an-issue' };
     const { items, unseen, more, refused } = found;
     const projects: ProjectResult[] = [];
     for (const item of items) {
       const shown = { title: visible(item.project.title), url: visible(item.project.url) };
-      // Only the ticket's own issue, whatever GitHub's answer holds.
-      if (item.content?.number !== number || item.content.repo.toLowerCase() !== own) {
+      // Only the ticket's own issue or pull request, whatever GitHub's answer holds.
+      if (item.content?.number !== number || item.content.repo.toLowerCase() !== own || item.content.kind !== kind) {
         projects.push({ ...shown, result: 'other-issue' });
         continue;
       }

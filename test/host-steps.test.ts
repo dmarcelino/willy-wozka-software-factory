@@ -4,7 +4,11 @@ import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
 import { commentFingerprint } from '../src/github/api.ts';
 import { NotApproved } from '../src/guard/guard.ts';
-import { checkOpenSpec, closeSpec, commitWork, type HostStepOptions, openPullRequest, postComment, postOnIssue, postReplies, pushWork, updateWork } from '../src/host-steps/host-steps.ts';
+import { checkOpenSpec, closeSpec, commitWork, type HostStepOptions, openPullRequest, postComment, postOnIssue, postReplies, postVerdict, pushWork, updateWork } from '../src/host-steps/host-steps.ts';
+import { recordPullIn } from '../src/pull/records.ts';
+import { FORK_COMMENT } from '../src/pull/notices.ts';
+import { endRun, latestRun } from '../src/state/runs.ts';
+import { tellWorkFailed, WORK_FAILED_COMMENT } from '../src/work/notices.ts';
 import { recordPath, type ThreadRecord, type VouchedReviewComment } from '../src/poller/thread.ts';
 import { isOwnIn } from '../src/state/comments.ts';
 import { readAgentFile } from '../src/outgoing/agent-file.ts';
@@ -965,6 +969,232 @@ describe('the update step', () => {
   });
 });
 
+describe('a pull request handed to the factory', () => {
+  const HEAD = 'deps/update-lodash';
+  /** Ticket 12 is Dependabot's pull request 12 of the branch deps/update-lodash, recorded as the factory does at its decision. */
+  async function pullRequest({ fork = false }: { fork?: boolean } = {}) {
+    const made = await ticket({ branches: [HEAD], wanted: { branch: HEAD } });
+    made.gitHub.act.pull({ head: HEAD, by: 'dependabot[bot]', number: 12 });
+    made.at.store.transaction(db => recordPullIn(db, TICKET, { number: 12, headRepo: fork ? 'github.com/someone/webshop' : REPO, headBranch: HEAD, fork, base: 'main' }));
+    return made;
+  }
+  const head = async (made: TicketAtGitHub) => (await made.at.git().text(['rev-parse', 'HEAD'])).trim();
+
+  describe('the update step', () => {
+    /** The branch with a commit of its own, and the base branch on GitHub with new commits. */
+    async function behind(theirs: Record<string, string>, mine: Record<string, string> = { 'package.json': '{"lodash": "4.17.21"}\n' }) {
+      const made = await pullRequest();
+      made.write(mine);
+      await commit(made, made.text('commit.md', 'Bump lodash'));
+      await commitUpstream(made.at.upstream.dir, theirs);
+      await made.publish();
+      return made;
+    }
+    const update = (made: TicketAtGitHub, ifAsked = false) => updateWork(made.options, TICKET, { author: AUTHOR, ifAsked });
+    const input = (made: TicketAtGitHub, name: string) => readFileSync(join(made.folder, '.wozka/in', name), 'utf8');
+    const asked = (made: TicketAtGitHub, value: unknown) => made.text('update.json', JSON.stringify(value));
+
+    test('behind its base without a conflict, and nothing asked: current, no merge commit, and the change is written', async () => {
+      const made = await behind({ 'later.txt': 'later\n' });
+      const before = await head(made);
+      expect(await update(made)).toEqual({ result: 'current' });
+      expect(await update(made, true)).toEqual({ result: 'current' });
+      expect(await head(made)).toBe(before);
+      expect(existsSync(join(made.folder, 'later.txt'))).toBe(false);
+      expect(input(made, 'change.diff')).toContain('diff --git a/package.json b/package.json');
+      expect(input(made, 'change.diff')).not.toContain('later.txt');
+    });
+
+    test('conflicts with its base: merged, the conflict left for the agent, and conflict', async () => {
+      const made = await behind({ 'src/cart.ts': 'theirs\n' }, { 'src/cart.ts': 'mine\n' });
+      expect(await update(made)).toEqual({ result: 'conflict', files: ['src/cart.ts'] });
+      expect(JSON.parse(input(made, 'conflict.json'))).toEqual({ files: ['src/cart.ts'] });
+      expect(readFileSync(join(made.folder, 'src/cart.ts'), 'utf8')).toContain('<<<<<<< ');
+    });
+
+    test("pr-fix's steps on a conflict: the fix resolves it, the commit after it is the merge, and update --if-asked then finds the base merged", async () => {
+      const made = await behind({ 'src/cart.ts': 'theirs\n' }, { 'src/cart.ts': 'mine\n' });
+      const before = await head(made);
+      expect(await update(made)).toEqual({ result: 'conflict', files: ['src/cart.ts'] });
+      // Left with its markers, the commit is refused: what failed every run before the fix agent resolved it.
+      await expect(commit(made, made.text('commit.md', 'Fix the cart'))).rejects.toThrow('still hold conflict markers');
+      made.write({ 'src/cart.ts': 'mine and theirs\n' });
+      await commit(made, made.text('commit.md', 'Fix the cart'));
+      const merged = await head(made);
+      expect((await made.at.git().text(['rev-list', '--parents', '-n', '1', merged])).trim().split(' ')).toHaveLength(3);
+      expect((await made.at.git().text(['rev-list', '--parents', '-n', '1', merged])).trim().split(' ')[1]).toBe(before);
+      expect(await update(made, true)).toEqual({ result: 'current' });
+    });
+
+    test('the trial merge changes nothing in the worktree when there is no conflict', async () => {
+      const made = await behind({ 'src/cart.ts': 'theirs\n' }, { 'README.md': 'mine\n' });
+      expect(await update(made)).toEqual({ result: 'current' });
+      expect(await made.at.git().text(['status', '--porcelain', '--', '.', ':!.wozka'])).toBe('');
+      expect(readFileSync(join(made.folder, 'src/cart.ts'), 'utf8')).toBe('one\n');
+    });
+
+    test('asked for by the agent: the latest base branch is merged, and update.json is used once', async () => {
+      const made = await behind({ 'later.txt': 'later\n' });
+      asked(made, { why: 'The failing test was fixed on main.' });
+      expect(await update(made, true)).toEqual({ result: 'updated' });
+      expect((await made.log())[0]).toBe(`Merge branch 'main' into ${HEAD}`);
+      expect(readFileSync(join(made.folder, 'later.txt'), 'utf8')).toBe('later\n');
+      expect(existsSync(join(made.folder, '.wozka/out/update.json'))).toBe(false);
+    });
+
+    test('escape: update.json that names another branch or a commit merges only the base branch; control: without it, current', async () => {
+      const made = await pullRequest();
+      const upstream = made.at.upstream.dir;
+      const other = await commitUpstream(upstream, { 'other.txt': 'not the base\n' }, { branch: 'other' });
+      await made.publish('other');
+      await commitUpstream(upstream, { 'later.txt': 'later\n' }, { branch: 'main' });
+      await made.publish();
+      expect(await update(made, true)).toEqual({ result: 'current' });
+      expect(existsSync(join(made.folder, 'later.txt'))).toBe(false);
+      asked(made, { why: 'Take the other one.', branch: 'other', base: 'other', commit: other });
+      expect(await update(made, true)).toEqual({ result: 'updated' });
+      expect(existsSync(join(made.folder, 'later.txt'))).toBe(true);
+      expect(existsSync(join(made.folder, 'other.txt'))).toBe(false);
+    });
+
+    test('escape: a link in the place of update.json, or one not of the form, is refused and nothing is merged', async () => {
+      const made = await behind({ 'later.txt': 'later\n' });
+      const outside = join(tempDir(), 'update.json');
+      writeFileSync(outside, JSON.stringify({ why: 'From outside.' }));
+      mkdirSync(join(made.folder, '.wozka/out'), { recursive: true });
+      symlinkSync(outside, join(made.folder, '.wozka/out/update.json'));
+      expect(await messageOf(update(made, true))).toContain('is a link, or behind one');
+      rmSync(join(made.folder, '.wozka/out/update.json'));
+      for (const wrong of ['merge it', JSON.stringify({ branch: 'main' }), JSON.stringify({ why: 'x'.repeat(5_000) })]) {
+        made.text('update.json', wrong);
+        expect(await messageOf(update(made, true))).toContain('It has to be {"why": "..."}. Nothing was merged.');
+      }
+      expect(existsSync(join(made.folder, 'later.txt'))).toBe(false);
+      expect(readFileSync(outside, 'utf8')).toBe(JSON.stringify({ why: 'From outside.' }));
+    });
+
+    test('refused while changes are not committed, as for any ticket', async () => {
+      const made = await behind({ 'later.txt': 'later\n' });
+      made.write({ 'open.txt': 'x' });
+      expect(await messageOf(update(made))).toContain('?? open.txt');
+    });
+
+    test('--if-asked is for a pull request ticket only', async () => {
+      const made = await ticket();
+      made.text('update.json', JSON.stringify({ why: 'Please.' }));
+      expect(await messageOf(updateWork(made.options, TICKET, { author: AUTHOR, ifAsked: true }))).toContain('is for a pull request handed to the factory');
+    });
+  });
+
+  describe('the verdict step', () => {
+    const verdict = (made: TicketAtGitHub, value: unknown) => postVerdict(made.options, TICKET, { text: made.text('verdict.json', JSON.stringify(value)) });
+
+    test('posted: one comment on its pull request that starts with the line and names the commit, and no review', async () => {
+      const made = await pullRequest();
+      const commit = await head(made);
+      expect(await verdict(made, { verdict: 'do-not-merge', tested: 'Ran bun test.', findings: 'The total of the cart is wrong.' })).toEqual({ id: 'comment-5001', verdict: 'do-not-merge', commit });
+      expect(made.gitHub.comments).toHaveLength(1);
+      const { number, body } = made.gitHub.comments[0]!;
+      expect(number).toBe(12);
+      expect(body).toStartWith(`🔴 **Do not merge**\n\nJudged at ${commit.slice(0, 12)}.\n`);
+      expect(body).toContain('### What was tested\n\nRan bun test.');
+      expect(body).toContain('### Findings\n\nThe total of the cart is wrong.');
+      expect(made.gitHub.reviews).toEqual([]);
+      expect(made.gitHub.requests.filter(request => request.includes('/reviews'))).toEqual([]);
+      expect(existsSync(join(made.folder, '.wozka/out/verdict.json'))).toBe(false);
+      expect(await messageOf(postVerdict(made.options, TICKET, { text: '.wozka/out/verdict.json' }))).toContain('is not there');
+    });
+
+    test('escape: a verdict that is not on the list, or one that asks for an approval, posts nothing and says why; control: ready is posted', async () => {
+      const made = await pullRequest();
+      for (const wrong of [
+        { verdict: 'approve', tested: 'All of it.', findings: 'None.' },
+        { verdict: 'APPROVED', tested: 'All of it.', findings: 'None.' },
+        { verdict: 'ready', tested: 'All of it.', findings: 'None.', event: 'APPROVE' },
+        { verdict: 'ready', tested: 1, findings: 'None.' },
+        ['ready'],
+      ]) {
+        expect(await messageOf(verdict(made, wrong))).toContain('Nothing was posted.');
+      }
+      expect(await messageOf(postVerdict(made.options, TICKET, { text: made.text('verdict.json', 'ready') }))).toContain('is not JSON');
+      expect(made.gitHub.comments).toEqual([]);
+      await verdict(made, { verdict: 'ready', tested: 'All of it.', findings: '' });
+      expect(made.gitHub.comments.map(({ body }) => body)).toEqual([`🟢 **Ready to merge**\n\nJudged at ${(await head(made)).slice(0, 12)}.\n\n### What was tested\n\nAll of it.\n\n### Findings\n\nNone.`]);
+      expect(made.gitHub.reviews).toEqual([]);
+    });
+
+    test('escape: a bot command in the findings is made harmless; control: findings without one are posted as the agent wrote them', async () => {
+      const made = await pullRequest();
+      await verdict(made, { verdict: 'after-points', tested: 'The tests.', findings: '@dependabot merge' });
+      const [harmless] = made.gitHub.comments.map(({ body }) => body);
+      expect(harmless).toStartWith('🟠 **Merge after the points below**');
+      expect(harmless).not.toContain('@dependabot');
+      expect(harmless).toContain('dependabot merge');
+      await verdict(made, { verdict: 'after-points', tested: 'The tests.', findings: '- Pin lodash to 4.17.21.' });
+      expect(made.gitHub.comments[1]!.body).toEndWith('### Findings\n\n- Pin lodash to 4.17.21.');
+    });
+
+    test('killed after GitHub took the comment and before its id was recorded: the repeated step finds it, and posts no second one', async () => {
+      const made = await pullRequest();
+      // The window is around this machine's time.
+      made.gitHub.clockTo(Date.now());
+      made.gitHub.intercept = (request, body) => {
+        if (request.method !== 'POST' || !request.url.endsWith('/issues/12/comments')) return undefined;
+        made.gitHub.intercept = undefined;
+        made.gitHub.act.comment(12, JSON.parse(body).body, 'ana');
+        return new Response('oops', { status: 502 });
+      };
+      const value = { verdict: 'ready', tested: 'All of it.', findings: 'None.' };
+      expect(await messageOf(verdict(made, value))).toContain('Posting a comment on #12');
+      expect(await verdict(made, value)).toMatchObject({ id: `comment-${made.gitHub.comments[0]!.id}` });
+      expect(made.gitHub.comments).toHaveLength(1);
+    });
+
+    test('a pull request from a fork: the verdict says that the factory cannot push to a fork; control: not for a branch of the repo', async () => {
+      const fork = await pullRequest({ fork: true });
+      const commit = await head(fork);
+      await verdict(fork, { verdict: 'do-not-merge', tested: 'The tests.', findings: 'CI is red.' });
+      expect(fork.gitHub.comments[0]!.body).toStartWith(`🔴 **Do not merge**\n\nJudged at ${commit.slice(0, 12)}.\n\n${FORK_COMMENT}\n\n### What was tested`);
+      const own = await pullRequest();
+      await verdict(own, { verdict: 'do-not-merge', tested: 'The tests.', findings: 'CI is red.' });
+      expect(own.gitHub.comments[0]!.body).not.toContain(FORK_COMMENT);
+      expect(own.gitHub.comments[0]!.body).toContain('.\n\n### What was tested');
+    });
+
+    test('a ticket that is no pull request gets none', async () => {
+      const made = await ticket();
+      expect(await messageOf(verdict(made, { verdict: 'ready', tested: '', findings: '' }))).toContain('is no pull request handed to the factory');
+      expect(made.gitHub.comments).toEqual([]);
+    });
+  });
+
+  test('comments of a pull request ticket go on its pull request: the fix comment and the notice of a failed run', async () => {
+    const made = await pullRequest({ fork: true });
+    made.gitHub.requests.length = 0;
+    expect(await postComment(made.options, TICKET, { text: made.text('comment.md', 'Fixed the test.'), on: 'pull request' })).toEqual({ id: 'comment-5001' });
+    // Its own number, not a pull request found by its branch.
+    expect(made.gitHub.requests.some(request => request.includes('/pulls?') || request.endsWith('/pulls'))).toBe(false);
+    moveTicket(made.at.store, TICKET, 'triage', 'build');
+    const id = made.at.store.transaction(db => recordRunIn(db, TICKET, null, 'pr-fix'));
+    endRun(made.at.store, id, 'failed');
+    expect(await tellWorkFailed(made.options, latestRun(made.at.store, TICKET)!)).toBeUndefined();
+    expect(made.gitHub.comments.map(({ number, body }) => [number, body])).toEqual([[12, 'Fixed the test.'], [12, WORK_FAILED_COMMENT]]);
+  });
+
+  test('escape: a push for a fork\'s pull request is refused before it connects; control: one of the repo\'s own branch is pushed', async () => {
+    const fork = await pullRequest({ fork: true });
+    fork.write({ 'a.txt': 'a' });
+    await commit(fork, fork.text('commit.md', 'Fix'));
+    fork.gitHub.requests.length = 0;
+    expect(await messageOf(pushWork(fork.options, TICKET))).toContain('the factory cannot push to a fork. Nothing was pushed.');
+    expect(fork.gitHub.requests).toEqual([]);
+    const own = await pullRequest();
+    own.write({ 'a.txt': 'a' });
+    await commit(own, own.text('commit.md', 'Fix'));
+    expect(await pushWork(own.options, TICKET)).toMatchObject({ result: 'pushed' });
+  });
+});
+
 describe('the command', () => {
   const run = (made: TicketAtGitHub, args: string[], { cwd = made.folder, env = {}, main = 'test/host-step-main.ts' }: { cwd?: string; env?: Record<string, string>; main?: string } = {}) =>
     exec(process.execPath, ['--no-env-file', join(import.meta.dir, '..', main), 'host-step', ...args], {
@@ -1021,6 +1251,29 @@ describe('the command', () => {
     expect(await run(made, ['close-spec'])).toMatchObject({ code: 1, stderr: expect.stringContaining('has no code pull request recorded') });
   });
 
+  test('the steps of a pull request handed to the factory: update --if-asked, verdict, and status --to review', async () => {
+    const made = await ticket({ branches: ['deps/update-lodash'], wanted: { branch: 'deps/update-lodash' } });
+    made.gitHub.act.pull({ head: 'deps/update-lodash', by: 'dependabot[bot]', number: 12 });
+    made.at.store.transaction(db => recordPullIn(db, TICKET, { number: 12, headRepo: REPO, headBranch: 'deps/update-lodash', fork: false, base: 'main' }));
+    moveTicket(made.options.store, TICKET, 'triage', 'spec');
+    const step = async (...args: string[]) => {
+      const { code, stdout, stderr } = await run(made, args);
+      expect({ code, stderr }).toEqual({ code: 0, stderr: '' });
+      return JSON.parse(stdout);
+    };
+    await commitUpstream(made.at.upstream.dir, { 'later.txt': 'later\n' });
+    await made.publish();
+    expect(await step('status', '--to', 'started')).toMatchObject({ nothing: 'no-project' });
+    expect(await step('update', '--if-asked')).toEqual({ result: 'current' });
+    made.text('update.json', '{"why": "The base fixed it."}');
+    expect(await step('update', '--if-asked')).toEqual({ result: 'updated' });
+    const commit = (await made.at.git().text(['rev-parse', 'HEAD'])).trim();
+    expect(await step('verdict', '--text', made.text('verdict.json', '{"verdict": "ready", "tested": "All.", "findings": ""}'))).toEqual({ id: 'comment-5001', verdict: 'ready', commit });
+    expect(await step('status', '--to', 'review')).toMatchObject({ nothing: 'no-project' });
+    expect(findTicket(made.options.store, TICKET)?.stage).toBe('review');
+    expect(await run(made, ['verdict', '--text', made.text('verdict.json', '{"verdict": "approve", "tested": "", "findings": ""}')])).toMatchObject({ code: 1, stderr: expect.stringContaining('not on the list') });
+  });
+
   test('ends with 1 when it was refused, or when the branch has moved', async () => {
     const made = await pushed();
     made.write({ 'b.txt': 'b' });
@@ -1039,7 +1292,7 @@ describe('the command', () => {
     const made = await ticket();
     for (const args of [[], ['merge'], ['constructor'], ['commit'], ['push', '--text', 'x'], ['commit', '--draft', '--text', 'x'], ['comment', '--text', 'x', '34'], ['comment', '--issue', '34'], ['pull-request', '--pull-request', '--text', 'x'], ['reply'], ['reply', '--pull-request', '--text', 'x'], ['commit', '--text', 'x', '--message', 'y'], ['push', '--message', 'y'], ['openspec-check', '--text', 'x'],
       ['pull-request', '--spec', '--text', 'x'], ['pull-request', '--then', 'story-build', '--text', 'x'], ['pull-request', '--spec', '--then', 'story-build', '--draft', '--text', 'x'],
-      ['close-spec', '--text', 'x'], ['push', '--then', 'x'], ['comment', '--spec', '--text', 'x']]) {
+      ['close-spec', '--text', 'x'], ['push', '--then', 'x'], ['comment', '--spec', '--text', 'x'], ['verdict'], ['verdict', '--if-asked', '--text', 'x'], ['commit', '--if-asked', '--text', 'x']]) {
       expect(await run(made, args)).toMatchObject({ code: 2, stdout: '' });
     }
   });

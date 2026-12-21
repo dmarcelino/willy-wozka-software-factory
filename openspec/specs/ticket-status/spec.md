@@ -78,11 +78,20 @@ When the issue is on no Project the token can see, a Project has no single-selec
 - **THEN** the step reads nothing from GitHub and says that `started` is switched off for the project
 
 ### Requirement: Only tickets that are GitHub issues
-The step SHALL move statuses only for a ticket that is an issue on GitHub. For any other ticket it SHALL succeed, change nothing, and say so.
+The step SHALL move statuses only for a ticket that is an issue or a pull request on GitHub. For a pull request ticket it SHALL move the items whose content is that pull request, as it does for an issue. For any other ticket it SHALL succeed, change nothing, and say so.
 
 #### Scenario: A Jira ticket
 - **WHEN** the step is asked for on the worktree of `PLAT-7`
 - **THEN** nothing is sent anywhere, and the result says that the ticket is not a GitHub issue
+
+#### Scenario: A pull request on a Project
+- **WHEN** Dependabot's pull request 51 is on a Project with a Status field, and a `pr-check` run moves the status at `started`
+- **THEN** the item of pull request 51 moves to "In Progress"
+
+#### Scenario: Escape: the issue a pull request closes
+- **WHEN** pull request 51 says `Closes #13`, and issue 13 is on the same Project
+- **THEN** issue 13's item is not changed
+- **AND** control: the item of pull request 51 is changed
 
 ### Requirement: Only the ticket's own issue is changed
 The step SHALL change only Project items whose content is the ticket's own issue, found from the factory's records. Nothing in the worktree, the repo or the output of an agent SHALL choose the issue, the Project, the field or the option.

@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { MOMENTS, type Moment } from '../config/machine.ts';
-import { checkOpenSpec, closeSpec, commitWork, type HostStepOptions, moveStatus, openPullRequest, postComment, postReplies, pushWork, updateWork } from '../host-steps/host-steps.ts';
+import { checkOpenSpec, closeSpec, commitWork, type HostStepOptions, moveStatus, openPullRequest, postComment, postReplies, postVerdict, pushWork, updateWork } from '../host-steps/host-steps.ts';
 import { OUT } from '../outgoing/agent-file.ts';
 import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { findPlace } from '../sandbox/ticket-sandbox.ts';
@@ -14,12 +14,13 @@ const NAME = 'host-step';
 /** The options that each step knows, and whether it needs a text. */
 const STEPS: Record<string, { text: boolean; options: readonly string[] }> = {
   commit: { text: false, options: ['text', 'message'] },
-  update: { text: false, options: [] },
+  update: { text: false, options: ['if-asked'] },
   push: { text: false, options: ['spec'] },
   'pull-request': { text: true, options: ['text', 'draft', 'spec', 'then'] },
   comment: { text: true, options: ['text', 'pull-request'] },
   reply: { text: true, options: ['text', 'spec'] },
   status: { text: false, options: ['to'] },
+  verdict: { text: true, options: ['text'] },
   'openspec-check': { text: false, options: [] },
   'close-spec': { text: false, options: [] },
 };
@@ -27,17 +28,18 @@ const STEPS: Record<string, { text: boolean; options: readonly string[] }> = {
 /** Only tests take a repo from elsewhere than GitHub. */
 export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tokens' | 'address'> = {}): Command => command({
   name: NAME,
-  summary: 'Commit, update with the base branch, push, open the pull request or the spec pull request, comment, reply to review comments, move the status, check whether OpenSpec is set up or close the spec pull request, for the ticket whose folder this is started in',
+  summary: 'Commit, update with the base branch, push, open the pull request or the spec pull request, comment, reply to review comments, move the status, post the verdict on a pull request, check whether OpenSpec is set up or close the spec pull request, for the ticket whose folder this is started in',
   details: `The steps are ${Object.keys(STEPS).join(', ')}. Each prints its result as JSON, except openspec-check, which prints set-up or missing, and fails with exit code 1 when it was refused. Workflows call it: docs/sandboxes.md.`,
   internal: true,
   arguments: [{ name: 'step', help: Object.keys(STEPS).join(', ') }],
   options: {
-    text: { type: 'string', value: 'file', help: `The text that an agent wrote, directly in ${OUT}/. The first line is the subject of the commit, or the title of the pull request. For reply, the replies as JSON` },
+    text: { type: 'string', value: 'file', help: `The text that an agent wrote, directly in ${OUT}/. The first line is the subject of the commit, or the title of the pull request. For reply, the replies as JSON; for verdict, the verdict as JSON` },
     message: { type: 'string', value: 'text', help: 'For commit: the message, given by the workflow, in the place of a text of an agent' },
     spec: { type: 'boolean', help: "For push, pull-request and reply: the ticket's spec branch and its spec pull request, in the place of its branch and pull request" },
     then: { type: 'string', value: 'workflow', help: 'For pull-request --spec: the workflow that a valid approval of the spec starts' },
     draft: { type: 'boolean', help: 'Open the pull request as a draft' },
     'pull-request': { type: 'boolean', help: 'Comment on the pull request and not on the issue' },
+    'if-asked': { type: 'boolean', help: `For update of a pull request handed to the factory: merge the base branch also when the agent asked for it in ${OUT}/update.json` },
     to: { type: 'string', value: 'moment', help: `For status: ${MOMENTS.join(' or ')}. The names of the statuses come from the machine configuration` },
   },
   async run({ values, args: [step], context: { env, out } }) {
@@ -83,13 +85,14 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
 
 export const hostStep = hostStepCommand();
 
-async function run(step: string, options: HostStepOptions, ticket: Ref, values: { text?: string; message?: string; draft?: boolean; spec?: boolean; then?: string; 'pull-request'?: boolean; to?: string }, author: { name: string; email: string }) {
+async function run(step: string, options: HostStepOptions, ticket: Ref, values: { text?: string; message?: string; draft?: boolean; spec?: boolean; then?: string; 'pull-request'?: boolean; 'if-asked'?: boolean; to?: string }, author: { name: string; email: string }) {
   const text = values.text ?? '';
   if (step === 'commit') return await commitWork(options, ticket, { author, text: values.text, message: values.message });
   if (step === 'openspec-check') return await checkOpenSpec(options, ticket);
   if (step === 'push') return await pushWork(options, ticket, { spec: values.spec });
   if (step === 'close-spec') return await closeSpec(options, ticket);
-  if (step === 'update') return await updateWork(options, ticket, { author });
+  if (step === 'update') return await updateWork(options, ticket, { author, ifAsked: values['if-asked'] });
+  if (step === 'verdict') return await postVerdict(options, ticket, { text });
   if (step === 'pull-request') return await openPullRequest(options, ticket, { text, draft: values.draft, spec: values.spec, then: values.then });
   if (step === 'status') return await moveStatus(options, ticket, values.to as Moment);
   if (step === 'reply') return await postReplies(options, ticket, { text, spec: values.spec });

@@ -1,7 +1,7 @@
 // The review loop (spec review-loop): what a fix run's agent reads, against the stand-in for GitHub and the poller on the
 // same state store. People as in poller.test.ts. Escape tests are marked: each has its control.
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { GitHub } from '../src/github/api.ts';
 import { layoutOf } from '../src/layout.ts';
@@ -13,6 +13,10 @@ import { recordThread } from '../src/state/threads.ts';
 import type { Ref } from '../src/state/tickets.ts';
 import { INPUT_CHARACTERS } from '../src/triage/input.ts';
 import { tempDir } from './helpers.ts';
+import { pullAt } from './pull-at.ts';
+import { AUTHOR } from './git-repos.ts';
+import { moveTicket } from '../src/state/tickets.ts';
+import { commitWork, openPullRequest, pushWork, updateWork } from '../src/host-steps/host-steps.ts';
 import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 
 setDefaultTimeout(60_000);
@@ -137,4 +141,65 @@ test('a record of the form before the review loop gives an input without reviews
   const at = await place();
   const record = readRecord(at, at.ticket)!;
   expect(reviewInput({ ...record, reviews: undefined, reviewComments: undefined }, at.pull, [])).toMatchObject({ reviews: [], reviewComments: [] });
+});
+
+describe('a pull request handed to the factory', () => {
+  test("escape: a colleague's review of a handed-over pull request starts nothing and is done; control: the same review on the factory's own pull request starts review-fix", async () => {
+    const at = await pullAt();
+    const made = await at.pull();
+    at.trigger(made.number);
+    await at.pass();
+    moveTicket(at.store, made.ref, 'spec', 'review');
+    // bob has write access and is not on the project's list.
+    await at.gitHub.act.review(made.number, 'bob', 'CHANGES_REQUESTED', { body: 'Pin it instead' });
+    await at.pass();
+    expect(at.workflows(made.ref).map(({ workflow }) => workflow)).toEqual(['pr-check']);
+    expect(at.events(made.ref, 'review')).toEqual(['done']);
+    expect(at.out).toContain(`${REPO} #${made.number}: a review of someone who cannot start work started nothing: on a pull request the factory did not open, only those who can start work ask it for changes`);
+    // The developer's review does start it.
+    await at.gitHub.act.review(made.number, 'ana', 'COMMENTED', { body: 'Pin it' });
+    await at.pass();
+    expect(at.workflows(made.ref).map(({ workflow }) => workflow)).toEqual(['pr-check', 'review-fix']);
+
+    // Control: an issue's ticket with the factory's own pull request, in review.
+    at.answerWith('bugfix');
+    const issue = at.issue();
+    at.trigger(issue.number);
+    await at.pass();
+    await at.pass();
+    moveTicket(at.store, issue.ref, 'spec', 'build');
+    const folder = at.folder(issue.ref);
+    writeFileSync(join(folder, 'src/cart.ts'), 'fixed\n');
+    mkdirSync(join(folder, '.wozka/out'), { recursive: true });
+    writeFileSync(join(folder, '.wozka/out/commit.md'), 'Fix the total');
+    await commitWork(at.options, issue.ref, { author: AUTHOR, text: '.wozka/out/commit.md' });
+    await pushWork(at.options, issue.ref);
+    writeFileSync(join(folder, '.wozka/out/pull-request.md'), 'Fix the total');
+    const own = (await openPullRequest(at.options, issue.ref, { text: '.wozka/out/pull-request.md' })).number;
+    await at.gitHub.act.review(own, 'bob', 'CHANGES_REQUESTED', { body: 'Pin it instead' });
+    await at.pass();
+    expect(at.workflows(issue.ref).map(({ workflow }) => workflow)).toEqual(['triage', 'bugfix', 'review-fix']);
+  });
+
+  test('a pull request behind its base: the fix run merges nothing, and its commits hold no merge commit', async () => {
+    const at = await pullAt();
+    const made = await at.pull();
+    at.trigger(made.number);
+    await at.pass();
+    moveTicket(at.store, made.ref, 'spec', 'review');
+    // The base branch moves on, without a conflict.
+    await at.pushed({ 'README.md': 'moved on\n' }, { branch: 'main' });
+    await at.gitHub.act.review(made.number, 'ana', 'COMMENTED', { body: 'Pin it' });
+    await at.pass();
+    expect(at.workflows(made.ref).map(({ workflow }) => workflow)).toEqual(['pr-check', 'review-fix']);
+    // The stand-in for Archon runs no `update` step: the fix run's worktree starts from the branch as GitHub has it.
+    expect(at.copied('review-fix', 'head').trim()).toBe(made.sha);
+    const update = await updateWork(at.options, made.ref, { author: AUTHOR });
+    expect(update).toMatchObject({ result: 'current' });
+    const parents = (await at.gitHub.git.text(['rev-list', '--parents', '-n', '1', made.sha])).trim().split(' ');
+    expect(parents).toHaveLength(2);
+    const inWorktree = (args: string[]) => Bun.spawnSync(['git', '-C', at.folder(made.ref), ...args]).stdout.toString().trim();
+    expect(inWorktree(['rev-parse', 'HEAD'])).toBe(made.sha);
+    expect(inWorktree(['rev-list', '--merges', 'HEAD'])).toBe('');
+  });
 });
