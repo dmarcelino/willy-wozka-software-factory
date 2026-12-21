@@ -21,8 +21,12 @@ export const REGISTRY_HOSTS: readonly string[] = [...new Set(Object.values(REGIS
 const STACK_OF = {
   node: 'node', pnpm: 'node', yarn: 'node', bun: 'bun', uv: 'python', python: 'python', java: 'java', maven: 'java', gradle: 'java',
 } as const satisfies Record<string, Preset>;
-export type Tool = keyof typeof STACK_OF;
-export const TOOLS = Object.keys(STACK_OF) as Tool[];
+type StackTool = keyof typeof STACK_OF;
+/** The tools of a repo's stack, which `.wozka/sandbox.yaml` can ask for. */
+export const TOOLS = Object.keys(STACK_OF) as StackTool[];
+/** The factory's own tools, in every sandbox for work in the version of its release: the OpenSpec CLI, for stories. */
+export const FACTORY_TOOLS = ['openspec'] as const;
+export type Tool = StackTool | (typeof FACTORY_TOOLS)[number];
 
 export interface ToolVersion {
   tool: Tool;
@@ -54,7 +58,7 @@ export async function needsOf(files: RepoFiles, asked: readonly ToolVersion[] = 
   const has = (...names: string[]) => found.some(name => names.includes(posix.basename(name)));
   const root = new Root(files);
 
-  const presets = new Set<Preset>(asked.map(({ tool }) => STACK_OF[tool]));
+  const presets = new Set<Preset>(asked.flatMap(({ tool }) => (tool in STACK_OF ? [STACK_OF[tool as StackTool]] : [])));
   if (has('package.json')) presets.add('node');
   if (has('bun.lock', 'bun.lockb')) presets.add('bun');
   if (has('pyproject.toml', 'requirements.txt', 'uv.lock')) presets.add('python');
@@ -93,6 +97,15 @@ export async function needsOf(files: RepoFiles, asked: readonly ToolVersion[] = 
     tools: TOOLS.flatMap(tool => tools.get(tool) ?? []),
     wrappers: presets.has('java') ? await wrappersOf(files, found) : [],
   };
+}
+
+/**
+ * What every sandbox for work needs besides the repo's stack: the factory's tools, last, with Node when the stack brings
+ * none. They open no registry for the agents: only their sites for installing are open, during the installation.
+ */
+export function withFactoryTools(needs: Needs): Needs {
+  const node: ToolVersion[] = needs.tools.some(({ tool }) => tool === 'node') ? [] : [{ tool: 'node', version: pins.tools.node, from: 'the OpenSpec CLI of the factory' }];
+  return { ...needs, tools: [...needs.tools, ...node, ...FACTORY_TOOLS.map(tool => ({ tool, version: pins.tools[tool], from: "the factory's release" }))] };
 }
 
 export function registriesOf(presets: readonly Preset[]): Site[] {
@@ -154,7 +167,7 @@ class Root {
   }
 
   /** The version in the first of these files, and then in those that hold several tools. */
-  async first(own: readonly [string, Reader][], tool: Tool, reader: Reader): Promise<Found | undefined> {
+  async first(own: readonly [string, Reader][], tool: StackTool, reader: Reader): Promise<Found | undefined> {
     for (const [name, read] of own) {
       const text = await this.text(name);
       if (text === undefined) continue;
@@ -165,7 +178,7 @@ class Root {
   }
 
   /** From `.sdkmanrc` for the tools of Java, and from `.tool-versions`. */
-  async tool(tool: Tool, reader: Reader): Promise<Found | undefined> {
+  async tool(tool: StackTool, reader: Reader): Promise<Found | undefined> {
     if (STACK_OF[tool] === 'java') {
       const value = new RegExp(`^\\s*${tool}\\s*=\\s*(\\S+)`, 'm').exec((await this.text('.sdkmanrc')) ?? '')?.[1];
       if (value !== undefined) return versionIn('.sdkmanrc', tool === 'java' ? fromSdkman(value) : value, reader);

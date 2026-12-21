@@ -112,16 +112,16 @@ export function newCommentsAfterFailedWork(store: Store, limit: number, triage: 
 }
 
 /**
- * The new events of tickets in `review`, and the merges, closes and `ready` of tickets in `spec`, `spec-approval` and
- * `build`: what the review loop and the close stage act on (docs/poller.md, "Runs"). Oldest first. The other events of
- * tickets at work wait, and do not fill the window.
+ * The new events of tickets in `spec-approval` and `review`, and the merges, closes and `ready` of tickets in `spec` and
+ * `build`: what the spec approval, the review loop and the close stage act on (docs/poller.md, "Runs"). Oldest first.
+ * The other events of tickets at work wait, and do not fill the window.
  */
 export function newEventsOfReview(store: Store, limit: number): RecordedEvent[] {
   return store.transaction(db =>
     select(
       db,
-      `WHERE event.state = 'new' AND (ticket.stage = 'review'
-         OR (ticket.stage IN ('spec', 'spec-approval', 'build') AND event.kind IN ('merged', 'closed', 'ticket-closed', 'ready')))
+      `WHERE event.state = 'new' AND (ticket.stage IN ('spec-approval', 'review')
+         OR (ticket.stage IN ('spec', 'build') AND event.kind IN ('merged', 'closed', 'ticket-closed', 'ready')))
        ORDER BY event.id LIMIT ?`,
       [limit]
     )

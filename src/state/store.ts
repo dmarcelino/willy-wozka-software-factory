@@ -176,6 +176,20 @@ export const STEPS: readonly string[] = [
   // The review loop and the close: docs/state.md. Whether the factory created a worktree's branch, and so may delete it
   // on GitHub. Every worktree until here was made from the base branch, on a new branch.
   `ALTER TABLE worktree ADD COLUMN own_branch INTEGER NOT NULL DEFAULT 1;`,
+  // A story's spec pull request: docs/state.md. Its branch, whether the factory created it, the last commit pushed to it,
+  // the name of its OpenSpec change and the workflow its approval starts: plain names and a commit, never text.
+  `CREATE TABLE spec (
+     ticket_id INTEGER PRIMARY KEY REFERENCES ticket (id),
+     repo TEXT NOT NULL COLLATE NOCASE,
+     branch TEXT NOT NULL COLLATE NOCASE,
+     own_branch INTEGER NOT NULL,
+     pushed_commit TEXT,
+     pushed_at TEXT,
+     change TEXT,
+     thread TEXT,
+     then_workflow TEXT,
+     closed INTEGER NOT NULL DEFAULT 0
+   ) STRICT;`,
 ];
 
 export interface StoreOptions {

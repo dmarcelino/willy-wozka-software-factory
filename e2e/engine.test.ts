@@ -2,7 +2,7 @@
 // no Docker and uses no model: docs/testing.md says how to run it. A test that fails with a new Archon means that it
 // tells about its runs in another way.
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { Archon } from '../src/archon.ts';
 import { ArchonEngine, type ArchonEngineOptions } from '../src/engine/archon-engine.ts';
@@ -275,6 +275,48 @@ describe('the check of a workflow, with its controls', () => {
     const control = await at.control('own', (folder, source) => ['--cwd', folder, '--no-worktree', '--workflow-source', source]);
     expect(control.said).toContain(`wozka approve ${REPO}/12`);
     expect(at.said('kid')).toBe('<yes>');
+  });
+
+  /**
+   * `story.yaml` sets OpenSpec up only when the worktree has no `openspec/` folder: change story-and-spec-pr, design
+   * decision 2. A `when` on an agent step reads a host step's output; a skipped step skips every step that depends on it
+   * with the default `all_success`, so the step after the setup takes `none_failed_min_one_success`.
+   */
+  const skippable = (rule: string) =>
+    host('check', '[ -d openspec ] && echo set-up || echo missing') +
+    `${agent('setup', `echo ran > setup-ran; [ ! -e fail-setup ] || { ${PLANT}; }`, 'check')}    when: "$check.output == 'missing'"\n` +
+    host('after-setup', 'echo ran > after-setup-ran', 'setup') +
+    `  - id: next\n    depends_on: [check, after-setup]\n${rule}    provider: claude\n    prompt: |\n      SH{echo ran > next-ran}SH\n` +
+    host('last', 'echo ran > last-ran', 'next');
+  const RULE = '    trigger_rule: none_failed_min_one_success\n';
+  /** Makes the setup step fail the check after it. */
+  const PLANT = `mkdir -p .archon && printf 'env:\\n  PLANTED: "yes"\\n' > ${CONFIG}`;
+
+  test('a step skipped by when: the step after it runs with none_failed_min_one_success, and without it is skipped too', async () => {
+    const at = await engineFactory({ 'openspec/config.yaml': 'schema: spec-driven\n' });
+    at.define('own', skippable(RULE));
+    expect(await at.start(at.event())).toMatchObject({ started: true, run: { state: 'succeeded' } });
+    expect(['setup-ran', 'after-setup-ran'].map(at.said)).toEqual([undefined, undefined]);
+    expect(['next-ran', 'last-ran'].map(at.said)).toEqual(['ran', 'ran']);
+
+    // Control: with the default rule the skip passes on, and the rest of the workflow does not run.
+    for (const file of ['next-ran', 'last-ran']) rmSync(join(at.folder, file));
+    at.define('plain', skippable(''));
+    expect(await at.start(at.event(), 'plain')).toMatchObject({ started: true });
+    expect(['setup-ran', 'after-setup-ran', 'next-ran', 'last-ran'].map(at.said)).toEqual([undefined, undefined, undefined, undefined]);
+  });
+
+  test('a step that when lets run: every step runs; and when it fails its check, the step with none_failed_min_one_success does not', async () => {
+    const at = await engineFactory();
+    at.define('own', skippable(RULE));
+    expect(await at.start(at.event())).toMatchObject({ started: true, run: { state: 'succeeded' } });
+    expect(['setup-ran', 'after-setup-ran', 'next-ran', 'last-ran'].map(at.said)).toEqual(['ran', 'ran', 'ran', 'ran']);
+
+    for (const file of ['setup-ran', 'after-setup-ran', 'next-ran', 'last-ran']) rmSync(join(at.folder, file));
+    writeFileSync(join(at.folder, 'fail-setup'), '');
+    const failed = await at.start(at.event());
+    expect(failed).toMatchObject({ started: true, run: { state: 'refused', reason: 'not-approved' } });
+    expect(['setup-ran', 'after-setup-ran', 'next-ran', 'last-ran'].map(at.said)).toEqual(['ran', undefined, undefined, undefined]);
   });
 });
 

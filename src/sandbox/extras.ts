@@ -90,7 +90,7 @@ function siteOf(entry: unknown, at: At): Site {
 }
 
 function toolOf(name: string, version: unknown, at: At): ToolVersion {
-  if (!TOOLS.includes(name as Tool)) throw wrong(`"${name}" is not a tool the factory can install${at(name)}. It can install ${TOOLS.join(', ')}`);
+  if (!(TOOLS as readonly string[]).includes(name)) throw wrong(`"${name}" is not a tool the factory can install${at(name)}. It can install ${TOOLS.join(', ')}`);
   if (typeof version !== 'string' && !Number.isInteger(version)) throw wrong(`the version of ${name} has to be in quotes${at(name)}`);
   const checked = checkedVersion(name as Tool, String(version));
   if (checked === undefined) throw wrong(`${JSON.stringify(String(version).slice(0, 60))} is not a version of ${name} the factory can install${at(name)}`);

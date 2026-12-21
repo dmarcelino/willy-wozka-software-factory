@@ -34,11 +34,19 @@ After each pass, `src/dispatch/dispatch.ts` turns the new events into runs, thro
 | `questions` | comments | a triage again, with the answers |
 | `triage` or `questions` | a close of its issue | nothing: the ticket ends, and its triage sandbox is removed |
 | `spec`, `spec-approval`, `build` or `review` | a merge, or a close of its issue | nothing: the ticket ends ([review.md](review.md#the-end-of-a-ticket)). Before any other row: a run that waits is not continued |
-| `build` or `review` | a close of its pull request without a merge | nothing: the ticket starts over in `questions` ([review.md](review.md#a-pull-request-closed-without-a-merge)), and its later comments are triaged |
+| `build` or `review` | a close of its code pull request without a merge | nothing: the ticket starts over in `questions` ([review.md](review.md#a-pull-request-closed-without-a-merge)), and its later comments are triaged |
+| `spec-approval` | a close of its spec pull request without a merge | nothing: the spec was rejected, and the ticket starts over in `questions` the same way |
 | `build` or `review` | its draft pull request marked ready | nothing: a ticket in `build` moves to `review`; the event is done |
+| `build` or `review` | a merge, close, `ready` or approval of its spec pull request, or of an earlier pull request | nothing; they are done |
 | `spec` | none needed | the workflow that triage chose, once, for the event triage was for |
-| `spec` or `build`, and its latest run for work failed, reached its time limit, or was refused for files that wait for approval | comments recorded after that run ended | the workflow triage chose, again, for the newest comment; it answers the others too. Its other events stay new |
-| `spec` or `build`, the same, and its notice could not be posted | none needed | the notice, tried again at each pass; that it failed is said once |
+| `spec` or `build`, and its latest run for work failed, reached its time limit, or was refused for files that wait for approval | comments recorded after that run ended | the workflow of that run, again, for the newest comment; it answers the others too. Its other events stay new |
+| `spec`, `spec-approval` or `build`, the same, and its notice could not be posted | none needed | the notice, tried again at each pass; that it failed is said once |
+| `spec-approval` | a merge of its spec pull request | nothing; it is done, and said: the spec still waits for an approval ([stories.md](stories.md)) |
+| `spec-approval` | its spec pull request marked ready | nothing; it is done, and the ticket stays |
+| `spec-approval` | none, and a run that waits | that run, continued |
+| `spec-approval`, its latest run not a `spec-fix` and failed, reached its time limit, or was refused | comments | the workflow of that run, again, for the newest comment: a `story-build` that failed before it moved the ticket starts again, not a revision |
+| `spec-approval` | approvals, reviews and comments | the newest, by GitHub's time, decides: a valid approval starts the workflow named with the spec pull request (`story-build`); an approval for an earlier version of the spec is told on the spec pull request; a review or comment starts `spec-fix`. The others are done with it ([stories.md](stories.md#how-to-approve)) |
+| `spec-approval`, its latest run a `spec-fix` that failed, and its notice could not be posted | none needed | the notice on the spec pull request, tried again at each pass |
 | `review` | approvals | nothing; they are done |
 | `review` | reviews or comments | a run of `review-fix` for the newest; it answers the others too ([review.md](review.md)) |
 | `review`, its latest run a `review-fix` that failed, and its notice could not be posted | none needed | the notice on the pull request, tried again at each pass |
@@ -47,9 +55,9 @@ After each pass, `src/dispatch/dispatch.ts` turns the new events into runs, thro
 
 Every run for work first gets the ticket in `.wozka/in/ticket.json` of its worktree ([workflows.md](workflows.md#what-the-agent-reads)).
 
-**Work that failed is started again by a comment, never by itself.** When a run for work fails or reaches its time limit and the ticket is still in `spec` or `build`, standard error says why, and the issue gets one comment that a comment starts it again ([workflows.md](workflows.md#when-a-run-fails)). A comment from someone who can start work, recorded after that, starts the workflow triage chose again, in the same worktree, as a new run for that comment. A comment written during the work does not; it stays new for the review loop. Only for such tickets are the events of `spec` and `build` read, so the comments that wait there do not fill the window of 1000 new events (`test/dispatch.test.ts`, "the work on a routed ticket").
+**Work that failed is started again by a comment, never by itself.** When a run for work fails or reaches its time limit and the ticket is still in `spec` or `build`, standard error says why, and the issue gets one comment that a comment starts it again ([workflows.md](workflows.md#when-a-run-fails)). A comment from someone who can start work, recorded after that, starts the workflow of that run again, in the same worktree, as a new run for that comment: for `bugfix` and `trivial` the workflow triage chose, for a story `story` or `story-build`. A comment written during the work does not; it stays new for the review loop. Only for such tickets are the events of `spec` and `build` read, so the comments that wait there do not fill the window of 1000 new events (`test/dispatch.test.ts`, "the work on a routed ticket").
 
-**In review.** The new events of a ticket in `review` are read, all of them; of tickets in `spec`, `spec-approval` and `build` only merges, closes and drafts marked ready. Comments that waited in `spec` or `build` start the first fix run once the ticket is in `review`. A review or comment during a fix run stays new and starts the next one after it. There is no cap on rounds: the [circuit breaker](#the-circuit-breaker) bounds them (`test/dispatch.test.ts`, "the review loop and the close").
+**In review, and while a spec waits.** The new events of a ticket in `spec-approval` or `review` are read, all of them; of tickets in `spec` and `build` only merges, closes and drafts marked ready. Comments that waited in `spec` start the first revision of the spec once the ticket is in `spec-approval`, and those that waited in `build` the first fix run once it is in `review`. The events of a story's spec are in `test/spec-approval.test.ts`, and its runs and failures in `test/dispatch.test.ts`, "a story". A review or comment during a fix run stays new and starts the next one after it. There is no cap on rounds: the [circuit breaker](#the-circuit-breaker) bounds them (`test/dispatch.test.ts`, "the review loop and the close").
 
 **A close cancels a run.** When a ticket that this watcher runs something for gets a merge or a close, its run is cancelled once, and said. It ends as `cancelled`, with no failure notice, and the next pass ends the ticket or starts it over ("the issue closed during a fix run", "the pull request closed during a fix run").
 
@@ -72,6 +80,10 @@ Lines for runs, without a text of the ticket or of an agent:
 | err | `github.com/acme/webshop #12: bugfix failed. <the reason>` (or `interrupted. It reached the time limit.`): the first line of the engine's message |
 | err | `github.com/acme/webshop #12: bugfix refused: files wait for your approval. See it, and approve it, with: wozka approve github.com/acme/webshop` |
 | err | `github.com/acme/webshop #12: bugfix succeeded, but the ticket did not reach review: no pull request that is ready for review was opened.` |
+| out | `github.com/acme/webshop #12: its spec pull request is open, and waits for an approval`: after a `story` or `spec-fix` that succeeded |
+| out | `github.com/acme/webshop #12: its spec pull request was merged, which starts nothing: the spec still waits for an approval` |
+| err | `github.com/acme/webshop #12: an approval for an earlier version of the spec started nothing. The spec pull request was told that the current version needs approving.` |
+| err | `github.com/acme/webshop #12: the approval started nothing: the ticket's branch is no longer at the commit pushed to the spec branch, …` |
 | err | `Ticket 12 of github.com/acme/webshop: the notice that the work did not finish could not be posted. <why>` (or `the notice that files wait for approval`) |
 | err | `github.com/acme/webshop #12: nothing was started. <what the engine refused, and what to do>` |
 | out | `github.com/acme/webshop #12: merged, so the ticket ended: its sandbox, worktree and Archon's folders were removed` (or `its issue was closed, so the ticket ended, pull request #34 closed: …`) |
@@ -79,7 +91,8 @@ Lines for runs, without a text of the ticket or of an agent:
 | out | `github.com/acme/webshop #12: its pull request was marked ready for review, so the ticket is in review` |
 | err | `Ticket 12 of github.com/acme/webshop: the branch wozka/12-fix-cart was deleted on GitHub.` (or `was gone from GitHub already.`, `stays on GitHub. <GitHub's reason>`, `was not made by the factory, so it stays on GitHub.`) |
 | err | `github.com/acme/webshop #12: closed on GitHub, so its run is cancelled` |
-| err | `Ticket 12 of github.com/acme/webshop: the notice that the changes for the review did not finish could not be posted. <why>` |
+| err | `Ticket 12 of github.com/acme/webshop: the notice that the changes for the review did not finish could not be posted. <why>` (or `the changes to the spec`) |
+| err | `Ticket 12 of github.com/acme/webshop: the spec branch wozka/12-export-orders-spec was deleted on GitHub.` (or as for the branch) |
 
 Ctrl-C, SIGTERM or SIGHUP ends the runs too: the watcher starts no more, the engine stops the runs it holds, and the watcher ends with code 0 once each is recorded as cancelled (`test/watch.test.ts`, "Ctrl-C during a triage"). A line names the tickets it waits for. A second signal ends the watcher at once, with code 128 plus the signal's number (130 for Ctrl-C): its runs stay recorded as running, and the next start ends them as left behind and continues them (`test/watch.test.ts`, "a second Ctrl-C").
 

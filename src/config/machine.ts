@@ -121,6 +121,12 @@ export function readLimits(path: string): Limits {
   return readMachineConfig(path).limits;
 }
 
+/** The approval label, for the text of a spec pull request. Without a file, the default. */
+export function readApprovedLabel(path: string): string {
+  if (!existsSync(path)) return DEFAULTS.approved;
+  return readMachineConfig(path).labels.approved;
+}
+
 /** The same for the start of a run: the limits, `parallel` and `author`, read again at each call. */
 export function readRunSettings(path: string): RunSettings {
   if (!existsSync(path)) return { limits: copyOf(DEFAULT_LIMITS), parallel: DEFAULT_PARALLEL, author: undefined };

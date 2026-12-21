@@ -74,7 +74,7 @@ describe('built-in and the developer\'s own', () => {
   test('every workflow the factory comes with passes the check', () => {
     const { layout, run } = ready();
     writeSource(layout, run);
-    expect(Object.keys(BUILT_IN.workflows).sort()).toEqual(['bugfix.yaml', 'review-fix.yaml', 'triage.yaml', 'trivial.yaml']);
+    expect(Object.keys(BUILT_IN.workflows).sort()).toEqual(['bugfix.yaml', 'review-fix.yaml', 'spec-fix.yaml', 'story-build.yaml', 'story.yaml', 'triage.yaml', 'trivial.yaml']);
     for (const file of Object.keys(BUILT_IN.workflows)) checkWorkflow(run, file.replace(/\.yaml$/, ''));
   });
 
@@ -111,11 +111,12 @@ describe('the fix run of the review loop', () => {
 });
 
 describe('the workflows for a ticket\'s work', () => {
-  test('triage can choose bugfix and trivial, each with its description, on a machine with no workflows of its own', () => {
+  test('triage can choose bugfix, story and trivial, each with its description, on a machine with no workflows of its own', () => {
     const { layout, run } = ready();
     writeSource(layout, run);
     expect(listedWorkflows(run)).toEqual([
       { name: 'bugfix', description: expect.stringMatching(/^Use this when the ticket reports something that does not work/) },
+      { name: 'story', description: expect.stringMatching(/^Use this when the ticket asks for a new feature or a change of behaviour/) },
       { name: 'trivial', description: expect.stringMatching(/^Use this when the ticket asks for a small, clear change/) },
     ]);
   });
@@ -123,7 +124,9 @@ describe('the workflows for a ticket\'s work', () => {
   test('their commands are there, and the developer\'s bugfix.yaml replaces the factory\'s', () => {
     const { layout, run, archon } = ready();
     writeSource(layout, run);
-    expect(list(join(archon, 'commands'))).toEqual(['bugfix.md', 'review-change.md', 'review-fix.md', 'triage.md', 'trivial.md']);
+    expect(list(join(archon, 'commands'))).toEqual([
+      'bugfix.md', 'openspec-setup.md', 'review-change.md', 'review-fix.md', 'spec-fix.md', 'story-apply.md', 'story-propose.md', 'story-review.md', 'triage.md', 'trivial.md',
+    ]);
     const own = ready();
     mkdirSync(own.layout.workflows, { recursive: true });
     writeFileSync(join(own.layout.workflows, 'bugfix.yaml'), `${workflow('bugfix', 'The developer fixes it.')}description: For our bugs.\ntags: [ticket]\n`);
@@ -132,6 +135,30 @@ describe('the workflows for a ticket\'s work', () => {
     checkWorkflow(own.run, 'bugfix');
     // Listed once, with the developer's description.
     expect(listedWorkflows(own.run).filter(({ name }) => name === 'bugfix')).toEqual([{ name: 'bugfix', description: 'For our bugs.' }]);
+  });
+});
+
+describe('a story', () => {
+  test('story, spec-fix and story-build pass the check; triage can choose story and neither of the others', () => {
+    const { layout, run } = ready();
+    writeSource(layout, run);
+    for (const name of ['story', 'spec-fix', 'story-build']) checkWorkflow(run, name);
+    const listed = listedWorkflows(run).map(({ name }) => name);
+    expect(listed).toContain('story');
+    expect(listed).not.toContain('spec-fix');
+    expect(listed).not.toContain('story-build');
+    expect(Bun.YAML.parse(BUILT_IN.workflows['story.yaml']!)).toMatchObject({ tags: ['ticket'] });
+  });
+
+  test("the developer's story-build.yaml replaces the factory's, which the approval of a spec then starts", () => {
+    const own = ready();
+    mkdirSync(own.layout.workflows, { recursive: true });
+    writeFileSync(join(own.layout.workflows, 'story-build.yaml'), workflow('story-build', 'The developer builds it.'));
+    writeSource(own.layout, own.run);
+    expect(readFileSync(join(own.archon, 'workflows', 'story-build.yaml'), 'utf8')).toBe(workflow('story-build', 'The developer builds it.'));
+    checkWorkflow(own.run, 'story-build');
+    // The factory's story still names it.
+    expect(readFileSync(join(own.archon, 'workflows', 'story.yaml'), 'utf8')).toContain('--then story-build');
   });
 });
 

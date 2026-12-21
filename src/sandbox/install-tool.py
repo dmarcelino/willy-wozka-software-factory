@@ -151,6 +151,9 @@ os.makedirs(BIN, exist_ok=True)
 what, *arguments = sys.argv[1:]
 if what in ("pnpm", "bun"):
     npm("%s@%s" % (what, *arguments))
+elif what == "openspec":
+    # With npm and not with mise, whose npm backend checks a signature with a site that stays closed.
+    npm("@fission-ai/openspec@%s" % tuple(arguments))
 else:
     {"mise": install_mise, "node": install_node, "yarn": install_yarn, "uv": install_uv, "python": install_python,
      "java": install_java, "maven": install_maven, "gradle": install_gradle}[what](*arguments)

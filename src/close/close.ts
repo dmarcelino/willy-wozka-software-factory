@@ -3,6 +3,7 @@ import type { Engine } from '../engine/engine.ts';
 import { GitHubError } from '../github/api.ts';
 import { gitHubFor, type HostStepOptions, postOnIssue, postOnThread } from '../host-steps/host-steps.ts';
 import { endTicket, endTriage, triageCopyOf } from '../sandbox/ticket-sandbox.ts';
+import { closeSpecIn, findSpec, isOfSpec, specBranchOf, type SpecRecord } from '../spec/records.ts';
 import { eventsOf, finishEventIn, type RecordedEvent } from '../state/events.ts';
 import { claimTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
 import { threadsOf } from '../state/threads.ts';
@@ -22,6 +23,9 @@ export interface CloseOptions extends HostStepOptions {
 /** The comment on a pull request that the factory closes because its issue was closed. */
 export const CLOSING_COMMENT = 'This pull request is closed because its issue was closed. The factory stopped its work on the ticket.';
 
+/** The comment on a spec pull request that is still open when its ticket ends. */
+export const SPEC_ENDED_COMMENT = 'This spec pull request is closed because the ticket ended.';
+
 /** The comment on the issue when its pull request was closed without a merge. */
 /** With `branchStays` when GitHub kept the branch, or the factory did not make it. */
 export const pullRequestClosedComment = (link: string, branchStays = false): string =>
@@ -32,7 +36,7 @@ export const pullRequestClosedComment = (link: string, branchStays = false): str
 /** The stages a merge or a close of the issue ends. */
 export const ENDING: readonly Stage[] = ['spec', 'spec-approval', 'build', 'review'];
 /** The stages a pull request closed without a merge starts over from. */
-export const STARTING_OVER: readonly Stage[] = ['build', 'review'];
+export const STARTING_OVER: readonly Stage[] = ['spec-approval', 'build', 'review'];
 
 /** What the close did, for `wozka watch`. */
 export interface Closed {
@@ -54,26 +58,32 @@ interface Known {
   stage: Stage | undefined;
   worktree: WorktreeRecord | undefined;
   folders: string[];
+  /** The ticket's spec record: kept at the end and at a start over, so that a repeat finds it. */
+  spec: SpecRecord | undefined;
 }
 
 function known(options: CloseOptions, ticket: Ref): Known {
   const worktree = findWorktree(options.store, ticket);
   const copy = triageCopyOf(options, ticket);
   const folders = [...(worktree === undefined ? [] : [join(options.layout.worktrees, worktree.folder)]), ...(copy === undefined ? [] : [copy])];
-  return { stage: findTicket(options.store, ticket)?.stage, worktree, folders };
+  return { stage: findTicket(options.store, ticket)?.stage, worktree, folders, spec: findSpec(options.store, ticket) };
 }
 
 /**
  * Ends a ticket on a merge or a close of its issue (`events`, its new events). When its issue was closed, a pull request
- * of it that is open on GitHub gets the closing comment and is closed. Then the branch the factory made is deleted on
- * GitHub, what the factory made on the machine is removed, and the ticket moves to `ended` with all its new events done.
- * Throws when a call to GitHub got no answer: the ticket stays where it is, and the next pass repeats the end.
+ * of it that is open on GitHub gets the closing comment and is closed. A spec pull request still open then gets the
+ * comment that the ticket ended, and is closed. Then the branches the factory made are deleted on GitHub, what the
+ * factory made on the machine is removed, and the ticket moves to `ended` with all its new events done. Throws when a
+ * call to GitHub got no answer: the ticket stays where it is, and the next pass repeats the end.
  */
 export async function closeTicket(options: CloseOptions, ticket: Ref, events: readonly RecordedEvent[]): Promise<Closed> {
   const first = known(options, ticket);
   if (first.stage === undefined || !ENDING.includes(first.stage)) return { result: 'nothing', branch: 'none', closedPullRequests: [] };
   const closedPullRequests = events.some(({ kind }) => kind === 'ticket-closed') ? await closePullRequests(options, ticket) : [];
-  const branch = await deleteBranch(options, ticket, first.worktree);
+  await closeOpenSpec(options, ticket, first.spec);
+  // A story that ends before its build never pushed the ticket's branch: that it is gone is no news.
+  const branch = await deleteBranch(options, ticket, first.worktree, { quietGone: first.stage === 'spec-approval' });
+  await deleteSpecBranch(options, ticket, first.spec, first.worktree);
   await removeAll(options, ticket, first);
   options.store.transaction(db => {
     const stage = findTicket(options.store, ticket)?.stage;
@@ -84,21 +94,26 @@ export async function closeTicket(options: CloseOptions, ticket: Ref, events: re
 }
 
 /**
- * Starts a ticket over whose pull request was closed without a merge (`closed`, that event). The issue is told once,
- * with the link to the pull request; the branch the factory made is deleted on GitHub, and what the factory made on the
- * machine is removed. The ticket moves to `questions`, with the close and the events recorded before it done: a comment
- * after it stays new, and is triaged.
+ * Starts a ticket over whose code pull request, or in `spec-approval` whose spec pull request, was closed without a
+ * merge (`closed`, that event). The issue is told once, with the link to that pull request; the branches the factory made
+ * are deleted on GitHub, and what the factory made on the machine is removed. The ticket moves to `questions`, with the
+ * close and the events recorded before it done: a comment after it stays new, and is triaged. The spec record is kept,
+ * marked closed: the next spec push replaces it.
  */
 export async function startOver(options: CloseOptions, ticket: Ref, closed: RecordedEvent): Promise<Closed> {
   const first = known(options, ticket);
   if (first.stage === undefined || !STARTING_OVER.includes(first.stage)) return { result: 'nothing', branch: 'none', closedPullRequests: [] };
-  // The branch first, so that the comment says what became of it.
-  const branch = await deleteBranch(options, ticket, first.worktree);
-  await tellClosed(options, ticket, closed, branch === 'stays' || branch === 'kept');
+  // The branches first, so that the comment says what became of the closed pull request's.
+  const branch = await deleteBranch(options, ticket, first.worktree, { quietGone: first.stage === 'spec-approval' });
+  const spec = await deleteSpecBranch(options, ticket, first.spec, first.worktree);
+  const ofSpec = isOfSpec(first.spec, closed);
+  const stays = ofSpec ? spec : branch;
+  await tellClosed(options, ticket, closed, stays === 'stays' || stays === 'kept');
   await removeAll(options, ticket, first);
   options.store.transaction(db => {
     const stage = findTicket(options.store, ticket)?.stage;
     if (stage !== undefined && STARTING_OVER.includes(stage)) moveTicketIn(db, ticket, stage, 'questions');
+    if (first.spec !== undefined && !first.spec.closed) closeSpecIn(db, ticket);
     for (const event of eventsOf(options.store, ticket)) if (event.state === 'new' && event.id <= closed.id) finishEventIn(db, event.id);
   });
   return { result: 'over', branch, closedPullRequests: [] };
@@ -139,9 +154,10 @@ async function closePullRequests(options: CloseOptions, ticket: Ref): Promise<nu
 
 /**
  * Deletes on GitHub the branch the factory made for the ticket, by its record. A branch the ticket started from, and
- * the base branch, are never sent. Gone already or refused: said, and the close goes on. No answer: throws.
+ * the base branch, are never sent. Gone already or refused: said, and the close goes on; gone, not said with
+ * `quietGone`. No answer: throws.
  */
-async function deleteBranch(options: CloseOptions, ticket: Ref, worktree: WorktreeRecord | undefined): Promise<Closed['branch']> {
+async function deleteBranch(options: CloseOptions, ticket: Ref, worktree: WorktreeRecord | undefined, { quietGone = false } = {}): Promise<Closed['branch']> {
   if (worktree === undefined) return 'none';
   const at = `Ticket ${ticket.key} of ${ticket.tracker}`;
   if (!worktree.ownBranch || worktree.branch === worktree.base) {
@@ -151,8 +167,49 @@ async function deleteBranch(options: CloseOptions, ticket: Ref, worktree: Worktr
   const deleted = await gitHubFor(options, worktree.repo).deleteBranch(worktree.branch);
   if (deleted.result === 'stays') options.say(`${at}: the branch ${worktree.branch} stays on GitHub. ${deleted.reason}`);
   else if (deleted.result === 'deleted') options.say(`${at}: the branch ${worktree.branch} was deleted on GitHub.`);
-  else options.say(`${at}: the branch ${worktree.branch} was gone from GitHub already.`);
+  else if (!quietGone) options.say(`${at}: the branch ${worktree.branch} was gone from GitHub already.`);
   return deleted.result;
+}
+
+/**
+ * Deletes on GitHub the spec branch of the ticket's spec record, only when the factory's first push made it, and only
+ * when it is the spec branch of the ticket's worktree, or the worktree is gone already. Gone already or refused: said,
+ * and the close goes on. No answer: throws.
+ */
+async function deleteSpecBranch(options: CloseOptions, ticket: Ref, spec: SpecRecord | undefined, worktree: WorktreeRecord | undefined): Promise<Closed['branch']> {
+  if (spec === undefined) return 'none';
+  // The record of an earlier attempt, whose spec branch went at its start over.
+  if (worktree !== undefined && spec.branch.toLowerCase() !== specBranchOf(worktree.branch).toLowerCase()) return 'none';
+  const at = `Ticket ${ticket.key} of ${ticket.tracker}`;
+  if (!spec.ownBranch || (worktree !== undefined && spec.branch.toLowerCase() === worktree.base.toLowerCase())) {
+    options.say(`${at}: the spec branch ${spec.branch} was not made by the factory, so it stays on GitHub.`);
+    return 'kept';
+  }
+  const deleted = await gitHubFor(options, spec.repo).deleteBranch(spec.branch);
+  if (deleted.result === 'stays') options.say(`${at}: the spec branch ${spec.branch} stays on GitHub. ${deleted.reason}`);
+  else if (deleted.result === 'deleted') options.say(`${at}: the spec branch ${spec.branch} was deleted on GitHub.`);
+  else options.say(`${at}: the spec branch ${spec.branch} was gone from GitHub already.`);
+  return deleted.result;
+}
+
+/**
+ * A spec pull request that is still open at the end: its comment once, posted also on a paused ticket and not counted,
+ * then closed without a merge. Its record is marked closed after it, also when it was closed already.
+ */
+async function closeOpenSpec(options: CloseOptions, ticket: Ref, spec: SpecRecord | undefined): Promise<void> {
+  if (spec === undefined || spec.closed || spec.thread === undefined) return;
+  const thread = { tracker: spec.repo, key: spec.thread };
+  const gitHub = gitHubFor(options, thread.tracker);
+  const number = Number(thread.key);
+  if ((await gitHub.pullRequest(number)).state === 'open') {
+    const fingerprint = fingerprintOf(`ended ${thread.tracker} ${thread.key}`);
+    if (!isTicketNoticeSaid(options.store, ticket, 'closing-pull-request', fingerprint)) {
+      await refusedIsSaid(options, ticket, () => postOnThread(options, ticket, thread, SPEC_ENDED_COMMENT, 'the comment that closes the spec pull request', { uncounted: true }));
+      claimTicketNotice(options.store, ticket, 'closing-pull-request', fingerprint);
+    }
+    await gitHub.closePullRequest(number);
+  }
+  options.store.transaction(db => closeSpecIn(db, ticket));
 }
 
 /**

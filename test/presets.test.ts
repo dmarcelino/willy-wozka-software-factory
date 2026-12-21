@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import pins from '../pins.json';
 import { describeExtras, EXTRAS_FILE, parseExtras, readExtras } from '../src/sandbox/extras.ts';
-import { fingerprintOf, needsOf, registriesOf, type ToolVersion } from '../src/sandbox/presets.ts';
+import { fingerprintOf, needsOf, registriesOf, type ToolVersion, withFactoryTools } from '../src/sandbox/presets.ts';
 import { layoutOf } from '../src/layout.ts';
 import { Clone, type FileKind, type RepoFiles } from '../src/worktree/clone.ts';
 import { commit, commitRaw, newUpstream } from './git-repos.ts';
@@ -170,6 +170,39 @@ describe('versions', () => {
     expect(await of({ 'package.json': '{}', 'README.md': 'x', '.node-version': pins.tools.node })).toBe(base);
     const others = [await of({ 'package.json': '{}', '.nvmrc': '20' }), await of({ 'package.json': '{}', 'bun.lock': '' }), await of({ 'package.json': '{}' }, 'b')];
     expect(new Set([base, ...others]).size).toBe(4);
+  });
+});
+
+describe("the factory's tools", () => {
+  const listed = async (files: Record<string, string>) => withFactoryTools(await needs(files)).tools.map(({ tool, version }) => `${tool} ${version}`);
+
+  test('a Java repo gets the OpenSpec CLI last, with Node, and no registry for the agents', async () => {
+    expect(await listed({ 'pom.xml': '' })).toEqual([`java ${pins.tools.java}`, `maven ${pins.tools.maven}`, `node ${pins.tools.node}`, `openspec ${pins.tools.openspec}`]);
+    expect(withFactoryTools(await needs({ 'pom.xml': '' })).presets).toEqual(['java']);
+  });
+
+  test("a Node repo's own version is kept, and Node is not installed twice", async () => {
+    expect(await listed({ 'package.json': '{}', '.nvmrc': '20' })).toEqual(['node 20', `openspec ${pins.tools.openspec}`]);
+  });
+
+  test('a repo with nothing gets them too', async () => {
+    expect(await listed({ 'README.md': 'x' })).toEqual([`node ${pins.tools.node}`, `openspec ${pins.tools.openspec}`]);
+  });
+
+  test('another version of the CLI changes the fingerprint', async () => {
+    const of = async () => fingerprintOf(withFactoryTools(await needs({ 'pom.xml': '' })), 'a');
+    const before = await of();
+    const pinned = pins.tools.openspec;
+    pins.tools.openspec = '99.0.1';
+    try {
+      expect(await of()).not.toBe(before);
+    } finally {
+      pins.tools.openspec = pinned;
+    }
+  });
+
+  test('.wozka/sandbox.yaml cannot ask for the CLI', () => {
+    expect(() => parseExtras('tools:\n  openspec: "1.0.0"\n')).toThrow('"openspec" is not a tool the factory can install');
   });
 });
 

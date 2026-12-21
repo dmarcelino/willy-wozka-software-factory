@@ -5,13 +5,17 @@ import { readRecord } from '../poller/thread.ts';
 import { closedWithoutMerge, closeTicket, type Closed, ENDING, endsTicket, startOver, STARTING_OVER } from '../close/close.ts';
 import { eventIn, eventsOf, finishEventIn, newEvents, newCommentsAfterFailedWork, newEventsOfReview, type RecordedEvent } from '../state/events.ts';
 import { isTicketNoticeSaid } from '../state/notices.ts';
-import { failedWorkRuns, latestRun, routedRun, type RunRecord, runningRuns, waitingRuns } from '../state/runs.ts';
+import { failedWorkRuns, latestRun, type RunRecord, runningRuns, waitingRuns } from '../state/runs.ts';
 import type { Store } from '../state/store.ts';
 import { threadsOf } from '../state/threads.ts';
 import { findTicket, moveTicketIn, type Ref, type Stage, ticketId } from '../state/tickets.ts';
 import { prepareReviewFix } from '../review/input.ts';
 import { REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
 import { endClosed, tellHeldBack, triage, type Triaged, type TriageOptions } from '../triage/triage.ts';
+import { judgeApproval, tellStaleApproval } from '../spec/approval.ts';
+import { prepareSpec, readsSpec, SPEC_FIX_WORKFLOW } from '../spec/input.ts';
+import { findSpec, isOfSpec, type SpecRecord } from '../spec/records.ts';
+import { branchCommit } from '../worktree/push.ts';
 import { prepareWork } from '../work/input.ts';
 import { isWorkFailedTold, tellWorkFailed, workFailed, workRefused, workStopped } from '../work/notices.ts';
 
@@ -39,9 +43,14 @@ type Step =
   | { kind: 'end'; events: RecordedEvent[] }
   /** A pull request closed without a merge: the ticket starts over. */
   | { kind: 'over'; event: RecordedEvent }
-  /** Events that start nothing and are done: a draft marked ready moves the ticket from `build` to `review`. */
-  | { kind: 'done'; events: RecordedEvent[]; ready: boolean }
-  | { kind: 'fix'; event: RecordedEvent; covers: number[] }
+  /** Events that start nothing and are done: a draft marked ready moves the ticket from `build` to `review`. `line` is said. */
+  | { kind: 'done'; events: RecordedEvent[]; ready: boolean; line?: string | undefined }
+  /** A fix run: `review-fix` in `review`, `spec-fix` in `spec-approval`. */
+  | { kind: 'fix'; event: RecordedEvent; covers: number[]; workflow: string }
+  /** A valid approval of the spec: `workflow` starts once the worktree's branch is found at `commit`. */
+  | { kind: 'build'; event: RecordedEvent; covers: number[]; workflow: string; commit: string }
+  /** The newest of the events is an approval for an earlier version of the spec: told, and they are done. */
+  | { kind: 'stale-approval'; event: RecordedEvent; events: RecordedEvent[] }
   | { kind: 'held-back' }
   | { kind: 'work-failed'; run: RunRecord };
 
@@ -107,7 +116,7 @@ export class Dispatcher {
         continue;
       }
       if (step === undefined) continue;
-      const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again' || step.kind === 'fix';
+      const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again' || step.kind === 'fix' || step.kind === 'build';
       if (run && runs() + others >= parallel) continue;
       this.launch(ticket, step, run);
     }
@@ -189,9 +198,11 @@ export class Dispatcher {
       return undefined;
     }
     // A close comes first: before a run that waits is continued, a fix run starts or the work starts again.
-    const { current, stale } = ofLatestPull(store, ticket, events);
-    const closing = closingStep(stage, current);
+    const spec = findSpec(store, ticket);
+    const { current, stale } = ofLatestPull(store, ticket, events, stage, spec);
+    const closing = closingStep(stage, current, spec);
     if (closing !== undefined) return closing;
+    if (stage === 'spec-approval') return this.specStep(ticket, current, latest, waiting, spec);
     // Of a pull request before the latest: it says nothing about the work now.
     if (stale.length > 0 && (stage === 'build' || stage === 'review')) return { kind: 'done', events: stale, ready: false };
     const ready = current.filter(({ kind }) => kind === 'ready');
@@ -204,22 +215,59 @@ export class Dispatcher {
       if (approvals.length > 0) return { kind: 'done', events: approvals, ready: false };
       // The newest review or comment, for all of them: the agent reads them all in the record.
       const asked = events.filter(({ kind }) => kind === 'review' || kind === 'comment');
-      if (asked.length > 0) return { kind: 'fix', event: asked.at(-1)!, covers: asked.slice(0, -1).map(({ id }) => id) };
+      if (asked.length > 0) return { kind: 'fix', event: asked.at(-1)!, covers: asked.slice(0, -1).map(({ id }) => id), workflow: REVIEW_FIX_WORKFLOW };
       if (latest?.workflow === REVIEW_FIX_WORKFLOW && workFailed(latest) && !isWorkFailedTold(this.options, latest)) return { kind: 'work-failed', run: latest };
       return undefined;
     }
     if ((stage !== 'spec' && stage !== 'build') || latest === undefined || latest.workflow === TRIAGE_WORKFLOW || !workStopped(latest)) return undefined;
-    // Work that failed, or was refused for files that wait for approval: the newest comment since starts the routed workflow again, for all of them.
+    return this.againStep(events, latest);
+  }
+
+  /**
+   * Work that failed, or was refused for files that wait for approval: the newest comment since starts the workflow of
+   * that run again, for all of them. Otherwise its notice, when it could not be posted after the run.
+   */
+  private againStep(events: RecordedEvent[], latest: RunRecord): Step | undefined {
     const comments = events.filter(({ kind }) => kind === 'comment');
-    if (comments.length > 0) {
-      const workflow = routedRun(store, ticket)?.routedTo;
-      if (workflow === null || workflow === undefined) throw new Error('No triage routed it to a workflow');
-      const event = comments.at(-1)!;
-      return { kind: 'again', event, covers: comments.slice(0, -1).map(({ id }) => id), workflow };
-    }
-    // Its notice, when it could not be posted after the run.
+    if (comments.length > 0) return { kind: 'again', event: comments.at(-1)!, covers: comments.slice(0, -1).map(({ id }) => id), workflow: latest.workflow };
     if (!isWorkFailedTold(this.options, latest)) return { kind: 'work-failed', run: latest };
     return undefined;
+  }
+
+  /** The rows for a ticket in `spec-approval`, after the close rows: design decision 7 of story-and-spec-pr. */
+  private specStep(ticket: Ref, events: RecordedEvent[], latest: RunRecord | undefined, waiting: { run: RunRecord; workflow: string } | undefined, spec: SpecRecord | undefined): Step | undefined {
+    const ofSpec = (event: RecordedEvent) => isOfSpec(spec, event);
+    // A merge of another pull request ended the ticket in the close rows.
+    const merges = events.filter(event => event.kind === 'merged' && ofSpec(event));
+    if (merges.length > 0) return { kind: 'done', events: merges, ready: false, line: 'its spec pull request was merged, which starts nothing: the spec still waits for an approval' };
+    const ready = events.filter(({ kind }) => kind === 'ready');
+    if (ready.length > 0) return { kind: 'done', events: ready, ready: false };
+    if (waiting !== undefined && waiting.workflow !== TRIAGE_WORKFLOW) return { kind: 'continue', ...waiting };
+    // A run that is no revision of the spec failed, such as a build before it moved the ticket: a comment starts it again.
+    const stopped = latest !== undefined && latest.workflow !== TRIAGE_WORKFLOW && latest.workflow !== SPEC_FIX_WORKFLOW && workStopped(latest);
+    if (stopped && events.some(({ kind }) => kind === 'comment')) return this.againStep(events, latest);
+    // Of the spec pull request, and comments on it or on the issue. An approval of another thread, a review or comment on
+    // another pull request, and a trigger again are done with them, and start nothing.
+    const counts = (event: RecordedEvent) =>
+      (event.kind === 'approval' && ofSpec(event)) || (event.kind === 'review' && ofSpec(event)) || (event.kind === 'comment' && (ofSpec(event) || event.thread === ticket.key));
+    // By GitHub's time: the poller reads labels and comments from lists of their own, so the order it records them in
+    // is not the order they happened in.
+    const asked = events.filter(counts).sort((a, b) => Date.parse(a.happenedAt) - Date.parse(b.happenedAt) || a.id - b.id);
+    const others = events.filter(event => !counts(event) && (event.kind === 'approval' || event.kind === 'review' || event.kind === 'comment' || event.kind === 'triggered'));
+    const newest = asked.at(-1);
+    if (newest === undefined) {
+      if (others.length > 0) return { kind: 'done', events: others, ready: false };
+      if (latest !== undefined && latest.workflow === SPEC_FIX_WORKFLOW && workFailed(latest) && !isWorkFailedTold(this.options, latest)) return { kind: 'work-failed', run: latest };
+      if (stopped) return this.againStep(events, latest);
+      return undefined;
+    }
+    // The newest decides, and covers the rest.
+    const covers = [...asked.slice(0, -1), ...others].map(({ id }) => id);
+    if (newest.kind !== 'approval') return { kind: 'fix', event: newest, covers, workflow: SPEC_FIX_WORKFLOW };
+    const verdict = judgeApproval(spec, newest);
+    if (verdict.result === 'valid') return { kind: 'build', event: newest, covers, workflow: verdict.workflow, commit: verdict.commit };
+    if (verdict.result === 'stale') return { kind: 'stale-approval', event: newest, events: [...asked, ...others] };
+    return { kind: 'done', events: [...asked, ...others], ready: false };
   }
 
   private launch(ticket: Ref, step: Step, run: boolean): void {
@@ -265,10 +313,36 @@ export class Dispatcher {
         if (step.ready) moveTicketIn(db, ticket, 'build', 'review');
       });
       if (step.ready) out(`${at}: its pull request was marked ready for review, so the ticket is in review`);
+      if (step.line !== undefined) out(`${at}: ${step.line}`);
       return;
     }
-    const workflow = step.kind === 'triage' ? TRIAGE_WORKFLOW : step.kind === 'fix' ? REVIEW_FIX_WORKFLOW : step.workflow;
+    if (step.kind === 'stale-approval') {
+      const { store } = this.options;
+      const notPosted = await tellStaleApproval(this.options, ticket, findSpec(store, ticket), step.event);
+      // Not posted: the events stay new, and the next pass tries again.
+      if (notPosted !== undefined) return this.sayOnce(`${keyOf(ticket)} stale-approval ${step.event.id}`, notPosted);
+      store.transaction(db => {
+        for (const event of step.events) finishEventIn(db, event.id);
+      });
+      err(`${at}: an approval for an earlier version of the spec started nothing. The spec pull request was told that the current version needs approving.`);
+      return;
+    }
+    if (step.kind === 'build') {
+      // A revision that committed and whose push failed left the branch ahead of the approved spec: nothing starts.
+      if ((await branchCommit(this.options, ticket)) !== step.commit) {
+        const { store } = this.options;
+        store.transaction(db => {
+          for (const id of [step.event.id, ...step.covers]) finishEventIn(db, id);
+        });
+        err(`${at}: the approval started nothing: the ticket's branch is no longer at the commit pushed to the spec branch, which a revision of the spec that did not finish leaves. A comment on the spec pull request starts the revision again.`);
+        return;
+      }
+    }
+    const workflow = step.kind === 'triage' ? TRIAGE_WORKFLOW : step.workflow;
     const admitted = (run: number) => {
+      // The admission finishes the comments and reviews a run covers; a revision or a build of a spec covers approvals
+      // and triggers as well.
+      if (step.kind === 'fix' || step.kind === 'build') finishCovered(this.options.store, step.covers);
       this.forget(ticket);
       out(`${at}: ${workflow} started (run ${run})`);
     };
@@ -282,15 +356,22 @@ export class Dispatcher {
     const record = readRecord(this.options, ticket);
     const { store, layout } = this.options;
     const which = step.kind === 'continue' ? { event: step.run.event!, continues: step.run.id } : { event: step.event.id, covers: step.covers };
-    // A fix run's agent is told what started it: the events it is for and covers, by the ids of what caused them.
-    const fixing = workflow === REVIEW_FIX_WORKFLOW;
+    // A fix run's agent, and a spec fix's, is told what started it: the events it is for and covers, by the ids of what caused them.
+    const fixing = workflow === REVIEW_FIX_WORKFLOW || workflow === SPEC_FIX_WORKFLOW;
     const startedBy =
       step.kind === 'fix' ? [step.event, ...step.covers.map(id => store.transaction(db => eventIn(db, id)))] : fixing && step.kind === 'continue' ? coveredBy(store, ticket, step.run) : [];
-    const started = startedBy.flatMap(event => (event?.comment === undefined ? [] : [event.comment]));
+    // Only reviews and comments are answered: an approval or a trigger it covers is not.
+    const started = startedBy.flatMap(event => (event?.comment === undefined || (event.kind !== 'review' && event.kind !== 'comment') ? [] : [event.comment]));
     const start = await this.options.engine.start({
       ...which, workflow, admitted, wish: { repo: ticket.tracker, title: record?.title ?? `Ticket ${ticket.key}` },
       // What the run's agents read: the ticket as last vouched. A throw fails the run before Archon starts.
-      prepare: worktree => (fixing ? prepareReviewFix({ store, layout }, ticket, worktree.folder, workflow, started) : prepareWork({ store, layout }, ticket, worktree.folder, workflow)),
+      prepare: worktree => {
+        if (fixing) prepareReviewFix({ store, layout }, ticket, worktree.folder, workflow, started);
+        else prepareWork({ store, layout }, ticket, worktree.folder, workflow);
+        // Which spec it works on, from the factory's record: docs/stories.md.
+        const continuing = step.kind === 'continue';
+        if (readsSpec(store, ticket, workflow, { continuing })) prepareSpec(store, ticket, worktree.folder, { continuing });
+      },
     });
     const line = endedLine(workflow, start);
     if (line !== undefined) out(`${at}: ${line}`);
@@ -308,7 +389,10 @@ export class Dispatcher {
     } else if (start.error !== undefined) {
       err(`${at}: ${workflow} ${run.state}. ${start.error.message.split('\n')[0]}`);
     }
-    if (run.state === 'succeeded' && findTicket(store, ticket)?.stage !== 'review') {
+    const stage = findTicket(store, ticket)?.stage;
+    if (run.state === 'succeeded' && stage === 'spec-approval' && workflow !== findSpec(store, ticket)?.thenWorkflow) {
+      out(`${at}: its spec pull request is open, and waits for an approval`);
+    } else if (run.state === 'succeeded' && stage !== 'review') {
       err(`${at}: ${workflow} succeeded, but the ticket did not reach review: no pull request that is ready for review was opened.`);
     }
   }
@@ -319,8 +403,10 @@ export class Dispatcher {
    */
   private cancelOnClose(ticket: Ref, events: RecordedEvent[]): void {
     const key = keyOf(ticket);
-    const { current } = ofLatestPull(this.options.store, ticket, events);
-    if (this.cancelled.has(key) || closingStep(findTicket(this.options.store, ticket)?.stage, current) === undefined) return;
+    const stage = findTicket(this.options.store, ticket)?.stage;
+    const spec = findSpec(this.options.store, ticket);
+    const { current } = ofLatestPull(this.options.store, ticket, events, stage, spec);
+    if (this.cancelled.has(key) || closingStep(stage, current, spec) === undefined) return;
     this.cancelled.add(key);
     this.options.err(`${ticket.tracker} #${ticket.key}: closed on GitHub, so its run is cancelled`);
     this.options.engine.cancel(ticket).catch((error: Error) => {
@@ -350,6 +436,16 @@ export class Dispatcher {
 
 const keyOf = ({ tracker, key }: Ref): string => `${tracker}#${key}`;
 
+/** Marks the covered approvals and triggers done that are still new. */
+function finishCovered(store: Store, covers: readonly number[]): void {
+  store.transaction(db => {
+    for (const id of covers) {
+      const event = eventIn(db, id);
+      if (event?.state === 'new' && (event.kind === 'approval' || event.kind === 'triggered')) finishEventIn(db, id);
+    }
+  });
+}
+
 /**
  * What a fix run that is continued was started for: its event, and the reviews and comments it covered then, which are
  * those done after the event of the fix run before it. The store does not link covered events to their run.
@@ -361,7 +457,7 @@ function coveredBy(store: Store, ticket: Ref, run: RunRecord): RecordedEvent[] {
       .query<{ event: number | null }, [string, string, string, number]>(
         'SELECT max(event_id) AS event FROM run WHERE ticket_id = (SELECT id FROM ticket WHERE tracker = ? AND key = ?) AND workflow = ? AND event_id < ?'
       )
-      .get(ticket.tracker, ticket.key, REVIEW_FIX_WORKFLOW, event)?.event ?? 0
+      .get(ticket.tracker, ticket.key, run.workflow, event)?.event ?? 0
   );
   return eventsOf(store, ticket).filter(
     ({ id, kind, state }) => id === event || (id > earlier && id < event && state === 'done' && (kind === 'review' || kind === 'comment'))
@@ -369,22 +465,32 @@ function coveredBy(store: Store, ticket: Ref, run: RunRecord): RecordedEvent[] {
 }
 
 /**
- * The closes without a merge and the drafts marked ready of the ticket's latest pull request, with every other event
- * (`current`), apart from those of an earlier pull request (`stale`), which must not start a ticket over that has a new one.
+ * The closes without a merge and the drafts marked ready of the ticket's latest code pull request, or in `spec-approval`
+ * of its spec pull request, with every other event (`current`), apart from those of an earlier pull request (`stale`),
+ * which must not start a ticket over that has a new one. In `build` and `review` the merge, close, `ready` and
+ * approvals of the spec pull request are stale too: it was closed for the code pull request, and says nothing of it.
  */
-function ofLatestPull(store: Store, ticket: Ref, events: RecordedEvent[]): { current: RecordedEvent[]; stale: RecordedEvent[] } {
-  const pull = threadsOf(store, ticket).filter(({ kind }) => kind === 'pull-request').at(-1)?.key;
-  const isStale = ({ kind, thread }: RecordedEvent) => (kind === 'closed' || kind === 'ready') && thread !== pull;
+function ofLatestPull(store: Store, ticket: Ref, events: RecordedEvent[], stage: Stage | undefined, spec: SpecRecord | undefined): { current: RecordedEvent[]; stale: RecordedEvent[] } {
+  const pull = threadsOf(store, ticket).filter(({ kind, key }) => kind === 'pull-request' && key !== spec?.thread).at(-1)?.key;
+  const isLatest = (event: RecordedEvent) => (stage === 'spec-approval' ? isOfSpec(spec, event) : event.thread === pull);
+  const isStale = (event: RecordedEvent) =>
+    isOfSpec(spec, event) && stage !== 'spec-approval'
+      ? event.kind === 'merged' || event.kind === 'closed' || event.kind === 'ready' || event.kind === 'approval'
+      : (event.kind === 'closed' || event.kind === 'ready') && !isLatest(event);
   return { current: events.filter(event => !isStale(event)), stale: events.filter(isStale) };
 }
 
-/** The close stage's row: a merge or a close of the issue ends a ticket at work, a pull request closed without a merge in `build` or `review` starts it over. */
-function closingStep(stage: Stage | undefined, events: RecordedEvent[]): Step | undefined {
+/**
+ * The close stage's row: a merge of a pull request that is not the spec's, or a close of the issue, ends a ticket at
+ * work. A code pull request closed without a merge in `build` or `review`, or the spec pull request in `spec-approval`,
+ * starts it over.
+ */
+function closingStep(stage: Stage | undefined, events: RecordedEvent[], spec: SpecRecord | undefined): Step | undefined {
   if (stage === undefined) return undefined;
-  const closes = events.filter(({ kind }) => kind === 'merged' || kind === 'ticket-closed' || kind === 'closed');
+  const closes = events.filter(event => (event.kind === 'merged' && !isOfSpec(spec, event)) || event.kind === 'ticket-closed' || event.kind === 'closed');
   if (ENDING.includes(stage) && endsTicket(closes)) return { kind: 'end', events: closes };
   const closed = closedWithoutMerge(closes);
-  if (closed !== undefined && STARTING_OVER.includes(stage)) return { kind: 'over', event: closed };
+  if (closed !== undefined && STARTING_OVER.includes(stage) && (stage !== 'spec-approval' || isOfSpec(spec, closed))) return { kind: 'over', event: closed };
   return undefined;
 }
 

@@ -206,6 +206,14 @@ export class GitHub {
     }
   }
 
+  /** GitHub's time now, in the form of its own times: of its answer to a read of the repo. */
+  async time(): Promise<string> {
+    const { headers } = await this.call('GET', '', { what: `Reading GitHub's time with ${this.options.repo}`, right: 'Contents: read' });
+    const { answeredAt } = answered(headers);
+    if (answeredAt === undefined) throw unreadable('Reading GitHub\'s time');
+    return answeredAt;
+  }
+
   /** The open pull request from a branch of the repo, if there is one. */
   async openPullRequest(branch: string, base: string): Promise<PullRequest | undefined> {
     const query = new URLSearchParams({ state: 'open', head: `${this.owner}:${branch}`, base });

@@ -2,6 +2,7 @@
 import { expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
 import { commentFingerprint, GitHub, type GitHubError } from '../src/github/api.ts';
+import { headOf } from '../src/poller/items.ts';
 import type { Tokens } from '../src/github/token.ts';
 import { Git, initRepo } from '../src/git.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
@@ -165,6 +166,42 @@ export function describeGitHub(place: () => GitHubPlace): void {
     expect(await gitHub().deleteBranch(branch)).toEqual({ result: 'gone' });
     expect(await gitHub().deleteBranch(`${branch}-never-made`)).toEqual({ result: 'gone' });
   }));
+
+  // A story's spec pull request: change story-and-spec-pr, design decisions 3 to 5.
+  test('a draft from a second branch of commits the first never had: found by that branch, labelled and commented as approved with the head the poller reads, then closed', async () => {
+    const branch = `wozka/contract-${randomBytes(4).toString('hex')}`;
+    const spec = `${branch}-spec`;
+    try {
+      const { main, withFile, commit, push } = await cloned(place());
+      const one = await withFile('start', 'contract.txt', 'one\n');
+      // Only the second branch gets the commits; the first is never pushed.
+      expect((await push(one, spec)).stdout).toContain('[new branch]');
+      const made = await gitHub().createPullRequest({ branch: spec, base: main, title: Outgoing.title('Contract: spec'), text: Outgoing.comment('For a test.', place().repo), draft: true });
+      expect(await gitHub().openPullRequest(spec, main)).toEqual({ ...made, answeredAt: expect.any(String) });
+      expect(await gitHub().openPullRequest(branch, main)).toBeUndefined();
+      const read = await gitHub().pullRequest(made.number);
+      expect(read).toMatchObject({ draft: true, state: 'open', head: { ref: spec, sha: one } });
+
+      await place().acts.label(made.number, 'wozka-contract');
+      const approved = await place().acts.comment(made.number, 'approved');
+      const events = await waitForList(gitHub(), '/issues/events?per_page=100', items => items.some(item => item.issue?.number === made.number && item.event === 'labeled'));
+      expect(events.find(item => item.issue?.number === made.number && item.event === 'labeled')).toMatchObject({ label: { name: 'wozka-contract' }, issue: { pull_request: expect.anything() } });
+      const comments = await waitForList(gitHub(), `/issues/${made.number}/comments?per_page=100`, items => items.some(item => item.id === approved));
+      expect(comments.find(item => item.id === approved)).toMatchObject({ body: 'approved' });
+      // The poller reads the head when it reads the approval: a commit pushed before that is what it names.
+      const two = await commit(one, 'two');
+      expect((await push(two, spec)).code).toBe(0);
+      let head = '';
+      for (const until = Date.now() + 60_000; head !== two && Date.now() < until; await Bun.sleep(1000)) head = headOf(await gitHub().pullRequest(made.number));
+      expect(head).toBe(two);
+
+      expect(await gitHub().closePullRequest(made.number)).toBe('closed');
+      expect(await gitHub().pullRequest(made.number)).toMatchObject({ state: 'closed', merged: false, draft: true });
+      expect(await gitHub().openPullRequest(spec, main)).toBeUndefined();
+    } finally {
+      await place().clean([spec, branch]);
+    }
+  });
 
   test('GET /user, /users and the rights: the owner of the token is found by login with the same id', async () => {
     const owner = await gitHub().tokenOwner();

@@ -549,7 +549,7 @@ describe('a triage start', () => {
     });
     expect(result).toMatchObject({ started: true, run: { state: 'succeeded', workflow: 'triage', routedTo: 'build', routedBy: 'triage' } });
     // The developer's build, and the factory's own workflows.
-    expect(source).toBe('bugfix.yaml,build.yaml,review-fix.yaml,triage.yaml,trivial.yaml');
+    expect(source).toBe('bugfix.yaml,build.yaml,review-fix.yaml,spec-fix.yaml,story-build.yaml,story.yaml,triage.yaml,trivial.yaml');
     expect(readFileSync(at.mark('input'), 'utf8')).toBe('{"title":"Other"}');
     expect(answer).toBe('{"workflow":"build","why":"why.md"}\n');
     // The copy: the repo's files, and no .git.

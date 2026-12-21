@@ -12,6 +12,7 @@ import { findWorktree } from '../src/state/worktrees.ts';
 import { Clone } from '../src/worktree/clone.ts';
 import { commitWorktree, type CommitStep } from '../src/worktree/commit.ts';
 import { pushWorktree } from '../src/worktree/push.ts';
+import { findSpec } from '../src/spec/records.ts';
 import { ensureWorktree, updateWorktree, type Wanted } from '../src/worktree/worktrees.ts';
 import { AUTHOR, commitRaw, newUpstream } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
@@ -480,6 +481,90 @@ describe('secrets in a commit', () => {
     at.write({ 'a.txt': 'x' });
     expect(await at.commit('Work', secret(VALUE))).toMatchObject({ result: 'committed' });
     expect(await at.push(secret(VALUE))).toMatchObject({ result: 'pushed' });
+  });
+});
+
+describe('the spec branch', () => {
+  const SPEC = `${BRANCH}-spec`;
+  const pushSpec = (at: Awaited<ReturnType<typeof factory>>) => pushWorktree(at.options, TICKET, [], { spec: true });
+  const CHANGE = { 'openspec/changes/add-order-export/proposal.md': '## Why\n', 'openspec/changes/add-order-export/specs/export/spec.md': '## ADDED Requirements\n' };
+
+  test('first spec push: only the spec branch is on GitHub, and the change and the commit are recorded as the factory\'s', async () => {
+    const at = await factory({ 'openspec/config.yaml': 'schema: spec-driven\n' });
+    at.write(CHANGE);
+    await at.commit('Propose the export of orders');
+    expect(await pushSpec(at)).toEqual({ result: 'pushed', commit: await at.head(), change: 'add-order-export' });
+    expect(await at.onGitHub()).toEqual([`refs/heads/${SPEC} ${await at.head()}`]);
+    expect(findSpec(at.options.store, TICKET)).toEqual({ repo: REPO, branch: SPEC, ownBranch: true, pushedCommit: await at.head(), change: 'add-order-export', closed: false });
+    // A revision: pushed and recorded, still the factory's branch.
+    at.write({ 'openspec/changes/add-order-export/proposal.md': '## Why\n\nA date filter.\n' });
+    await at.commit('Add a date filter');
+    expect(await pushSpec(at)).toMatchObject({ result: 'pushed', change: 'add-order-export' });
+    expect(await pushSpec(at)).toMatchObject({ result: 'current', change: 'add-order-export' });
+    expect(findSpec(at.options.store, TICKET)).toMatchObject({ ownBranch: true, pushedCommit: await at.head() });
+  });
+
+  test('with the setup of OpenSpec in a commit before: the setup\'s archive folder is no change', async () => {
+    const at = await factory();
+    at.write({ 'openspec/config.yaml': 'schema: spec-driven\n', 'openspec/changes/archive/.gitkeep': '', 'openspec/specs/.gitkeep': '' });
+    await at.commit("Set up OpenSpec for the factory's stories");
+    at.write(CHANGE);
+    await at.commit('Propose');
+    expect(await pushSpec(at)).toMatchObject({ result: 'pushed', change: 'add-order-export' });
+  });
+
+  test('a change that the base branch has already is not the ticket\'s', async () => {
+    const at = await factory({ 'openspec/changes/other/proposal.md': 'x\n', 'openspec/changes/archive/2026-01-01-old/proposal.md': 'x\n' });
+    at.write(CHANGE);
+    await at.commit('Propose');
+    expect(await pushSpec(at)).toMatchObject({ change: 'add-order-export' });
+  });
+
+  test('escape: a spec branch of someone else is not overwritten and not recorded as the factory\'s', async () => {
+    const at = await factory();
+    at.write(CHANGE);
+    await at.commit('Propose');
+    const theirs = (await at.gitHub.git.text(['commit-tree', 'refs/heads/main^{tree}', '-p', 'refs/heads/main', '-m', 'theirs'], { author: AUTHOR })).trim();
+    await at.gitHub.git.text(['update-ref', `refs/heads/${SPEC}`, theirs]);
+    expect(await pushSpec(at)).toMatchObject({ result: 'moved' });
+    expect(await at.onGitHub()).toEqual([`refs/heads/${SPEC} ${theirs}`]);
+    expect(findSpec(at.options.store, TICKET)).toEqual({ repo: REPO, branch: SPEC, ownBranch: false, closed: false });
+  });
+
+  test('control: without that commit on GitHub, the push succeeds and the branch is the factory\'s', async () => {
+    const at = await factory();
+    at.write(CHANGE);
+    await at.commit('Propose');
+    expect(await pushSpec(at)).toMatchObject({ result: 'pushed' });
+    expect(findSpec(at.options.store, TICKET)).toMatchObject({ ownBranch: true, pushedCommit: await at.head() });
+  });
+
+  test('no change, or two: nothing is sent and nothing recorded', async () => {
+    const at = await factory();
+    at.write({ 'README.md': 'changed\n' });
+    await at.commit('No spec');
+    expect(await messageOf(pushSpec(at))).toBe('The spec has to add exactly one OpenSpec change under openspec/changes/, and adds none. Nothing was pushed.');
+    at.write({ ...CHANGE, 'openspec/changes/add-order-import/proposal.md': 'x\n' });
+    await at.commit('Two');
+    expect(await messageOf(pushSpec(at))).toContain('and adds add-order-export, add-order-import');
+    expect(await at.onGitHub()).toEqual([]);
+    expect(findSpec(at.options.store, TICKET)).toBeUndefined();
+  });
+
+  test('a change name with .. or a leading dot, a link and a file in the place of a change are refused', async () => {
+    for (const files of [{ 'openspec/changes/a..b/proposal.md': 'x' }, { 'openspec/changes/.hidden/proposal.md': 'x' }, { 'openspec/changes/notes.md': 'x' }]) {
+      const at = await factory();
+      at.write({ ...CHANGE, ...files });
+      await at.commit('Propose');
+      expect(await messageOf(pushSpec(at))).toContain('the spec adds what is no OpenSpec change');
+      expect(await at.onGitHub()).toEqual([]);
+    }
+    const at = await factory();
+    at.write(CHANGE);
+    symlinkSync('add-order-export', join(at.folder, 'openspec/changes/linked'));
+    await at.commit('Propose');
+    expect(await messageOf(pushSpec(at))).toBe('Under openspec/changes/, the spec adds what is no OpenSpec change: linked. Only a folder with a plain name is one. Nothing was pushed.');
+    expect(await at.onGitHub()).toEqual([]);
   });
 });
 

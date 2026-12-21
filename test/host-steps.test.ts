@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
 import { commentFingerprint } from '../src/github/api.ts';
 import { NotApproved } from '../src/guard/guard.ts';
-import { commitWork, type HostStepOptions, openPullRequest, postComment, postOnIssue, postReplies, pushWork, updateWork } from '../src/host-steps/host-steps.ts';
+import { checkOpenSpec, closeSpec, commitWork, type HostStepOptions, openPullRequest, postComment, postOnIssue, postReplies, pushWork, updateWork } from '../src/host-steps/host-steps.ts';
 import { recordPath, type ThreadRecord, type VouchedReviewComment } from '../src/poller/thread.ts';
 import { isOwnIn } from '../src/state/comments.ts';
 import { readAgentFile } from '../src/outgoing/agent-file.ts';
@@ -12,7 +12,8 @@ import { endTicket, openTriage, withWork } from '../src/sandbox/ticket-sandbox.t
 import { isOwnComment } from '../src/state/comments.ts';
 import { findThread, threadsOf } from '../src/state/threads.ts';
 import { recordRunIn } from '../src/state/runs.ts';
-import { moveTicket, recordTicket } from '../src/state/tickets.ts';
+import { findTicket, moveTicket, recordTicket } from '../src/state/tickets.ts';
+import { findSpec } from '../src/spec/records.ts';
 import { GitHub } from '../src/github/api.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { AUTHOR, commit as commitUpstream } from './git-repos.ts';
@@ -232,6 +233,58 @@ describe('a commit', () => {
   });
 });
 
+describe('a commit with a fixed message', () => {
+  const SETUP = "Set up OpenSpec for the factory's stories";
+
+  test('the setup of OpenSpec: exactly that message, and a commit.md the agent left is not used', async () => {
+    const made = await ticket();
+    made.write({ 'openspec/config.yaml': 'schema: spec-driven\n' });
+    const left = made.text('commit.md', 'Something else entirely');
+    expect(await commitWork(made.options, TICKET, { author: AUTHOR, message: SETUP })).toMatchObject({ result: 'committed' });
+    expect(await made.at.git().text(['log', '-1', '--format=%B'])).toBe(`${SETUP}\n\n`);
+    expect((await made.at.git().text(['show', '--format=', '--name-only', 'HEAD'])).trim()).toBe('openspec/config.yaml');
+    expect(readFileSync(join(made.folder, left), 'utf8')).toBe('Something else entirely');
+    // Repeated, or with nothing set up: nothing to commit.
+    expect(await commitWork(made.options, TICKET, { author: AUTHOR, message: SETUP })).toEqual({ result: 'nothing' });
+  });
+
+  test('follows the same rules as any commit', async () => {
+    const made = await ticket({ secrets: { TEST_DB: 'made-up-value' } });
+    made.write({ '.github/workflows/test.yml': 'on: push\n' });
+    expect(await messageOf(commitWork(made.options, TICKET, { author: AUTHOR, message: SETUP }))).toContain('.github/workflows/test.yml');
+    rmSync(join(made.folder, '.github'), { recursive: true });
+    made.write({ 'a.txt': 'a' });
+    expect(await messageOf(commitWork(made.options, TICKET, { author: AUTHOR, message: 'Use made-up-value' }))).toContain('the secret TEST_DB is in The message of the workflow');
+    expect(await messageOf(commitWork(made.options, TICKET, { author: AUTHOR, message: ' ' }))).toContain('The message of the commit is empty');
+    expect(await messageOf(commitWork(made.options, TICKET, { author: AUTHOR, message: SETUP, text: made.text('commit.md', 'x') }))).toContain('not from both or neither');
+    expect(await made.log()).toEqual(FIRST);
+  });
+});
+
+describe('the check whether OpenSpec is set up', () => {
+  test('a real folder is set up, and none is missing', async () => {
+    const made = await ticket();
+    expect(await checkOpenSpec(made.options, TICKET)).toEqual({ result: 'missing' });
+    made.write({ 'openspec/config.yaml': 'schema: spec-driven\n' });
+    expect(await checkOpenSpec(made.options, TICKET)).toEqual({ result: 'set-up' });
+  });
+
+  test('escape: a link in its place fails and names the link, and nothing of the folder it leads to is read', async () => {
+    const made = await ticket();
+    const developers = tempDir();
+    writeFileSync(join(developers, 'config.yaml'), 'mine\n');
+    symlinkSync(developers, join(made.folder, 'openspec'));
+    expect(await messageOf(checkOpenSpec(made.options, TICKET))).toContain('openspec in the worktree is a link');
+    rmSync(join(made.folder, 'openspec'));
+    writeFileSync(join(made.folder, 'openspec'), 'a file');
+    expect(await messageOf(checkOpenSpec(made.options, TICKET))).toContain('openspec in the worktree is no folder');
+    // Control: a real folder in its place is set up.
+    rmSync(join(made.folder, 'openspec'));
+    mkdirSync(join(made.folder, 'openspec'));
+    expect(await checkOpenSpec(made.options, TICKET)).toEqual({ result: 'set-up' });
+  });
+});
+
 describe('a push', () => {
   test('without a token it is refused before it connects, with the command', async () => {
     const made = await ticket();
@@ -350,6 +403,211 @@ describe('a pull request', () => {
     expect(made.gitHub.comments).toEqual([]);
     expect(await postComment(made.options, jira, { text: '.wozka/out/k.md', on: 'pull request' })).toEqual({ id: 'comment-5001' });
     expect(made.gitHub.comments[0]!.number).toBe(101);
+  });
+});
+
+describe('the spec pull request', () => {
+  const CHANGE = { 'openspec/changes/add-order-export/proposal.md': '## Why\n' };
+  const SPEC_TEXT = 'Export orders\n\n## Summary\n\nOrders can be exported.\n\nCloses #12\n';
+  const FOOTER = '\n\n---\n\nThis pull request was opened by the Willy Wozka software factory.\n\nFor #12. This pull request holds only the spec. ' +
+    'To start the build, add the label `approved` or comment `approved`. To ask for changes, comment here. The factory closes it without a merge once the code pull request is open.';
+  const openSpec = (made: TicketAtGitHub, text: string, then = 'story-build') => openPullRequest(made.options, TICKET, { text, spec: true, then });
+  /** A ticket in `spec` whose spec branch is on GitHub. */
+  async function specPushed() {
+    const made = await ticket();
+    moveTicket(made.options.store, TICKET, 'triage', 'spec');
+    made.write(CHANGE);
+    await commit(made, made.text('commit.md', 'Propose the export of orders'));
+    expect(await pushWork(made.options, TICKET, { spec: true })).toMatchObject({ result: 'pushed', change: 'add-order-export' });
+    return made;
+  }
+
+  test('a push of the spec records GitHub\'s time after it, and a repeated push of the same commit keeps it', async () => {
+    const made = await specPushed();
+    const at = findSpec(made.options.store, TICKET)?.pushedAt;
+    expect(at).toBe(made.gitHub.now());
+    made.gitHub.clockTo(Date.parse(at!) + 60_000);
+    expect(await pushWork(made.options, TICKET, { spec: true })).toMatchObject({ result: 'current' });
+    expect(findSpec(made.options.store, TICKET)?.pushedAt).toBe(at);
+  });
+
+  test('is a draft from the spec branch that links its ticket without closing it, and moves the ticket to spec-approval', async () => {
+    const made = await specPushed();
+    expect(await openSpec(made, made.text('spec-pull-request.md', SPEC_TEXT))).toEqual({ number: 101, url: `https://${REPO}/pull/101`, created: true });
+    const [pull] = made.gitHub.pulls;
+    expect(pull).toMatchObject({ number: 101, title: 'Export orders', head: `${made.branch}-spec`, base: 'main', draft: true, state: 'open' });
+    expect(pull!.body).toEndWith(FOOTER);
+    expect(pull!.body).toStartWith('## Summary\n\nOrders can be exported.');
+    // The agent's closing words are broken: a merge of it closes no issue.
+    expect(pull!.body.match(/closes #\d+/gi)).toBeNull();
+    expect(findTicket(made.options.store, TICKET)!.stage).toBe('spec-approval');
+    expect(findSpec(made.options.store, TICKET)).toMatchObject({ thread: '101', thenWorkflow: 'story-build', change: 'add-order-export' });
+    expect(findThread(made.options.store, { tracker: REPO, key: '101' })).toMatchObject({ kind: 'pull-request', open: true, ticket: { ...TICKET } });
+    // The ticket's own branch never went to GitHub.
+    expect(made.gitHub.pulls).toHaveLength(1);
+  });
+
+  test('repeated in spec-approval: the one it recorded is found, and the ticket stays', async () => {
+    const made = await specPushed();
+    await openSpec(made, made.text('spec-pull-request.md', SPEC_TEXT));
+    expect(await openSpec(made, made.text('spec-pull-request.md', 'Other'))).toMatchObject({ number: 101, created: false });
+    expect(made.gitHub.pulls).toHaveLength(1);
+    expect(findTicket(made.options.store, TICKET)!.stage).toBe('spec-approval');
+  });
+
+  test('killed after GitHub opened it: the repeated step finds it, records it and moves the ticket', async () => {
+    const made = await specPushed();
+    await new GitHub({ repo: REPO, tokens: async () => TOKEN, address: made.gitHub.address })
+      .createPullRequest({ branch: `${made.branch}-spec`, base: 'main', title: Outgoing.title('Export orders'), text: Outgoing.specPullRequest('Text', REPO, TICKET, 'approved'), draft: true });
+    expect(await openSpec(made, made.text('spec-pull-request.md', SPEC_TEXT))).toMatchObject({ number: 101, created: false });
+    expect(made.gitHub.pulls).toHaveLength(1);
+    expect(findTicket(made.options.store, TICKET)!.stage).toBe('spec-approval');
+    expect(findSpec(made.options.store, TICKET)).toMatchObject({ thread: '101', thenWorkflow: 'story-build' });
+  });
+
+  test('not pushed, in another stage, or without a plain workflow: none is opened and nothing recorded', async () => {
+    const made = await ticket();
+    moveTicket(made.options.store, TICKET, 'triage', 'spec');
+    const name = made.text('spec-pull-request.md', SPEC_TEXT);
+    expect(await messageOf(openSpec(made, name))).toContain('has not pushed the spec');
+    made.write(CHANGE);
+    await commit(made, made.text('commit.md', 'Propose'));
+    await pushWork(made.options, TICKET, { spec: true });
+    moveTicket(made.options.store, TICKET, 'spec', 'build');
+    expect(await messageOf(openSpec(made, name))).toContain('is in build, and a spec pull request is opened only in spec');
+    moveTicket(made.options.store, TICKET, 'build', 'spec');
+    expect(await messageOf(openSpec(made, name, '../story-build'))).toContain('is no workflow');
+    expect(await messageOf(openPullRequest(made.options, TICKET, { text: name, spec: true }))).toContain('needs the workflow its approval starts');
+    expect(made.gitHub.pulls).toEqual([]);
+    expect(findSpec(made.options.store, TICKET)).not.toHaveProperty('thread');
+    expect(existsSync(join(made.folder, name))).toBe(true);
+    // A spec pull request someone else opened from that branch is not taken for the ticket's in another stage.
+    moveTicket(made.options.store, TICKET, 'spec', 'review');
+    await new GitHub({ repo: REPO, tokens: async () => TOKEN, address: made.gitHub.address })
+      .createPullRequest({ branch: `${made.branch}-spec`, base: 'main', title: Outgoing.title('Theirs'), text: Outgoing.comment('x', REPO), draft: true });
+    expect(await messageOf(openSpec(made, name))).toContain('is in review');
+    expect(findSpec(made.options.store, TICKET)).not.toHaveProperty('thread');
+  });
+
+  test('the code pull request links its spec, besides the mark and the link that closes the issue', async () => {
+    const made = await specPushed();
+    await openSpec(made, made.text('spec-pull-request.md', SPEC_TEXT));
+    moveTicket(made.options.store, TICKET, 'spec-approval', 'build');
+    made.write({ 'src/export.ts': 'export\n' });
+    await commit(made, made.text('commit.md', 'Export orders'));
+    await pushWork(made.options, TICKET);
+    await openPullRequest(made.options, TICKET, { text: made.text('pull-request.md', 'Export orders\n\nIt works.\n\nSpec: #77') });
+    const code = made.gitHub.pulls[1]!;
+    expect(code).toMatchObject({ number: 102, head: made.branch, draft: false });
+    expect(code.body).toEndWith('This pull request was opened by the Willy Wozka software factory.\n\nCloses #12\n\nSpec: #101');
+    expect(findTicket(made.options.store, TICKET)!.stage).toBe('review');
+  });
+});
+
+describe('the spec pull request once the code pull request exists', () => {
+  /** A ticket in `review` with spec pull request 101 and code pull request 102. */
+  async function built() {
+    const made = await ticket();
+    moveTicket(made.options.store, TICKET, 'triage', 'spec');
+    made.write({ 'openspec/changes/add-order-export/proposal.md': '## Why\n' });
+    await commit(made, made.text('commit.md', 'Propose'));
+    await pushWork(made.options, TICKET, { spec: true });
+    await openPullRequest(made.options, TICKET, { text: made.text('s.md', 'Export orders'), spec: true, then: 'story-build' });
+    moveTicket(made.options.store, TICKET, 'spec-approval', 'build');
+    made.write({ 'src/export.ts': 'export\n' });
+    await commit(made, made.text('commit.md', 'Export orders'));
+    await pushWork(made.options, TICKET);
+    await openPullRequest(made.options, TICKET, { text: made.text('p.md', 'Export orders') });
+    return made;
+  }
+  const onSpec = (made: TicketAtGitHub) => made.gitHub.comments.filter(({ number }) => number === 101).map(({ body }) => body);
+
+  test('gets one comment that links the code pull request, and is closed without a merge', async () => {
+    const made = await built();
+    expect(await closeSpec(made.options, TICKET)).toEqual({ result: 'closed' });
+    expect(onSpec(made)).toEqual([expect.stringMatching(new RegExp(`^The build is in \\[https://${REPO}/pull/102\\]\\(<https://${REPO}/pull/102>\\)\\. This spec pull request is closed without a merge, as the factory does with every spec it has built\\.$`))]);
+    expect(made.gitHub.pulls[0]).toMatchObject({ number: 101, state: 'closed', merged: false });
+    expect(made.gitHub.pulls[1]).toMatchObject({ number: 102, state: 'open' });
+    expect(findSpec(made.options.store, TICKET)).toMatchObject({ closed: true });
+    // Repeated: nothing more.
+    expect(await closeSpec(made.options, TICKET)).toEqual({ result: 'nothing' });
+    expect(onSpec(made)).toHaveLength(1);
+  });
+
+  test('repeated after a kill between the comment and the close: no second comment, and it is closed', async () => {
+    const made = await built();
+    made.gitHub.intercept = request => (request.method === 'PATCH' && request.url.endsWith('/pulls/101') ? new Response('{}', { status: 500 }) : undefined);
+    expect(await messageOf(closeSpec(made.options, TICKET))).not.toBe('');
+    expect(made.gitHub.pulls[0]!.state).toBe('open');
+    made.gitHub.intercept = undefined;
+    expect(await closeSpec(made.options, TICKET)).toEqual({ result: 'closed' });
+    expect(onSpec(made)).toHaveLength(1);
+    expect(made.gitHub.pulls[0]!.state).toBe('closed');
+  });
+
+  test('closed already on GitHub: the step succeeds and posts nothing', async () => {
+    const made = await built();
+    made.gitHub.pulls[0]!.state = 'closed';
+    expect(await closeSpec(made.options, TICKET)).toEqual({ result: 'nothing' });
+    expect(onSpec(made)).toEqual([]);
+    expect(findSpec(made.options.store, TICKET)).toMatchObject({ closed: true });
+  });
+
+  test('before the code pull request: the step fails and the spec pull request stays open', async () => {
+    const made = await ticket();
+    moveTicket(made.options.store, TICKET, 'triage', 'spec');
+    made.write({ 'openspec/changes/add-order-export/proposal.md': '## Why\n' });
+    await commit(made, made.text('commit.md', 'Propose'));
+    await pushWork(made.options, TICKET, { spec: true });
+    await openPullRequest(made.options, TICKET, { text: made.text('s.md', 'Export orders'), spec: true, then: 'story-build' });
+    expect(await messageOf(closeSpec(made.options, TICKET))).toContain('has no code pull request recorded, so its spec pull request #101 stays open');
+    expect(made.gitHub.pulls[0]!.state).toBe('open');
+    expect(made.gitHub.comments).toEqual([]);
+  });
+
+  test('a ticket without a spec: nothing', async () => {
+    const made = await pushed();
+    await openPullRequest(made.options, TICKET, { text: made.text('p.md', 'One') });
+    expect(await closeSpec(made.options, TICKET)).toEqual({ result: 'nothing' });
+    expect(made.gitHub.comments).toEqual([]);
+  });
+
+  describe('replies on the spec pull request', () => {
+    /** The vouched record as the poller writes it, with the review comments of both pull requests. */
+    const vouch = (made: TicketAtGitHub) => {
+      const reviewComments: VouchedReviewComment[] = made.gitHub.reviewComments.map(comment => ({
+        thread: comment.number, id: comment.id, review: comment.review, inReplyTo: comment.in_reply_to_id ?? null, path: comment.path, line: comment.line, by: { id: comment.user.id, login: comment.user.login },
+        from: 'person', createdAt: comment.created_at, updatedAt: comment.updated_at, text: comment.body,
+      }));
+      const path = recordPath(made.options, TICKET);
+      mkdirSync(join(path, '..'), { recursive: true });
+      const record: ThreadRecord = {
+        version: 1, ticket: TICKET, takenAt: new Date().toISOString(), action: { key: 'review-1', kind: 'review', by: null, at: '2026-01-01T00:00:00Z' }, title: 'Cart', text: '', comments: [], heldBack: [], reviews: [], reviewComments,
+      };
+      writeFileSync(path, JSON.stringify(record));
+    };
+
+    test('escape: a reply to a review comment of the code pull request posts nothing; control: one of the spec pull request is posted', async () => {
+      const made = await built();
+      await made.gitHub.act.review(101, 'bob', 'COMMENTED', { body: 'On the spec', comments: [{ path: 'openspec/changes/add-order-export/proposal.md', line: 1, body: 'A date filter?' }] });
+      await made.gitHub.act.review(102, 'bob', 'COMMENTED', { body: 'On the code', comments: [{ path: 'src/export.ts', line: 1, body: 'Rename it' }] });
+      vouch(made);
+      const [ofSpec, ofCode] = made.gitHub.reviewComments.map(({ id }) => id);
+      const replies = (to: number) => made.text('replies.json', JSON.stringify({ replies: [{ to, text: 'Answered' }] }));
+      const before = made.gitHub.reviewComments.length;
+      expect(await messageOf(postReplies(made.options, TICKET, { text: replies(ofCode!), spec: true }))).toContain(`that the factory may not reply to: ${ofCode}`);
+      expect(made.gitHub.reviewComments).toHaveLength(before);
+      // Control.
+      expect(await postReplies(made.options, TICKET, { text: replies(ofSpec!), spec: true })).toMatchObject({ posted: [expect.stringMatching(/^review-comment-/)] });
+      expect(made.gitHub.reviewComments.at(-1)).toMatchObject({ number: 101, in_reply_to_id: ofSpec, body: 'Answered' });
+    });
+
+    test('without an open spec pull request nothing is posted', async () => {
+      const made = await pushed();
+      await openPullRequest(made.options, TICKET, { text: made.text('p.md', 'One') });
+      expect(await messageOf(postReplies(made.options, TICKET, { text: made.text('replies.json', '{"replies": [], "answer": "Hi"}'), spec: true }))).toContain('has no open spec pull request');
+      expect(made.gitHub.comments).toEqual([]);
+    });
   });
 });
 
@@ -735,6 +993,34 @@ describe('the command', () => {
     expect(made.gitHub.pulls[0]!.draft).toBe(true);
   });
 
+  test('the check whether OpenSpec is set up prints a word, and a commit takes a fixed message', async () => {
+    const made = await ticket();
+    expect(await run(made, ['openspec-check'])).toMatchObject({ code: 0, stdout: 'missing\n' });
+    made.write({ 'openspec/config.yaml': 'schema: spec-driven\n' });
+    expect(await run(made, ['openspec-check'])).toMatchObject({ code: 0, stdout: 'set-up\n' });
+    expect(await run(made, ['commit', '--message', "Set up OpenSpec for the factory's stories"])).toMatchObject({ code: 0 });
+    expect(await made.at.git().text(['log', '-1', '--format=%s'])).toBe("Set up OpenSpec for the factory's stories\n");
+  });
+
+  test('the steps of a story: push and pull request for the spec, and the close of the spec pull request', async () => {
+    const made = await ticket();
+    moveTicket(made.options.store, TICKET, 'triage', 'spec');
+    made.write({ 'openspec/changes/add-order-export/proposal.md': '## Why\n' });
+    const step = async (...args: string[]) => {
+      const { code, stdout, stderr } = await run(made, args);
+      expect({ code, stderr }).toEqual({ code: 0, stderr: '' });
+      return JSON.parse(stdout);
+    };
+    await step('commit', '--text', made.text('commit.md', 'Propose'));
+    expect(await step('push', '--spec')).toMatchObject({ result: 'pushed', change: 'add-order-export' });
+    expect(await step('pull-request', '--spec', '--then', 'story-build', '--text', made.text('s.md', 'Export orders'))).toMatchObject({ number: 101, created: true });
+    expect(made.gitHub.pulls[0]).toMatchObject({ head: `${made.branch}-spec`, draft: true });
+    expect(findSpec(made.options.store, TICKET)).toMatchObject({ thenWorkflow: 'story-build' });
+    expect(await step('reply', '--spec', '--text', made.text('replies.json', '{"replies": [], "answer": "Changed."}'))).toMatchObject({ posted: ['comment-5001'] });
+    expect(made.gitHub.comments).toMatchObject([{ number: 101, body: 'Changed.' }]);
+    expect(await run(made, ['close-spec'])).toMatchObject({ code: 1, stderr: expect.stringContaining('has no code pull request recorded') });
+  });
+
   test('ends with 1 when it was refused, or when the branch has moved', async () => {
     const made = await pushed();
     made.write({ 'b.txt': 'b' });
@@ -751,7 +1037,9 @@ describe('the command', () => {
 
   test('ends with 2 when it was written wrongly', async () => {
     const made = await ticket();
-    for (const args of [[], ['merge'], ['constructor'], ['commit'], ['push', '--text', 'x'], ['commit', '--draft', '--text', 'x'], ['comment', '--text', 'x', '34'], ['comment', '--issue', '34'], ['pull-request', '--pull-request', '--text', 'x'], ['reply'], ['reply', '--pull-request', '--text', 'x']]) {
+    for (const args of [[], ['merge'], ['constructor'], ['commit'], ['push', '--text', 'x'], ['commit', '--draft', '--text', 'x'], ['comment', '--text', 'x', '34'], ['comment', '--issue', '34'], ['pull-request', '--pull-request', '--text', 'x'], ['reply'], ['reply', '--pull-request', '--text', 'x'], ['commit', '--text', 'x', '--message', 'y'], ['push', '--message', 'y'], ['openspec-check', '--text', 'x'],
+      ['pull-request', '--spec', '--text', 'x'], ['pull-request', '--then', 'story-build', '--text', 'x'], ['pull-request', '--spec', '--then', 'story-build', '--draft', '--text', 'x'],
+      ['close-spec', '--text', 'x'], ['push', '--then', 'x'], ['comment', '--spec', '--text', 'x']]) {
       expect(await run(made, args)).toMatchObject({ code: 2, stdout: '' });
     }
   });

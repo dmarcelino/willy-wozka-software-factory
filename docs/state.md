@@ -18,6 +18,18 @@ What the factory remembers between runs and restarts is in one SQLite file, `sta
 | `notices.ts` | What the factory told a ticket once: that text is held back, that the repo's files wait for an approval, that a run for work did not finish or was refused for files that wait for approval (the SHA-256 of the run's id), that a pull request was closed without a merge (`pull-request-closed`), that the closing comment was posted on a pull request (`closing-pull-request`), and that a `reply` step was counted (`replies`, the SHA-256 of its file). A kind and a SHA-256, never text. And routing a ticket |
 | `store.ts` | Opening the file, its form, and transactions |
 
+One more file is outside `src/state/`, beside the code that uses it: `src/spec/records.ts` holds the table `spec`, a story's spec pull request ([stories.md](stories.md)). One row per ticket:
+
+| Column | Holds |
+|---|---|
+| `repo`, `branch` | Where the spec branch is: the ticket's branch with `-spec` |
+| `own_branch` | 1 when GitHub had no branch of that name before the factory's first push to it. Only then may the close stage delete it |
+| `pushed_commit` | The last commit the factory pushed to the spec branch, or found there. A valid approval names it |
+| `change` | The folder name of the ticket's OpenSpec change, computed by the host from its own git at each push |
+| `thread` | The number of the spec pull request in `repo` |
+| `then_workflow` | The workflow a valid approval starts, as the workflow named it with `--then` |
+| `closed` | 1 once the factory closed the spec pull request, or the ticket started over |
+
 It does not hold text of tickets or comments, content of repos, or credentials. Keep it that way: record an id or a SHA-256. `assertSha256` refuses anything else.
 
 ## What to rely on
@@ -40,6 +52,7 @@ It does not hold text of tickets or comments, content of repos, or credentials. 
 - **A thread belongs to one ticket.** `recordThreadIn` refuses an issue or pull request of another ticket. The host step that opens a pull request records it.
 - **An approval stays until it is taken back.** `approve` adds one, and `revoke` takes back all of a repo. The content itself is not here but in the factory's clone of the repo: [sandboxes.md](sandboxes.md).
 - **A kind of event that a release does not know is an error that names it.** The review loop added `ready`; an older release refuses to read such an event (`test/state-store.test.ts`, "an event of a kind this version does not know is named"). It cannot meet one in practice: the same release added the step `own_branch`, so an older release refuses the whole store first (`test/worktree.test.ts`, "a store from before the factory knew whose branch it is").
+- **A spec record belongs to one attempt.** `beginSpecIn` records the spec branch before the factory's first push, with whether GitHub had it; an open record stays as it is, and a closed one of an earlier attempt is replaced. A commit, a change name that is not one plain folder name (no `/`, no `..`, no leading dot), a number or a workflow that is not a plain name is refused and not repeated. The step `spec` came after `own_branch`, so an older release refuses the store (`test/state-store.test.ts`, "the spec of a story").
 - **There is no backup.** A store that is gone becomes an empty one. A damaged one is an error that names the file, and nothing replaces it.
 
 Only the user's own account can read the file. A program that runs as the developer can change it, approvals included. They are not signed: the factory's program has no signature by which macOS could tell it from another, so such a program could probably read the key for that as well. This was not tried.

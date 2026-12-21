@@ -350,6 +350,8 @@ describe('updating and ending', () => {
 });
 
 const { web, mise } = await exampleTools();
+/** In the environment of every sandbox for work, which has the OpenSpec CLI. */
+const TELEMETRY = { OPENSPEC_TELEMETRY: '0' };
 
 describe('tools', () => {
   const FILES = { 'package.json': '{}', '.nvmrc': '20' };
@@ -377,7 +379,7 @@ describe('tools', () => {
     await at.open();
     expect(await shown(at, 'java')).toBe('zulu-21.32.17.0');
     expect(readFileSync(join(at.sbx.homeOf(at.name()), '.m2', 'settings.xml'), 'utf8')).toContain('<host>proxy.example.invalid</host><port>3128</port>');
-    await useSandbox(at.options, place(at), async ({ env }) => expect(env).toEqual({ JAVA_HOME: '/home/agent/.wozka/java' }));
+    await useSandbox(at.options, place(at), async ({ env }) => expect(env).toEqual({ JAVA_HOME: '/home/agent/.wozka/java', ...TELEMETRY }));
   });
 
   test('a version that does not exist: no sandbox, and the tool, the version and the file are named', async () => {
@@ -404,6 +406,57 @@ describe('tools', () => {
     const at = await withTools({ ...FILES, 'mise.toml': '[hooks]\npreinstall = "touch ran"\n' });
     await at.open();
     expect(existsSync(join(at.folder(), 'ran'))).toBe(false);
+  });
+
+  describe('the OpenSpec CLI', () => {
+    const policyHas = (at: TicketFactory, host: string) => Bun.spawnSync([at.sbx.program, 'policy', 'ls', at.name(), '--json']).stdout.toString().includes(`${host}:443`);
+
+    test('a Java repo: the CLI in the version of the release, with Node, and Java as before', async () => {
+      const at = await withTools({ 'pom.xml': '' });
+      await at.open();
+      expect(await shown(at, 'openspec')).toBe(pins.tools.openspec);
+      expect(await shown(at, 'node')).toBe(`v${pins.tools.node}`);
+      expect(await shown(at, 'java')).toStartWith('zulu-');
+      await useSandbox(at.options, place(at), async ({ env }) => expect(env).toMatchObject({ OPENSPEC_TELEMETRY: '0' }));
+    });
+
+    test('a Node repo with its own version: that Node, and the CLI with it', async () => {
+      const at = await withTools({ 'package.json': '{}', '.nvmrc': '20' });
+      await at.open();
+      expect(await shown(at, 'node')).toBe('v20');
+      expect(await shown(at, 'openspec')).toBe(pins.tools.openspec);
+    });
+
+    test('escape: the registry after the installation is closed for a repo whose stack did not open it', async () => {
+      const at = await withTools({ 'pom.xml': '' });
+      let during = false;
+      at.options.onStep = step => {
+        if (step === 'tools installed') during = policyHas(at, 'registry.npmjs.org');
+      };
+      await at.open();
+      // Control: during the installation, the registry is open.
+      expect(during).toBe(true);
+      expect(await openSites(at)).not.toContain('registry.npmjs.org');
+    });
+
+    test('a new release of the CLI gives a new sandbox for the same worktree', async () => {
+      const at = await withTools({ 'pom.xml': '' });
+      await at.open();
+      const name = at.name();
+      writeFileSync(join(at.folder(), 'work.ts'), 'work');
+      const pinned = pins.tools.openspec;
+      pins.tools.openspec = '99.0.1';
+      try {
+        // The stand-in for mise knows no version 99 of Node, and npm installs any.
+        await at.open();
+      } finally {
+        pins.tools.openspec = pinned;
+      }
+      expect(at.name()).not.toBe(name);
+      expect(await at.sbx.sandboxes()).toEqual([at.name()]);
+      expect(await shown(at, 'openspec')).toBe('99.0.1');
+      expect(readFileSync(join(at.folder(), 'work.ts'), 'utf8')).toBe('work');
+    });
   });
 
   test('another version on the base branch gives a new sandbox for the same worktree', async () => {
@@ -508,7 +561,7 @@ describe('secrets', () => {
   test('none is read or given unless the caller names it', async () => {
     const { at, asked } = await withSecrets();
     await at.open();
-    await useSandbox(at.options, place(at), async ({ env }) => expect(env).toEqual({}));
+    await useSandbox(at.options, place(at), async ({ env }) => expect(env).toEqual(TELEMETRY));
     expect(asked).toEqual([]);
   });
 
@@ -517,7 +570,7 @@ describe('secrets', () => {
     await at.open(TICKET, { secrets: WITH });
     expect(at.record()?.secrets).toEqual(WITH);
     await useSandbox(at.options, place(at), async ({ name, env }) => {
-      expect(env).toEqual({ DB_PASSWORD: 'made-up-db', NPM_TOKEN: expect.stringMatching(/^wozka-[0-9a-f]{32}$/) });
+      expect(env).toEqual({ DB_PASSWORD: 'made-up-db', NPM_TOKEN: expect.stringMatching(/^wozka-[0-9a-f]{32}$/), ...TELEMETRY });
       expect((await at.driver.exec(name, ['sh', '-c', 'echo "$DB_PASSWORD"'], { env })).stdout).toBe('made-up-db\n');
     });
     expect(await openSites(at)).toEqual(['api.anthropic.com', 'npm.acme.example']);
@@ -558,7 +611,7 @@ describe('secrets', () => {
     expect(await kept()).toBe(1);
     await at.open();
     expect(await kept()).toBe(0);
-    await useSandbox(at.options, place(at), async ({ env }) => expect(env).toEqual({}));
+    await useSandbox(at.options, place(at), async ({ env }) => expect(env).toEqual(TELEMETRY));
     await at.open(TICKET, { secrets: WITH });
     await at.end();
     expect(await kept()).toBe(0);
@@ -607,6 +660,15 @@ describe('triage', () => {
     await endTriage(at.options, TICKET);
     expect([left(at), await at.sbx.sandboxes(), at.record(TICKET, 'triage')]).toEqual([[], [], undefined]);
     await endTriage(at.options, TICKET);
+  });
+
+  test('has no OpenSpec CLI, and no site was opened for one', async () => {
+    const at = await ticketFactory({ files: { 'pom.xml': '' } });
+    await triage(at);
+    // Nothing was installed, and no list of sites but Claude's was set.
+    expect(at.sbx.calls().some(line => line.includes('Started by src/sandbox/toolchain.ts'))).toBe(false);
+    expect(at.sbx.calls().filter(call => call.startsWith('policy allow')).join('\n')).not.toContain('registry.npmjs.org');
+    expect(at.sbx.calls().filter(call => call.startsWith('policy allow')).join('\n')).not.toContain('nodejs.org');
   });
 
   test('the input is written with the sandbox stopped, and the answer of an earlier triage is gone', async () => {
@@ -728,7 +790,7 @@ describe('the sweeper', () => {
     await runSbx(at.sbx.program, ['rm', '--force', at.name()]);
     expect(await sweep(at.options)).toEqual({ done: [], failed: [] });
     expect(at.record()).toMatchObject({ state: 'making', secrets });
-    await useSandbox(at.options, place(at), async ({ env }) => expect(env).toEqual({ DB: 'made-up' }));
+    await useSandbox(at.options, place(at), async ({ env }) => expect(env).toEqual({ DB: 'made-up', ...TELEMETRY }));
   });
 
   test('when the state store was lost, removes every sandbox of this factory', async () => {

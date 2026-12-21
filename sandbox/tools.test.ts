@@ -91,3 +91,27 @@ test('Java: Maven, Gradle and their wrappers build and test', async () => {
   }, ['cdn.azul.com', 'archive.apache.org', 'mise-java.jdx.dev', 'registry.npmjs.org', 'github.com']);
   expect(said).toEqual({ versions: expect.stringMatching(/^version "21\..*\n\/home\/agent\/\.wozka\/java$/), maven: 'tested', gradle: 'tested', mvnw: 'tested', gradlew: 'tested' });
 });
+
+test('the OpenSpec CLI in a repo with no stack: installed from npm, then it works with every site closed, the registry too', async () => {
+  // The change a story's agent would propose, archive and leave in openspec/specs/.
+  const change = [
+    'mkdir -p openspec/changes/add-export/specs/export',
+    'printf "## Why\\n\\nOrders cannot be exported.\\n\\n## What Changes\\n\\n- An export of orders.\\n" > openspec/changes/add-export/proposal.md',
+    'printf "## ADDED Requirements\\n\\n### Requirement: Export\\nThe shop SHALL export orders as CSV.\\n\\n#### Scenario: Exported\\n- **WHEN** a person asks for the export\\n- **THEN** a CSV file is made\\n" > openspec/changes/add-export/specs/export/spec.md',
+    'printf "## 1. Export\\n\\n- [x] 1.1 Export orders\\n" > openspec/changes/add-export/tasks.md',
+  ].join('\n');
+  const said = await check({ 'README.md': 'A shop.\n' }, {
+    versions: 'openspec --version; node -v; echo "$OPENSPEC_TELEMETRY"',
+    // Nothing is asked, and only openspec/ is written to the repo.
+    init: 'openspec init --tools none < /dev/null >&2; git status --porcelain --untracked-files=all | sort',
+    validate: `${change}\nopenspec validate add-export --strict >&2; echo valid`,
+    archive: 'openspec archive add-export -y >&2; ls openspec/specs/export; ls openspec/changes/archive | grep -c add-export',
+  }, ['registry.npmjs.org', 'nodejs.org', 'mise.jdx.dev', 'github.com']);
+  // The control of the closed registry: the CLI came from it, during the installation.
+  expect(said).toEqual({
+    versions: `${pins.tools.openspec}\nv${pins.tools.node}\n0`,
+    init: '?? openspec/changes/archive/.gitkeep\n?? openspec/config.yaml\n?? openspec/specs/.gitkeep',
+    validate: 'valid',
+    archive: 'spec.md\n1',
+  });
+});

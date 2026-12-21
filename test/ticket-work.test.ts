@@ -2,7 +2,7 @@
 // records come from the poller against the stand-in GitHub, as in triage.test.ts. People: ana is the developer, bob
 // cannot start work.
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { GitHub } from '../src/github/api.ts';
 import { layoutOf } from '../src/layout.ts';
@@ -20,6 +20,8 @@ import { AUTHOR } from './git-repos.ts';
 import { ticketAtGitHub } from './ticket-at-github.ts';
 import { TICKET } from './ticket-factory.ts';
 import { CHANGE_FILE, clearInput, prepareWork, TICKET_FILE, type WorkInput, workInput, writeInputFile } from '../src/work/input.ts';
+import { beginSpecIn, closeSpecIn, recordSpecPullIn, recordSpecPushIn } from '../src/spec/records.ts';
+import { prepareSpec, readsSpec, SPEC_FILE, type SpecInput } from '../src/spec/input.ts';
 import { tempDir } from './helpers.ts';
 import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 
@@ -130,6 +132,85 @@ describe('the agent reads the vouched ticket', () => {
   });
 });
 
+describe('the agent reads which spec it works on', () => {
+  const COMMIT = 'a'.repeat(40);
+  /** A ticket whose spec was pushed and whose spec pull request 40 is open. */
+  async function story() {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    at.store.transaction(db => {
+      beginSpecIn(db, at.ticket, { repo: REPO, branch: 'wozka/1-cart-total-wrong', exists: false });
+      recordSpecPushIn(db, at.ticket, { commit: COMMIT, change: 'add-order-export' });
+      recordSpecPullIn(db, at.ticket, { thread: '40', then: 'story-build' });
+    });
+    const spec = () => JSON.parse(readFileSync(join(at.folder, '.wozka/in', SPEC_FILE), 'utf8')) as SpecInput;
+    return { ...at, spec };
+  }
+  const prepareFor = (at: Awaited<ReturnType<typeof place>>, workflow: string) => {
+    at.prepare(workflow);
+    if (readsSpec(at.store, at.ticket, workflow)) prepareSpec(at.store, at.ticket, at.folder);
+  };
+
+  test('what the build\'s agent finds: the spec pull request, the change and the approved commit, beside the ticket', async () => {
+    const at = await story();
+    prepareFor(at, 'story-build');
+    expect(at.spec()).toEqual({ pullRequest: 40, change: 'add-order-export', commit: COMMIT, folder: 'openspec/changes/add-order-export' });
+    expect(readdirSync(join(at.folder, '.wozka/in')).sort()).toEqual([SPEC_FILE, TICKET_FILE]);
+    // A revision reads it too; a bugfix does not.
+    prepareFor(at, 'spec-fix');
+    expect(at.spec().change).toBe('add-order-export');
+    prepareFor(at, 'bugfix');
+    expect(readdirSync(join(at.folder, '.wozka/in'))).toEqual([TICKET_FILE]);
+  });
+
+  test('from the record, never from the worktree: a change the agent added in another folder is not named', async () => {
+    const at = await story();
+    mkdirSync(join(at.folder, 'openspec/changes/push-to-main'), { recursive: true });
+    prepareFor(at, 'story-build');
+    expect(at.spec().change).toBe('add-order-export');
+  });
+
+  test('the workflow that the spec pull request names for its approval reads it as well', async () => {
+    const at = await story();
+    at.store.transaction(db => recordSpecPullIn(db, at.ticket, { thread: '40', then: 'our-build' }));
+    expect(readsSpec(at.store, at.ticket, 'our-build')).toBe(true);
+    expect(readsSpec(at.store, at.ticket, 'trivial')).toBe(false);
+  });
+
+  test('escape: a link in the place of the file leaves the developer\'s file as it was', async () => {
+    const at = await story();
+    const theirs = join(tempDir(), 'notes.txt');
+    writeFileSync(theirs, 'mine\n');
+    at.prepare('story-build');
+    symlinkSync(theirs, join(at.folder, '.wozka/in', SPEC_FILE));
+    prepareSpec(at.store, at.ticket, at.folder);
+    expect(readFileSync(theirs, 'utf8')).toBe('mine\n');
+    expect(lstatSync(join(at.folder, '.wozka/in', SPEC_FILE)).isFile()).toBe(true);
+    expect(at.spec().pullRequest).toBe(40);
+    // Control: a writer that follows links changes the developer's file.
+    rmSync(join(at.folder, '.wozka/in', SPEC_FILE));
+    symlinkSync(theirs, join(at.folder, '.wozka/in', SPEC_FILE));
+    writeFileSync(join(at.folder, '.wozka/in', SPEC_FILE), '{}\n');
+    expect(readFileSync(theirs, 'utf8')).toBe('{}\n');
+  });
+
+  test('a run without a spec record, or before its spec pull request, fails before Archon starts', async () => {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    expect(() => prepareFor(at, 'story-build')).toThrow('has no open spec');
+    at.store.transaction(db => beginSpecIn(db, at.ticket, { repo: REPO, branch: 'wozka/1-cart-total-wrong', exists: false }));
+    expect(() => prepareFor(at, 'spec-fix')).toThrow('has no spec pull request recorded');
+    at.store.transaction(db => {
+      recordSpecPushIn(db, at.ticket, { commit: COMMIT, change: 'add-order-export' });
+      recordSpecPullIn(db, at.ticket, { thread: '40', then: 'story-build' });
+      closeSpecIn(db, at.ticket);
+    });
+    expect(() => prepareFor(at, 'story-build')).toThrow('has no open spec');
+  });
+});
+
 describe('the factory writes its input only inside the worktree', () => {
   /** A folder of the developer's, outside the worktree, with one file. */
   function developers() {
@@ -220,6 +301,19 @@ describe('the stage of a ticket at work', () => {
     made.gitHub.pulls[0]!.draft = false;
     await openPullRequest(made.options, TICKET, { text: '.wozka/out/pull-request.md', draft: false });
     expect(made.stage()).toBe('review');
+  });
+
+  test('after the approval of a spec: from spec-approval to build, and never back', async () => {
+    const made = await routed();
+    moveTicket(made.at.store, TICKET, 'spec', 'spec-approval');
+    expect(await moveStatus(made.options, TICKET, 'started')).toMatchObject({ nothing: 'no-project' });
+    expect(made.stage()).toBe('build');
+    await moveStatus(made.options, TICKET, 'started');
+    expect(made.stage()).toBe('build');
+    // Any other stage stays where it is.
+    moveTicket(made.at.store, TICKET, 'build', 'questions');
+    await moveStatus(made.options, TICKET, 'started');
+    expect(made.stage()).toBe('questions');
   });
 
   test('a move on a Project that fails leaves the stage', async () => {

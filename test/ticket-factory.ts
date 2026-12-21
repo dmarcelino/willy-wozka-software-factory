@@ -107,7 +107,7 @@ mkdir -p "$place/bin" "$place/lib/security"; touch "$place/lib/security/cacerts"
 program() { printf '#!/bin/sh\\n%s\\n' "$2" > "$place/bin/$1"; chmod 755 "$place/bin/$1"; }
 case $tool in
   node) program node "echo v$version"
-    program npm 'for last; do :; done; name=\${last%@*}; case $name in @yarnpkg*) name=yarn;; esac; printf "#!/bin/sh\\necho %s\\n" "\${last##*@}" > "$HOME/.local/bin/$name"; chmod 755 "$HOME/.local/bin/$name"';;
+    program npm 'for last; do :; done; name=\${last%@*}; case $name in @yarnpkg*) name=yarn;; @fission-ai/openspec) name=openspec;; esac; printf "#!/bin/sh\\necho %s\\n" "\${last##*@}" > "$HOME/.local/bin/$name"; chmod 755 "$HOME/.local/bin/$name"';;
   java) program java "echo $version"; program keytool 'touch "$HOME/.wozka/trusted"';;
   maven) program mvn "echo $version";;
 esac

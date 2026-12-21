@@ -22,7 +22,7 @@ import { gitFileFor, restoreGitFile } from './git-file.ts';
 import type { Download } from './gradle.ts';
 import { type Ahead, SandboxLocks } from './locks.ts';
 import ownGit from './own-git.sh' with { type: 'text' };
-import { fingerprintOf, type Needs, needsOf, registriesOf } from './presets.ts';
+import { fingerprintOf, type Needs, needsOf, registriesOf, withFactoryTools } from './presets.ts';
 import { assertSecrets, sitesOf, valuesOf } from './secrets.ts';
 import { CLAUDE_SITES, type Site } from './sites.ts';
 import { BOX_HOME, installSites, installTools, RECIPE, type ToolchainOptions, toolVariables } from './toolchain.ts';
@@ -677,7 +677,7 @@ async function needsFor({ layout, store }: SandboxOptions, { repo, base }: { rep
     // The branch can have moved since the check at the start of the run.
     throw new NotApproved({ repo, base, ticket }, [{ where: 'base branch', kind: 'sandbox', files: [EXTRAS_FILE], asks: describeExtras(extras) }], 'No sandbox was started.');
   }
-  return { needs: await needsOf(files, extras?.tools), extras };
+  return { needs: withFactoryTools(await needsOf(files, extras?.tools)), extras };
 }
 
 interface Making {

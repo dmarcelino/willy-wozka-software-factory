@@ -9,9 +9,10 @@ import { type RoutedBy, routeIn } from './runs.ts';
 /**
  * `replies`: a `reply` step was counted for the circuit breaker (`countRepliesStep`). `pull-request-closed`: the issue
  * was told that a pull request was closed without a merge. `closing-pull-request`: a pull request was told that it is
- * closed because its issue was.
+ * closed because its issue was. `spec-closed`: a spec pull request was told that the build is in the code pull request.
+ * `stale-approval`: a spec pull request was told that an approval was for another commit.
  */
-export const NOTICE_KINDS = ['held-back', 'not-approved', 'work-failed', 'replies', 'pull-request-closed', 'closing-pull-request'] as const;
+export const NOTICE_KINDS = ['held-back', 'not-approved', 'work-failed', 'replies', 'pull-request-closed', 'closing-pull-request', 'spec-closed', 'stale-approval'] as const;
 export type NoticeKind = (typeof NOTICE_KINDS)[number];
 
 const FINGERPRINT = /^(?:-|[0-9a-f]{64})$/;

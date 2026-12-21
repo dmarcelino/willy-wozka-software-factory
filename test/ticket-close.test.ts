@@ -4,9 +4,11 @@
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CLOSING_COMMENT, type CloseOptions, closeTicket, startOver } from '../src/close/close.ts';
+import { CLOSING_COMMENT, type CloseOptions, closeTicket, SPEC_ENDED_COMMENT, startOver } from '../src/close/close.ts';
 import { DEFAULT_LIMITS } from '../src/config/machine.ts';
-import { commitWork, openPullRequest, pushWork } from '../src/host-steps/host-steps.ts';
+import { closeSpec, commitWork, openPullRequest, pushWork } from '../src/host-steps/host-steps.ts';
+import { findSpec } from '../src/spec/records.ts';
+import { inSpecApproval } from './spec-at.ts';
 import { readRecord, recordPath } from '../src/poller/thread.ts';
 import { endTicket, openTriage } from '../src/sandbox/ticket-sandbox.ts';
 import { count, pauseOf } from '../src/state/breaker.ts';
@@ -330,5 +332,171 @@ describe('Archon\'s folders are removed without following a link', () => {
     expect(at.projects()).toEqual(['_local/13']);
     expect(existsSync(join(at.archon.home, 'workspaces', '_local', '13', 'source'))).toBe(true);
     expect(existsSync(otherFolder)).toBe(true);
+  });
+});
+
+/**
+ * Ticket 12 of a story: its spec pushed and its spec pull request open, in `spec-approval`. With `built`, its code
+ * pushed and its code pull request open, in `review`. With `theirs`, GitHub had the spec branch with a commit of
+ * someone else's before the factory's first push, which was refused: the ticket stays in `spec`.
+ */
+async function story({ built = false, theirs = false }: { built?: boolean; theirs?: boolean } = {}) {
+  const at = await engineAt();
+  const { gitHub, store, options } = at;
+  gitHub.act.issue({ title: 'Export orders', by: 'bob', number: 12 });
+  moveTicket(store, TICKET, 'triage', 'spec');
+  at.write({ 'openspec/changes/add-order-export/proposal.md': '## Why\n' });
+  await commitWork(options, TICKET, { author: AUTHOR, text: at.text('commit.md', 'Propose the export of orders') });
+  const specBranch = `${at.branch}-spec`;
+  if (theirs) {
+    const foreign = (await gitHub.git.text(['commit-tree', 'main^{tree}', '-p', 'main', '-m', 'Theirs'])).trim();
+    await gitHub.git.text(['update-ref', `refs/heads/${specBranch}`, foreign]);
+  }
+  expect(await pushWork(options, TICKET, { spec: true })).toMatchObject({ result: theirs ? 'moved' : 'pushed' });
+  const spec = theirs ? 0 : (await openPullRequest(options, TICKET, { text: at.text('spec-pull-request.md', 'Export orders'), spec: true, then: 'story-build' })).number;
+  let code = 0;
+  if (built) {
+    moveTicket(store, TICKET, 'spec-approval', 'build');
+    at.write({ 'src/export.ts': 'export {}\n' });
+    await commitWork(options, TICKET, { author: AUTHOR, text: at.text('commit.md', 'Export the orders') });
+    await pushWork(options, TICKET);
+    code = (await openPullRequest(options, TICKET, { text: at.text('pull-request.md', 'Export orders') })).number;
+    expect(findTicket(store, TICKET)?.stage).toBe('review');
+  }
+  const said: string[] = [];
+  const close: CloseOptions = { ...options, engine: at.engine, say: line => said.push(line) };
+  let n = 0;
+  const happens = (kind: 'merged' | 'closed' | 'ticket-closed', thread: number | string) => {
+    const key = `${kind}-${9200 + ++n}`;
+    const via = ({ merged: 'merge', closed: 'close', 'ticket-closed': 'close' } as const)[kind];
+    recordEvent(store, { tracker: REPO, key, ticket: TICKET, thread: String(thread), kind, actor: gitHub.people.get('ana')!.id, happenedAt: gitHub.now(), via });
+    return eventsOf(store, TICKET).find(event => event.key === key)!;
+  };
+  const onGitHub = async (branch: string) => (await gitHub.git.run(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { accept: [0, 1] })).code === 0;
+  const pullOf = (number: number) => gitHub.pulls.find(pull => pull.number === number)!;
+  const commentsOn = (number: number) => gitHub.comments.filter(comment => comment.number === number).map(({ body }) => body);
+  return { ...at, spec, code, specBranch, close, said, happens, onGitHub, pullOf, commentsOn, worktree: realpathSync(at.folder) };
+}
+
+describe('a story at the end and at a start over', () => {
+  test('the issue closed in spec-approval: the spec pull request gets the closing comment and is closed, its branch deleted, and the ticket ends', async () => {
+    const at = await story();
+    at.gitHub.act.close(12, 'ana');
+    const result = await closeTicket(at.close, TICKET, [at.happens('ticket-closed', 12)]);
+    expect(result).toMatchObject({ result: 'ended', closedPullRequests: [at.spec] });
+    expect(at.commentsOn(at.spec)).toEqual([expect.stringContaining(CLOSING_COMMENT)]);
+    expect(at.pullOf(at.spec)).toMatchObject({ state: 'closed', merged: false });
+    expect(await at.onGitHub(at.specBranch)).toBe(false);
+    expect(findTicket(at.store, TICKET)?.stage).toBe('ended');
+    expect(findSpec(at.store, TICKET)?.closed).toBe(true);
+    // The ticket's own branch was never pushed: that it is gone is not said.
+    expect(at.said).toEqual([`Ticket 12 of ${REPO}: the spec branch ${at.specBranch} was deleted on GitHub.`]);
+  });
+
+  test('the spec branch: deleted with the branch when the code pull request is merged', async () => {
+    const at = await story({ built: true });
+    expect(await closeSpec(at.options, TICKET)).toEqual({ result: 'closed' });
+    at.gitHub.act.merge(at.code, 'ana');
+    expect(await closeTicket(at.close, TICKET, [at.happens('merged', at.code)])).toMatchObject({ result: 'ended', branch: 'deleted' });
+    expect([await at.onGitHub(at.branch), await at.onGitHub(at.specBranch), await at.onGitHub('main')]).toEqual([false, false, true]);
+    expect(at.said).toEqual([`Ticket 12 of ${REPO}: the branch ${at.branch} was deleted on GitHub.`, `Ticket 12 of ${REPO}: the spec branch ${at.specBranch} was deleted on GitHub.`]);
+  });
+
+  test('closing the spec failed during the build: at the merge the spec pull request gets its comment once, and is closed', async () => {
+    const at = await story({ built: true });
+    at.gitHub.act.merge(at.code, 'ana');
+    const merged = at.happens('merged', at.code);
+    expect(await closeTicket(at.close, TICKET, [merged])).toMatchObject({ result: 'ended', closedPullRequests: [] });
+    expect(at.commentsOn(at.spec)).toEqual([expect.stringContaining(SPEC_ENDED_COMMENT)]);
+    expect(at.pullOf(at.spec)).toMatchObject({ state: 'closed', merged: false });
+    expect(findTicket(at.store, TICKET)?.stage).toBe('ended');
+  });
+
+  test('killed after the comment on the spec pull request and before its close: no second comment', async () => {
+    const at = await story({ built: true });
+    at.gitHub.act.merge(at.code, 'ana');
+    const merged = at.happens('merged', at.code);
+    at.gitHub.intercept = request => (request.method === 'PATCH' ? new Response('oops', { status: 502 }) : undefined);
+    await refusal(closeTicket(at.close, TICKET, [merged]));
+    expect(findTicket(at.store, TICKET)?.stage).toBe('review');
+    expect(await at.onGitHub(at.specBranch)).toBe(true);
+    at.gitHub.intercept = undefined;
+    await closeTicket(at.close, TICKET, [merged]);
+    expect(at.commentsOn(at.spec)).toHaveLength(1);
+    expect(at.pullOf(at.spec)).toMatchObject({ state: 'closed' });
+    expect(findTicket(at.store, TICKET)?.stage).toBe('ended');
+  });
+
+  test('killed after the spec branch was deleted: the next try says it was gone, and ends the ticket', async () => {
+    const at = await story({ built: true });
+    await closeSpec(at.options, TICKET);
+    at.gitHub.act.merge(at.code, 'ana');
+    await at.gitHub.git.text(['update-ref', '-d', `refs/heads/${at.specBranch}`]);
+    expect(await closeTicket(at.close, TICKET, [at.happens('merged', at.code)])).toMatchObject({ result: 'ended' });
+    expect(at.said).toContain(`Ticket 12 of ${REPO}: the spec branch ${at.specBranch} was gone from GitHub already.`);
+    expect(existsSync(at.worktree)).toBe(false);
+  });
+
+  test('escape: a spec branch the factory did not push stays on GitHub; control: one it pushed first is deleted', async () => {
+    const at = await story({ theirs: true });
+    expect(findSpec(at.store, TICKET)).toMatchObject({ ownBranch: false });
+    at.gitHub.act.close(12, 'ana');
+    expect(await closeTicket(at.close, TICKET, [at.happens('ticket-closed', 12)])).toMatchObject({ result: 'ended' });
+    expect(await at.onGitHub(at.specBranch)).toBe(true);
+    expect(at.said).toContain(`Ticket 12 of ${REPO}: the spec branch ${at.specBranch} was not made by the factory, so it stays on GitHub.`);
+    // Control.
+    const ours = await story();
+    ours.gitHub.act.close(12, 'ana');
+    await closeTicket(ours.close, TICKET, [ours.happens('ticket-closed', 12)]);
+    expect(await ours.onGitHub(ours.specBranch)).toBe(false);
+  });
+
+  test('the spec rejected: the issue gets the comment with the link to it, the spec branch is deleted, the worktree removed, and the ticket is in questions', async () => {
+    const at = await story();
+    at.gitHub.act.close(at.spec, 'ana');
+    const closed = at.happens('closed', at.spec);
+    expect(await startOver(at.close, TICKET, closed)).toMatchObject({ result: 'over' });
+    const link = `https://${REPO}/pull/${at.spec}`;
+    expect(at.commentsOn(12)).toEqual([expect.stringContaining(`Pull request [${link}](<${link}>) was closed without a merge, so its branch, worktree and sandbox were removed.`)]);
+    expect(await at.onGitHub(at.specBranch)).toBe(false);
+    expect(existsSync(at.worktree)).toBe(false);
+    expect(findTicket(at.store, TICKET)?.stage).toBe('questions');
+    // Kept, and closed: the next spec push replaces it.
+    expect(findSpec(at.store, TICKET)).toMatchObject({ thread: String(at.spec), closed: true });
+    // A repeat after the start over changes nothing, and posts no second comment.
+    expect(await startOver(at.close, TICKET, closed)).toMatchObject({ result: 'nothing' });
+    expect(at.commentsOn(12)).toHaveLength(1);
+  });
+
+  test('a spec branch GitHub keeps at the rejection: the comment says that its branch stays', async () => {
+    const at = await story();
+    at.gitHub.protectedBranches.add(at.specBranch);
+    at.gitHub.act.close(at.spec, 'ana');
+    await startOver(at.close, TICKET, at.happens('closed', at.spec));
+    expect(at.commentsOn(12)).toEqual([expect.stringContaining('Its branch stays on GitHub.')]);
+  });
+
+  test('built on a story whose code is rejected: both branches are deleted, and the ticket is in questions', async () => {
+    const at = await story({ built: true });
+    await closeSpec(at.options, TICKET);
+    at.gitHub.act.close(at.code, 'bob');
+    expect(await startOver(at.close, TICKET, at.happens('closed', at.code))).toMatchObject({ result: 'over', branch: 'deleted' });
+    expect([await at.onGitHub(at.branch), await at.onGitHub(at.specBranch)]).toEqual([false, false]);
+    const link = `https://${REPO}/pull/${at.code}`;
+    expect(at.commentsOn(12)).toEqual([expect.stringContaining(`Pull request [${link}](<${link}>)`)]);
+    expect(findTicket(at.store, TICKET)?.stage).toBe('questions');
+  });
+});
+
+describe('a story at the end, through the dispatcher', () => {
+  test('the spec merged: the ticket does not end; the issue closed after it: it ends', async () => {
+    const at = await inSpecApproval();
+    at.gitHub.act.merge(at.pull, 'ana');
+    await at.pass();
+    expect(at.stage()).toBe('spec-approval');
+    at.gitHub.act.close(at.number, 'ana');
+    await at.pass();
+    expect(at.stage()).toBe('ended');
+    expect(await at.gitHub.git.run(['rev-parse', '--verify', '--quiet', `refs/heads/${findSpec(at.store, at.ref)!.branch}`], { accept: [0, 1] })).toMatchObject({ code: 1 });
   });
 });

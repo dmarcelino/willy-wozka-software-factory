@@ -38,9 +38,26 @@ export class Outgoing<Kind extends 'text' | 'title' | 'message' = 'text' | 'titl
     return new Outgoing('text', written, [text, shown, written]);
   }
 
-  /** The description of a pull request, with what the factory itself says below it. */
-  static pullRequest(text: string, repo: string, ticket: Ref): Outgoing<'text'> {
-    const own = `\n\n---\n\n${MARK}\n\n${linkTo(ticket, repo)}`;
+  /**
+   * The description of a pull request, with what the factory itself says below it. `spec` is the number of the ticket's
+   * spec pull request in the same repo, which it links.
+   */
+  static pullRequest(text: string, repo: string, ticket: Ref, spec?: string | undefined): Outgoing<'text'> {
+    if (spec !== undefined && !/^[1-9]\d*$/.test(spec)) throw new Error(`"${spec}" is not the number of a pull request`);
+    const own = `\n\n---\n\n${MARK}\n\n${linkTo(ticket, repo)}${spec === undefined ? '' : `\n\nSpec: #${spec}`}`;
+    const { written, shown } = rewrite(text, repo, TEXT_LIMIT - own.length);
+    return new Outgoing('text', written + own, [text, shown, written]);
+  }
+
+  /**
+   * The description of a story's spec pull request: what the factory says below it links the ticket without closing
+   * it, and says how to approve. `label` is the approval label of the machine configuration.
+   */
+  static specPullRequest(text: string, repo: string, ticket: Ref, label: string): Outgoing<'text'> {
+    const own =
+      `\n\n---\n\n${MARK}\n\n${forTicket(ticket, repo)}. This pull request holds only the spec. ` +
+      `To start the build, add the label \`${visible(label).replace(/`/g, '')}\` or comment \`approved\`. To ask for changes, comment here. ` +
+      'The factory closes it without a merge once the code pull request is open.';
     const { written, shown } = rewrite(text, repo, TEXT_LIMIT - own.length);
     return new Outgoing('text', written + own, [text, shown, written]);
   }
@@ -73,6 +90,14 @@ function linkTo({ tracker, key }: Ref, repo: string): string {
   const [, owner, name] = checkedRepo(tracker).split('/');
   if (!/^[1-9]\d*$/.test(key)) throw new Error(`"${key}" is not the number of an issue`);
   return `Closes ${tracker.toLowerCase() === repo.toLowerCase() ? '' : `${owner}/${name}`}#${key}`;
+}
+
+/** Names the ticket without a closing word, so that merging the pull request closes nothing. */
+function forTicket({ tracker, key }: Ref, repo: string): string {
+  if (!tracker.includes('/')) return `For ticket ${escaped(key)}`;
+  const [, owner, name] = checkedRepo(tracker).split('/');
+  if (!/^[1-9]\d*$/.test(key)) throw new Error(`"${key}" is not the number of an issue`);
+  return `For ${tracker.toLowerCase() === repo.toLowerCase() ? '' : `${owner}/${name}`}#${key}`;
 }
 
 function rewrite(text: string, repo: string, limit: number): { written: string; shown: string } {

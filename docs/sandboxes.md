@@ -139,6 +139,18 @@ A version comes from the first of these files in the root of the repo. Otherwise
 
 Java is Azul's build (Zulu) unless a file names Corretto, because most other makers publish only on GitHub.
 
+### The OpenSpec CLI
+
+Every sandbox for work also gets the OpenSpec CLI (`@fission-ai/openspec`), for [stories](stories.md), in the version of `tools.openspec` in `pins.json`. A repo needs no file for it, and `.wozka/sandbox.yaml` cannot ask for another version.
+
+- **How.** With `npm install --global`, as pnpm, Yarn and Bun are, after every tool of the repo's stack. A repo whose stack brings no Node gets the Node of `pins.json` for it. mise's npm backend is not used: it checks a signature with a site that stays closed.
+- **Sites.** `registry.npmjs.org`, and for Node also `nodejs.org` and mise's sites, are open for reading during the installation only, like every site for installing. The registry stays closed for the agents unless the repo's stack opens it.
+- **Node.** The CLI runs with the Node on the path, which is the repo's own version where it names one. OpenSpec 2.4.1 asks for Node 22.20 or later. On an older Node of a repo, npm warns. With Node 20 the CLI ran anyway, outside what its makers support; an older Node was not tried, and the CLI may fail there, and with it every story of that repo.
+- **Telemetry.** `OPENSPEC_TELEMETRY=0` is in the environment of every agent step. Every site is blocked anyway, and the variable keeps the CLI from trying its own.
+- **A new version** in a release makes a new sandbox at the ticket's next start, as any other tool does, and the worktree stays as it is. A triage sandbox has no tools, so it has no CLI.
+
+Tested by `test/presets.test.ts` ("the factory's tools") and `test/ticket-sandbox.test.ts` ("the OpenSpec CLI", and "has no OpenSpec CLI" for a triage) with the stand-in for sbx, and with the real one by `sandbox/tools.test.ts` ("the OpenSpec CLI…"): installed, then `init`, `validate --strict` and `archive` with every site closed, the registry too.
+
 ### When a repo needs more
 
 Put `.wozka/sandbox.yaml` on the base branch:
@@ -178,7 +190,7 @@ A secret for a site needs a name in upper case and at least 8 characters. It wor
 
 ## Steps for GitHub
 
-A workflow commits, merges the base branch, pushes, opens the pull request, comments, replies to review comments and moves the ticket's status with the factory's own program. It finds the ticket by the folder it runs in. An agent writes the texts, and never the command:
+A workflow commits, merges the base branch, pushes, opens the pull request, comments, replies to review comments and moves the ticket's status with the factory's own program, and for a [story](stories.md) also checks whether OpenSpec is set up, pushes the spec, opens and closes the spec pull request. It finds the ticket by the folder it runs in. An agent writes the texts, and never the command:
 
 ```yaml
 name: example
@@ -204,12 +216,17 @@ nodes:
 | Step | Prints as JSON |
 |---|---|
 | `commit --text <file>` | `result`: `committed` or `nothing`. With the first also `commit`. While a merge of `update` waits, the commit is that merge, refused while a file still holds conflict markers; without the file its message is `Merge branch '<base>' into <branch>` |
+| `commit --message <text>` | The same, with the workflow's message in the place of a text of an agent's, which is not read. `--text` and `--message` together are refused (`test/host-steps.test.ts`, "a commit with a fixed message") |
+| `openspec-check` | Prints the word `set-up` when the worktree has `openspec/` as a folder, `missing` when it has nothing of that name, for a workflow's `when: "$check.output == 'missing'"`. A link or a file in its place fails the step, and nothing in it is read ("the check whether OpenSpec is set up") |
 | `update` | `result`: `current`, `updated` or `conflict`, and with `conflict` the `files`. Merges the latest base branch into the ticket's branch, as `wozka update` does, but leaves a conflict in the worktree for an agent to resolve, and succeeds. Writes `.wozka/in/change.diff`, the ticket's change against that base, and with a conflict `.wozka/in/conflict.json`: [workflows.md](workflows.md#what-the-agent-reads) |
 | `push` | `result`: `pushed`, `current` or `moved`, and `commit` |
-| `pull-request --text <file> [--draft]` | `number`, `url`, and `created`: false when there was an open one already. That one is not changed. One that is no draft on GitHub moves the ticket from `build` to `review` |
+| `push --spec` | The same to the ticket's spec branch, `<branch>-spec`, and `change`: the one OpenSpec change folder the ticket's commits add under `openspec/changes/`, from the factory's own git. No folder, two, or one whose name is not plain refuses the push before anything is sent. Records the spec branch, whether GitHub had it before the first push, and the commit (`test/commit-push.test.ts`, "the spec branch") |
+| `pull-request --text <file> [--draft]` | `number`, `url`, and `created`: false when there was an open one already. That one is not changed. One that is no draft on GitHub moves the ticket from `build` to `review`. For a ticket with an open spec pull request, the factory's footer links it |
+| `pull-request --spec --then <workflow> --text <file>` | The same for the spec pull request: a draft from the spec branch, with the factory's footer that names the ticket without closing it and says how to approve. Needs the spec pushed. Records the pull request and the workflow a valid approval starts, and moves the ticket from `spec` to `spec-approval`, in one transaction. In another stage it fails, unless it finds the one it recorded ("the spec pull request") |
+| `close-spec` | `result`: `closed` or `nothing`. Closes the open spec pull request without a merge, with one comment that links the code pull request, which has to be recorded. Nothing without a spec pull request, or when it was closed on GitHub already ("the spec pull request once the code pull request exists") |
 | `comment --text <file> [--pull-request]` | `id`. On the issue of the ticket, or on its pull request |
-| `reply --text <file>` | `posted`, the ids of the replies and the answer; `unanswered`, the review comments whose thread still waits for an answer; `nothing` when the file held none. The file is `replies.json` of a fix run, as JSON: [github.md](github.md#replies-to-review-comments) (`test/host-steps.test.ts`, "replies to review comments") |
-| `status --to started\|review` | `moment`, `looked` (the status names), and per Project of the issue `title`, `url`, `result` and the statuses `from` and `to`; or `nothing` with why. Call it with `started` when the workflow starts executing the spec, and with `review` once it opened the code pull request: [github.md](github.md#ticket-statuses). `started` also moves the ticket from `spec` to `build`, when the moves on the Projects did not fail |
+| `reply --text <file> [--spec]` | `posted`, the ids of the replies and the answer; `unanswered`, the review comments whose thread still waits for an answer; `nothing` when the file held none. The file is `replies.json` of a fix run, as JSON: [github.md](github.md#replies-to-review-comments) (`test/host-steps.test.ts`, "replies to review comments"). With `--spec`, on the spec pull request, and only to its own review comments ("replies on the spec pull request") |
+| `status --to started\|review` | `moment`, `looked` (the status names), and per Project of the issue `title`, `url`, `result` and the statuses `from` and `to`; or `nothing` with why. Call it with `started` when the workflow starts executing the spec, and with `review` once it opened the code pull request: [github.md](github.md#ticket-statuses). `started` also moves the ticket from `spec` or `spec-approval` to `build`, when the moves on the Projects did not fail |
 
 - A step that is refused ends with exit code 1 and says why, and so does a push with `moved`. Archon then does not run the steps that depend on it.
 - `.wozka/in/` is the factory's input to the agents. It is not committed, and no step reads it back.

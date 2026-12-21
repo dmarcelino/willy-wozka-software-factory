@@ -1,6 +1,6 @@
 # The review loop and the end of a ticket
 
-Once a ticket's pull request is open and ready for review, the ticket is in `review`. From there the factory answers reviews, and ends the ticket when its work is done or given up. The rows that start each part are in [poller.md](poller.md#runs); the code is in `src/review/`, `src/close/close.ts` and `src/dispatch/dispatch.ts`. The tests are in `test/dispatch.test.ts` ("the review loop and the close"), `test/review-loop.test.ts`, `test/ticket-close.test.ts` and, with the real Archon, `e2e/engine.test.ts` ("Archon's project folders").
+Once a ticket's pull request is open and ready for review, the ticket is in `review`. From there the factory answers reviews, and ends the ticket when its work is done or given up. The rows that start each part are in [poller.md](poller.md#runs); the code is in `src/review/`, `src/close/close.ts` and `src/dispatch/dispatch.ts`. A story's spec pull request and spec branch have their own rows here ([stories.md](stories.md)). The tests are in `test/dispatch.test.ts` ("the review loop and the close", "a story"), `test/review-loop.test.ts`, `test/ticket-close.test.ts` and, with the real Archon, `e2e/engine.test.ts` ("Archon's project folders").
 
 ## The review loop
 
@@ -16,29 +16,34 @@ A review that counts, a review comment, or a comment on the issue or the pull re
 
 ## The end of a ticket
 
-A merge of the ticket's pull request, or a close of its issue, ends the ticket, in any stage from `spec` to `review`. It comes before anything else: a fix run that is running is cancelled, with no failure notice, and a run that waited is not continued. `wozka watch` says what happened and what was removed.
+A merge of the ticket's code pull request, or a close of its issue, ends the ticket, in any stage from `spec` to `review`. A merge of a story's spec pull request ends nothing: in `spec-approval` the spec still waits for an approval, and later it is done and changes nothing. It comes before anything else: a fix run that is running is cancelled, with no failure notice, and a run that waited is not continued. `wozka watch` says what happened and what was removed.
 
 | What happened | On GitHub | Here |
 |---|---|---|
 | The pull request was merged | The branch is deleted | The sandbox, the worktree with its local branch, and Archon's folders of the ticket are removed |
 | The issue was closed, with the pull request open | The pull request gets a comment that the factory stopped its work on the ticket, and is closed without a merge. Then the branch is deleted | The same |
 | The issue was closed, before any pull request | The branch, if one was pushed, is deleted | The same |
+| The issue was closed while a story's spec waits | The spec pull request gets the comment that the factory stopped its work, and is closed without a merge. Then the spec branch is deleted. That the ticket's own branch, never pushed, is gone is not said | The same |
+| Any end, with a spec pull request still open, as when `close-spec` failed during the build | The spec pull request gets one comment, "This spec pull request is closed because the ticket ended.", and is closed without a merge, before the branches are deleted | The same |
 
-- **Only the factory's own branch is deleted.** The worktree record says whether the factory created the branch; one it did not, such as a branch you named, stays on GitHub, and `wozka watch` says so (`test/ticket-close.test.ts`, "escape: a branch the factory did not create is not deleted"). Nor is the base branch ever deleted.
+- **Only the factory's own branches are deleted.** The worktree record says whether the factory created the branch; one it did not, such as a branch you named, stays on GitHub, and `wozka watch` says so (`test/ticket-close.test.ts`, "escape: a branch the factory did not create is not deleted"). Nor is the base branch ever deleted.
+- **The spec branch** of a story is deleted after the ticket's branch, by the name in the spec record, with the same rules: only when the factory's first push made it. A spec branch GitHub had before that push stays (`test/ticket-close.test.ts`, "escape: a spec branch the factory did not push stays on GitHub").
 - **A branch GitHub keeps.** When GitHub refuses the deletion, as for a protected branch, the ticket ends anyway, the branch stays, and `wozka watch` says GitHub's reason. A branch GitHub deleted already, as when the repo deletes merged branches by itself, is said to be gone.
-- **The closing comment** is posted also when the ticket is paused, and does not count (`test/circuit-breaker.test.ts`, "the comments of the close stage"). It is posted once, also when the end is repeated after a kill.
+- **The closing comments** are posted also when the ticket is paused, and do not count (`test/circuit-breaker.test.ts`, "the comments of the close stage"). Each is posted once, also when the end is repeated after a kill (`test/ticket-close.test.ts`, "killed after the comment on the spec pull request and before its close").
 - **It can be repeated.** Each part is done again only when it is not done yet, so the next pass after a kill or a refusal finishes it. The ticket ends only after all of it: a branch that GitHub did not answer for leaves the ticket where it is, and the next pass tries again (`test/ticket-close.test.ts`, "the end can be repeated").
 - **Unpushed work is lost.** The worktree is removed with what was not pushed, also when you have it open in an editor.
 
 ## A pull request closed without a merge
 
-Closing the ticket's pull request without a merge, with its issue still open, means the change is not the solution, not that the ticket is done. The ticket starts over:
+Closing the ticket's code pull request without a merge, with its issue still open, means the change is not the solution, not that the ticket is done. Closing a story's spec pull request without a merge while it waits for an approval rejects the spec, and is treated the same way. The ticket starts over:
 
 1. The issue gets one comment: the pull request, with its link, was closed without a merge, its branch, worktree and sandbox were removed (or, when GitHub kept the branch or the factory did not make it, that the branch stays), and a comment asks the factory for a change. For a ticket in Jira it is only said in `wozka watch`.
-2. The branch is deleted on GitHub, if the factory made it, and the sandbox, the worktree and Archon's folders are removed, as at the end.
+2. The branch, and a story's spec branch, are deleted on GitHub, if the factory made them, and the sandbox, the worktree and Archon's folders are removed, as at the end. The comment of a rejected spec links the spec pull request, and says what became of the spec branch. The spec record is kept, marked closed: the next spec push replaces it.
 3. The ticket is in `questions`. Your next comment is triaged again, with the whole conversation, and the work starts from the latest base branch, on a branch of the same name.
 
-The comment is posted also when the ticket is paused, and does not count (`test/ticket-close.test.ts`, "a pull request closed without a merge starts the ticket over").
+The comment is posted also when the ticket is paused, and does not count (`test/ticket-close.test.ts`, "a pull request closed without a merge starts the ticket over", and for a story "the spec rejected" and "built on a story whose code is rejected").
+
+The factory's own close of a spec pull request, by `close-spec` after the code pull request opened, starts nothing: read in `build` or `review`, it is done, and so is a late approval of that spec pull request.
 
 When GitHub kept the factory's branch, as for a protected branch, the next run cannot make its worktree: `wozka watch` says the branch exists already, and the ticket waits until you delete or rename the branch on GitHub. The factory does not pick another branch name.
 

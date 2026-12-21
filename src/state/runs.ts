@@ -122,15 +122,18 @@ export function routedRun(store: Store, ticket: Ref): RunRecord | undefined {
  * its time limit or was refused for files that wait for approval; and of each ticket in `review`, where it is a run of
  * `reviewFix` that failed or reached its time limit. Oldest first.
  */
-export function failedWorkRuns(store: Store, triage: string, reviewFix = 'review-fix'): RunRecord[] {
+export function failedWorkRuns(store: Store, triage: string, reviewFix = 'review-fix', specFix = 'spec-fix'): RunRecord[] {
+  const stopped = "(r.state = 'failed' OR (r.state = 'interrupted' AND r.reason = 'time-limit') OR (r.state = 'refused' AND r.reason = 'not-approved'))";
+  const failed = "(r.state = 'failed' OR (r.state = 'interrupted' AND r.reason = 'time-limit'))";
   return store.transaction(db =>
     select(
       db,
       `WHERE r.id = (SELECT max(o.id) FROM run o WHERE o.ticket_id = r.ticket_id) AND (
-           (t.stage IN ('spec', 'build') AND r.workflow != ?
-             AND (r.state = 'failed' OR (r.state = 'interrupted' AND r.reason = 'time-limit') OR (r.state = 'refused' AND r.reason = 'not-approved')))
-        OR (t.stage = 'review' AND r.workflow = ? AND (r.state = 'failed' OR (r.state = 'interrupted' AND r.reason = 'time-limit')))) ORDER BY r.id`,
-      [triage, reviewFix]
+           (t.stage IN ('spec', 'build') AND r.workflow != ? AND ${stopped})
+        OR (t.stage = 'spec-approval' AND r.workflow != ? AND r.workflow != ? AND ${stopped})
+        OR (t.stage = 'spec-approval' AND r.workflow = ? AND ${failed})
+        OR (t.stage = 'review' AND r.workflow = ? AND ${failed})) ORDER BY r.id`,
+      [triage, triage, specFix, specFix, reviewFix]
     )
   );
 }

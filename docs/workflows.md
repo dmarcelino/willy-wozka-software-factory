@@ -1,13 +1,14 @@
 # The workflows for a ticket's work
 
-The factory comes with two workflows that turn a routed ticket into a pull request: `bugfix` and `trivial`. Triage chooses between them, or a label or a rule does ([triage.md](triage.md)). They are compiled into the program, in `src/engine/built-in.ts`, so a repo with no setup gets a pull request. The tests are in `test/default-workflows.test.ts`, `test/workflow-source.test.ts` and, with the real Archon, `e2e/bugfix.test.ts`.
+The factory comes with three workflows that triage can choose for a routed ticket: `bugfix` and `trivial`, which turn it into a pull request, and `story`, which first writes a spec for a person to approve ([stories.md](stories.md)). Triage chooses between them, or a label or a rule does ([triage.md](triage.md)); `story` is the default when nothing fits. They are compiled into the program, in `src/engine/built-in.ts`, so a repo with no setup gets a pull request. The tests are in `test/default-workflows.test.ts`, `test/workflow-source.test.ts` and, with the real Archon, `e2e/bugfix.test.ts`.
 
 | Workflow | Use it when (its `description`, which triage reads) | Its agent step |
 |---|---|---|
 | `bugfix` | The ticket reports something that does not work as it should, and the fix is small enough to make without a spec | Plans, writes a test that fails without the fix and sees it fail, fixes, runs the relevant tests |
 | `trivial` | The ticket asks for a small, clear change that needs no new test of its own, such as a dependency update, a typo or a setting | Makes the change, runs the relevant tests |
+| `story` | The ticket asks for a new feature or a change of behaviour that deserves a spec a person approves before the build | Sets OpenSpec up when the repo has none, writes one OpenSpec change, and opens it as a draft spec pull request |
 
-A third, `review-fix`, answers the reviews and comments on the ticket's open pull request: [the fix run](#the-fix-run). The factory starts it, never triage.
+Three more are started by the factory, never by triage: `review-fix` answers the reviews and comments on the ticket's open pull request ([the fix run](#the-fix-run)); `spec-fix` revises a story's spec, and `story-build` builds it once it is approved ([stories.md](stories.md)). The rest of this page is about `bugfix` and `trivial`, and the fix run.
 
 ## The steps
 
@@ -72,20 +73,21 @@ The ticket's stage follows the work, from the host steps:
 
 | Step | Stage |
 |---|---|
-| `status --to started` | from `spec` to `build`, also when no Project was moved; not after a move that failed |
+| `status --to started` | from `spec`, or for a story's build from `spec-approval`, to `build`, also when no Project was moved; not after a move that failed |
+| `pull-request --spec` | from `spec` to `spec-approval`, in the transaction that records the spec pull request ([stories.md](stories.md#the-spec-pull-request)) |
 | `pull-request` | from `build` to `review`, in the transaction that records the pull request; not for a draft |
 
 Both move from that one stage only, and never back. Tests: `test/ticket-work.test.ts`, "the stage of a ticket at work".
 
 ## When a run fails
 
-A run for work fails when a step fails, or when it reaches the time limit. When the ticket is then still in `spec` or `build`:
+A run for work fails when a step fails, or when it reaches the time limit. When the ticket is then still in `spec`, `spec-approval` or `build`, and the run is not a fix run (`review-fix` or `spec-fix`):
 
 - `wozka watch` prints a line with the ticket, the workflow and the first line of the reason. The reason is shown only there.
 - The issue gets one comment: the work did not finish, and a comment from someone who can start work starts it again. It is posted once per failed run, counted and cleaned as every comment of the factory's ([github.md](github.md#the-steps)). When GitHub refuses it or the circuit breaker stops it, `wozka watch` says so once, and each later pass of `wozka watch` tries again until it is posted, the ticket leaves `spec` and `build`, or a comment starts the work again.
-- Nothing is tried again by itself. A comment from someone who can start work starts the workflow triage routed the ticket to again, in the same worktree, with the commits of the failed run still on the branch. Several waiting comments start one run.
+- Nothing is tried again by itself. A comment from someone who can start work starts the workflow of the failed run again, in the same worktree, with the commits of the failed run still on the branch: the workflow triage routed the ticket to, or for a story `story` or `story-build`. Several waiting comments start one run (`test/dispatch.test.ts`, "a story").
 
-A run refused because the repo has files you have not approved, such as `.archon/` content that `update` merged from the base branch, is treated the same way, with its own texts. `wozka watch` says that files wait for your approval and names the command that approves them. The issue gets one comment per refused run: the factory waits for the developer's approval, and then a comment from someone who can start work starts it again. Once you have approved, such a comment starts the routed workflow again.
+A run refused because the repo has files you have not approved, such as `.archon/` content that `update` merged from the base branch, is treated the same way, with its own texts. `wozka watch` says that files wait for your approval and names the command that approves them. The issue gets one comment per refused run: the factory waits for the developer's approval, and then a comment from someone who can start work starts it again. Once you have approved, such a comment starts the workflow of that run again.
 
 A run that was stopped with `wozka watch` gets no comment: it is continued at the next start. A run that failed after the pull request moved the ticket to `review` gets none either: `wozka watch` says why. A run that succeeded without the ticket reaching `review`, such as a workflow of yours that opens no pull request, is said in `wozka watch`, and nothing is posted.
 

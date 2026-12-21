@@ -4,6 +4,8 @@ import type { RunRecord } from '../state/runs.ts';
 import { findTicket, type Ref } from '../state/tickets.ts';
 import { NOT_APPROVED_COMMENT } from '../triage/notices.ts';
 import { postReviewFixFailed, REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
+import { postSpecFixFailed } from '../spec/approval.ts';
+import { SPEC_FIX_WORKFLOW } from '../spec/input.ts';
 
 // What the ticket is told when its work did not finish, or was refused because files wait for the developer's approval:
 // docs/workflows.md. Fixed texts, with nothing of the run's reason, which `wozka watch` shows.
@@ -32,14 +34,19 @@ export function isWorkFailedTold({ store }: Pick<HostStepOptions, 'store'>, run:
 
 /**
  * Posts the comment on the ticket's issue, once per run that failed, reached its time limit or was refused for files that
- * wait for approval, while the ticket is in `spec` or `build`. For a fix run that failed or reached its time limit while
- * the ticket is in `review`, the comment of the review loop on its open pull request. Returns what to say in
- * `wozka watch` when it could not be posted: then a later call tries again.
+ * wait for approval, while the ticket is in `spec`, `spec-approval` or `build`. For a fix run that failed or reached its
+ * time limit while the ticket is in `review`, the comment of the review loop on its open pull request; for a `spec-fix`
+ * in `spec-approval`, the comment of the spec approval on the spec pull request. Returns what to say in `wozka watch`
+ * when it could not be posted: then a later call tries again.
  */
 export async function tellWorkFailed(options: HostStepOptions, run: RunRecord): Promise<string | undefined> {
   const { ticket } = run;
-  if (run.workflow === REVIEW_FIX_WORKFLOW && findTicket(options.store, ticket)?.stage === 'review') {
+  const stage = findTicket(options.store, ticket)?.stage;
+  if (run.workflow === REVIEW_FIX_WORKFLOW && stage === 'review') {
     return await tellOnce(options, run, workFailed(run), 'the notice that the changes for the review did not finish', () => postReviewFixFailed(options, run));
+  }
+  if (run.workflow === SPEC_FIX_WORKFLOW && stage === 'spec-approval') {
+    return await tellOnce(options, run, workFailed(run), 'the notice that the changes to the spec did not finish', () => postSpecFixFailed(options, run));
   }
   if (!workStopped(run) || !stillAtWork(options, ticket)) return undefined;
   const refused = workRefused(run);
@@ -66,5 +73,5 @@ const fingerprintOf = (run: RunRecord): string => new Bun.CryptoHasher('sha256')
 
 function stillAtWork({ store }: HostStepOptions, ticket: Ref): boolean {
   const stage = findTicket(store, ticket)?.stage;
-  return stage === 'spec' || stage === 'build';
+  return stage === 'spec' || stage === 'spec-approval' || stage === 'build';
 }

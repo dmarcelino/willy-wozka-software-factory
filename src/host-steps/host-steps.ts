@@ -1,4 +1,6 @@
-import { type Moment, readLimits, readStatusNames } from '../config/machine.ts';
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { type Moment, readApprovedLabel, readLimits, readStatusNames } from '../config/machine.ts';
 import { commentFingerprint, GitHub, GitHubError, type PullRequest, secondOf } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import type { Author } from '../git.ts';
@@ -11,10 +13,12 @@ import { commentOf, reviewCommentOf } from '../poller/items.ts';
 import { isApprovalText, ownCommentId, ownReviewCommentId, ownReviewId, UNSURE_AFTER_MS, UNSURE_BEFORE_MS } from '../poller/rules.ts';
 import { readRecord, type VouchedReviewComment } from '../poller/thread.ts';
 import { claimNotice, Paused, pauseOf } from '../state/breaker.ts';
+import { claimTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
 import { type Announcement, announceComment, confirmComment, countRepliesStep, isOwnIn, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../state/comments.ts';
-import { latestRun } from '../state/runs.ts';
-import { findThread, recordThreadIn } from '../state/threads.ts';
-import { moveTicket, moveTicketIn, type Ref } from '../state/tickets.ts';
+import { closeSpecIn, findSpec, recordSpecPullIn, recordSpecPushedAtIn } from '../spec/records.ts';
+import { isWorkflowName, latestRun } from '../state/runs.ts';
+import { findThread, recordThreadIn, threadsOf } from '../state/threads.ts';
+import { findTicket, moveTicketIn, type Ref } from '../state/tickets.ts';
 import { CHANGE_FILE, CONFLICT_FILE, writeInputFile } from '../work/input.ts';
 import { Clone } from '../worktree/clone.ts';
 import { type CommitResult, commitWorktree, hasChanges, mergeIsWaiting } from '../worktree/commit.ts';
@@ -32,12 +36,24 @@ export interface HostStepOptions extends SandboxOptions {
   patienceMs?: number | undefined;
 }
 
-/** Commits what changed in the worktree. The text holds the message. */
-export async function commitWork(options: HostStepOptions, ticket: Ref, { author, text: name }: { author: Author; text: string }): Promise<CommitResult> {
+/**
+ * Commits what changed in the worktree. The text holds the message, or the workflow gives it as `message`, and then no
+ * file of the agent is read.
+ */
+export async function commitWork(options: HostStepOptions, ticket: Ref, { author, text: name, message: fixed }: { author: Author; text?: string | undefined; message?: string | undefined }): Promise<CommitResult> {
+  if ((name === undefined) === (fixed === undefined)) throw new Error('A commit takes its message from a file of the agent or from the workflow, not from both or neither. Nothing was committed.');
+  if (fixed !== undefined) {
+    return await step(options, ticket, async (_, secrets) => {
+      const message = Outgoing.message(fixed);
+      assertNoSecret(secrets, message, 'The message of the workflow');
+      return await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message, secrets });
+    });
+  }
+  const named = name!;
   return await step(options, ticket, async ({ folder, branch, base }, secrets) => {
     let file: AgentFile | undefined;
     try {
-      file = readAgentFile(folder, name);
+      file = readAgentFile(folder, named);
     } catch (error) {
       if (!(error instanceof MissingFile)) throw error;
       // Gone with the commit, when the step was killed at its very end and is repeated.
@@ -46,10 +62,28 @@ export async function commitWork(options: HostStepOptions, ticket: Ref, { author
       if (!mergeIsWaiting(options.store, ticket)) throw error;
     }
     const message = Outgoing.message(file?.text ?? `Merge branch '${base}' into ${branch}`);
-    assertNoSecret(secrets, message, name);
+    assertNoSecret(secrets, message, named);
     const result = await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message, secrets });
     file?.remove();
     return result;
+  });
+}
+
+/**
+ * Whether OpenSpec is set up in the worktree: `openspec/` there as a real folder. Follows no link and reads nothing in it.
+ * Anything else in its place fails the step.
+ */
+export async function checkOpenSpec(options: HostStepOptions, ticket: Ref): Promise<{ result: 'set-up' | 'missing' }> {
+  return await step(options, ticket, async ({ folder }) => {
+    let found;
+    try {
+      found = lstatSync(join(folder, 'openspec'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { result: 'missing' };
+      throw error;
+    }
+    if (found.isDirectory()) return { result: 'set-up' };
+    throw new Error(`openspec in the worktree is ${found.isSymbolicLink() ? 'a link' : 'no folder'}, so whether OpenSpec is set up is not known. Nothing in it was read.`);
   });
 }
 
@@ -84,11 +118,22 @@ export async function updateWork(options: HostStepOptions, ticket: Ref, { author
   });
 }
 
-/** Pushes the commits of the ticket to its branch. With `moved`, GitHub has commits there that are not here, and nothing was pushed. */
-export async function pushWork(options: HostStepOptions, ticket: Ref): Promise<PushResult> {
+/**
+ * Pushes the commits of the ticket to its branch, or with `spec` to its spec branch, and records the spec. With `moved`,
+ * GitHub has commits there that are not here, and nothing was pushed.
+ */
+export async function pushWork(options: HostStepOptions, ticket: Ref, { spec = false }: { spec?: boolean | undefined } = {}): Promise<PushResult> {
   return await step(options, ticket, async ({ repo }, secrets) => {
-    await gitHubFor(options, repo).checkToken();
-    return await pushWorktree(options, ticket, secrets);
+    const gitHub = gitHubFor(options, repo);
+    await gitHub.checkToken();
+    const pushed = await pushWorktree(options, ticket, secrets, { spec });
+    // GitHub's time after the push, so that an approval from before it does not count for this commit: docs/stories.md.
+    // Asked again when the step is repeated after a kill here; until then no approval counts.
+    if (spec && pushed.result !== 'moved' && findSpec(options.store, ticket)?.pushedAt === undefined) {
+      const at = await gitHub.time();
+      options.store.transaction(db => recordSpecPushedAtIn(db, ticket, { commit: pushed.commit, at }));
+    }
+    return pushed;
   });
 }
 
@@ -97,8 +142,18 @@ export interface Opened extends PullRequest {
   created: boolean;
 }
 
-/** Opens the pull request of the ticket. The first line of the text is its title. */
-export async function openPullRequest(options: HostStepOptions, ticket: Ref, { text: name, draft = false }: { text: string; draft?: boolean | undefined }): Promise<Opened> {
+/**
+ * Opens the pull request of the ticket. The first line of the text is its title. With `spec`, the ticket's spec pull
+ * request instead, as a draft from its spec branch, whose approval starts the workflow `then`: docs/stories.md.
+ */
+export async function openPullRequest(
+  options: HostStepOptions,
+  ticket: Ref,
+  { text: name, draft = false, spec = false, then }: { text: string; draft?: boolean | undefined; spec?: boolean | undefined; then?: string | undefined }
+): Promise<Opened> {
+  if (spec !== (then !== undefined)) throw new Error('The spec pull request needs the workflow its approval starts, and only it takes one. No pull request was opened.');
+  if (then !== undefined && !isWorkflowName(then)) throw new Error(`"${visible(then.slice(0, 100))}" is no workflow. No pull request was opened.`);
+  if (spec) return await openSpecPullRequest(options, ticket, { text: name, then: then! });
   return await step(options, ticket, async ({ folder, repo, branch, base }, secrets) => {
     const gitHub = gitHubFor(options, repo);
     await gitHub.checkToken();
@@ -115,7 +170,9 @@ export async function openPullRequest(options: HostStepOptions, ticket: Ref, { t
     const [first = '', ...rest] = file.text.trimStart().split('\n');
     const title = Outgoing.title(first);
     if (title.text === '') throw new Error(`The first line of ${name} has to be the title of the pull request. None was opened.`);
-    const text = Outgoing.pullRequest(rest.join('\n'), repo, ticket);
+    // A story's code pull request links its spec pull request, which is still open then.
+    const specRecord = findSpec(options.store, ticket);
+    const text = Outgoing.pullRequest(rest.join('\n'), repo, ticket, specRecord?.closed === false ? specRecord.thread : undefined);
     for (const part of [title, text]) assertNoSecret(secrets, part, name);
     const made = await gitHub.createPullRequest({ branch, base, title, text, draft });
     // So that the poller follows its comments, reviews, merge and close. Killed before this, the repeated step finds it.
@@ -127,6 +184,55 @@ export async function openPullRequest(options: HostStepOptions, ticket: Ref, { t
 }
 
 /**
+ * The spec pull request: a draft from the spec branch the factory pushed to, recorded with the workflow its approval
+ * starts, and the ticket moved from `spec` to `spec-approval` in the same transaction. In another stage only the one it
+ * recorded already is found.
+ */
+async function openSpecPullRequest(options: HostStepOptions, ticket: Ref, { text: name, then }: { text: string; then: string }): Promise<Opened> {
+  return await step(options, ticket, async ({ folder, repo, base }, secrets) => {
+    const record = findSpec(options.store, ticket);
+    if (record === undefined || record.closed || record.pushedCommit === undefined) {
+      throw new Error(`The factory has not pushed the spec of ticket ${ticket.key} of ${ticket.tracker} to its spec branch. No pull request was opened.`);
+    }
+    const gitHub = gitHubFor(options, record.repo);
+    await gitHub.checkToken();
+    const stage = () => findTicket(options.store, ticket)?.stage;
+    const open = await gitHub.openPullRequest(record.branch, base);
+    if (open !== undefined) {
+      const { answeredAt, draft: _, ...found } = open;
+      if (stage() !== 'spec' && record.thread !== String(open.number)) throw notInSpec(ticket, stage());
+      recordSpecPull(options, ticket, { repo: record.repo, number: open.number, at: answeredAt, then });
+      removeAgentFile(folder, name);
+      return { ...found, created: false };
+    }
+    if (stage() !== 'spec') throw notInSpec(ticket, stage());
+    const file = readAgentFile(folder, name);
+    const [first = '', ...rest] = file.text.trimStart().split('\n');
+    const title = Outgoing.title(first);
+    if (title.text === '') throw new Error(`The first line of ${name} has to be the title of the pull request. None was opened.`);
+    const text = Outgoing.specPullRequest(rest.join('\n'), repo, ticket, readApprovedLabel(options.layout.config));
+    for (const part of [title, text]) assertNoSecret(secrets, part, name);
+    const made = await gitHub.createPullRequest({ branch: record.branch, base, title, text, draft: true });
+    const { answeredAt, draft: _, ...opened } = made;
+    recordSpecPull(options, ticket, { repo: record.repo, number: made.number, at: answeredAt, then });
+    file.remove();
+    return { ...opened, created: true };
+  });
+}
+
+const notInSpec = (ticket: Ref, stage: string | undefined) =>
+  new Error(`Ticket ${ticket.key} of ${ticket.tracker} is in ${stage ?? 'no stage'}, and a spec pull request is opened only in spec. None was opened.`);
+
+/** Records the spec pull request as a thread of the ticket and in its spec record, and moves `spec` to `spec-approval`. */
+function recordSpecPull({ store }: HostStepOptions, ticket: Ref, { repo, number, at, then }: { repo: string; number: number; at: string | undefined; then: string }): void {
+  store.transaction(db => {
+    recordThreadIn(db, { tracker: repo, key: String(number) }, ticket, 'pull-request', at ?? secondOf(Date.now()));
+    recordSpecPullIn(db, ticket, { thread: String(number), then });
+    moveTicketIn(db, ticket, 'spec', 'spec-approval');
+  });
+}
+
+/**
  * Records the pull request as a thread of the ticket, and moves the ticket from `build` to `review` in the same
  * transaction, unless it is a draft: docs/workflows.md.
  */
@@ -134,6 +240,41 @@ function recordPullRequest({ store }: HostStepOptions, ticket: Ref, { repo, numb
   store.transaction(db => {
     recordThreadIn(db, { tracker: repo, key: String(number) }, ticket, 'pull-request', at ?? secondOf(Date.now()));
     if (!draft) moveTicketIn(db, ticket, 'build', 'review');
+  });
+}
+
+/** The comment on a spec pull request that the factory closes because the code pull request `link` is open. */
+export const specClosedComment = (link: string): string =>
+  `The build is in ${link}. This spec pull request is closed without a merge, as the factory does with every spec it has built.`;
+
+/**
+ * Closes the ticket's spec pull request without a merge once its code pull request is recorded, with one comment that
+ * links that one. A spec pull request that is closed on GitHub already gets no comment. Nothing to do without a spec.
+ */
+export async function closeSpec(options: HostStepOptions, ticket: Ref): Promise<{ result: 'closed' | 'nothing' }> {
+  return await step(options, ticket, async () => {
+    const record = findSpec(options.store, ticket);
+    if (record?.thread === undefined) return { result: 'nothing' };
+    const spec = { tracker: record.repo, key: record.thread };
+    const isSpec = (thread: { tracker: string; key: string }) => thread.tracker.toLowerCase() === spec.tracker.toLowerCase() && thread.key === spec.key;
+    const code = threadsOf(options.store, ticket).filter(thread => thread.kind === 'pull-request' && !isSpec(thread)).at(-1);
+    if (code === undefined) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no code pull request recorded, so its spec pull request #${spec.key} stays open.`);
+    if (record.closed) return { result: 'nothing' };
+    const gitHub = gitHubFor(options, spec.tracker);
+    await gitHub.checkToken();
+    let result: 'closed' | 'nothing' = 'nothing';
+    if ((await gitHub.pullRequest(Number(spec.key))).state === 'open') {
+      const fingerprint = new Bun.CryptoHasher('sha256').update(`${spec.tracker} ${spec.key}`).digest('hex');
+      // Posted and then claimed: a repeated step finds the comment an earlier try posted without recording it.
+      if (!isTicketNoticeSaid(options.store, ticket, 'spec-closed', fingerprint)) {
+        await postOnThread(options, ticket, spec, specClosedComment(`https://${code.tracker}/pull/${code.key}`), 'the comment that closes the spec pull request');
+        claimTicketNotice(options.store, ticket, 'spec-closed', fingerprint);
+      }
+      await gitHub.closePullRequest(Number(spec.key));
+      result = 'closed';
+    }
+    options.store.transaction(db => closeSpecIn(db, ticket));
+    return { result };
   });
 }
 
@@ -294,12 +435,17 @@ export interface RepliesResult {
 }
 
 /**
- * Posts the agent's replies in the threads of review comments of the ticket's open pull request, and its answer as one
- * comment there. Only to review comments in the ticket's vouched record that are not the factory's own; every text is
- * checked before any is posted; the step counts once for the circuit breaker; a repeated step posts nothing twice.
+ * Posts the agent's replies in the threads of review comments of the ticket's open pull request, or with `spec` of its
+ * open spec pull request, and its answer as one comment there. Only to review comments of that pull request in the
+ * ticket's vouched record that are not the factory's own; every text is checked before any is posted; the step counts
+ * once for the circuit breaker; a repeated step posts nothing twice.
  */
-export async function postReplies(options: HostStepOptions, ticket: Ref, { text: name }: { text: string }): Promise<RepliesResult> {
-  return await step(options, ticket, async ({ folder, repo, branch, base }, secrets) => {
+export async function postReplies(options: HostStepOptions, ticket: Ref, { text: name, spec = false }: { text: string; spec?: boolean | undefined }): Promise<RepliesResult> {
+  return await step(options, ticket, async ({ folder, repo, branch: own, base }, secrets) => {
+    const record = spec ? findSpec(options.store, ticket) : undefined;
+    if (spec && (record?.thread === undefined || record.closed)) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no open spec pull request. Nothing was posted.`);
+    // From the factory's records: the spec branch, never a branch an agent names.
+    const branch = record?.branch ?? own;
     const gitHub = gitHubFor(options, repo);
     const file = readAgentFile(folder, name);
     const wanted = repliesOf(file.text, name);
@@ -449,8 +595,9 @@ async function firstPosted(options: HostStepOptions, gitHub: GitHub, { thread, f
  */
 export async function moveStatus(options: HostStepOptions, ticket: Ref, moment: Moment): Promise<StatusResult> {
   const result = await moveOnProjects(options, ticket, moment);
-  // Whatever the Projects had: the factory's own stage follows the moment. Only after the moves did not fail.
-  if (moment === 'started') moveTicket(options.store, ticket, 'spec', 'build');
+  // Whatever the Projects had: the factory's own stage follows the moment. Only after the moves did not fail. A story
+  // starts its build after the approval of its spec.
+  if (moment === 'started') options.store.transaction(db => moveTicketIn(db, ticket, 'spec', 'build') || moveTicketIn(db, ticket, 'spec-approval', 'build'));
   return result;
 }
 

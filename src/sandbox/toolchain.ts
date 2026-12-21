@@ -10,7 +10,7 @@ import type { Site } from './sites.ts';
 export const BOX_HOME = '/home/agent';
 
 /** Part of the fingerprint of a sandbox. Raise the number when sandboxes have to be made again for a change in this file. */
-export const RECIPE = { number: 1, image: pins.claude.image, mise: pins.mise.version };
+export const RECIPE = { number: 2, image: pins.claude.image, mise: pins.mise.version };
 
 const MISE = ['mise.jdx.dev', 'mise-versions.jdx.dev'];
 const NPM = ['registry.npmjs.org'];
@@ -25,6 +25,7 @@ const SOURCES: Readonly<Record<Tool, readonly string[]>> = {
   java: [...MISE, 'mise-java.jdx.dev', 'cdn.azul.com', 'corretto.aws'],
   maven: [...MISE, 'archive.apache.org'],
   gradle: [],
+  openspec: NPM,
 };
 
 /** Every site that is ever open for installing. */
@@ -35,9 +36,15 @@ export function installSites(tools: readonly ToolVersion[]): Site[] {
   return [...new Set(tools.flatMap(({ tool }) => SOURCES[tool]))].map(host => ({ host, port: 443, access: 'read' }));
 }
 
-/** What a program needs to know to find the tools, besides its `PATH`. */
+/**
+ * What a program needs to know to find the tools, besides its `PATH`. The OpenSpec CLI does not try to send telemetry:
+ * every site is blocked anyway, and the variable keeps it from trying one.
+ */
 export function toolVariables(tools: readonly ToolVersion[]): Record<string, string> {
-  return tools.some(({ tool }) => tool === 'java') ? { JAVA_HOME: `${BOX_HOME}/.wozka/java` } : {};
+  return {
+    ...(tools.some(({ tool }) => tool === 'java') && { JAVA_HOME: `${BOX_HOME}/.wozka/java` }),
+    ...(tools.some(({ tool }) => tool === 'openspec') && { OPENSPEC_TELEMETRY: '0' }),
+  };
 }
 
 export interface ToolchainOptions {

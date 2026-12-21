@@ -115,7 +115,8 @@ describe('the record of a worktree', () => {
 
   test('a store from before the factory knew whose branch it is says that the factory created each', () => {
     const layout = layoutOf(tempDir());
-    const old = openStore(layout, { steps: STEPS.slice(0, -1) });
+    const before = STEPS.slice(0, STEPS.findIndex(step => step.includes('ADD COLUMN own_branch')));
+    const old = openStore(layout, { steps: before });
     recordTicket(old, TICKET);
     old.transaction(db =>
       db.run("INSERT INTO worktree (ticket_id, repo, branch, base, folder, state, created_at) VALUES (1, ?, ?, 'main', 'github.com/acme/webshop/12', 'ready', '')", [REPO, BRANCH])
@@ -123,7 +124,7 @@ describe('the record of a worktree', () => {
     old.close();
     expect(findWorktree(openStore(layout), TICKET)).toMatchObject({ branch: BRANCH, ownBranch: true });
     // A release from before this step cannot use the store any more.
-    expect(() => openStore(layout, { steps: STEPS.slice(0, -1) })).toThrow('was changed by a newer version of the factory');
+    expect(() => openStore(layout, { steps: before })).toThrow('was changed by a newer version of the factory');
   });
 
   test('a ticket has one, and a branch belongs to one ticket', () => {

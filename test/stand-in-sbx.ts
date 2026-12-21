@@ -218,6 +218,16 @@ async function run(given: string[]): Promise<never> {
       return word.startsWith('/') && !folders.some(folder => word === folder || word.startsWith(`${folder}/`)) && !word.startsWith('/usr/') ? `/not-in-the-sandbox${word}` : word;
     });
   }
+  // A test that gives no web of its own is not about the tools: the installer would find nothing there. Each tool becomes
+  // a program that says its version, as `exampleTools` makes them.
+  if (config.web === undefined && words[0] === '/usr/bin/python3' && words[2] === '-c' && words[3]?.includes('Started by src/sandbox/toolchain.ts')) {
+    const [what = '', version = ''] = words.slice(4);
+    if (what !== 'mise') {
+      mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+      writeFileSync(join(home, '.local', 'bin', what), `#!/bin/sh\necho ${what === 'node' ? 'v' : ''}${version}\n`, { mode: 0o755 });
+    }
+    process.exit(0);
+  }
   const PATH = `${config.programs}:/usr/bin:/bin`;
   if (Bun.which(words[0]!, { PATH }) === null) {
     console.error(`executable file \`${words[0]}\` not found`);

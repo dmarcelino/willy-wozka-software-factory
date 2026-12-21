@@ -1,0 +1,141 @@
+// A story with the real Archon and the compiled factory (e2e/bugfix-factory.ts): the factory's workflows `story`,
+// `spec-fix` and `story-build`, with the developer's own commands giving the stand-in for Claude Code a script in the
+// place of the model. The scripts write OpenSpec's files themselves: the OpenSpec CLI is tried in a real sandbox, in
+// sandbox/tools.test.ts. docs/stories.md says what a story does. Needs no Docker and uses no model: docs/testing.md
+// says how to run it.
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { STALE_APPROVAL_COMMENT } from '../src/spec/approval.ts';
+import type { SpecInput } from '../src/spec/input.ts';
+import { findSpec } from '../src/spec/records.ts';
+import { latestRun } from '../src/state/runs.ts';
+import { findSandbox } from '../src/state/sandboxes.ts';
+import { findTicket, type Ref } from '../src/state/tickets.ts';
+import { findWorktree } from '../src/state/worktrees.ts';
+import { tempDir } from '../test/helpers.ts';
+import { until } from '../test/triage-at.ts';
+import { REPO } from '../test/ticket-factory.ts';
+import { bugfixFactory } from './bugfix-factory.ts';
+
+setDefaultTimeout(600_000);
+
+const home = process.env.HOME;
+beforeAll(() => void (process.env.HOME = tempDir()));
+afterAll(() => void (process.env.HOME = home));
+const stops: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const stop of stops.splice(0)) await stop();
+});
+
+const CHANGE = 'openspec/changes/add-order-export';
+// The developer's own commands, in the place of the factory's. Triage picks story.
+const TRIAGE = `Triage.\n\nSH{printf 'A new feature.' > ../answer/why.md; printf '{"workflow": "story", "why": "why.md"}' > ../answer/answer.json}SH\n`;
+/** What `openspec init --tools none` writes. */
+const SETUP = "Set it up.\n\nSH{mkdir -p openspec/specs openspec/changes/archive; printf 'schema: spec-driven\\n' > openspec/config.yaml; touch openspec/specs/.gitkeep openspec/changes/archive/.gitkeep}SH\n";
+const PROPOSE = `Write the spec.\n\nSH{mkdir -p .wozka/out ${CHANGE}/specs/orders; printf '## Why\\n\\nOrders can be exported.\\n' > ${CHANGE}/proposal.md; printf '## ADDED Requirements\\n\\n### Requirement: Export\\n' > ${CHANGE}/specs/orders/spec.md; printf -- '- [ ] 1.1 Export the orders\\n' > ${CHANGE}/tasks.md; printf 'Propose the export of orders' > .wozka/out/commit.md; printf 'Export orders\\n\\n## Summary\\n\\nOrders can be exported.\\n\\n## What will change\\n\\nAn export.\\n\\n## Open questions\\n\\nNone\\n' > .wozka/out/spec-pull-request.md}SH\n`;
+/** The revision: keeps what it read, adds the date filter, and answers. `before` runs first. */
+const SPEC_FIX = (before = '') =>
+  `Revise the spec.\n\nSH{${before}mkdir -p seen .wozka/out; cp .wozka/in/spec.json seen/fix-spec.json; cp .wozka/in/review.json seen/fix-review.json; printf '## Why\\n\\nOrders can be exported, with a date filter.\\n' > ${CHANGE}/proposal.md; printf 'Add the date filter to the export' > .wozka/out/commit.md; printf '{"replies": [], "answer": "Added a date filter to the proposal."}' > .wozka/out/replies.json}SH\n`;
+const APPLY = `Build it.\n\nSH{mkdir -p seen .wozka/out; cp .wozka/in/spec.json seen/build-spec.json; printf 'export orders\\n' > export.ts; printf -- '- [x] 1.1 Export the orders\\n' > ${CHANGE}/tasks.md; printf 'Export the orders' > .wozka/out/commit.md}SH\n`;
+/** The review: archives the change last, as `openspec archive -y` does, and writes the pull request. */
+const REVIEW = `Review it.\n\nSH{mkdir -p seen .wozka/out openspec/specs/orders; cp .wozka/in/change.diff seen/; cp ${CHANGE}/specs/orders/spec.md openspec/specs/orders/spec.md; mv ${CHANGE} openspec/changes/archive/2026-12-20-add-order-export; printf 'Archive the export of orders' > .wozka/out/commit.md; printf 'Export orders\\n\\n## Summary\\n\\nOrders can be exported.\\n\\n## Changed files\\n\\n| File | Change |\\n|---|---|\\n| export.ts | The export |\\n\\n## Tests\\n\\nNone.\\n\\n## Against the ticket\\n\\nDone.\\n\\n## Against the spec\\n\\nExport: export.ts.\\n' > .wozka/out/pull-request.md}SH\n`;
+
+describe('a story with the real Archon', () => {
+  test('setup and spec, a revision, an approval of the earlier version, the build of the current one, and the merge', async () => {
+    const at = await bugfixFactory(stops);
+    at.commands({ 'triage.md': TRIAGE, 'openspec-setup.md': SETUP, 'story-propose.md': PROPOSE, 'spec-fix.md': SPEC_FIX(), 'story-apply.md': APPLY, 'story-review.md': REVIEW });
+    const issue = at.gitHub.act.issue({ title: 'Export orders', body: 'Let the shop export its orders.', by: 'ana' });
+    const { number } = issue;
+    const ref: Ref = { tracker: REPO, key: String(number) };
+    const at12 = `${REPO} #${number}`;
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.pass();
+    expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'triage', state: 'succeeded', routedTo: 'story' });
+
+    // The spec run: a repo without OpenSpec gets a setup commit of its own, then the change, on the spec branch.
+    await at.pass();
+    expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'story', state: 'succeeded' });
+    expect(at.err).toEqual([]);
+    expect(at.out).toContain(`${at12}: its spec pull request is open, and waits for an approval`);
+    expect(findTicket(at.store, ref)?.stage).toBe('spec-approval');
+    const { branch } = findWorktree(at.store, ref)!;
+    const specBranch = `${branch}-spec`;
+    const git = (args: string[]) => at.gitHub.git.run(args, { accept: [0, 1, 128] });
+    const onBranch = async (name: string) => (await git(['show-ref', '--verify', '--quiet', `refs/heads/${name}`])).code === 0;
+    const show = async (name: string, file: string) => (await git(['show', `refs/heads/${name}:${file}`])).stdout;
+    expect(await onBranch(branch)).toBe(false);
+    const subjects = (await git(['log', '--format=%s', `main..refs/heads/${specBranch}`])).stdout.trim().split('\n');
+    expect(subjects).toEqual(['Propose the export of orders', "Set up OpenSpec for the factory's stories"]);
+    const setupFiles = (await git(['show', '--name-only', '--format=', `refs/heads/${specBranch}~1`])).stdout.trim().split('\n').sort();
+    expect(setupFiles).toEqual(['openspec/changes/archive/.gitkeep', 'openspec/config.yaml', 'openspec/specs/.gitkeep']);
+    expect(await show(specBranch, '.wozka/out/spec-pull-request.md')).toBe('');
+    expect(at.gitHub.pulls).toHaveLength(1);
+    const spec = at.gitHub.pulls[0]!;
+    expect(spec).toMatchObject({ title: 'Export orders', head: specBranch, base: 'main', draft: true, state: 'open' });
+    expect(spec.body).toContain(`For #${number}. This pull request holds only the spec.`);
+    expect(spec.body.match(/closes #\d+/gi)).toBeNull();
+    const first = findSpec(at.store, ref)!.pushedCommit!;
+
+    // A comment starts the revision. While it runs, the developer approves the version it is revising.
+    const marks = at.marks;
+    at.commands({ 'spec-fix.md': SPEC_FIX(`touch '${join(marks, 'fixing')}'; while [ ! -f '${join(marks, 'go')}' ]; do sleep 0.1; done; `) });
+    at.gitHub.act.comment(spec.number, 'The export needs a date filter', 'ana');
+    await at.start();
+    await until(() => existsSync(join(marks, 'fixing')), 240_000);
+    at.gitHub.act.comment(spec.number, 'approved', 'ana');
+    // Read by the poller, for the commit that GitHub has now: the first.
+    await at.start();
+    writeFileSync(join(marks, 'go'), '');
+    await at.dispatcher.settled();
+    expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'spec-fix', state: 'succeeded' });
+    const worktree = at.worktreeOf(ref);
+    expect(JSON.parse(readFileSync(join(worktree, 'seen', 'fix-spec.json'), 'utf8'))).toEqual({ pullRequest: spec.number, change: 'add-order-export', commit: first, folder: CHANGE } satisfies SpecInput);
+    expect(JSON.parse(readFileSync(join(worktree, 'seen', 'fix-review.json'), 'utf8'))).toMatchObject({ pullRequest: spec.number, started: [expect.stringMatching(/^comment-/)] });
+    const revised = findSpec(at.store, ref)!.pushedCommit!;
+    expect(revised).not.toBe(first);
+    expect(await show(specBranch, `${CHANGE}/proposal.md`)).toContain('with a date filter');
+    expect(at.gitHub.comments.filter(comment => comment.number === spec.number).map(({ body }) => body)).toContainEqual(expect.stringContaining('Added a date filter to the proposal.'));
+
+    // The approval of the earlier version starts nothing, and is told once.
+    await at.pass();
+    const stale = () => at.gitHub.comments.filter(comment => comment.number === spec.number && comment.body.startsWith(STALE_APPROVAL_COMMENT));
+    expect(stale()).toHaveLength(1);
+    expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'spec-fix' });
+    expect(findTicket(at.store, ref)?.stage).toBe('spec-approval');
+
+    // The approval of the current version starts the build.
+    at.gitHub.act.label(spec.number, 'approved', 'ana');
+    await at.pass();
+    expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'story-build', state: 'succeeded' });
+    expect(at.err.filter(line => line.startsWith(at12) && !line.includes('earlier version of the spec'))).toEqual([]);
+    expect(findTicket(at.store, ref)?.stage).toBe('review');
+    expect(JSON.parse(readFileSync(join(worktree, 'seen', 'build-spec.json'), 'utf8'))).toMatchObject({ pullRequest: spec.number, commit: revised });
+    expect(stale()).toHaveLength(1);
+    // The code pull request: the spec, the code and the archived change, and it links its spec.
+    const code = at.gitHub.pulls.find(pull => pull.head === branch)!;
+    expect(code).toMatchObject({ draft: false, state: 'open', base: 'main' });
+    expect(code.body).toContain(`Closes #${number}`);
+    expect(code.body).toContain(`Spec: #${spec.number}`);
+    expect(await show(branch, 'export.ts')).toBe('export orders\n');
+    expect(await show(branch, 'openspec/config.yaml')).toBe('schema: spec-driven\n');
+    expect(await show(branch, 'openspec/changes/archive/2026-12-20-add-order-export/tasks.md')).toBe('- [x] 1.1 Export the orders\n');
+    expect(await show(branch, 'openspec/specs/orders/spec.md')).toContain('### Requirement: Export');
+    expect(await show(branch, `${CHANGE}/proposal.md`)).toBe('');
+    expect(await show(branch, '.wozka/in/spec.json')).toBe('');
+    // The spec pull request: closed without a merge, with the link to the code pull request.
+    expect(at.gitHub.pulls.find(pull => pull.number === spec.number)).toMatchObject({ state: 'closed', merged: false });
+    expect(at.gitHub.comments.filter(comment => comment.number === spec.number).at(-1)!.body).toContain(`pull/${code.number}`);
+
+    // The merge: neither branch, sandbox, worktree nor Archon folder is left.
+    at.gitHub.act.merge(code.number, 'ana');
+    await at.pass();
+    expect(findTicket(at.store, ref)?.stage).toBe('ended');
+    expect([await onBranch(branch), await onBranch(specBranch)]).toEqual([false, false]);
+    expect(findSandbox(at.store, ref, 'work')).toBeUndefined();
+    expect(findWorktree(at.store, ref)).toBeUndefined();
+    expect(existsSync(worktree)).toBe(false);
+    const root = join(at.layout.archonHome, 'workspaces');
+    expect((existsSync(root) ? readdirSync(root) : []).flatMap(kind => readdirSync(join(root, kind)))).toEqual([]);
+  });
+});
