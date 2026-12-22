@@ -1,6 +1,6 @@
 // The close stage (spec ticket-close) against the stand-ins for GitHub, Archon and sbx: the end of a ticket on a merge
 // or a close of its issue, and the start over of one whose pull request was closed without a merge. The dispatcher's
-// part is in test/dispatch.test.ts. Escape tests are marked: each has its control.
+// part is in test/dispatch-review-and-stories.test.ts. Escape tests are marked: each has its control.
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

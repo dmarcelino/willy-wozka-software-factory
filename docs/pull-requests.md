@@ -2,7 +2,7 @@
 
 You can hand the factory a pull request it did not open, such as one from Dependabot, with the same trigger as an issue: the label, and in the mode `label+assignee` also the assignment to you ([configuration.md](configuration.md)). Handing it over allows the factory to push to its branch. If its CI is red, the factory fixes it. If its CI is green, the factory tests the change and comments with what it tested, its findings and a verdict. It never merges: you do.
 
-The code is in `src/pull/` and `src/dispatch/dispatch.ts`; reading CI is in `src/github/ci.ts`. The workflows and their commands are in `src/engine/built-in.ts` ([workflows.md](workflows.md#pull-requests-the-factory-did-not-open)). The tests are in `test/pull-request-tickets.test.ts`, `test/ci-results.test.ts`, `test/dispatch.test.ts` ("a pull request ticket"), `test/ticket-close.test.ts` and, with the real Archon, `e2e/pull-request.test.ts`.
+The code is in `src/pull/` and `src/dispatch/dispatch.ts`; reading CI is in `src/github/ci.ts`. The workflows and their commands are in `src/engine/built-in.ts` ([workflows.md](workflows.md#pull-requests-the-factory-did-not-open)). The tests are in `test/pull-request-tickets.test.ts`, `test/ci-results.test.ts`, `test/dispatch-events.test.ts` ("a pull request ticket"), `test/ticket-close.test.ts` and, with the real Archon, `e2e/pull-request.test.ts`.
 
 ## A pull request is a ticket
 

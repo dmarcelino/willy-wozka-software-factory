@@ -1,5 +1,5 @@
 // A spec from the terminal, as `wozka spec start` and `wozka spec hand-off` leave it, with the poller, the engine on the
-// stand-ins and a dispatcher as `wozka watch` makes them: for test/dispatch.test.ts and test/review-loop.test.ts.
+// stand-ins and a dispatcher as `wozka watch` makes them: for test/dispatch-events.test.ts and test/review-loop.test.ts.
 import { beginDeveloperSpecIn } from '../src/spec/developer.ts';
 import { recordEvent } from '../src/state/events.ts';
 import { moveTicket, recordTicket, type Ref } from '../src/state/tickets.ts';

@@ -4,12 +4,22 @@ There are four suites. They differ in what they need.
 
 | Command | Folder | Needs | Runs in CI |
 |---|---|---|---|
-| `bun run test` | `test/` | Bun and the git of macOS. `git-lfs` for some tests | Yes |
+| `bun run test` | `test/` | Bun and the git of macOS. `git-lfs` for some tests | As `bun run test:ci` |
 | `bun run test:e2e` | `e2e/` | The Archon package: [releasing.md](releasing.md), "Build one locally" | Yes |
 | `bun run test:sandbox` | `sandbox/` | sbx ready, and the files of a release | No |
 | `bun run test:github` | `github/` | A repo on GitHub made for tests, and a token for it. Skipped unless you name the repo | No |
 
-`bun run test` runs four test files at a time, each in a process of its own (`--parallel=4`), because most of its time goes to waiting for programs to end. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders.
+`bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`), because most of its time goes to waiting for programs to end. CI runs the same tests four files at a time with `bun run test:ci`, because its runner has few cores. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
+
+The slowest files start first. `test/timings.json` holds each file's duration from a local run, and both commands read it. A file it does not name still runs.
+
+No test file may take longer than 4 minutes in a full local run at eight files at a time. To check it, and to write the durations again:
+
+```bash
+bun run test:timings
+```
+
+It runs the unit tests as `bun run test` does, writes `test/timings.json`, drops the durations of test files that are gone, and fails when a file took longer than 4 minutes, naming each such file with its duration. It names them also when a test failed. Run it after you add many tests to a file, or when a run feels slow, and commit the new `test/timings.json`. Split a file over the limit in two by its `describe` blocks, with the set-up both halves use in a file `test/<area>-at.ts`, as `test/pull-at.ts` is, and change the docs that name its tests. CI does not check the limit: its runner is slower.
 
 A suite that cannot run fails and says what is missing. Some tests can be skipped, and are then reported:
 

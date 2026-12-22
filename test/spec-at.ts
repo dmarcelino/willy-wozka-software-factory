@@ -1,5 +1,5 @@
 // A ticket routed to `story` with its spec pull request open, in `spec-approval`, and a dispatcher as `wozka watch`
-// makes it: for test/spec-approval.test.ts and test/dispatch.test.ts. People as in triage-at.ts.
+// makes it: for test/spec-approval.test.ts and test/dispatch-review-and-stories.test.ts. People as in triage-at.ts.
 import { expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';

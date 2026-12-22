@@ -35,7 +35,8 @@ jobs:
       - run: git-lfs version || brew install git-lfs
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
-      - run: bun run test
+      # Four files at a time: the runner has few cores. A developer's machine runs eight: docs/testing.md.
+      - run: bun run test:ci
       - name: Build the Archon package
         run: bun run build:archon --work "$RUNNER_TEMP/archon" --out "$RUNNER_TEMP/archon-package.tar.gz"
       - name: Install, update and escape tests with the real Archon

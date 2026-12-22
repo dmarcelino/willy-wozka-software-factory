@@ -1,4 +1,4 @@
-// A factory with the poller, the engine on the stand-ins and triage: for test/triage.test.ts and test/dispatch.test.ts.
+// A factory with the poller, the engine on the stand-ins and triage: for test/triage.test.ts and the dispatch tests.
 // The stand-in Archon runs `steps/triage` in the place of the agent, in the triage's copy. rui is on the project's `people`.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';

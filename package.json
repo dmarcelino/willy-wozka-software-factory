@@ -10,7 +10,9 @@
     "bun": "1.4.5"
   },
   "scripts": {
-    "test": "bun --no-env-file test --parallel=4 --preload ./test/cleanup.ts ./test",
+    "test": "bun --no-env-file test --parallel=8 --preload ./test/cleanup.ts --timings=test/timings.json ./test",
+    "test:ci": "bun --no-env-file test --parallel=4 --preload ./test/cleanup.ts --timings=test/timings.json ./test",
+    "test:timings": "bun --no-env-file scripts/test-timings.ts --run",
     "test:e2e": "bun --no-env-file test --preload ./test/cleanup.ts ./e2e",
     "test:sandbox": "bun --no-env-file test --preload ./test/cleanup.ts ./sandbox",
     "test:github": "bun --no-env-file test --preload ./test/cleanup.ts ./github",

@@ -54,7 +54,7 @@ The factory deletes the spec branch at the end of the ticket, and when it starts
 
 > For #12. This pull request holds only the spec. To start the build, add the label `approved` or comment `approved`. To ask for changes, comment here. The factory closes it without a merge once the code pull request is open.
 
-"For" is no closing word: merging the spec pull request closes no issue. The label is `labels.approved` of the machine configuration. The step records the pull request and the workflow its approval starts, and moves the ticket from `spec` to `spec-approval`, in one transaction. A repeated step finds the one it opened. The code pull request links the spec pull request below `Closes #12` (`test/host-steps.test.ts`, "the spec pull request").
+"For" is no closing word: merging the spec pull request closes no issue. The label is `labels.approved` of the machine configuration. The step records the pull request and the workflow its approval starts, and moves the ticket from `spec` to `spec-approval`, in one transaction. A repeated step finds the one it opened. The code pull request links the spec pull request below `Closes #12` (`test/host-steps-pull-request.test.ts`, "the spec pull request").
 
 ## How to approve
 
@@ -78,7 +78,7 @@ When a revision fails or reaches its time limit, the spec pull request gets one 
 
 > The changes to the spec did not finish. A review or a comment from someone who can start work starts them again.
 
-Nothing is tried again by itself (`test/dispatch.test.ts`, "a story").
+Nothing is tried again by itself (`test/dispatch-review-and-stories.test.ts`, "a story").
 
 ## An approval for another version
 
@@ -165,7 +165,7 @@ A comment from someone who can start work checks it again. A push alone does not
 
 A build that fails is told on the spec pull request, once; a comment there starts it again, in the same worktree. The ends of a developer's spec start nothing over: [review.md](review.md#a-developers-spec).
 
-The tests: `test/developer-spec.test.ts` (the check, the vouched commit, the start comment once, no approval), `test/pull-request-tickets.test.ts`, "a developer's spec", and `test/dispatch.test.ts`, "a developer's spec".
+The tests: `test/developer-spec.test.ts` (the check, the vouched commit, the start comment once, no approval), `test/pull-request-tickets.test.ts`, "a developer's spec", and `test/dispatch-events.test.ts`, "a developer's spec".
 
 ### From the terminal
 
@@ -183,7 +183,7 @@ wozka spec drop export-orders
 
 `hand-off` and `drop` refuse while a run, a step or a shell holds the spec's sandbox, and once the code pull request is open; from then on, ask for changes with a comment there. Nothing reads a ticket for such a spec: the spec is the whole request. It has no thread on GitHub before its code pull request, so a failed build is said only in `wozka watch`, with the command that starts it again. A spec from the terminal cannot be linked to an issue yet.
 
-The tests: `test/spec-cli.test.ts`, `test/cli.test.ts`, "wozka spec", `test/dispatch.test.ts`, "a spec from the terminal", and `test/review-loop.test.ts`, "The code pull request is the record of a terminal spec". In the real sbx: `sandbox/spec.test.ts`. A test checks that every `wozka spec` command shown here exists with that usage (`test/spec-cli.test.ts`, "the commands in docs/stories.md").
+The tests: `test/spec-cli.test.ts`, `test/cli.test.ts`, "wozka spec", `test/dispatch-events.test.ts`, "a spec from the terminal", and `test/review-loop.test.ts`, "The code pull request is the record of a terminal spec". In the real sbx: `sandbox/spec.test.ts`. A test checks that every `wozka spec` command shown here exists with that usage (`test/spec-cli.test.ts`, "the commands in docs/stories.md").
 
 ## The OpenSpec CLI's version
 

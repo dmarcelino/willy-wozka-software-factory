@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { CheckSandbox, checkSandboxName, sbxProblem } from '../src/check-sandbox.ts';
 import { exec } from '../src/exec.ts';
@@ -87,4 +87,57 @@ test('an sbx named by a relative entry of the PATH is not used', () => {
   expect(findSbx(`.:${dir}`)).toBe(program);
   expect(findSbx(relative(process.cwd(), dir))).toBeUndefined();
   expect(findSbx('')).toBeUndefined();
+});
+
+describe('calls on one sandbox at the same moment', () => {
+  /** A stand-in with one running sandbox, made as the factory makes one. */
+  async function oneBox() {
+    const sbx = standInSbx();
+    const folder = join(tempDir(), 'folder');
+    mkdirSync(folder);
+    expect((await runSbx(sbx.program, ['create', 'shell', folder, '--name', 'busy'])).code).toBe(0);
+    const ls = async () => JSON.parse((await runSbx(sbx.program, ['ls', '--json'])).stdout) as { name: string; status: string }[];
+    const rules = async () => (JSON.parse((await runSbx(sbx.program, ['policy', 'ls', '--json'])).stdout) as { rules: { resources: string[] }[] }).rules.flatMap(rule => rule.resources);
+    return { ...sbx, ls, rules };
+  }
+
+  test('rules added while the sandbox is stopped and started are all kept, and the last call decides its status', async () => {
+    const at = await oneBox();
+    const hosts = Array.from({ length: 12 }, (_, i) => `h${i}.example.com:443`);
+    await Promise.all([
+      ...hosts.map(host => runSbx(at.program, ['policy', 'allow', 'network', host, '--sandbox', 'busy'])),
+      ...Array.from({ length: 6 }, (_, i) => runSbx(at.program, i % 2 === 0 ? ['stop', 'busy'] : ['exec', 'busy', 'true'])),
+    ]);
+    expect(await at.rules()).toEqual(expect.arrayContaining(hosts));
+    expect((await runSbx(at.program, ['stop', 'busy'])).code).toBe(0);
+    expect(await at.ls()).toEqual([expect.objectContaining({ name: 'busy', status: 'stopped' })]);
+  });
+
+  test('a program started while the sandbox is removed does not outlive it', async () => {
+    const at = await oneBox();
+    const marker = `${4000 + Math.floor(Math.random() * 1000)}.${process.pid}`;
+    const runs = Array.from({ length: 4 }, () => runSbx(at.program, ['exec', 'busy', 'sleep', marker]));
+    await Bun.sleep(100);
+    expect((await runSbx(at.program, ['rm', '--force', 'busy'])).code).toBe(0);
+    await Promise.all(runs);
+    await Bun.sleep(200);
+    const left = Bun.spawnSync(['/usr/bin/pgrep', '-f', `sleep ${marker}`]).stdout.toString().trim();
+    expect(left).toBe('');
+    expect(await at.ls()).toEqual([]);
+  });
+
+  test('a lock left by a call that was killed is free at once', async () => {
+    const at = await oneBox();
+    const lock = join(at.dir, 'state', 'boxes', 'busy', 'lock');
+    const lib = join(import.meta.dir, '..', 'src', 'lock.ts');
+    const holder = Bun.spawn([process.execPath, '-e', `const { tryLock } = await import(${JSON.stringify(lib)}); if (!tryLock(${JSON.stringify(lock)})) process.exit(3); console.log('held'); await Bun.sleep(60000);`], { stdout: 'pipe' });
+    const reader = holder.stdout.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain('held');
+    holder.kill('SIGKILL');
+    await holder.exited;
+    const started = performance.now();
+    expect((await runSbx(at.program, ['stop', 'busy'])).code).toBe(0);
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(await at.ls()).toEqual([expect.objectContaining({ status: 'stopped' })]);
+  });
 });

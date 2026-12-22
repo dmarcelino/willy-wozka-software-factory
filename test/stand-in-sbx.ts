@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
+import { tryLock } from '../src/lock.ts';
 import { inRange, isAddress } from '../src/sandbox/addresses.ts';
 import { matches } from '../src/sandbox/sites.ts';
 import type { SbxStandIn } from './stand-ins.ts';
@@ -95,14 +96,40 @@ function options(given: string[], known: Record<string, 'flag' | 'value'>, expec
 
 const newPort = () => 49_152 + (randomBytes(2).readUInt16BE() % 16_000);
 
-/** Starting it opens the published ports again, with other numbers. */
-function started(box: Box): Box {
-  if (box.status === 'stopped') {
-    box.status = 'running';
-    box.ports = box.ports.map(port => ({ ...port, host_port: newPort() }));
-    save(box);
+/**
+ * One change of a sandbox's record at a time, read again under the lock: the real sbx is one service that takes the calls
+ * in turn, so a start and a stop at the same moment never undo each other there. Waits for another call's change.
+ */
+function changing<T>(name: string, change: () => T): T {
+  if (!existsSync(join(state, 'boxes', name))) return change();
+  const until = Date.now() + 10_000;
+  // The factory's own lock: the system gives it back when its holder ends, also a call that was killed.
+  let unlock: (() => void) | undefined;
+  while ((unlock = tryLock(file(name, 'lock'))) === undefined) {
+    if (Date.now() > until) throw new Error(`the stand-in's lock of ${name} was held for 10 seconds`);
+    Bun.sleepSync(2);
   }
-  return box;
+  try {
+    return change();
+  } finally {
+    unlock();
+  }
+}
+
+/** The record of a sandbox, or none when it is gone. */
+const current = (name: string): Box | undefined => (existsSync(file(name, 'box.json')) ? load(name) : undefined);
+
+/** Starting it opens the published ports again, with other numbers. Changes `box` to what it is now. */
+function started(box: Box): Box {
+  return Object.assign(box, changing(box.name, () => {
+    const now = load(box.name);
+    if (now.status === 'stopped') {
+      now.status = 'running';
+      now.ports = now.ports.map(port => ({ ...port, host_port: newPort() }));
+      save(now);
+    }
+    return now;
+  }));
 }
 
 function machineRules(): Rule[] {
@@ -248,7 +275,24 @@ async function run(given: string[]): Promise<never> {
     // What runs in a sandbox goes on when the sbx that started it is killed, and ends when the sandbox is stopped.
     detached: !terminal,
   });
-  appendFileSync(file(box.name, 'groups'), `${child.pid}\n`);
+  // A stop or a removal since the start above ends it at once: nothing runs in a stopped sandbox.
+  const endChild = () => {
+    try {
+      process.kill(terminal ? child.pid! : -child.pid!, 'SIGKILL');
+    } catch {}
+  };
+  let stopped: boolean;
+  try {
+    stopped = changing(box.name, () => {
+      if (current(box.name)?.status !== 'running') return true;
+      appendFileSync(file(box.name, 'groups'), `${child.pid}\n`);
+      return false;
+    });
+  } catch (error) {
+    endChild();
+    throw error;
+  }
+  if (stopped) endChild();
   child.stdout?.pipe(process.stdout);
   child.stderr?.pipe(process.stderr);
   return await new Promise(() => {
@@ -305,28 +349,36 @@ async function policy(given: string[]): Promise<void> {
   if ((verb === 'allow' || verb === 'deny') && rest[0] === 'network') {
     const { values, rest: [resources = ''] } = options(rest.slice(1), { '--sandbox': 'value', '--method': 'value' }, 1);
     if (values['--sandbox'] === undefined) unknown('a rule for all sandboxes');
-    const box = load(values['--sandbox']);
+    const named = values['--sandbox']!;
+    load(named);
     const methods = values['--method']?.split(',').sort();
     const wrong = methods?.find(method => !METHODS.includes(method));
     if (wrong !== undefined) fail(1, `invalid HTTP method "${wrong}"`);
+    const added: Rule[] = [];
     for (const given of resources.split(',')) {
       const resource = given === '::ffff:0:0/96' ? '0.0.0.0/0' : given;
       if (!isAddress(resource) && !/^[\w.*?[\]^!-]+(:(\d+|\*))?$/.test(resource)) fail(1, `invalid network pattern "${resource}"`);
       const about = methods === undefined
         ? { resource_type: 'network', actions: verb === 'allow' ? ['net:connect:tcp'] : ['net:connect:tcp', 'net:connect:udp'] }
         : { resource_type: 'http', methods, actions: methods.map(method => `http:request:${method.toLowerCase()}`), http_targets: [{ host: resource, path: '/**' }] };
-      box.rules.push({ id: randomUUID(), scope: `sandbox:${box.name}`, decision: verb, resources: [resource], status: 'active', editable: true, ...about });
+      added.push({ id: randomUUID(), scope: `sandbox:${named}`, decision: verb, resources: [resource], status: 'active', editable: true, ...about });
     }
-    save(box);
+    changing(named, () => {
+      const now = load(named);
+      save({ ...now, rules: [...now.rules, ...added] });
+    });
     return;
   }
   if (verb === 'rm' && rest[0] === 'network') {
     const { values } = options(rest.slice(1), { '--sandbox': 'value', '--id': 'value', '--force': 'flag' }, 0);
     if (values['--sandbox'] === undefined || values['--id'] === undefined) unknown(`policy ${given.join(' ')}`);
-    const box = load(values['--sandbox']);
-    if (!box.rules.some(rule => rule.id === values['--id'] && rule.editable)) fail(1, 'remove network rule: not found');
-    box.rules = box.rules.filter(rule => rule.id !== values['--id']);
-    save(box);
+    const named = values['--sandbox']!;
+    load(named);
+    changing(named, () => {
+      const now = load(named);
+      if (!now.rules.some(rule => rule.id === values['--id'] && rule.editable)) fail(1, 'remove network rule: not found');
+      save({ ...now, rules: now.rules.filter(rule => rule.id !== values['--id']) });
+    });
     return;
   }
   unknown(`policy ${given.join(' ')}`);
@@ -368,13 +420,18 @@ function port(given: string[]): void {
   if (verb === 'publish') {
     started(box);
     const entry = { host_ip: broken === 'port' ? '0.0.0.0' : '127.0.0.1', host_port: newPort(), sandbox_port: Number(number), protocol: 'tcp4' };
-    box.ports.push(entry);
-    save(box);
+    changing(box.name, () => {
+      const now = load(box.name);
+      now.ports.push(entry);
+      save(now);
+    });
     return print([{ action: 'published', ...entry }]);
   }
   if (verb !== 'unpublish') unknown(`port ${given.join(' ')}`);
-  box.ports = box.ports.filter(entry => entry.sandbox_port !== Number(number));
-  save(box);
+  changing(box.name, () => {
+    const now = load(box.name);
+    save({ ...now, ports: now.ports.filter(entry => entry.sandbox_port !== Number(number)) });
+  });
 }
 
 if (command === '--as-curl') curl(load(process.env.STAND_IN_BOX), args);
@@ -450,8 +507,11 @@ switch (command) {
     const { rest } = options(args, {}, 1);
     const box = load(rest[0]);
     if (broken === 'stop') fail(1, 'the sandbox does not stop');
-    stop(box);
-    save({ ...box, status: 'stopped' });
+    changing(box.name, () => {
+      const now = load(box.name);
+      stop(now);
+      save({ ...now, status: 'stopped' });
+    });
     break;
   }
   case 'rm': {
@@ -459,7 +519,14 @@ switch (command) {
     if (values['--force'] === undefined) unknown('rm without --force');
     const box = load(rest[0]);
     if (broken === 'rm' || (broken === 'rm of one' && existsSync(join(state, `busy-${box.name}`)))) fail(1, 'the sandbox is busy');
-    stop(box);
+    changing(box.name, () => {
+      const now = current(box.name);
+      if (now === undefined) return;
+      stop(now);
+      save({ ...now, status: 'stopped' });
+      // The record first, so that nothing can find the folder half removed.
+      rmSync(file(box.name, 'box.json'));
+    });
     rmSync(join(state, 'boxes', box.name), { recursive: true, force: true });
     if (existsSync(secretsFile)) writeFileSync(secretsFile, JSON.stringify(secrets().filter(entry => entry.scope !== box.name)));
     break;
