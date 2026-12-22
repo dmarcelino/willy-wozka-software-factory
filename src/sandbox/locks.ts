@@ -9,6 +9,9 @@ import { ticketFolder } from '../worktree/names.ts';
 /** A step can take hours, and others wait for it. */
 const LONGEST_STEP_MS = 24 * 60 * 60_000;
 
+/** Stops of a shell's sandbox in a row that may each see it running before the step fails: a shell starting it can undo one. */
+const STOPS_BEFORE_FAILING = 3;
+
 /** A step, an update or a removal that wants the sandbox, or a run of Archon that is between two steps. */
 export type Ahead = 'step' | 'run';
 
@@ -45,17 +48,33 @@ export class SandboxLocks {
     const { key, tracker } = this.ticket;
     const endRun = await waitForLock(this.run, `another step of ticket ${key} of ${tracker}`, waitMs, signal);
     try {
+      let refused = 0;
       for (;;) {
         const endSandbox = tryLock(this.sandbox);
         if (endSandbox !== undefined) {
+          // The shell let go after a stop that failed: stopped again now, when no shell can start it any more.
+          if (refused > 0) {
+            try {
+              await stopShell();
+            } catch (error) {
+              endSandbox();
+              throw error;
+            }
+          }
           return () => {
             endSandbox();
             endRun();
           };
         }
         if (signal?.aborted) throw new Error(`Waiting for the sandbox of ticket ${key} of ${tracker} was stopped`);
-        // Again and again, because a shell can have the lock before its program has started.
-        await stopShell();
+        // Again and again, because a shell can have the lock before its program has started. Its start of the
+        // sandbox can also come just after a stop, which then sees it running: only a stop that fails each time fails.
+        try {
+          await stopShell();
+          refused = 0;
+        } catch (error) {
+          if (++refused >= STOPS_BEFORE_FAILING) throw error;
+        }
         await Bun.sleep(300);
       }
     } catch (error) {

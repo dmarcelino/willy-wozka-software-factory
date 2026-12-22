@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import pins from '../pins.json';
 import { runSbx } from '../src/sbx.ts';
 import { EXTRAS_FILE } from '../src/sandbox/extras.ts';
+import { SandboxLocks } from '../src/sandbox/locks.ts';
+import { layoutOf } from '../src/layout.ts';
 import { endTriage, findPlace, openTriage, sweep, updateTicket, useSandbox } from '../src/sandbox/ticket-sandbox.ts';
 import { approve } from '../src/state/approvals.ts';
 import { openStore } from '../src/state/store.ts';
@@ -299,6 +301,70 @@ describe('one at a time', () => {
     await at.update();
     expect(performance.now() - started).toBeLessThan(5_000);
     expect(await running(at)).toEqual([]);
+  });
+});
+
+describe('a step closes a shell', () => {
+  const shellAt = () => new SandboxLocks(layoutOf(tempDir()), TICKET, 'work');
+
+  test('a stop that a shell undid at once is tried again, and the step goes on once the shell ends', async () => {
+    const locks = shellAt();
+    const endShell = await locks.tryShell();
+    if (typeof endShell !== 'function') throw new Error('the shell did not get the sandbox');
+    let stops = 0;
+    // The shell's own start of the sandbox comes just after each of the first two stops.
+    const step = locks.take(async () => {
+      stops++;
+      if (stops <= 2) throw new Error('The sandbox wozka-x could not be stopped, so something may still run in it. Remove it with: sbx rm --force wozka-x');
+      endShell();
+    });
+    (await step)();
+    expect(stops).toBe(3);
+  });
+
+  test('escape: a sandbox that never stops still fails the step, with the command that removes it', async () => {
+    const locks = shellAt();
+    const endShell = await locks.tryShell();
+    if (typeof endShell !== 'function') throw new Error('the shell did not get the sandbox');
+    let stops = 0;
+    const step = locks.take(async () => {
+      stops++;
+      throw new Error('The sandbox wozka-x could not be stopped, so something may still run in it. Remove it with: sbx rm --force wozka-x');
+    });
+    await expect(step).rejects.toThrow('sbx rm --force wozka-x');
+    expect(stops).toBe(3);
+    endShell();
+    // Control: once the shell is gone, the step gets the sandbox.
+    (await locks.take(async () => {}))();
+  });
+
+  test('escape: the shell ends just after a stop that failed: the step stops the sandbox again, and fails when that fails too', async () => {
+    const locks = shellAt();
+    const endShell = await locks.tryShell();
+    if (typeof endShell !== 'function') throw new Error('the shell did not get the sandbox');
+    let stops = 0;
+    const step = locks.take(async () => {
+      stops++;
+      if (stops === 1) endShell();
+      throw new Error('The sandbox wozka-x could not be stopped, so something may still run in it. Remove it with: sbx rm --force wozka-x');
+    });
+    await expect(step).rejects.toThrow('sbx rm --force wozka-x');
+    expect(stops).toBe(2);
+    // The sandbox is free again for whoever comes next.
+    (await locks.take(async () => {}))();
+
+    // Control: when the stop under the lock works, the step goes on.
+    const again = await locks.tryShell();
+    if (typeof again !== 'function') throw new Error('the shell did not get the sandbox');
+    let tries = 0;
+    (await locks.take(async () => {
+      tries++;
+      if (tries === 1) {
+        again();
+        throw new Error('The sandbox wozka-x could not be stopped');
+      }
+    }))();
+    expect(tries).toBe(2);
   });
 });
 
