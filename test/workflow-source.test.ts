@@ -8,6 +8,7 @@ import { approvedOnBase } from '../src/guard/guard.ts';
 import { layoutOf } from '../src/layout.ts';
 import { listedWorkflows } from '../src/triage/input.ts';
 import { PR_CHECK_WORKFLOW, PR_FIX_WORKFLOW } from '../src/pull/notices.ts';
+import { STORY_BUILD_WORKFLOW } from '../src/spec/input.ts';
 import { revoke } from '../src/state/approvals.ts';
 import { Clone, fetchBase } from '../src/worktree/clone.ts';
 import { commit } from './git-repos.ts';
@@ -163,6 +164,22 @@ describe('a story', () => {
     checkWorkflow(own.run, 'story-build');
     // The factory's story still names it.
     expect(readFileSync(join(own.archon, 'workflows', 'story.yaml'), 'utf8')).toContain('--then story-build');
+  });
+
+  test("a developer's spec starts the developer's story-build.yaml in the place of the factory's", () => {
+    const own = ready();
+    mkdirSync(own.layout.workflows, { recursive: true });
+    writeFileSync(join(own.layout.workflows, 'story-build.yaml'), workflow('story-build', 'The developer builds it.'));
+    writeSource(own.layout, own.run);
+    // The workflow a developer's spec is recorded with, and started by: the dispatcher names it, never triage.
+    expect(STORY_BUILD_WORKFLOW).toBe('story-build');
+    expect(readFileSync(join(own.archon, 'workflows', `${STORY_BUILD_WORKFLOW}.yaml`), 'utf8')).toBe(workflow('story-build', 'The developer builds it.'));
+    checkWorkflow(own.run, STORY_BUILD_WORKFLOW);
+    // Control: without it, the factory's.
+    const theirs = ready();
+    writeSource(theirs.layout, theirs.run);
+    expect(readFileSync(join(theirs.archon, 'workflows', `${STORY_BUILD_WORKFLOW}.yaml`), 'utf8')).toBe(BUILT_IN.workflows['story-build.yaml']!);
+    checkWorkflow(theirs.run, STORY_BUILD_WORKFLOW);
   });
 });
 

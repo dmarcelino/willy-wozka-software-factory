@@ -28,6 +28,7 @@ import { writeFiles } from './ticket-factory.ts';
 import { REPO } from './ticket-factory.ts';
 import { triageAt, until } from './triage-at.ts';
 import { pullAt } from './pull-at.ts';
+import { terminalSpecAt } from './terminal-spec-at.ts';
 
 setDefaultTimeout(120_000);
 
@@ -978,5 +979,135 @@ describe('a story', () => {
     expect(at.stage()).toBe('review');
     expect(at.events('approval')).toEqual(['done', 'done']);
     expect([at.runs('review-fix'), at.runs('story-build')]).toEqual([[], ['succeeded']]);
+  });
+});
+
+describe("a developer's spec", () => {
+  const BRANCH = 'ana/export-orders';
+  const CHANGE = {
+    'openspec/changes/export-orders/proposal.md': '# Proposal\n\nExport the orders.\n',
+    'openspec/changes/export-orders/tasks.md': '# Tasks\n\n- [ ] 1.1 Add the export\n',
+  };
+
+  /** Spec pull request 57's kind: ana's draft that adds one change. Its build copies its head, and then runs `script`. */
+  async function developerSpecAt({ files = CHANGE as Record<string, string>, script = 'true' } = {}) {
+    const at = await pullAt();
+    at.workflow('story-build', 'name: story-build\ndescription: For a test.\nnodes:\n  - id: work\n    bash: echo\n');
+    at.step('story-build', `git rev-parse HEAD > "${at.mark('head')}-$(ls "${at.mark('')}" | grep -c '^head-')"; ${script}`);
+    const spec = await at.pull({ head: BRANCH, files, by: 'ana', draft: true, title: 'Export orders' });
+    const runs = () => at.workflows(spec.ref).map(({ workflow, state }) => `${workflow} ${state}`);
+    /** What the steps `commit`, `push`, `pull-request` and `close-spec` of story-build leave, after a build that succeeded. */
+    const openCode = async () => {
+      moveTicket(at.store, spec.ref, 'spec', 'build');
+      writeFiles(at.folder(spec.ref), { 'src/export.ts': 'export {}\n', '.wozka/out/commit.md': 'Export the orders', '.wozka/out/pull-request.md': 'Export the orders' });
+      await commitWork(at.options, spec.ref, { author: AUTHOR, text: '.wozka/out/commit.md' });
+      await pushWork(at.options, spec.ref);
+      const code = (await openPullRequest(at.options, spec.ref, { text: '.wozka/out/pull-request.md' })).number;
+      await closeSpec(at.options, spec.ref);
+      return code;
+    };
+    return { ...at, spec, runs, openCode };
+  }
+
+  test('a developer\'s spec: story-build starts for the trigger, without a triage, a spec run or an approval', async () => {
+    const at = await developerSpecAt();
+    at.trigger(at.spec.number);
+    await at.pass();
+    expect(at.runs()).toEqual(['story-build succeeded']);
+    expect(at.out).toContain(`${REPO} #${at.spec.number}: story-build started (run 1)`);
+    expect(at.events(at.spec.ref, 'triggered')).toEqual(['done']);
+  });
+
+  test('a developer\'s spec that fails its check: nothing starts, the trigger is done, and the ticket stays in triage', async () => {
+    const at = await developerSpecAt({ files: { 'openspec/changes/export-orders/proposal.md': '# Proposal\n' } });
+    at.trigger(at.spec.number);
+    await at.pass();
+    expect(at.runs()).toEqual([]);
+    expect(at.events(at.spec.ref, 'triggered')).toEqual(['done']);
+    expect(at.stage(at.spec.ref)).toBe('triage');
+  });
+
+  test('a failed build: the spec pull request told once, and a comment starts story-build again in the same worktree', async () => {
+    const at = await developerSpecAt({ script: 'exit 1' });
+    at.trigger(at.spec.number);
+    await at.pass();
+    expect(at.runs()).toEqual(['story-build failed']);
+    expect(at.gitHub.comments.filter(({ number, body }) => number === at.spec.number && body === WORK_FAILED_COMMENT)).toHaveLength(1);
+    const folder = at.folder(at.spec.ref);
+    at.step('story-build', 'true');
+    at.gitHub.act.comment(at.spec.number, 'Try again', 'ana');
+    await at.pass();
+    expect(at.runs()).toEqual(['story-build failed', 'story-build succeeded']);
+    expect(at.folder(at.spec.ref)).toBe(folder);
+  });
+
+  test('a developer\'s spec closed before its code: the active run is cancelled, and the ticket ends', async () => {
+    const at = await developerSpecAt();
+    at.step('story-build', `touch "${at.mark('building')}"; while [ ! -f "${at.mark('go')}" ]; do sleep 0.1; done`);
+    at.trigger(at.spec.number);
+    await at.start();
+    await until(() => existsSync(at.mark('building')));
+    expect(at.stage(at.spec.ref)).toBe('spec');
+    at.gitHub.act.close(at.spec.number, 'ana');
+    await at.start();
+    await at.dispatcher.settled();
+    expect(at.runs()).toEqual(['story-build cancelled']);
+    await at.pass();
+    expect(at.stage(at.spec.ref)).toBe('ended');
+    expect(findWorktree(at.store, at.spec.ref)).toBeUndefined();
+    expect(await at.headOf(BRANCH)).toBe(at.spec.sha);
+  });
+
+  test('a developer\'s spec closed by the factory: that close starts nothing and ends nothing; a review on the code pull request starts review-fix', async () => {
+    const at = await developerSpecAt();
+    at.trigger(at.spec.number);
+    await at.pass();
+    const code = await at.openCode();
+    expect(at.stage(at.spec.ref)).toBe('review');
+    expect(at.gitHub.pulls.find(({ number }) => number === at.spec.number)?.state).toBe('closed');
+    await at.pass();
+    expect(at.stage(at.spec.ref)).toBe('review');
+    expect(at.events(at.spec.ref, 'closed')).toEqual(['done']);
+    // A comment on the closed spec pull request starts nothing.
+    at.gitHub.act.comment(at.spec.number, 'One more thing', 'ana');
+    await at.pass();
+    expect(at.runs()).toEqual(['story-build succeeded']);
+    expect(at.events(at.spec.ref, 'comment')).toEqual(['done']);
+    // A colleague's review on the code pull request.
+    at.step('review-fix', 'true');
+    await at.gitHub.act.review(code, 'bob', 'CHANGES_REQUESTED', { body: 'Round it' });
+    await at.pass();
+    expect(at.runs()).toEqual(['story-build succeeded', 'review-fix succeeded']);
+  });
+});
+
+describe('a spec from the terminal', () => {
+  test('a spec handed over from the terminal: story-build starts for its event, on its own branch', async () => {
+    const at = await terminalSpecAt();
+    at.handOver();
+    await at.pass();
+    expect(at.runs()).toEqual(['story-build succeeded']);
+    expect(readFileSync(`${at.mark('head')}-0`, 'utf8').trim()).toBe(at.commit);
+    expect(findWorktree(at.store, at.ref)?.branch).toBe('wozka/spec-export-orders');
+    expect(eventsOf(at.store, at.ref).map(({ state }) => state)).toEqual(['done']);
+    // And only once.
+    await at.pass();
+    expect(at.runs()).toHaveLength(1);
+  });
+
+  test('a spec handed over again after a failed build: story-build starts for the new event; nothing is posted on GitHub', async () => {
+    const at = await terminalSpecAt('exit 1');
+    at.handOver();
+    await at.pass();
+    expect(at.runs()).toEqual(['story-build failed']);
+    expect(at.err.filter(line => line.includes('wozka spec hand-off export-orders'))).toHaveLength(1);
+    expect(at.gitHub.comments).toEqual([]);
+    // Nothing starts again by itself.
+    await at.pass();
+    expect(at.runs()).toEqual(['story-build failed']);
+    at.step('story-build', 'true');
+    at.handOver();
+    await at.pass();
+    expect(at.runs()).toEqual(['story-build failed', 'story-build succeeded']);
   });
 });

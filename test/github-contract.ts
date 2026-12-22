@@ -3,10 +3,11 @@ import { expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
 import { commentFingerprint, GitHub, type GitHubError } from '../src/github/api.ts';
 import { readCi } from '../src/github/ci.ts';
-import { headOf } from '../src/poller/items.ts';
+import { headOf, issueEventOf, issueOf, pullAsIssueOf } from '../src/poller/items.ts';
 import type { Tokens } from '../src/github/token.ts';
 import { Git, initRepo } from '../src/git.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
+import { Clone, type CloneOptions } from '../src/worktree/clone.ts';
 import { AUTHOR } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 
@@ -60,6 +61,18 @@ async function cloned({ url, repo, tokens, protocol }: GitHubPlace) {
     return (await git.text(['commit-tree', tree.trim(), '-p', parent, '-m', `Add ${file}`], { author: AUTHOR })).trim();
   };
   return { git, main, commit, withFile, push: (commit: string, branch: string) => git.run(['push', '--porcelain', url, `${commit}:refs/heads/${branch}`], { network: true, accept: [0, 1] }) };
+}
+
+/** The factory's clone of the place's repo, from its server. */
+const cloneOptions = ({ url, protocol, tokens }: GitHubPlace): CloneOptions => ({ remote: () => ({ url, lfsUrl: `${url}/info/lfs`, ...(protocol !== undefined && { protocol }) }), tokens });
+
+/** Fetches one commit by its id alone, into a repo that has nothing yet: the exit code of git, and whether the commit came. */
+async function fetchedById({ url, repo, tokens, protocol }: GitHubPlace, commit: string): Promise<{ code: number | null; fetched: boolean }> {
+  const dir = `${tempDir()}/empty.git`;
+  await initRepo(dir, { bare: true });
+  const git = new Git(dir, { protocol, signIn: { url, token: () => tokens(repo) } });
+  const { code } = await git.run(['fetch', '--quiet', '--no-tags', url, `${commit}:refs/fetched`], { network: true, accept: [0, 1, 128] });
+  return { code, fetched: (await git.run(['cat-file', '-e', `${commit}^{commit}`], { accept: [0, 1, 128] })).code === 0 };
 }
 
 /** Reads a list until `found` says it has what it waits for. GitHub can show an action a few seconds late. */
@@ -203,6 +216,65 @@ export function describeGitHub(place: () => GitHubPlace): void {
       await place().clean([spec, branch]);
     }
   });
+
+  // A developer's spec: the commit recorded with its trigger is fetched by its id when its branch moved on. Design decision 2 of developer-spec.
+  test('git: a commit fetched by its id alone, after its branch moved on and after a force push left nothing leading to it; one never pushed is not there', () => withBranch(async branch => {
+    const { commit, push, git } = await cloned(place());
+    const one = await commit('start', 'one');
+    const two = await commit(one, 'two');
+    const never = await commit('start', 'never pushed');
+    expect((await push(one, branch)).code).toBe(0);
+    expect((await push(two, branch)).code).toBe(0);
+    // The branch moved on with a fast-forward: the commit is still in its history.
+    expect(await fetchedById(place(), one)).toEqual({ code: 0, fetched: true });
+    // A force push: nothing on the server leads to either commit any more. Both still come, as long as the server keeps them.
+    const forced = await git.run(['push', '--porcelain', '--force', place().url, `${await commit('start', 'other')}:refs/heads/${branch}`], { network: true, accept: [0, 1] });
+    expect(forced.stdout).toContain('(forced update)');
+    expect(await fetchedById(place(), two)).toEqual({ code: 0, fetched: true });
+    expect(await fetchedById(place(), one)).toEqual({ code: 0, fetched: true });
+    // A commit the server never had: git fails, and says so.
+    expect(await fetchedById(place(), never)).toEqual({ code: 128, fetched: false });
+
+    // The same with the factory's own clone, which tries the branch first.
+    const fetch = async (wanted: string) => await Clone.use({ repos: tempDir() }, place().repo, cloneOptions(place()), async clone => {
+      await clone.fetchCommit(`refs/heads/${branch}`, wanted);
+      return (await clone.git.text(['rev-parse', `refs/wozka/commits/${wanted}^{commit}`])).trim();
+    });
+    expect(await fetch(two)).toBe(two);
+    expect(await fetch(never).catch((error: Error) => error.message)).toBe(`Commit ${never} is no longer on GitHub: its branch moved on and nothing leads to it any more. Nothing was made from it.`);
+  }));
+
+  test('a trigger label on a pull request: the repo\'s list names its issue, and the pull request, read in the place of the issue, gives what the trigger rule reads and the head at that read', () => withBranch(async branch => {
+    const { main, withFile, commit, push, git } = await cloned(place());
+    const one = await withFile('start', 'contract.txt', 'one\n');
+    expect((await push(one, branch)).code).toBe(0);
+    const made = await gitHub().createPullRequest({ branch, base: main, title: Outgoing.title('Contract: a trigger'), text: Outgoing.comment('For a test.', place().repo), draft: true });
+    const owner = await gitHub().tokenOwner();
+    await place().acts.label(made.number, 'wozka-contract');
+    await place().acts.assign(made.number, owner.login);
+    // A commit pushed after the label, before the poller reads: the head it reads is this one.
+    const two = await commit(one, 'two');
+    expect((await push(two, branch)).code).toBe(0);
+    const ofPull = (item: Record<string, any>) => item.issue?.number === made.number && item.event === 'labeled';
+    const events = await waitForList(gitHub(), '/issues/events?per_page=100', items => items.some(ofPull));
+    const labelled = issueEventOf(events.find(ofPull));
+    expect(labelled).toMatchObject({ number: made.number, isPull: true, label: 'wozka-contract', actor: { id: owner.id } });
+    const issue = issueOf(await gitHub().issue(made.number));
+    expect(issue).toMatchObject({ id: labelled.issueId, isPull: true, labels: ['wozka-contract'], assignees: [owner.id] });
+    let pull: Record<string, unknown> = {};
+    for (const until = Date.now() + 60_000; headOf((pull = await gitHub().pullRequest(made.number))) !== two && Date.now() < until; ) await Bun.sleep(1000);
+    expect(headOf(pull)).toBe(two);
+    // The pull request's own id is another than its issue's, so the issue's comes from the event.
+    expect(pull.id).not.toBe(issue.id);
+    expect(pullAsIssueOf(pull, labelled.issueId)).toEqual({ ...issue, updatedAt: expect.any(String) });
+
+    // Someone force pushes to the pull request: the head recorded with the trigger is still fetched, by its id.
+    expect((await git.run(['push', '--porcelain', '--force', place().url, `${await commit('start', 'other')}:refs/heads/${branch}`], { network: true, accept: [0, 1] })).stdout).toContain('(forced update)');
+    expect(await Clone.use({ repos: tempDir() }, place().repo, cloneOptions(place()), async clone => {
+      await clone.fetchCommit(`refs/heads/${branch}`, two);
+      return (await clone.git.text(['rev-parse', `refs/wozka/commits/${two}^{commit}`])).trim();
+    })).toBe(two);
+  }));
 
   test('GET /user, /users and the rights: the owner of the token is found by login with the same id', async () => {
     const owner = await gitHub().tokenOwner();

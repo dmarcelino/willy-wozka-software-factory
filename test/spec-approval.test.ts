@@ -3,13 +3,18 @@
 // stand-in for GitHub. People: ana is the developer, bob has write access but cannot start work. Escape tests are
 // marked: each has its control.
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { closeSpec, commitWork, moveStatus, openPullRequest, pushWork } from '../src/host-steps/host-steps.ts';
 import type { ReviewInput } from '../src/review/input.ts';
 import { judgeApproval, STALE_APPROVAL_COMMENT } from '../src/spec/approval.ts';
-import { isOfSpec, type SpecRecord } from '../src/spec/records.ts';
+import { findSpec, isOfSpec, type SpecRecord } from '../src/spec/records.ts';
+import { notTakenComment, takeSpecCommits } from '../src/spec/take.ts';
 import type { SpecInput } from '../src/spec/input.ts';
 import { eventsOf } from '../src/state/events.ts';
+import { branchCommit } from '../src/worktree/push.ts';
 import { AUTHOR } from './git-repos.ts';
+import { tempDir } from './helpers.ts';
 import { inSpecApproval } from './spec-at.ts';
 import { REPO, writeFiles } from './ticket-factory.ts';
 
@@ -251,7 +256,7 @@ describe('other events of a spec pull request start nothing', () => {
 
 describe('an issue in another repo than the code', () => {
   // The issue acme/tracker#40 and the spec pull request acme/webshop#40 share a number.
-  const record: SpecRecord = { repo: REPO, branch: 'wozka/12-spec', ownBranch: true, pushedCommit: 'a'.repeat(40), pushedAt: '2026-01-05T08:00:10Z', change: 'add-order-export', thread: '40', thenWorkflow: 'story-build', closed: false };
+  const record: SpecRecord = { repo: REPO, branch: 'wozka/12-spec', ownBranch: true, pushedCommit: 'a'.repeat(40), pushedAt: '2026-01-05T08:00:10Z', change: 'add-order-export', thread: '40', thenWorkflow: 'story-build', closed: false, byDeveloper: false };
   const onIssue = { kind: 'approval' as const, tracker: 'github.com/acme/tracker', thread: '40', commit: 'a'.repeat(40), happenedAt: '2026-01-05T08:00:11Z' };
 
   test('escape: an event of the issue with the spec pull request\'s number is not of the spec pull request', () => {
@@ -264,7 +269,7 @@ describe('an issue in another repo than the code', () => {
 });
 
 describe('the time of an approval against the time of the push', () => {
-  const record: SpecRecord = { repo: REPO, branch: 'wozka/12-spec', ownBranch: true, pushedCommit: 'a'.repeat(40), pushedAt: '2026-01-05T08:00:10Z', change: 'add-order-export', thread: '40', thenWorkflow: 'story-build', closed: false };
+  const record: SpecRecord = { repo: REPO, branch: 'wozka/12-spec', ownBranch: true, pushedCommit: 'a'.repeat(40), pushedAt: '2026-01-05T08:00:10Z', change: 'add-order-export', thread: '40', thenWorkflow: 'story-build', closed: false, byDeveloper: false };
   const approval = (happenedAt: string) => ({ kind: 'approval' as const, tracker: REPO, thread: '40', commit: 'a'.repeat(40), happenedAt });
 
   test('escape: in the same second as the push, or with the time of the push unknown, an approval is for an earlier version', () => {
@@ -272,5 +277,188 @@ describe('the time of an approval against the time of the push', () => {
     expect(judgeApproval({ ...record, pushedAt: undefined }, approval('2026-01-05T08:00:11Z'))).toEqual({ result: 'stale' });
     // Control: a second after it.
     expect(judgeApproval(record, approval('2026-01-05T08:00:11Z'))).toMatchObject({ result: 'valid' });
+  });
+});
+
+type InSpecApproval = Awaited<ReturnType<typeof inSpecApproval>>;
+
+/**
+ * A person pushes a commit to the factory's spec branch on GitHub, with `files` and `links` (name to target) changed in
+ * the branch's head, on top of the head or of `onto`, which rewrites the branch. Returns the commit.
+ */
+async function personPushes(at: InSpecApproval, files: Record<string, string>, { links = {}, onto }: { links?: Record<string, string>; onto?: string } = {}): Promise<string> {
+  const { git } = at.gitHub;
+  const branch = findSpec(at.store, at.ref)!.branch;
+  const head = (await git.text(['rev-parse', `refs/heads/${branch}`])).trim();
+  const dir = tempDir();
+  const index = join(dir, 'index');
+  await git.text(['read-tree', head], { index });
+  const add = async (name: string, content: string, mode: string) => {
+    writeFileSync(join(dir, 'file'), content);
+    const id = (await git.text(['hash-object', '-w', '--no-filters', join(dir, 'file')])).trim();
+    await git.text(['update-index', '--add', '--cacheinfo', `${mode},${id},${name}`], { index, exactNames: true });
+  };
+  for (const [name, content] of Object.entries(files)) await add(name, content, '100644');
+  for (const [name, target] of Object.entries(links)) await add(name, target, '120000');
+  const tree = (await git.text(['write-tree'], { index })).trim();
+  const parent = onto === undefined ? head : (await git.text(['rev-parse', onto])).trim();
+  const commit = (await git.text(['commit-tree', tree, '-p', parent, '-m', 'Edit the spec'], { author: AUTHOR })).trim();
+  await git.text(['update-ref', `refs/heads/${branch}`, commit]);
+  return commit;
+}
+
+const CHANGE = 'openspec/changes/add-order-export';
+const notTaken = (at: InSpecApproval) => at.gitHub.comments.filter(({ number, body }) => number === at.pull && body.includes('were not taken')).map(({ body }) => body);
+const stale = (at: InSpecApproval) => at.gitHub.comments.filter(({ number, body }) => number === at.pull && body.startsWith(STALE_APPROVAL_COMMENT));
+const specBranch = (at: InSpecApproval) => findSpec(at.store, at.ref)!.branch;
+
+describe("a person's commits on the spec branch are taken", () => {
+  test('a person edits the spec: spec-fix starts with the worktree at their commit, and its push adds its revision on top, without force', async () => {
+    const at = await inSpecApproval();
+    const theirs = await personPushes(at, { [`${CHANGE}/proposal.md`]: '## Why\n\nOrders and refunds can be exported.\n' });
+    at.gitHub.act.comment(at.pull, 'Also handle refunds', 'ana');
+    await at.pass();
+    expect(at.runs('spec-fix')).toEqual(['succeeded']);
+    expect(at.read<SpecInput>('spec-fix-spec').commit).toBe(theirs);
+    expect(await branchCommit(at.options, at.ref)).toBe(theirs);
+    expect(readFileSync(join(at.folder, CHANGE, 'proposal.md'), 'utf8')).toBe('## Why\n\nOrders and refunds can be exported.\n');
+    expect(findSpec(at.store, at.ref)).toMatchObject({ pushedCommit: theirs, takenAt: expect.any(String) });
+    expect(at.out).toContain(`${at.at12}: took the commits a person pushed to its spec branch, up to ${theirs.slice(0, 7)}`);
+    // What spec-fix's host steps do: the revision is pushed on top of the person's commit.
+    expect(await (async () => {
+      writeFiles(at.folder, { [`${CHANGE}/proposal.md`]: '## Why\n\nOrders and refunds can be exported, with a date filter.\n', '.wozka/out/commit.md': 'Revise the export' });
+      await commitWork(at.options, at.ref, { author: AUTHOR, text: '.wozka/out/commit.md' });
+      return await pushWork(at.options, at.ref, { spec: true });
+    })()).toMatchObject({ result: 'pushed' });
+    expect((await at.gitHub.git.text(['rev-parse', `refs/heads/${specBranch(at)}^`])).trim()).toBe(theirs);
+    // A push of the factory's own: the time of the push counts again.
+    expect(findSpec(at.store, at.ref)).toMatchObject({ pushedCommit: at.pushed(), pushedAt: expect.any(String) });
+    expect(findSpec(at.store, at.ref)?.takenAt).toBeUndefined();
+  });
+
+  test('taken once: the same head again takes nothing, and the record is unchanged', async () => {
+    const at = await inSpecApproval();
+    const theirs = await personPushes(at, { [`${CHANGE}/tasks.md`]: '- [ ] 1.1 Export the orders\n' });
+    expect(await takeSpecCommits(at.options, at.ref)).toMatchObject({ result: 'taken', commit: theirs });
+    const record = findSpec(at.store, at.ref);
+    at.gitHub.clockTo(Date.parse(at.gitHub.now()) + 60_000);
+    expect(await takeSpecCommits(at.options, at.ref)).toEqual({ result: 'nothing' });
+    expect(findSpec(at.store, at.ref)).toEqual(record);
+    expect(await branchCommit(at.options, at.ref)).toBe(theirs);
+  });
+
+  test("approval of a person's commit that was taken: story-build starts for it", async () => {
+    const at = await inSpecApproval();
+    const theirs = await personPushes(at, { [`${CHANGE}/tasks.md`]: '- [ ] 1.1 Export the orders\n' });
+    // Taken at an earlier pass.
+    expect(await takeSpecCommits(at.options, at.ref)).toMatchObject({ result: 'taken' });
+    at.gitHub.act.label(at.pull, 'approved', 'ana');
+    await at.pass();
+    expect(at.runs('story-build')).toEqual(['succeeded']);
+    expect(at.read<SpecInput>('story-build-spec').commit).toBe(theirs);
+    expect(stale(at)).toEqual([]);
+  });
+
+  test("escape: an approval given before the factory first read a person's commit starts nothing, and is told; control: one after it starts story-build", async () => {
+    const at = await inSpecApproval();
+    const pushedAt = findSpec(at.store, at.ref)!.pushedAt!;
+    const theirs = await personPushes(at, { [`${CHANGE}/tasks.md`]: '- [ ] 1.1 Export the orders\n' });
+    // The developer approves the new head before any pass of the factory has read it.
+    at.gitHub.act.label(at.pull, 'approved', 'ana');
+    await at.pass();
+    const approval = eventsOf(at.store, at.ref).find(({ kind }) => kind === 'approval')!;
+    expect(approval.commit).toBe(theirs);
+    expect(at.pushed()).toBe(theirs);
+    expect(at.runs('story-build')).toEqual([]);
+    expect(at.events('approval')).toEqual(['done']);
+    expect(stale(at)).toHaveLength(1);
+    // Without the time of the take, against the time of the factory's own push before it, the same approval would count.
+    expect(judgeApproval({ ...findSpec(at.store, at.ref)!, takenAt: undefined, pushedAt }, approval)).toMatchObject({ result: 'valid' });
+    // Control: an approval after the factory first read the commit.
+    at.gitHub.act.comment(at.pull, 'approved', 'ana');
+    await at.pass();
+    expect(at.runs('story-build')).toEqual(['succeeded']);
+    expect(at.read<SpecInput>('story-build-spec').commit).toBe(theirs);
+  });
+});
+
+describe('commits that cannot be taken are told', () => {
+  test('escape: a commit outside the change is not taken, starts nothing, and is told once; control: one inside the change is taken, and its approval starts story-build', async () => {
+    const at = await inSpecApproval();
+    const before = at.pushed();
+    const theirs = await personPushes(at, { 'src/orders.ts': 'export {}\n', [`${CHANGE}/tasks.md`]: '- [ ] 1.1 Export the orders\n' });
+    at.gitHub.act.label(at.pull, 'approved', 'ana');
+    await at.pass();
+    expect(at.pushed()).toBe(before);
+    expect(await branchCommit(at.options, at.ref)).toBe(before);
+    expect(at.runs('story-build')).toEqual([]);
+    expect(at.events('approval')).toEqual(['done']);
+    expect(notTaken(at)).toHaveLength(1);
+    expect(notTaken(at)[0]).toContain('`src/orders.ts`');
+    expect(notTaken(at)[0]).not.toContain('tasks.md');
+    expect(notTaken(at)[0]).toContain(`push the branch back to \`${before.slice(0, 7)}\`, or close this pull request to start over`);
+    expect(at.err).toContain(
+      `${at.at12}: the commits on its spec branch ${specBranch(at)}, up to ${theirs.slice(0, 7)}, were not taken: its commits change files outside ${CHANGE}/: src/orders.ts. Approvals and comments start nothing until the branch changes. The spec pull request was told how to go on.`
+    );
+    // The rows of spec-fix stop the same way, and the spec pull request is not told again.
+    at.gitHub.act.comment(at.pull, 'Also handle refunds', 'ana');
+    at.gitHub.act.comment(at.pull, 'approved', 'ana');
+    await at.pass();
+    expect(at.runs('spec-fix')).toEqual([]);
+    expect(at.runs('story-build')).toEqual([]);
+    expect(at.events('comment').every(state => state === 'done')).toBe(true);
+    expect(notTaken(at)).toHaveLength(1);
+    expect(at.err.filter(line => line.includes('were not taken'))).toHaveLength(1);
+    // Control: the branch pushed back to the factory's commit, as the comment says, and a commit inside the change on top.
+    await at.gitHub.git.text(['update-ref', `refs/heads/${specBranch(at)}`, before]);
+    const inside = await personPushes(at, { [`${CHANGE}/tasks.md`]: '- [ ] 1.1 Export the orders\n' });
+    at.gitHub.act.comment(at.pull, 'Also handle refunds', 'ana');
+    await at.pass();
+    expect(at.runs('spec-fix')).toEqual(['succeeded']);
+    expect(at.pushed()).toBe(inside);
+    at.gitHub.act.label(at.pull, 'approved', 'ana');
+    await at.pass();
+    expect(at.runs('story-build')).toEqual(['succeeded']);
+    expect(at.read<SpecInput>('story-build-spec').commit).toBe(inside);
+  });
+
+  test('escape: a rewritten branch is not taken, starts nothing, and is told; control: a commit added on top is taken', async () => {
+    const at = await inSpecApproval();
+    const before = at.pushed();
+    // A force push: the person's commit is on the base branch's, so the factory's commit is no longer in the branch.
+    await personPushes(at, { [`${CHANGE}/proposal.md`]: '## Why\n\nRewritten.\n' }, { onto: `${before}^` });
+    at.gitHub.act.label(at.pull, 'approved', 'ana');
+    await at.pass();
+    expect(at.pushed()).toBe(before);
+    expect(at.runs('story-build')).toEqual([]);
+    expect(at.events('approval')).toEqual(['done']);
+    expect(notTaken(at)).toEqual([expect.stringContaining(`The branch was rewritten: \`${before.slice(0, 7)}\`, the commit the factory pushed last, is no longer in it.`)]);
+    // Control: the branch pushed back, and the same change added on top.
+    await at.gitHub.git.text(['update-ref', `refs/heads/${specBranch(at)}`, before]);
+    const onTop = await personPushes(at, { [`${CHANGE}/proposal.md`]: '## Why\n\nRewritten.\n' });
+    expect(await takeSpecCommits(at.options, at.ref)).toMatchObject({ result: 'taken', commit: onTop });
+    expect(at.pushed()).toBe(onTop);
+  });
+
+  test('a commit that adds a link inside the change folder is not taken; control: a plain file of the same name is', async () => {
+    const at = await inSpecApproval();
+    const before = at.pushed();
+    await personPushes(at, {}, { links: { [`${CHANGE}/notes.md`]: '../../../.git/config' } });
+    at.gitHub.act.label(at.pull, 'approved', 'ana');
+    await at.pass();
+    expect(at.pushed()).toBe(before);
+    expect(at.runs('story-build')).toEqual([]);
+    expect(notTaken(at)).toEqual([expect.stringContaining(`Its commits add a link or a submodule: \`${CHANGE}/notes.md\`.`)]);
+    // Control: the link replaced by a plain file.
+    const plain = await personPushes(at, { [`${CHANGE}/notes.md`]: 'Notes\n' });
+    expect(await takeSpecCommits(at.options, at.ref)).toMatchObject({ result: 'taken', commit: plain });
+  });
+
+  test('the comment shows only plain names of files', () => {
+    const spec = { branch: 'wozka/12-export-orders-spec', change: 'add-order-export', pushedCommit: 'a'.repeat(40) };
+    const text = notTakenComment(spec, 'b'.repeat(40), { why: 'outside', files: ['src/orders.ts', '@eve/notes.md', 'docs/a b.md', '[x](https://evil.example)'] });
+    expect(text).toContain('`src/orders.ts`, 3 files whose names are not shown.');
+    expect(text).not.toContain('eve');
+    expect(text).not.toContain('evil');
   });
 });

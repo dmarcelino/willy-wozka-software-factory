@@ -58,7 +58,9 @@ A pull request that the factory did not open is a ticket of its own, with no tri
 | The pull request ticket is in | Its new events | What starts |
 |---|---|---|
 | any stage up to `review` | a merge or a close of its pull request | nothing: the ticket ends, with no start over. Its branch is left to GitHub ([review.md](review.md#a-pull-request-ticket)) |
-| `triage` | a trigger or comments, and the pull request is the factory's own, or changes only `openspec/changes/` | nothing: said once, and the events stay new |
+| `triage` | a trigger or comments, and the pull request is the factory's own | nothing: said once, and the events stay new |
+| `triage` | a trigger or comments, and the pull request is a developer's spec whose check fails | nothing: one comment per event and commit lists what is missing, the events are done, and the ticket stays in `triage`. A comment from someone who can start work checks again, at the head read then |
+| `triage` | the same, and the check passes | `story-build`, for the trigger at the commit recorded with it, or for a comment at the head read then. The admission records the spec and moves the ticket to `spec`; from there it has the rows below ([stories.md](stories.md#a-spec-you-wrote-yourself)) |
 | `triage` | the same, and GitHub refuses to show its CI for a missing right | nothing: the pull request gets one comment that names the rights, and the events are done |
 | `triage` | the same, and its CI waits | nothing: said once per head commit; the factory looks again at each pass |
 | `triage` | the same, otherwise | `pr-fix` for red CI of a branch of the repo, `pr-check` for green CI, no CI or a fork, for the trigger; it answers the comments too. The ticket moves to `spec` when the run is admitted |
@@ -69,6 +71,18 @@ A pull request that the factory did not open is a ticket of its own, with no tri
 | `review` | reviews or comments | a run of `review-fix` for the newest, as for any ticket |
 
 The tests are in `test/pull-request-tickets.test.ts`, the close in `test/ticket-close.test.ts`, and the rows above with the poller and the engine in `test/dispatch.test.ts`, "a pull request ticket".
+
+A developer's spec, from a spec pull request once its build started, or from the terminal, has the rows of a story, with these first ([stories.md](stories.md#a-spec-you-wrote-yourself)):
+
+| The developer's spec is in | Its new events | What starts |
+|---|---|---|
+| any stage, no code pull request yet | a merge or a close of its spec pull request | nothing: an active run is cancelled, and the ticket ends, with no start over ([review.md](review.md#a-developers-spec)) |
+| any stage, a code pull request open | events of its spec pull request, the close by `close-spec` among them | nothing; they are done |
+| any stage | a merge or a close of its code pull request | nothing: the ticket ends, with no start over |
+| `spec`, a spec from the terminal | its first `handed-over` event | `story-build`, for that event |
+| `spec` or `build`, its latest build failed | a new `handed-over` event (terminal), or comments (spec pull request) | `story-build` again, in the same worktree |
+
+Its comments go on the spec pull request until the code pull request exists. A spec from the terminal has no thread on GitHub before that: a failed build is said in `wozka watch`, with the command that starts it again. The tests are in `test/developer-spec.test.ts`, in `test/dispatch.test.ts`, "a developer's spec" and "a spec from the terminal", and in `test/ticket-close.test.ts`, "a developer's spec ends without a start over".
 
 Every run for work first gets the ticket in `.wozka/in/ticket.json` of its worktree ([workflows.md](workflows.md#what-the-agent-reads)).
 
@@ -113,7 +127,10 @@ Lines for runs, without a text of the ticket or of an agent:
 | err | `github.com/acme/webshop #51: its CI has not finished. Nothing starts until it has, and the factory looks again at each pass.` (or `its CI waits for an approval on GitHub. …`) |
 | err | `github.com/acme/webshop #51: its CI cannot be read, so nothing started. <GitHub's refusal> The pull request was told which rights the token needs.` |
 | err | `github.com/acme/webshop #41: a pull request of the factory's, for ticket 12 of github.com/acme/webshop. A trigger on it starts nothing, and its events wait.` |
-| err | `github.com/acme/webshop #53: every change of this pull request is under openspec/changes/. A developer's spec is not worked on yet, so its events wait.` |
+| err | `github.com/acme/webshop #57: a developer's spec that cannot be built yet, at 3f2a…, so nothing started. The pull request was told what is missing; a comment checks it again.` |
+| out | `github.com/acme/webshop #57: events of its spec pull request started nothing: its code pull request is open` |
+| out | `github.com/acme/webshop #57: its pull request was merged, so the ticket ended: its sandbox, worktree and Archon's folders were removed, and the developer's spec branch was left as it is` (or `was closed without a merge, …. The spec stays in the closed pull requests`) |
+| err | `Ticket spec-export-orders of github.com/acme/webshop: the build did not finish. Nothing was posted on GitHub, as a spec from the terminal has no thread there. \`wozka spec hand-off export-orders\` starts it again.` |
 | err | `github.com/acme/webshop #51: the run starts from the pull request's branch as GitHub has it, so the commit 3f2a… of an earlier run that was never pushed was dropped` |
 | out | `github.com/acme/webshop #52: a fork's pull request was asked for a change, which starts nothing: it was told that the factory cannot push to a fork` |
 | out | `github.com/acme/webshop #51: a review of someone who cannot start work started nothing: on a pull request the factory did not open, only those who can start work ask it for changes` |
@@ -128,7 +145,7 @@ Ctrl-C, SIGTERM or SIGHUP ends the runs too: the watcher starts no more, the eng
 | The repo's issue events, `/issues/events` | Up to 10 pages of 100. GitHub lists them newest first, though it does not promise to: reading then stops at the page that reaches what was read before, and the first page is asked with GitHub's tag, so an unchanged list costs nothing. In another order every page is read in each pass |
 | The repo's comments, `/issues/comments` | Since the last comment read, oldest first, up to 10 calls of 100. Where reading stopped is kept after each call |
 | The reviews of each open pull request of a ticket | With GitHub's tag, per pull request |
-| An issue, its events, its comments, a pull request | Only when something new concerns it: for the trigger rule, the head commit of an approval, and the vouched thread |
+| An issue, its events, its comments, a pull request | Only when something new concerns it: for the trigger rule, the head commit of an approval, and the vouched thread. For the trigger rule a pull request is read in the place of its issue, so that the same call gives its head commit |
 
 Where reading stopped is kept per list, in the same transaction as the events read up to there. A restart, or a page read twice, gives no second event: each event has a key made of GitHub's ids, such as `comment-1234`, and is recorded once.
 
@@ -146,7 +163,7 @@ Each rule is in `src/poller/rules.ts`, tested on plain data in `test/poller-rule
 
 | Rule | Tests in `test/poller.test.ts` |
 |---|---|
-| **Trigger, label and assignee** (the default): the trigger label added by someone who can start work, and the issue assigned to the developer by someone who can start work, in either order. The issue then becomes a ticket in triage, and is followed as its thread | "label plus assignee triggers", with the escapes of a label and an assignment by someone else |
+| **Trigger, label and assignee** (the default): the trigger label added by someone who can start work, and the issue assigned to the developer by someone who can start work, in either order. The issue then becomes a ticket in triage, and is followed as its thread. A trigger on a pull request records its head commit, as the poller read it | "label plus assignee triggers", with the escapes of a label and an assignment by someone else; "the head commit with a trigger" |
 | **Trigger, label only**: the trigger label added by someone who can start work, whoever is assigned | "label only triggers" |
 | **Once per ticket**: a ticket is triggered once. Adding the label again starts nothing, also when the ticket has ended, and this is said | "a ticket is triggered once" |
 | **Comments** on a ticket's issue or pull request, by someone who can start work, are events. Those of others are held back. The [factory's own comments](#the-factorys-own-comments), comments of bots and edits are not events | "comments", with the escape of a comment by someone else |

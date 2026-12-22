@@ -14,6 +14,7 @@ import type { Ref } from '../src/state/tickets.ts';
 import { INPUT_CHARACTERS } from '../src/triage/input.ts';
 import { tempDir } from './helpers.ts';
 import { pullAt } from './pull-at.ts';
+import { terminalSpecAt } from './terminal-spec-at.ts';
 import { AUTHOR } from './git-repos.ts';
 import { moveTicket } from '../src/state/tickets.ts';
 import { commitWork, openPullRequest, pushWork, updateWork } from '../src/host-steps/host-steps.ts';
@@ -201,5 +202,28 @@ describe('a pull request handed to the factory', () => {
     const inWorktree = (args: string[]) => Bun.spawnSync(['git', '-C', at.folder(made.ref), ...args]).stdout.toString().trim();
     expect(inWorktree(['rev-parse', 'HEAD'])).toBe(made.sha);
     expect(inWorktree(['rev-list', '--merges', 'HEAD'])).toBe('');
+  });
+});
+
+describe('The code pull request is the record of a terminal spec', () => {
+  test('no spec pull request; a review of a colleague with write access on its code pull request starts review-fix', async () => {
+    const at = await terminalSpecAt();
+    at.handOver();
+    await at.pass();
+    // What the steps commit, push and pull-request of story-build leave.
+    moveTicket(at.store, at.ref, 'spec', 'build');
+    writeFileSync(join(at.worktree.folder, 'export.ts'), 'export {}\n');
+    mkdirSync(join(at.worktree.folder, '.wozka/out'), { recursive: true });
+    writeFileSync(join(at.worktree.folder, '.wozka/out/commit.md'), 'Export the orders');
+    writeFileSync(join(at.worktree.folder, '.wozka/out/pull-request.md'), 'Export the orders');
+    await commitWork(at.options, at.ref, { author: AUTHOR, text: '.wozka/out/commit.md' });
+    await pushWork(at.options, at.ref);
+    const code = (await openPullRequest(at.options, at.ref, { text: '.wozka/out/pull-request.md' })).number;
+    expect(at.gitHub.pulls.map(({ number }) => number)).toEqual([code]);
+    expect(at.stage(at.ref)).toBe('review');
+    at.step('review-fix', 'true');
+    await at.gitHub.act.review(code, 'bob', 'CHANGES_REQUESTED', { body: 'Round it' });
+    await at.pass();
+    expect(at.runs()).toEqual(['story-build succeeded', 'review-fix succeeded']);
   });
 });

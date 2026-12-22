@@ -17,14 +17,17 @@ import { isOwnComment } from '../src/state/comments.ts';
 import { findThread, threadsOf } from '../src/state/threads.ts';
 import { recordRunIn } from '../src/state/runs.ts';
 import { findTicket, moveTicket, recordTicket } from '../src/state/tickets.ts';
-import { findSpec } from '../src/spec/records.ts';
+import { findSpec, recordDeveloperSpecIn } from '../src/spec/records.ts';
+import { openTicket } from '../src/sandbox/ticket-sandbox.ts';
+import { recordThread } from '../src/state/threads.ts';
+import type { Ref } from '../src/state/tickets.ts';
 import { GitHub } from '../src/github/api.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { AUTHOR, commit as commitUpstream } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 import { TOKEN } from './stand-in-github.ts';
 import { ticketAtGitHub, type TicketAtGitHub } from './ticket-at-github.ts';
-import { REPO, TICKET } from './ticket-factory.ts';
+import { REPO, TICKET, writeFiles } from './ticket-factory.ts';
 
 setDefaultTimeout(90_000);
 
@@ -612,6 +615,132 @@ describe('the spec pull request once the code pull request exists', () => {
       expect(await messageOf(postReplies(made.options, TICKET, { text: made.text('replies.json', '{"replies": [], "answer": "Hi"}'), spec: true }))).toContain('has no open spec pull request');
       expect(made.gitHub.comments).toEqual([]);
     });
+  });
+});
+
+describe("a developer's spec", () => {
+  // Spec pull request 57 from ana's branch `ana/export-orders`, and a spec handed over from the terminal: each recorded as
+  // the dispatcher does once the check passed, with its worktree on a branch of the factory's own, in `build`.
+  const SPEC: Ref = { tracker: REPO, key: '57' };
+  const TERMINAL: Ref = { tracker: REPO, key: 'spec-export-orders' };
+  const MARK = 'This pull request was opened by the Willy Wozka software factory.';
+  const put = (folder: string, name: string, text: string) => (writeFiles(folder, { [`.wozka/out/${name}`]: text }), `.wozka/out/${name}`);
+
+  /** The ticket's worktree with a commit of code on it, pushed: what `story-build` has before its pull request. */
+  async function developerSpec(ticket: Ref) {
+    const made = await ticket_({ branches: ['ana/export-orders'] });
+    const { store } = made.options;
+    const terminal = ticket.key !== SPEC.key;
+    const pull = terminal ? undefined : made.gitHub.act.pull({ head: 'ana/export-orders', number: 57, title: 'Export orders' });
+    recordTicket(store, ticket);
+    if (!terminal) recordThread(store, ticket, ticket, 'pull-request', made.gitHub.now());
+    moveTicket(store, ticket, 'triage', 'spec');
+    const { folder, branch } = await openTicket(made.options, ticket, { repo: REPO, title: terminal ? '' : 'Export orders' });
+    const commit = (await made.at.git(ticket).text(['rev-parse', 'HEAD'])).trim();
+    store.transaction(db => recordDeveloperSpecIn(db, ticket, terminal
+      ? { repo: REPO, branch, commit, change: 'export-orders', then: 'story-build' }
+      : { repo: REPO, branch: 'ana/export-orders', commit, change: 'export-orders', thread: '57', sourceRef: 'refs/heads/ana/export-orders', then: 'story-build' }));
+    moveTicket(store, ticket, 'spec', 'build');
+    writeFiles(folder, { 'src/export.ts': 'export\n' });
+    await commitWork(made.options, ticket, { author: AUTHOR, text: put(folder, 'commit.md', 'Export orders') });
+    expect(await pushWork(made.options, ticket)).toMatchObject({ result: 'pushed' });
+    const open = (text = 'Export orders\n\nOrders can be exported.\n') => openPullRequest(made.options, ticket, { text: put(folder, 'pull-request.md', text) });
+    return { ...made, pull, folder, branch, open };
+  }
+  const ticket_ = ticket;
+
+  describe('the code pull request', () => {
+    test('from the factory\'s own branch, ready for review, with the mark and `Spec: #57`, and no closing words', async () => {
+      const made = await developerSpec(SPEC);
+      expect(made.branch).toBe('wozka/57-export-orders');
+      const { number, created } = await made.open('Export orders\n\nOrders can be exported.\n\nCloses #13\n');
+      expect(created).toBe(true);
+      const code = made.gitHub.pulls.find(pull => pull.number === number)!;
+      expect(code).toMatchObject({ head: 'wozka/57-export-orders', base: 'main', draft: false, state: 'open' });
+      expect(code.body).toStartWith('Orders can be exported.\n\n');
+      expect(code.body).toEndWith(`\n\n---\n\n${MARK}\n\nSpec: #57`);
+      // The agent's closing words are broken, and the factory adds none: the spec pull request is no issue.
+      expect(code.body.match(/closes #\d+/gi)).toBeNull();
+      expect(findThread(made.options.store, { tracker: REPO, key: String(number) })).toMatchObject({ kind: 'pull-request', ticket: { ...SPEC } });
+      expect(findTicket(made.options.store, SPEC)!.stage).toBe('review');
+      // The spec pull request is as it was, with the developer's branch.
+      expect(made.pull).toMatchObject({ number: 57, head: 'ana/export-orders', state: 'open' });
+    });
+
+    test('from the terminal: the mark only, with no spec link and no closing words', async () => {
+      const made = await developerSpec(TERMINAL);
+      expect(made.branch).toBe('wozka/spec-export-orders');
+      const { number } = await made.open();
+      const code = made.gitHub.pulls.find(pull => pull.number === number)!;
+      expect(code).toMatchObject({ head: 'wozka/spec-export-orders', draft: false });
+      expect(code.body).toBe(`Orders can be exported.\n\n---\n\n${MARK}`);
+      expect(findTicket(made.options.store, TERMINAL)!.stage).toBe('review');
+    });
+
+    test('escape: the spec pull request found by its branch is not taken for the code pull request; control: a second call finds the code pull request it opened', async () => {
+      const made = await developerSpec(SPEC);
+      // GitHub's answer for the factory's branch holds spec pull request 57, as the factory must not trust.
+      const spec = await (await fetch(`${made.gitHub.address}/repos/acme/webshop/pulls/57`, { headers: { authorization: `Bearer ${TOKEN}` } })).json() as Record<string, any>;
+      expect(spec.number).toBe(57);
+      made.gitHub.intercept = request => {
+        const url = new URL(request.url);
+        if (request.method !== 'GET' || !url.pathname.endsWith('/pulls') || url.searchParams.get('head') === null) return undefined;
+        return Response.json([{ ...spec, head: { ...spec.head, ref: made.branch } }]);
+      };
+      const opened = await made.open();
+      expect(opened).toMatchObject({ created: true });
+      expect(opened.number).not.toBe(57);
+      expect(made.gitHub.pulls.find(pull => pull.number === opened.number)).toMatchObject({ head: 'wozka/57-export-orders' });
+      const ownThreads = threadsOf(made.options.store, SPEC).filter(({ kind }) => kind === 'pull-request').map(({ key }) => key);
+      expect(ownThreads.sort()).toEqual(['57', String(opened.number)].sort());
+      expect(findSpec(made.options.store, SPEC)).toMatchObject({ thread: '57', closed: false });
+      // Control: without that answer, the code pull request is found as any other.
+      made.gitHub.intercept = undefined;
+      expect(await made.open()).toMatchObject({ number: opened.number, created: false });
+      expect(made.gitHub.pulls).toHaveLength(2);
+    });
+
+    test('never from the spec\'s own branch: a worktree on it opens none', async () => {
+      const made = await developerSpec(SPEC);
+      // As if the worktree had been made on the developer's branch.
+      made.options.store.transaction(db => db.run('UPDATE spec SET branch = ? WHERE ticket_id = (SELECT id FROM ticket WHERE key = ?)', [made.branch, '57']));
+      expect(await messageOf(made.open())).toContain('is the branch of the developer\'s spec');
+      expect(made.gitHub.pulls).toHaveLength(1);
+    });
+  });
+
+  describe('the spec pull request once the code pull request exists', () => {
+    test('is closed without a merge, with one comment linking the code pull request, and its branch stays', async () => {
+      const made = await developerSpec(SPEC);
+      const { number } = await made.open();
+      expect(await closeSpec(made.options, SPEC)).toEqual({ result: 'closed' });
+      const onSpec = made.gitHub.comments.filter(comment => comment.number === 57).map(({ body }) => body);
+      expect(onSpec).toEqual([expect.stringContaining(`https://${REPO}/pull/${number}`)]);
+      expect(made.pull).toMatchObject({ state: 'closed', merged: false });
+      expect(made.gitHub.pulls.find(pull => pull.number === number)).toMatchObject({ state: 'open' });
+      expect((await made.gitHub.git.text(['for-each-ref', '--format=%(refname)', 'refs/heads/ana/'])).trim()).toBe('refs/heads/ana/export-orders');
+      expect(findSpec(made.options.store, SPEC)).toMatchObject({ closed: true });
+      expect(await closeSpec(made.options, SPEC)).toEqual({ result: 'nothing' });
+      expect(made.gitHub.comments.filter(comment => comment.number === 57)).toHaveLength(1);
+    });
+
+    test('from the terminal: nothing, and nothing is sent', async () => {
+      const made = await developerSpec(TERMINAL);
+      await made.open();
+      made.gitHub.requests.length = 0;
+      expect(await closeSpec(made.options, TERMINAL)).toEqual({ result: 'nothing' });
+      expect(made.gitHub.requests).toEqual([]);
+      expect(findSpec(made.options.store, TERMINAL)).toMatchObject({ closed: false });
+    });
+  });
+
+  test('a notice of the factory before the code pull request goes on the spec pull request; from the terminal there is nowhere to post it', async () => {
+    const made = await developerSpec(SPEC);
+    expect(await postOnIssue(made.options, SPEC, 'The factory has a notice.', 'the notice')).toMatchObject({ id: expect.stringMatching(/^comment-/) });
+    expect(made.gitHub.comments.map(({ number, body }) => [number, body])).toEqual([[57, 'The factory has a notice.']]);
+    recordTicket(made.options.store, TERMINAL);
+    expect(await messageOf(postOnIssue(made.options, TERMINAL, 'The factory has a notice.', 'the notice'))).toContain('is no issue on GitHub');
+    expect(made.gitHub.comments).toHaveLength(1);
   });
 });
 

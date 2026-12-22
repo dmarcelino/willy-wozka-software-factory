@@ -201,6 +201,13 @@ export const STEPS: readonly string[] = [
      fork INTEGER NOT NULL,
      base TEXT NOT NULL
    ) STRICT;`,
+  // A developer's own spec: docs/stories.md. Whether the developer wrote the spec, the ref its commit was fetched from
+  // (none for a spec from the terminal, whose record has no thread either), and GitHub's time when the factory first read
+  // a commit of a person's that it took on its own spec branch: plain names, a ref and a time, never text. Events get the
+  // kind `handed-over` and the via `terminal`, which an older release refuses by name.
+  `ALTER TABLE spec ADD COLUMN by_developer INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE spec ADD COLUMN source_ref TEXT;
+   ALTER TABLE spec ADD COLUMN taken_at TEXT;`,
 ];
 
 export interface StoreOptions {

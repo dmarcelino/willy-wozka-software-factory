@@ -12,7 +12,7 @@ import { findWorktree } from '../src/state/worktrees.ts';
 import { Clone } from '../src/worktree/clone.ts';
 import { commitWorktree, type CommitStep } from '../src/worktree/commit.ts';
 import { pushWorktree } from '../src/worktree/push.ts';
-import { findSpec } from '../src/spec/records.ts';
+import { findSpec, recordDeveloperSpecIn } from '../src/spec/records.ts';
 import { recordPullIn } from '../src/pull/records.ts';
 import { ensureWorktree, updateWorktree, type Wanted } from '../src/worktree/worktrees.ts';
 import { AUTHOR, commitRaw, newUpstream } from './git-repos.ts';
@@ -496,7 +496,7 @@ describe('the spec branch', () => {
     await at.commit('Propose the export of orders');
     expect(await pushSpec(at)).toEqual({ result: 'pushed', commit: await at.head(), change: 'add-order-export' });
     expect(await at.onGitHub()).toEqual([`refs/heads/${SPEC} ${await at.head()}`]);
-    expect(findSpec(at.options.store, TICKET)).toEqual({ repo: REPO, branch: SPEC, ownBranch: true, pushedCommit: await at.head(), change: 'add-order-export', closed: false });
+    expect(findSpec(at.options.store, TICKET)).toEqual({ repo: REPO, branch: SPEC, ownBranch: true, pushedCommit: await at.head(), change: 'add-order-export', closed: false, byDeveloper: false });
     // A revision: pushed and recorded, still the factory's branch.
     at.write({ 'openspec/changes/add-order-export/proposal.md': '## Why\n\nA date filter.\n' });
     await at.commit('Add a date filter');
@@ -529,7 +529,7 @@ describe('the spec branch', () => {
     await at.gitHub.git.text(['update-ref', `refs/heads/${SPEC}`, theirs]);
     expect(await pushSpec(at)).toMatchObject({ result: 'moved' });
     expect(await at.onGitHub()).toEqual([`refs/heads/${SPEC} ${theirs}`]);
-    expect(findSpec(at.options.store, TICKET)).toEqual({ repo: REPO, branch: SPEC, ownBranch: false, closed: false });
+    expect(findSpec(at.options.store, TICKET)).toEqual({ repo: REPO, branch: SPEC, ownBranch: false, closed: false, byDeveloper: false });
   });
 
   test('control: without that commit on GitHub, the push succeeds and the branch is the factory\'s', async () => {
@@ -566,6 +566,62 @@ describe('the spec branch', () => {
     await at.commit('Propose');
     expect(await messageOf(pushSpec(at))).toBe('Under openspec/changes/, the spec adds what is no OpenSpec change: linked. Only a folder with a plain name is one. Nothing was pushed.');
     expect(await at.onGitHub()).toEqual([]);
+  });
+});
+
+describe("the push of a developer's spec", () => {
+  /** Spec pull request 12, recorded as the dispatcher does once its check passed: its branch, the commit, the change. */
+  const recordSpec = async (at: Awaited<ReturnType<typeof factory>>, { branch, sourceRef }: { branch: string; sourceRef: string }) => {
+    const commit = await at.head();
+    at.options.store.transaction(db => recordDeveloperSpecIn(db, TICKET, { repo: REPO, branch, commit, change: 'export-orders', thread: '12', sourceRef, then: 'story-build' }));
+  };
+
+  test("escape: a fork's spec goes to the factory's branch in the repo, and the repo's branch named like the fork's is left alone; control: a pull request ticket from a fork is still refused before the push connects", async () => {
+    // Spec pull request 12 comes from a fork whose branch is called `release`, as a branch of the repo is.
+    const at = await factory();
+    await at.publish('release');
+    await recordSpec(at, { branch: 'release', sourceRef: 'refs/pull/12/head' });
+    const release = (await at.onGitHub()).find(line => line.startsWith('refs/heads/release '))!;
+    at.write({ 'src/export.ts': 'export\n' });
+    await at.commit('Export orders');
+    expect(await at.push()).toMatchObject({ result: 'pushed' });
+    expect(await at.onGitHub()).toEqual([release, `refs/heads/${BRANCH} ${await at.head()}`]);
+    // Control: a pull request handed to the factory from a fork, of piece 18, is refused before anything connects.
+    const fork = await factory();
+    fork.options.store.transaction(db => recordPullIn(db, TICKET, { number: 12, headRepo: 'github.com/someone/webshop', headBranch: 'release', fork: true, base: 'main' }));
+    fork.write({ 'a.txt': 'a' });
+    await fork.commit();
+    fork.gitHub.requests.length = 0;
+    expect(await messageOf(fork.push())).toContain('the factory cannot push to a fork');
+    expect(fork.gitHub.requests).toEqual([]);
+  });
+
+  test("escape: a worktree on the spec's branch is never pushed, nor a spec branch of the factory's; control: the same worktree without the developer's spec pushes to it", async () => {
+    const at = await factory({}, { wanted: { branch: 'ana/export-orders' } });
+    await recordSpec(at, { branch: 'ana/export-orders', sourceRef: 'refs/heads/ana/export-orders' });
+    at.write({ 'a.txt': 'a' });
+    await at.commit();
+    const before = await at.onGitHub();
+    at.gitHub.requests.length = 0;
+    expect(await messageOf(at.push())).toContain("the factory never pushes to the developer's branch ana/export-orders. Nothing was pushed.");
+    expect(await messageOf(pushWorktree(at.options, TICKET, [], { spec: true }))).toContain("is a developer's spec, which has no spec branch of the factory's. Nothing was pushed.");
+    expect(at.gitHub.requests).toEqual([]);
+    expect(await at.onGitHub()).toEqual(before);
+    // Control: the protection alone keeps it from the developer's branch.
+    const own = await factory({}, { wanted: { branch: 'ana/export-orders' } });
+    own.write({ 'a.txt': 'a' });
+    await own.commit();
+    expect(await own.push()).toMatchObject({ result: 'pushed' });
+    expect(await own.onGitHub()).toEqual([`refs/heads/ana/export-orders ${await own.head()}`]);
+  });
+
+  test("from the terminal: the ticket's own branch is pushed", async () => {
+    const at = await factory();
+    at.options.store.transaction(db => recordDeveloperSpecIn(db, TICKET, { repo: REPO, branch: BRANCH, commit: 'a'.repeat(40), change: 'export-orders', then: 'story-build' }));
+    at.write({ 'a.txt': 'a' });
+    await at.commit();
+    expect(await at.push()).toMatchObject({ result: 'pushed' });
+    expect(await at.onGitHub()).toEqual([`refs/heads/${BRANCH} ${await at.head()}`]);
   });
 });
 

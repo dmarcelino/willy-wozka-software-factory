@@ -1,6 +1,6 @@
 // Runs one call for the sandbox of a ticket from source, and kills itself at the given step, as a crash would.
 // The sandbox suite compiles it, as a release is.
-// Usage: ticket-driver.ts <open|update|commit|end|triage|endTriage|sweep|use|script|run> <step or -> <JSON with home, url, sbx, ticket, wanted>
+// Usage: ticket-driver.ts <open|update|commit|end|triage|endTriage|sweep|use|script|run|spec> <step or -> <JSON with home, url, sbx, ticket, wanted>
 import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { layoutOf } from '../src/layout.ts';
 import { SbxDriver } from '../src/sandbox/sbx-driver.ts';
@@ -10,10 +10,12 @@ import { openStore } from '../src/state/store.ts';
 import { recordTicket } from '../src/state/tickets.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { commitWorktree } from '../src/worktree/commit.ts';
+import { runCli } from '../src/cli.ts';
+import { specCommand } from '../src/cli/spec.ts';
 import { AUTHOR } from './git-repos.ts';
 
 const [call, killAt, json] = process.argv.slice(2) as [string, string, string];
-const { home, url, sbx, ticket, wanted, mise, folder, mark, holdMs = 0, script, realNames = false, secrets, approved = [] } = JSON.parse(json);
+const { home, url, sbx, ticket, wanted, mise, folder, mark, holdMs = 0, script, realNames = false, secrets, approved = [], args = [] } = JSON.parse(json);
 const layout = layoutOf(home);
 const store = openStore(layout);
 recordTicket(store, ticket);
@@ -57,6 +59,12 @@ else if (call === 'run') {
     writeFileSync(mark, '');
     while (existsSync(mark)) await Bun.sleep(50);
   });
+}
+else if (call === 'spec') {
+  // `wozka spec` with the args given, from the repo of the test in the place of GitHub, with the real sbx. Exits with its code.
+  const command = specCommand({ remote: options.remote, driver: options.driver, keychain: options.keychain });
+  const context = { manifest: undefined, env: { PATH: process.env.PATH ?? '', WOZKA_HOME: home }, out: (line: string) => console.log(line), err: (line: string) => console.error(line) };
+  process.exitCode = await runCli(['spec', ...args], context, [command]);
 }
 else if (call === 'endTriage') await endTriage(options, ticket);
 else if (call === 'sweep') console.log(JSON.stringify(await sweep(options)));

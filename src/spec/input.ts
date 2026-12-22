@@ -13,8 +13,10 @@ export const SPEC_FIX_WORKFLOW = 'spec-fix';
 export const STORY_BUILD_WORKFLOW = 'story-build';
 
 export interface SpecInput {
-  /** The number of the spec pull request. */
-  pullRequest: number;
+  /** The number of the spec pull request. None for a developer's spec from the terminal. */
+  pullRequest?: number;
+  /** `developer` when the developer wrote the spec and the factory approved nothing. Left out for the factory's own spec. */
+  by?: 'developer';
   /** The name of the ticket's OpenSpec change, as the host computed it at the last `push --spec`. */
   change: string;
   /** The commit the factory last pushed to the spec branch. */
@@ -34,19 +36,22 @@ export function readsSpec(store: Store, ticket: Ref, workflow: string, { continu
 }
 
 /**
- * The input from an open spec record whose spec was pushed and whose pull request was opened. Throws otherwise. A run
- * that is continued may read a closed record: its own `close-spec` closed it before the run stopped.
+ * The input from an open spec record whose spec was pushed and whose pull request was opened, or for a developer's spec
+ * whose commit was taken. Throws otherwise. A developer's spec from the terminal has no pull request. A run that is
+ * continued may read a closed record: its own `close-spec` closed it before the run stopped.
  */
 export function specInput(record: SpecRecord | undefined, ticket: Ref, { continuing = false } = {}): SpecInput {
   const at = `Ticket ${ticket.key} of ${ticket.tracker}`;
   if (record === undefined || (record.closed && !continuing)) throw new Error(`${at} has no open spec, so the agent would not know which change to work on. Nothing was started.`);
-  const { pushedCommit, change, thread } = record;
-  if (pushedCommit === undefined || change === undefined || thread === undefined) {
+  const { pushedCommit, change, thread, byDeveloper } = record;
+  if (pushedCommit === undefined || change === undefined || (thread === undefined && !byDeveloper)) {
     throw new Error(`${at} has no spec pull request recorded, so the agent would not know which change to work on. Nothing was started.`);
   }
   // Checked when it was recorded; again here, as the name goes into a path the agent reads.
   if (!isChangeName(change)) throw new Error(`${at}: "${change}" is not the name of an OpenSpec change. Nothing was started.`);
-  return { pullRequest: Number(thread), change, commit: pushedCommit, folder: `openspec/changes/${change}` };
+  const folder = `openspec/changes/${change}`;
+  if (byDeveloper) return { ...(thread !== undefined && { pullRequest: Number(thread) }), by: 'developer', change, commit: pushedCommit, folder };
+  return { pullRequest: Number(thread), change, commit: pushedCommit, folder };
 }
 
 /**

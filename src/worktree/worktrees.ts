@@ -38,8 +38,21 @@ export interface Wanted {
    * a branch of the repo, or `refs/pull/<n>/head` for a fork's pull request, whose worktree is then on `wozka/pr-<n>`.
    */
   follow?: string | undefined;
+  /**
+   * For a developer's spec: the commit a new worktree starts from, on a new branch of the factory's own, and the ref of
+   * GitHub it is fetched from. The commit itself is fetched when the ref no longer holds it. Not with `branch` or
+   * `follow`, and nothing is followed later: the branch is the factory's. The ref's own branch is never checked out.
+   */
+  start?: Start | undefined;
   /** The run is continued: its own commits and files stay, so the branch is not followed this time. */
   continuing?: boolean | undefined;
+}
+
+export interface Start {
+  /** `refs/heads/<branch>` for a branch of the repo, or `refs/pull/<n>/head` for a fork's pull request. */
+  ref: string;
+  /** The full id of the commit. */
+  commit: string;
 }
 
 export interface Worktree {
@@ -91,6 +104,9 @@ export async function ensureWorktree(options: WorktreeOptions, ticket: Ref, want
   const { layout, store } = options;
   const repo = checkedRepo(wanted.repo);
   const folder = ticketFolder(ticket);
+  if (wanted.start !== undefined && (wanted.branch !== undefined || wanted.follow !== undefined)) {
+    throw new Error('A worktree that starts from a commit is on a new branch of the factory\'s, so it cannot also work on a branch or follow one. Nothing was changed.');
+  }
   // Before anything is made for a ticket that is not recorded, or for one that works on another repo.
   assertSame(ticket, findWorktree(store, ticket), wanted);
   return await Clone.use(layout, repo, options, async clone => {
@@ -234,7 +250,9 @@ async function create(options: WorktreeOptions, clone: Clone, ticket: Ref, folde
 
   await clone.fetch(...new Set([base, ...(fork ? [] : [wanted.branch ?? base])]));
   if (fork) await clone.fetchRef(wanted.follow!);
-  const start = fork ? await clone.fetchedRef(wanted.follow!) : await clone.fetched(wanted.branch ?? base);
+  // A developer's spec: the commit that was checked, whatever its ref holds now. Its branch stays a tracking ref of the clone.
+  if (wanted.start !== undefined) await clone.fetchCommit(wanted.start.ref, wanted.start.commit);
+  const start = wanted.start?.commit ?? (fork ? await clone.fetchedRef(wanted.follow!) : await clone.fetched(wanted.branch ?? base));
   await clone.assertNamesFit(start);
   await clone.fetchLfs(start);
 
@@ -245,6 +263,8 @@ async function create(options: WorktreeOptions, clone: Clone, ticket: Ref, folde
     onStep?.('recorded');
     // Locked, or git would drop its data on the worktree some time after an agent has deleted the .git file.
     await clone.git.text(['worktree', 'add', '--quiet', '--lock', '-b', branch, path, start]);
+    // The branch holds the spec's commit now: the ref that kept it until then would only build up in the clone.
+    if (wanted.start !== undefined) await clone.deleteRef(`refs/wozka/commits/${wanted.start.commit}`);
     onStep?.('added');
     setWorktreeState(store, ticket, 'ready');
     onStep?.('ready');

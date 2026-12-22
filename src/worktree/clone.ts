@@ -57,6 +57,9 @@ export interface CloneOptions {
  * call. With one in its configuration, Archon would take all worktrees for one project, at the folder of
  * the first ticket, and refuse every run once that worktree is gone. A test with the real Archon shows it.
  */
+/** The server answers, and has no commit by that id any more. */
+export class CommitGone extends Error {}
+
 export class Clone {
   readonly git: Git;
   private readonly remote: Remote;
@@ -194,6 +197,28 @@ export class Clone {
     const branch = branchOf(ref);
     if (branch !== undefined) return await this.fetch(branch);
     await this.git.text(['fetch', '--quiet', '--no-tags', this.remote.url, `+${ref}:${pullTracking(ref)}`], { network: true });
+  }
+
+  /**
+   * Brings one commit into the clone: from `ref` when the server's ref still holds it, or else by its id, which the server
+   * may refuse once nothing leads to it. Keeps it under a ref of its own, so that it stays. Throws `CommitGone`, naming the
+   * commit, when the server answers and it is not there after that: design decision 2 of developer-spec. Any other error,
+   * such as a lost connection, says nothing about the commit.
+   */
+  async fetchCommit(ref: string, commit: string): Promise<void> {
+    if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit)) throw new Error('This is not a commit, so nothing was fetched');
+    const kept = `refs/wozka/commits/${commit}`;
+    if (await this.hasRef(kept)) return;
+    await this.fetchRef(ref);
+    if ((await this.fetchedRef(ref)) !== commit) {
+      // A server that no longer has it, or refuses a fetch by id, answers with an error: said below by the commit.
+      await this.git.run(['fetch', '--quiet', '--no-tags', this.remote.url, `${commit}:${kept}`], { network: true, accept: [0, 1, 128] });
+      if (await this.hasRef(kept)) return;
+      // Git answers a lost connection as it answers a missing commit. The server that answers now refused the commit.
+      await this.git.text(['ls-remote', this.remote.url, ref], { network: true });
+      throw new CommitGone(`Commit ${commit} is no longer on GitHub: ${ref.startsWith('refs/pull/') ? 'the pull request' : 'its branch'} moved on and nothing leads to it any more. Nothing was made from it.`);
+    }
+    await this.git.text(['update-ref', kept, commit]);
   }
 
   /** The commit a ref had on the server when `fetchRef` last fetched it. */

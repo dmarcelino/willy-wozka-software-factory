@@ -11,6 +11,7 @@ import { decide } from '../src/host-steps/status.ts';
 import { openTicket } from '../src/sandbox/ticket-sandbox.ts';
 import { findTicket, moveTicket, recordTicket } from '../src/state/tickets.ts';
 import { recordPullIn } from '../src/pull/records.ts';
+import { recordDeveloperSpecIn } from '../src/spec/records.ts';
 import { tempDir } from './helpers.ts';
 import type { Board } from './stand-in-github.ts';
 import { ticketAtGitHub, type TicketAtGitHub } from './ticket-at-github.ts';
@@ -300,6 +301,73 @@ describe('the step, against the stand-in for GitHub', () => {
     rmSync(mark);
     await agent;
     expect((await moveStatus(made.options, TICKET, 'started')).projects[0]!.result).toBe('moved');
+  });
+});
+
+describe("a developer's spec", () => {
+  const COMMIT = 'a'.repeat(40);
+  /**
+   * Spec pull request 57 from ana's branch, whose description says `Closes #13`, as a ticket in `spec` once its check
+   * passed: its own thread, its record, and its worktree on the factory's branch.
+   */
+  async function specPull(made: TicketAtGitHub) {
+    made.gitHub.act.pull({ head: 'ana/export-orders', number: 57, title: 'Export orders' }).body = 'The spec of the export.\n\nCloses #13';
+    const spec = { tracker: REPO, key: '57' };
+    recordTicket(made.at.store, spec);
+    recordThread(made.at.store, spec, spec, 'pull-request', made.gitHub.now());
+    made.at.store.transaction(db => recordDeveloperSpecIn(db, spec, { repo: REPO, branch: 'ana/export-orders', commit: COMMIT, change: 'export-orders', thread: '57', sourceRef: 'refs/heads/ana/export-orders', then: 'story-build' }));
+    moveTicket(made.at.store, spec, 'triage', 'spec');
+    await openTicket(made.options, spec, { repo: REPO, title: 'Export orders' });
+    return spec;
+  }
+
+  test('started: the item of the spec pull request moves, and the ticket reaches build; at review it reaches review', async () => {
+    const made = await ticket();
+    const spec = await specPull(made);
+    const team = made.gitHub.board('Team board', BOARD);
+    made.gitHub.addToBoard(team, 57, 'Todo');
+    const { operations } = watch(made);
+    expect(await moveStatus(made.options, spec, 'started')).toMatchObject({ ticket: `${REPO}#57`, projects: [{ result: 'moved', from: 'Todo', to: 'In Progress' }] });
+    expect(operations).toEqual(['PullRequestProjects', 'MoveItem']);
+    expect(optionOf(team, 57)).toBe('In Progress');
+    expect(findTicket(made.at.store, spec)?.stage).toBe('build');
+    await moveStatus(made.options, spec, 'review');
+    expect(optionOf(team, 57)).toBe('In Review');
+    expect(findTicket(made.at.store, spec)?.stage).toBe('review');
+  });
+
+  test('escape: an issue named in the spec is not changed; control: the item of the spec pull request is', async () => {
+    const made = await ticket();
+    const spec = await specPull(made);
+    made.gitHub.act.issue({ number: 13 });
+    const team = made.gitHub.board('Team board', BOARD);
+    made.gitHub.addToBoard(team, 57, 'Todo');
+    made.gitHub.addToBoard(team, 13, 'Todo');
+    // GitHub's answer for pull request 57 holding an item of issue 13, which its description closes.
+    const shown = made.gitHub.addToBoard(team, 57, 'Todo');
+    shown.shownAs = 13;
+    const result = await moveStatus(made.options, spec, 'started');
+    expect(result.projects.map(({ result }) => result)).toEqual(['moved', 'other-issue']);
+    expect(optionOf(team, 13)).toBe('Todo');
+    expect(team.field!.options.find(option => option.id === shown.option)?.name).toBe('Todo');
+    expect(optionOf(team, 57)).toBe('In Progress');
+  });
+
+  test('from the terminal: nothing is sent, the step succeeds and says the ticket has no issue, and the stage still moves', async () => {
+    const made = await ticket();
+    const terminal = { tracker: REPO, key: 'spec-export-orders' };
+    recordTicket(made.at.store, terminal);
+    moveTicket(made.at.store, terminal, 'triage', 'spec');
+    const { branch } = await openTicket(made.options, terminal, { repo: REPO, title: '' });
+    made.at.store.transaction(db => recordDeveloperSpecIn(db, terminal, { repo: REPO, branch, commit: COMMIT, change: 'export-orders', then: 'story-build' }));
+    made.gitHub.addToBoard(made.gitHub.board('Team board', BOARD), 12, 'Todo');
+    const { api } = watch(made);
+    expect(await moveStatus(made.options, terminal, 'started')).toMatchObject({ nothing: 'no-issue', ticket: `${REPO}#spec-export-orders`, projects: [] });
+    expect(findTicket(made.at.store, terminal)?.stage).toBe('build');
+    expect(await moveStatus(made.options, terminal, 'review')).toMatchObject({ nothing: 'no-issue' });
+    expect(findTicket(made.at.store, terminal)?.stage).toBe('review');
+    expect(api()).toEqual([]);
+    expect(made.gitHub.comments).toEqual([]);
   });
 });
 

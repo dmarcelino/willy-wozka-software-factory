@@ -5,12 +5,21 @@ import { findTicket, type Ref } from '../state/tickets.ts';
 import { NOT_APPROVED_COMMENT } from '../triage/notices.ts';
 import { postReviewFixFailed, REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
 import { postSpecFixFailed } from '../spec/approval.ts';
+import { isTerminalTicket } from '../spec/developer.ts';
 import { SPEC_FIX_WORKFLOW } from '../spec/input.ts';
 
 // What the ticket is told when its work did not finish, or was refused because files wait for the developer's approval:
 // docs/workflows.md. Fixed texts, with nothing of the run's reason, which `wozka watch` shows.
 
 export const WORK_FAILED_COMMENT = 'The work on this ticket did not finish. A comment from someone who can start work on it starts it again.';
+
+/**
+ * What `wozka watch` says once when a run of a developer's spec from the terminal did not finish: it has no thread on
+ * GitHub, and the handoff starts it again. The handoff names the spec by the ticket's key without `spec-`.
+ */
+export const terminalFailedLine = ({ tracker, key }: Ref, refused: boolean): string =>
+  `Ticket ${key} of ${tracker}: ${refused ? "the build waits for the developer to approve this repo's files" : 'the build did not finish'}. Nothing was posted on GitHub, as a spec from the terminal has no thread there. ` +
+  `${refused ? 'Once they are approved, ' : ''}\`wozka spec hand-off ${key.slice('spec-'.length)}\` starts it again.`;
 
 /** A run for work that failed, or that the time limit ended. Not one that was stopped, cancelled or refused. */
 export function workFailed(run: Pick<RunRecord, 'state' | 'reason'>): boolean {
@@ -34,10 +43,12 @@ export function isWorkFailedTold({ store }: Pick<HostStepOptions, 'store'>, run:
 
 /**
  * Posts the comment on the ticket's issue, once per run that failed, reached its time limit or was refused for files that
- * wait for approval, while the ticket is in `spec`, `spec-approval` or `build`. For a fix run that failed or reached its
- * time limit while the ticket is in `review`, the comment of the review loop on its open pull request; for a `spec-fix`
- * in `spec-approval`, the comment of the spec approval on the spec pull request. Returns what to say in `wozka watch`
- * when it could not be posted: then a later call tries again.
+ * wait for approval, while the ticket is in `spec`, `spec-approval` or `build`. For a developer's spec pull request that is
+ * the spec pull request, its own thread, until the code pull request moved it to `review`. For a fix run that failed or
+ * reached its time limit while the ticket is in `review`, the comment of the review loop on its open pull request; for a
+ * `spec-fix` in `spec-approval`, the comment of the spec approval on the spec pull request. Returns what to say in
+ * `wozka watch` when it could not be posted: then a later call tries again. For a developer's spec from the terminal
+ * nothing is posted, and the line for `wozka watch` is returned once, with how to start it again.
  */
 export async function tellWorkFailed(options: HostStepOptions, run: RunRecord): Promise<string | undefined> {
   const { ticket } = run;
@@ -50,6 +61,8 @@ export async function tellWorkFailed(options: HostStepOptions, run: RunRecord): 
   }
   if (!workStopped(run) || !stillAtWork(options, ticket)) return undefined;
   const refused = workRefused(run);
+  // A developer's spec from the terminal: said in `wozka watch` once, as there is nowhere on GitHub to post it.
+  if (isTerminalTicket(ticket)) return claimTicketNotice(options.store, ticket, 'work-failed', fingerprintOf(run)) ? terminalFailedLine(ticket, refused) : undefined;
   const what = refused ? 'the notice that files wait for approval' : 'the notice that the work did not finish';
   return await tellOnce(options, run, true, what, () => postOnIssue(options, ticket, refused ? NOT_APPROVED_COMMENT : WORK_FAILED_COMMENT, what));
 }

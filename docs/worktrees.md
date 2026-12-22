@@ -122,6 +122,27 @@ A run that is continued passes `continuing`, and keeps its own commits and files
 
 The tests are in `test/worktree.test.ts`, "a pull request": a fork's pull request, the escape of a fork's branch named like one of the repo with its control, a branch rebased by its author, the leftovers of a check, a failed push, a continued run, a waiting merge, refused refs, and the stand-in for GitHub with a fork's head.
 
+### A developer's spec
+
+A developer can write a spec and hand it over (section 2 of [requirements.md](factory/requirements.md)). The factory checks one commit of it, and builds that commit. The caller passes `start`, with the commit and the ref of GitHub it came from:
+
+```ts
+await ensureWorktree(options, ticket, {
+  repo: 'github.com/acme/webshop',
+  title: 'Export orders',
+  start: { ref: 'refs/heads/ana/export-orders', commit: checked }, // the full id of the commit that was checked
+});
+```
+
+- **A new branch of the factory's.** The worktree is on `wozka/57-export-orders`, named as for any ticket, and recorded as the factory's own. It starts at exactly that commit.
+- **The spec's branch is not touched.** The developer's branch, such as `ana/export-orders`, is never checked out, changed or pushed. A fork's spec pull request passes `refs/pull/58/head`. Its branch can have the name of a branch of the repo, such as `main-docs`, and the repo's `main-docs` stays as it is.
+- **A moved ref.** When the ref no longer holds the commit, the clone fetches the commit by its id. When GitHub no longer has it, the call fails and names the commit. No worktree is made and nothing is recorded.
+- **Nothing to follow.** `start` cannot be combined with `branch` or `follow`. Later runs keep the worktree's own commits, also when the developer pushes again.
+
+A spec written in the terminal (`wozka spec start`) has the key `spec-<name>` and an empty title. Its worktree starts from the latest commit of the base branch, as any ticket's, on `wozka/spec-export-orders`. It needs no `start`.
+
+The tests are in `test/worktree.test.ts`, "a developer's spec": a spec pull request of the repo, the escape of a fork's spec pull request named like a branch of the repo with its control, the commit that is not the one fetched, the refusal with `branch` or `follow`, and the worktree of a terminal spec. `test/git.test.ts`, "a developer's spec", shows what git does for it: a new branch at a fetched commit that no branch holds, and what `git status --porcelain=v2` says about a link, a new folder and a deletion.
+
 The factory leaves alone what it has no record of. When there is already a folder for the ticket, or a branch of it under any title, the call fails and names it. Nothing is made until somebody has moved it away.
 
 ## Git LFS

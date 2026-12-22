@@ -165,7 +165,7 @@ describe('the real commands', () => {
     const { code, out } = await wozka([form]);
     expect(code).toBe(0);
     const listed = [...out.matchAll(/^  (\S+) {3,}\S/gm)].map(match => match[1]);
-    expect(listed).toEqual(['version', 'install', 'update', 'shell', 'approve', 'approvals', 'revoke', 'watch', 'resume', 'help']);
+    expect(listed).toEqual(['version', 'install', 'update', 'shell', 'spec', 'approve', 'approvals', 'revoke', 'watch', 'resume', 'help']);
   });
 
   test.each([...COMMANDS.map(({ name }) => name), 'help'])('%s explains itself in the same way in both forms', async name => {
@@ -322,5 +322,41 @@ describe('wozka resume', () => {
     expect(out).toContain('Usage: wozka resume <ticket>');
     expect(out).toContain('github.com/acme/webshop/12');
     expect(out).toContain('wait, and are handled afterwards');
+  });
+});
+
+// Spec developer-spec, "The commands explain themselves". What the actions do is in test/spec-cli.test.ts.
+describe('wozka spec', () => {
+  test('help: the three actions are listed with what each does', async () => {
+    const { code, out } = await wozka(['help', 'spec']);
+    expect(code).toBe(0);
+    expect(out).toContain('Usage: wozka spec <action> <arguments> [options]');
+    const actions = [...out.matchAll(/^ {2}(start|hand-off|drop) (.*?) {2,}(\S.*)$/gm)].map(([, action, args, what]) => [action, args, what!.split(' ').slice(0, 2).join(' ')]);
+    expect(actions).toEqual([
+      ['start', '<repo> <name>', 'Make a'],
+      ['hand-off', '<name>', 'Commit what'],
+      ['drop', '<name>', 'End a'],
+    ]);
+    expect(out).toContain('--json');
+    expect(await wozka(['spec', 'hand-off', '--help'])).toEqual(await wozka(['help', 'spec']));
+  });
+
+  test.each([
+    [['spec'], 'Missing argument <action>'],
+    [['spec', 'open', 'export-orders'], "There is no action 'open'"],
+    [['spec', 'start', 'github.com/acme/webshop'], 'Missing argument <name> of start'],
+    [['spec', 'hand-off'], 'Missing argument <name> of hand-off'],
+    [['spec', 'drop', 'export-orders', 'more'], "Unexpected argument 'more'"],
+    [['spec', 'start', 'acme/webshop', 'export-orders'], 'is not a repo'],
+    [['spec', 'start', 'github.com/acme/webshop', '../export-orders'], 'is no name of a spec'],
+    [['spec', 'start', 'github.com/acme/webshop', 'a'.repeat(41)], 'at most 40 characters'],
+    [['spec', 'hand-off', 'export-orders', '--all'], '--all'],
+  ] as [string[], string][])('wrong usage %p ends with code 2 and changes nothing', async (args, message) => {
+    const home = join(tempDir(), 'factory');
+    const { code, out, err } = await wozka(args, { env: { WOZKA_HOME: home } });
+    expect({ code, out }).toEqual({ code: 2, out: '' });
+    expect(err).toContain(message);
+    expect(err).toContain('See: wozka help spec');
+    expect(existsSync(home)).toBe(false);
   });
 });

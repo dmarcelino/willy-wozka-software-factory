@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
@@ -9,7 +9,8 @@ import { waitForLock } from '../src/lock.ts';
 import { openStore, STEPS } from '../src/state/store.ts';
 import { findTicket, recordTicket, type Ref } from '../src/state/tickets.ts';
 import { findWorktree, forgetWorktree, recordWorktree } from '../src/state/worktrees.ts';
-import { cloneFolder } from '../src/worktree/names.ts';
+import { CommitGone } from '../src/worktree/clone.ts';
+import { cloneFolder, newBranch } from '../src/worktree/names.ts';
 import { ensureWorktree, removeWorktree, updateWorktree, type Wanted, type WorktreeOptions } from '../src/worktree/worktrees.ts';
 import { AUTHOR, commit, commitRaw, newUpstream, type Upstream } from './git-repos.ts';
 import { tempDir, writeProgram } from './helpers.ts';
@@ -546,6 +547,149 @@ describe('a pull request', () => {
     expect(findWorktree(at.store, TICKET)).toBeUndefined();
     await at.ensure(TICKET, PULL);
     await expect(at.ensure(TICKET, { ...PULL, follow: 'refs/heads/main' })).rejects.toThrow('cannot follow');
+  });
+});
+
+// Design decision 5 of developer-spec: a developer's spec starts from its exact commit, on a new branch of the factory's own.
+describe("a developer's spec", () => {
+  const SPEC = { tracker: REPO, key: '57' };
+  const FORK_SPEC = { tracker: REPO, key: '58' };
+  const OWN_SPEC = { tracker: REPO, key: '59' };
+  const upstreamGit = (at: Factory) => new Git(join(at.upstream.dir, '.git'), { worktree: at.upstream.dir });
+  const upstreamRefs = async (at: Factory) => (await upstreamGit(at).text(['for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/'])).split('\n').filter(Boolean);
+
+  /** A factory with spec pull requests 57 to 59 recorded, and the branch `ana/export-orders` of the repo at its commit `a1`. */
+  async function withSpec() {
+    const at = await factory();
+    for (const ticket of [SPEC, FORK_SPEC, OWN_SPEC]) recordTicket(at.store, ticket);
+    const a1 = await commit(at.upstream.dir, { 'openspec/changes/export-orders/proposal.md': 'Export orders\n' }, { branch: 'ana/export-orders' });
+    await upstreamGit(at).text(['checkout', '--quiet', 'main']);
+    return { at, a1 };
+  }
+
+  /** A commit that GitHub keeps only at `refs/pull/<n>/head`, as for a fork's pull request. */
+  async function forkHead(at: Factory, n: number, files: Record<string, string>): Promise<string> {
+    const git = upstreamGit(at);
+    const made = await commit(at.upstream.dir, files, { branch: 'fork-scratch' });
+    await git.text(['checkout', '--quiet', 'main']);
+    await git.text(['branch', '--quiet', '-D', 'fork-scratch']);
+    await git.text(['update-ref', `refs/pull/${n}/head`, made]);
+    return made;
+  }
+
+  test('a spec pull request of the repo: its commit, on wozka/57-export-orders, and ana/export-orders unchanged', async () => {
+    const { at, a1 } = await withSpec();
+    const before = await upstreamRefs(at);
+    const made = await at.ensure(SPEC, { title: 'Export orders', start: { ref: 'refs/heads/ana/export-orders', commit: a1 } });
+    expect(made).toMatchObject({ branch: 'wozka/57-export-orders', base: 'main', updated: false });
+    expect(await head(at, SPEC)).toBe(a1);
+    expect(await at.git(SPEC).text(['symbolic-ref', 'HEAD'])).toBe('refs/heads/wozka/57-export-orders\n');
+    expect(findWorktree(at.store, SPEC)).toMatchObject({ branch: 'wozka/57-export-orders', ownBranch: true, state: 'ready' });
+    // The spec's own branch is neither a branch of the clone nor changed on GitHub.
+    expect(await at.branches()).not.toContain('refs/heads/ana/export-orders');
+    expect(await upstreamRefs(at)).toEqual(before);
+
+    // Later runs follow nothing: the branch is the factory's, also when the developer pushes again.
+    const own = await commitAll(at, { 'src/export.ts': 'export\n' }, SPEC);
+    await commit(at.upstream.dir, { 'openspec/changes/export-orders/proposal.md': 'Export orders, again\n' }, { branch: 'ana/export-orders' });
+    await upstreamGit(at).text(['checkout', '--quiet', 'main']);
+    expect(await at.ensure(SPEC, { title: 'Export orders', start: { ref: 'refs/heads/ana/export-orders', commit: a1 } })).not.toHaveProperty('dropped');
+    expect(await head(at, SPEC)).toBe(own);
+  });
+
+  test("escape: a spec pull request from a fork named like a branch of the repo holds the fork's commit, on the factory's branch", async () => {
+    const { at } = await withSpec();
+    const repos = await commit(at.upstream.dir, { 'docs.md': "the repo's own\n" }, { branch: 'main-docs' });
+    await upstreamGit(at).text(['checkout', '--quiet', 'main']);
+    // The fork's branch is called `main-docs` too. GitHub keeps its head at refs/pull/58/head only.
+    const forks = await forkHead(at, 58, { 'openspec/changes/main-docs/proposal.md': "the fork's\n" });
+    const before = await upstreamRefs(at);
+    await at.ensure(FORK_SPEC, { title: 'Main docs', start: { ref: 'refs/pull/58/head', commit: forks } });
+    expect(await head(at, FORK_SPEC)).toBe(forks);
+    expect(existsSync(join(at.folder(FORK_SPEC), 'docs.md'))).toBe(false);
+    expect(findWorktree(at.store, FORK_SPEC)).toMatchObject({ branch: 'wozka/58-main-docs', ownBranch: true });
+    expect(await at.branches()).not.toContain('refs/heads/main-docs');
+    expect(await upstreamRefs(at)).toEqual(before);
+
+    // Control: a spec pull request from the repo's own branch `main-docs` also starts on a new branch of the factory's.
+    await at.ensure(OWN_SPEC, { title: 'Main docs', start: { ref: 'refs/heads/main-docs', commit: repos } });
+    expect(await head(at, OWN_SPEC)).toBe(repos);
+    expect(findWorktree(at.store, OWN_SPEC)).toMatchObject({ branch: 'wozka/59-main-docs', ownBranch: true });
+    expect(await upstreamRefs(at)).toEqual(before);
+    // Without the protection, the name of the fork's branch taken as a branch to work on: the repo's commit, not the fork's.
+    await at.ensure(TICKET, { branch: 'main-docs' });
+    expect(await head(at)).toBe(repos);
+    expect(readFileSync(join(at.folder(), 'docs.md'), 'utf8')).toBe("the repo's own\n");
+  });
+
+  test('the commit is not the one fetched: fetched by its id while GitHub has it, and otherwise no worktree, naming the commit', async () => {
+    const { at, a1 } = await withSpec();
+    const git = upstreamGit(at);
+    // The developer pushed again by force: the ref no longer holds a1, which GitHub still keeps.
+    await git.text(['branch', '--force', 'ana/export-orders', 'main']);
+    await at.ensure(SPEC, { title: 'Export orders', start: { ref: 'refs/heads/ana/export-orders', commit: a1 } });
+    expect(await head(at, SPEC)).toBe(a1);
+
+    // A commit that is gone from GitHub: nothing is made or recorded.
+    const gone = await commit(at.upstream.dir, { 'openspec/changes/export-orders/tasks.md': '- [ ] 1.1 Export\n' }, { branch: 'ana/export-orders' });
+    await git.text(['checkout', '--quiet', 'main']);
+    await git.text(['branch', '--force', 'ana/export-orders', 'main']);
+    await git.text(['reflog', 'expire', '--expire=now', '--all']);
+    await git.text(['gc', '--quiet', '--prune=now']);
+    expect((await git.run(['cat-file', '-e', gone], { accept: [0, 1, 128] })).code).not.toBe(0);
+    const branches = await at.branches();
+    await expect(at.ensure(FORK_SPEC, { title: 'Export orders', start: { ref: 'refs/heads/ana/export-orders', commit: gone } })).rejects.toThrow(`Commit ${gone} is no longer on GitHub`);
+    await expect(at.ensure(FORK_SPEC, { title: 'Export orders', start: { ref: 'refs/heads/ana/export-orders', commit: gone } })).rejects.toBeInstanceOf(CommitGone);
+    expect(findWorktree(at.store, FORK_SPEC)).toBeUndefined();
+    expect(existsSync(at.folder(FORK_SPEC))).toBe(false);
+    expect(await at.branches()).toEqual(branches);
+  });
+
+  test('escape: the connection is lost while the commit is fetched by its id: no CommitGone; control: then it is fetched', async () => {
+    const { at, a1 } = await withSpec();
+    await upstreamGit(at).text(['branch', '--force', 'ana/export-orders', 'main']);
+    const away = `${at.upstream.dir}-away`;
+    const run = Git.prototype.run;
+    // Git answers both with exit code 128: here the server is gone before the fetch by id, and stays gone.
+    const lost = spyOn(Git.prototype, 'run').mockImplementation(function (this: Git, args, options) {
+      if (args.includes(`${a1}:refs/wozka/commits/${a1}`)) renameSync(at.upstream.dir, away);
+      return run.call(this, args, options);
+    });
+    let error: unknown;
+    try {
+      error = await at.ensure(SPEC, { title: 'Export orders', start: { ref: 'refs/heads/ana/export-orders', commit: a1 } }).catch((failed: unknown) => failed);
+    } finally {
+      lost.mockRestore();
+      if (existsSync(away)) renameSync(away, at.upstream.dir);
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(CommitGone);
+    expect(findWorktree(at.store, SPEC)).toBeUndefined();
+    // Control.
+    await at.ensure(SPEC, { title: 'Export orders', start: { ref: 'refs/heads/ana/export-orders', commit: a1 } });
+    expect(await head(at, SPEC)).toBe(a1);
+  });
+
+  test('is refused with a branch to work on or a ref to follow, before anything is made', async () => {
+    const { at, a1 } = await withSpec();
+    const start = { ref: 'refs/heads/ana/export-orders', commit: a1 };
+    for (const wanted of [{ branch: 'ana/export-orders' }, { follow: 'refs/heads/ana/export-orders' }, { branch: 'wozka/pr-58', follow: 'refs/pull/58/head' }]) {
+      await expect(at.ensure(SPEC, { ...wanted, start })).rejects.toThrow('cannot also work on a branch or follow one');
+    }
+    expect(findWorktree(at.store, SPEC)).toBeUndefined();
+    expect(existsSync(at.folder(SPEC))).toBe(false);
+  });
+
+  test('the worktree of a terminal spec: wozka/spec-export-orders at the latest base, recorded as the factory\'s branch', async () => {
+    const at = await factory();
+    const ticket = { tracker: REPO, key: 'spec-export-orders' };
+    recordTicket(at.store, ticket);
+    const latest = await commit(at.upstream.dir, { 'later.txt': 'later' });
+    expect(newBranch('spec-export-orders', '')).toBe('wozka/spec-export-orders');
+    const made = await at.ensure(ticket, { title: '' });
+    expect(made).toMatchObject({ branch: 'wozka/spec-export-orders', base: 'main', baseCommit: latest });
+    expect(await head(at, ticket)).toBe(latest);
+    expect(findWorktree(at.store, ticket)).toMatchObject({ branch: 'wozka/spec-export-orders', ownBranch: true, state: 'ready' });
   });
 });
 

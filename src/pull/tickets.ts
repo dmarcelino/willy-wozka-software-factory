@@ -5,6 +5,7 @@ import { gitHubFor, type HostStepOptions, postOnIssue, writeChange } from '../ho
 import type { TicketWish } from '../sandbox/ticket-sandbox.ts';
 import type { RecordedEvent } from '../state/events.ts';
 import { claimTicketNotice, forgetTicketNotice, type NoticeKind } from '../state/notices.ts';
+import { findSpec } from '../spec/records.ts';
 import { findThread } from '../state/threads.ts';
 import { findWorktree } from '../state/worktrees.ts';
 import type { Ref } from '../state/tickets.ts';
@@ -18,10 +19,12 @@ import { findPull, headRefOf, type PullRecord, recordPullIn, worktreeBranchOf } 
 
 /**
  * Whether the ticket is a pull request: recorded so at the factory's decision, or by the poller, which records a
- * triggered pull request as a ticket whose own thread is that pull request.
+ * triggered pull request as a ticket whose own thread is that pull request. A developer's spec is not, once its build
+ * started: from then on it has the rows of a story (developer-spec, design decision 2).
  */
 export function isPullTicket({ store }: Pick<HostStepOptions, 'store'>, ticket: Ref): boolean {
-  return findPull(store, ticket) !== undefined || findThread(store, ticket)?.kind === 'pull-request';
+  if (findPull(store, ticket) !== undefined) return true;
+  return findThread(store, ticket)?.kind === 'pull-request' && findSpec(store, ticket)?.byDeveloper !== true;
 }
 
 /** Whether a change asked for on this pull request ticket can only be answered with the fork's notice. */

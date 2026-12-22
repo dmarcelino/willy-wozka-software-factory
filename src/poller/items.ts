@@ -167,6 +167,14 @@ export function issueOf(value: unknown): IssueItem {
   };
 }
 
+/**
+ * A pull request as GitHub gives it, read as its issue. GitHub gives it the same labels, assignees and author, but its own
+ * id: the id of its issue comes from an event that names it. `github-contract.ts` tries this.
+ */
+export function pullAsIssueOf(value: unknown, issueId: number): IssueItem {
+  return { ...issueOf(value), id: id(issueId, 'an issue'), isPull: true };
+}
+
 /** The head commit of a pull request. */
 export function headOf(value: Record<string, unknown>): string {
   const sha = (value.head as { sha?: unknown } | undefined)?.sha;

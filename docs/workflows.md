@@ -8,7 +8,7 @@ The factory comes with three workflows that triage can choose for a routed ticke
 | `trivial` | The ticket asks for a small, clear change that needs no new test of its own, such as a dependency update, a typo or a setting | Makes the change, runs the relevant tests |
 | `story` | The ticket asks for a new feature or a change of behaviour that deserves a spec a person approves before the build | Sets OpenSpec up when the repo has none, writes one OpenSpec change, and opens it as a draft spec pull request |
 
-Five more are started by the factory, never by triage: `review-fix` answers the reviews and comments on the ticket's open pull request ([the fix run](#the-fix-run)); `spec-fix` revises a story's spec, and `story-build` builds it once it is approved ([stories.md](stories.md)); `pr-fix` and `pr-check` work on a pull request the factory did not open ([pull requests](#pull-requests-the-factory-did-not-open)). The rest of this page is about `bugfix` and `trivial`, the fix run, and the two for pull requests.
+Five more are started by the factory, never by triage: `review-fix` answers the reviews and comments on the ticket's open pull request ([the fix run](#the-fix-run)); `spec-fix` revises a story's spec, and `story-build` builds it once it is approved, or builds a spec the developer wrote and handed over ([stories.md](stories.md), [a developer's spec](#a-developers-spec)); `pr-fix` and `pr-check` work on a pull request the factory did not open ([pull requests](#pull-requests-the-factory-did-not-open)). The rest of this page is about `bugfix` and `trivial`, the fix run, and the two for pull requests.
 
 ## The steps
 
@@ -90,6 +90,27 @@ A run for work fails when a step fails, or when it reaches the time limit. When 
 A run refused because the repo has files you have not approved, such as `.archon/` content that `update` merged from the base branch, is treated the same way, with its own texts. `wozka watch` says that files wait for your approval and names the command that approves them. The issue gets one comment per refused run: the factory waits for the developer's approval, and then a comment from someone who can start work starts it again. Once you have approved, such a comment starts the workflow of that run again.
 
 A run that was stopped with `wozka watch` gets no comment: it is continued at the next start. A run that failed after the pull request moved the ticket to `review` gets none either: `wozka watch` says why. A run that succeeded without the ticket reaching `review`, such as a workflow of yours that opens no pull request, is said in `wozka watch`, and nothing is posted.
+
+## A developer's spec
+
+A spec the developer wrote and handed over, from a spec pull request or from the terminal, is built by `story-build` as it stands: the same steps as a story's build, with no spec run and no approval before it ([stories.md](stories.md)). Your own `story-build.yaml`, or an approved one of the repo, replaces the factory's for it too (`test/workflow-source.test.ts`, "a developer's spec starts the developer's story-build.yaml").
+
+**What its agents read.**
+
+- `spec.json`, from the factory's records, names the change, the commit taken from the developer, and `"by": "developer"`. `pullRequest` is the spec pull request, and is left out for a spec from the terminal (`test/ticket-work.test.ts`, "a developer's spec").
+
+  ```json
+  { "pullRequest": 57, "by": "developer", "change": "export-orders", "commit": "…", "folder": "openspec/changes/export-orders" }
+  ```
+
+- `ticket.json` holds the spec pull request as someone who can start work last vouched for it, as for any ticket. A spec from the terminal has no ticket: no `ticket.json` is written, and one left in `.wozka/in/` is removed, without following a link ("escape: a ticket file left in the worktree…").
+- The commands of `story-apply` and `story-review` say that with `by: "developer"` the developer wrote the spec and the factory approved nothing, and that without `ticket.json` the spec is the whole request. `story-apply` runs `openspec validate <change> --strict` first, and when it fails stops with the reason, changing nothing; `story-review` then archives nothing and writes no `pull-request.md`, so the step `pull-request` fails the run. Without a ticket, `story-review` checks the change against the spec alone (`test/default-workflows.test.ts`, "a developer's spec").
+
+**Its pull request** comes from the factory's own branch, never from the spec's. Below the description the factory adds its mark and, for a spec pull request, `Spec: #57`, with no closing words: the spec pull request is no issue (`test/host-steps.test.ts`, "a developer's spec"). `close-spec` then closes the spec pull request without a merge, with a comment that links the code pull request, and leaves its branch.
+
+**The stage and the status.** `status` moves the items of the spec pull request on its Projects; a spec from the terminal has none, and the step says `no-issue`. For both, `status --to review` moves the ticket from `build` to `review` (`test/ticket-status.test.ts`, "a developer's spec").
+
+**When its run fails** before the code pull request exists, the spec pull request gets the comment of a failed run, once, and a comment from someone who can start work starts `story-build` again. A spec from the terminal has nothing on GitHub: `wozka watch` says once that the build did not finish, and that `wozka spec hand-off <name>` starts it again (`test/ticket-work.test.ts`, "a failed build is told").
 
 ## The fix run
 

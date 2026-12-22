@@ -235,6 +235,49 @@ describe('label plus assignee triggers', () => {
   });
 });
 
+// A developer's spec is built from the head recorded with its trigger: design decision 2 of developer-spec.
+describe('the head commit with a trigger', () => {
+  /** The reads of the issue or pull request itself in the last pass, not of its lists. */
+  const reads = (gitHub: StandInGitHub, number: number) => gitHub.requests.filter(request => new RegExp(`^GET /api/repos/acme/webshop/(?:issues|pulls)/${number}$`).test(request));
+
+  test('a trigger on a pull request records its head as the poller read it, after a push that came after the label; one on an issue records none', async () => {
+    const at = await place();
+    const { ref } = await at.ticket();
+    expect(lastEvent(at.store, ref)).toMatchObject({ kind: 'triggered' });
+    expect(lastEvent(at.store, ref).commit).toBeUndefined();
+
+    await at.gitHub.git.text(['update-ref', 'refs/heads/deps', 'refs/heads/main']);
+    const pull = at.gitHub.act.pull({ head: 'deps', by: 'bob' });
+    at.gitHub.act.label(pull.number, 'wozka', 'ana');
+    at.gitHub.act.assign(pull.number, 'ana', 'ana');
+    const later = (await at.gitHub.git.text(['commit-tree', 'main^{tree}', '-p', 'main', '-m', 'later'], { author: { name: 'Bob', email: 'bob@acme.example' } })).trim();
+    await at.gitHub.git.text(['update-ref', 'refs/heads/deps', later]);
+    expect(await at.kinds()).toEqual([`triggered #${pull.number} by ana`]);
+    expect(lastEvent(at.store, { tracker: REPO, key: String(pull.number) })).toMatchObject({ kind: 'triggered', via: 'assignment', commit: later });
+  });
+
+  test('reading the head adds no call: the pull request is read in the place of its issue', async () => {
+    const at = await place();
+    const issue = at.gitHub.act.issue({ by: 'bob' });
+    at.gitHub.act.label(issue.number, 'wozka', 'ana');
+    at.gitHub.act.assign(issue.number, 'ana', 'ana');
+    at.gitHub.requests.length = 0;
+    expect(await at.kinds()).toEqual([`triggered #${issue.number} by ana`]);
+    const ofIssue = reads(at.gitHub, issue.number);
+
+    await at.gitHub.git.text(['update-ref', 'refs/heads/deps', 'refs/heads/main']);
+    const pull = at.gitHub.act.pull({ head: 'deps', by: 'bob' });
+    at.gitHub.act.label(pull.number, 'wozka', 'ana');
+    at.gitHub.act.assign(pull.number, 'ana', 'ana');
+    at.gitHub.requests.length = 0;
+    expect(await at.kinds()).toEqual([`triggered #${pull.number} by ana`]);
+    const ofPull = reads(at.gitHub, pull.number);
+    expect(ofPull).toHaveLength(ofIssue.length);
+    expect(ofPull).toContain(`GET /api/repos/acme/webshop/pulls/${pull.number}`);
+    expect(ofIssue).not.toContain(`GET /api/repos/acme/webshop/pulls/${issue.number}`);
+  });
+});
+
 describe('label only triggers', () => {
   test('a label by a person on the list, with nobody assigned', async () => {
     const at = await place({ labels: { ...BOTH, mode: 'label' } });

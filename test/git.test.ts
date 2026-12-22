@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, join, relative } from 'node:path';
 import { exec, findProgram } from '../src/exec.ts';
 import { carelessGit, findGitLfs, Git, initRepo, type Lfs } from '../src/git.ts';
@@ -278,5 +278,69 @@ describe('a trial merge', () => {
     expect(readFileSync(join(upstream.dir, 'cart.ts'), 'utf8')).toBe('two\n');
     expect((await git.text(['rev-parse', 'feature', 'main'])).trim().split('\n')).toEqual([branch, main]);
     expect(existsSync(join(upstream.dir, '.git', 'MERGE_HEAD'))).toBe(false);
+  });
+});
+
+// Task 1.2 of developer-spec: what the worktree of a developer's spec and `wozka spec hand-off` take from git.
+describe("a developer's spec", () => {
+  test('git worktree add -b starts a new branch at a fetched commit that no local branch holds', async () => {
+    const upstream = await newUpstream();
+    const spec = await commit(upstream.dir, { 'openspec/changes/export-orders/proposal.md': 'Export orders\n' }, { branch: 'ana/export-orders' });
+    await new Git(join(upstream.dir, '.git'), { worktree: upstream.dir }).text(['checkout', '--quiet', 'main']);
+    // As the factory's clone is: git data without a worktree, with the commit under a ref that is no branch.
+    const data = join(tempDir(), 'clone.git');
+    await initRepo(data, { bare: true });
+    const clone = new Git(data, { protocol: 'file' });
+    await clone.text(['fetch', '--quiet', '--no-tags', upstream.url, `${spec}:refs/wozka/commits/${spec}`], { network: true });
+    expect(await clone.text(['for-each-ref', '--format=%(refname)', 'refs/heads/'])).toBe('');
+
+    const folder = join(tempDir(), '57');
+    await clone.text(['worktree', 'add', '--quiet', '--lock', '-b', 'wozka/57-export-orders', folder, spec]);
+    const worktree = new Git(join(data, 'worktrees', '57'), { worktree: folder });
+    expect(await worktree.text(['symbolic-ref', 'HEAD'])).toBe('refs/heads/wozka/57-export-orders\n');
+    expect((await worktree.text(['rev-parse', 'HEAD'])).trim()).toBe(spec);
+    expect(readFileSync(join(folder, 'openspec/changes/export-orders/proposal.md'), 'utf8')).toBe('Export orders\n');
+    expect(await worktree.text(['status', '--porcelain'])).toBe('');
+    // The new branch is the only one, the spec's own branch is not made, and the worktree is locked.
+    expect(await clone.text(['for-each-ref', '--format=%(refname)', 'refs/heads/'])).toBe('refs/heads/wozka/57-export-orders\n');
+    expect(await clone.text(['worktree', 'list', '--porcelain'])).toContain(`worktree ${folder}\nHEAD ${spec}\nbranch refs/heads/wozka/57-export-orders\nlocked`);
+    // A branch of that name is never taken over: -b refuses it.
+    await expect(clone.text(['worktree', 'add', '--quiet', '--lock', '-b', 'wozka/57-export-orders', join(tempDir(), 'again'), spec])).rejects.toThrow('already exists');
+  });
+
+  test('git status --porcelain=v2 -z --untracked-files=all names a link, each file of a new folder and a deletion', async () => {
+    const upstream = await newUpstream({ 'README.md': 'example\n', 'openspec/changes/old/proposal.md': 'old\n', 'openspec/changes/old/tasks.md': '- [ ] 1.1\n' });
+    const { dir } = upstream;
+    const git = new Git(join(dir, '.git'), { worktree: dir });
+    const outside = tempDir();
+    writeFileSync(join(outside, 'secret'), 'outside\n');
+    mkdirSync(join(dir, 'openspec/changes/export-orders/specs/orders'), { recursive: true });
+    writeFileSync(join(dir, 'openspec/changes/export-orders/proposal.md'), 'Export orders\n');
+    writeFileSync(join(dir, 'openspec/changes/export-orders/specs/orders/spec.md'), 'spec\n');
+    symlinkSync('../../../README.md', join(dir, 'openspec/changes/export-orders/link.md'));
+    symlinkSync(outside, join(dir, 'openspec/changes/export-orders/folder'));
+    rmSync(join(dir, 'openspec/changes/old/proposal.md'));
+    // A tracked file that became a link.
+    rmSync(join(dir, 'openspec/changes/old/tasks.md'));
+    symlinkSync('../../../README.md', join(dir, 'openspec/changes/old/tasks.md'));
+
+    const status = async () => (await git.text(['status', '--porcelain=v2', '-z', '--untracked-files=all'], { exactNames: true })).split('\0').filter(Boolean);
+    const zeros = '0'.repeat(40);
+    const [proposal, tasks] = (await git.text(['rev-parse', 'HEAD:openspec/changes/old/proposal.md', 'HEAD:openspec/changes/old/tasks.md'])).trim().split('\n');
+    // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` for a tracked file, `? <path>` for one git does not know.
+    expect(await status()).toEqual([
+      `1 .D N... 100644 100644 000000 ${proposal} ${proposal} openspec/changes/old/proposal.md`,
+      `1 .T N... 100644 100644 120000 ${tasks} ${tasks} openspec/changes/old/tasks.md`,
+      // Each file of the new folder. A link git does not know is named without its mode, and a link to a folder is not followed.
+      '? openspec/changes/export-orders/folder',
+      '? openspec/changes/export-orders/link.md',
+      '? openspec/changes/export-orders/proposal.md',
+      '? openspec/changes/export-orders/specs/orders/spec.md',
+    ]);
+    // Only an lstat tells the new link from a file. Once added, the link has the mode 120000.
+    expect(lstatSync(join(dir, 'openspec/changes/export-orders/link.md')).isSymbolicLink()).toBe(true);
+    await git.text(['add', ':(top)openspec/changes/export-orders/link.md']);
+    const link = (await git.text(['rev-parse', ':openspec/changes/export-orders/link.md'])).trim();
+    expect(await status()).toContain(`1 A. N... 000000 120000 120000 ${zeros} ${link} openspec/changes/export-orders/link.md`);
   });
 });

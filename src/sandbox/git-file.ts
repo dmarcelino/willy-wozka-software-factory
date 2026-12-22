@@ -28,6 +28,14 @@ export async function restoreGitFile(folder: string, text: string, tmp: string):
   return 'restored';
 }
 
+/**
+ * Whether `.git` in the folder is a file with exactly this text, as `restoreGitFile` judges it, without restoring it.
+ * Looks at nothing it leads to, and changes nothing.
+ */
+export function hasGitFile(folder: string, text: string): boolean {
+  return isFileWith(join(folder, '.git'), text);
+}
+
 function isFileWith(path: string, text: string): boolean {
   let file: number;
   try {

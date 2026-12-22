@@ -28,9 +28,15 @@ test('nothing else in the factory calls the functions for worktrees', () => {
   const callers = files.filter(file => /\b(ensure|update|remove)Worktree\(/.test(readFileSync(join(src, file), 'utf8').replace(/export async function \w+\(/g, '')));
   // The second one tests the git of this machine, without a sandbox.
   expect(callers.sort()).toEqual(['sandbox/ticket-sandbox.ts', 'worktree/smoke-checks.ts']);
-  // These two only inside `withWork`.
+  // These two only inside `withWork`, or, for `wozka spec hand-off`, while it holds the sandbox's locks with `tryIdle`, the
+  // sandbox stopped and its `.git` file checked: test/spec-cli.test.ts, "the terminal route hands a spec over".
   const writers = files.filter(file => /\b(commit|push)Worktree\(/.test(readFileSync(join(src, file), 'utf8').replace(/export async function \w+\(/g, '')));
-  expect(writers.sort()).toEqual(['host-steps/host-steps.ts', 'worktree/smoke-checks.ts']);
+  expect(writers.sort()).toEqual(['cli/spec.ts', 'host-steps/host-steps.ts', 'worktree/smoke-checks.ts']);
+  // Escape: there it commits only between taking the locks and giving them back.
+  const handOff = readFileSync(join(src, 'cli', 'spec.ts'), 'utf8');
+  const [taken, committed, given] = [handOff.indexOf("new SandboxLocks(layout, ticket, 'work').tryIdle()"), handOff.indexOf('await commitSpec('), handOff.indexOf('unlock();', handOff.indexOf('await commitSpec('))];
+  expect(taken).toBeGreaterThan(0);
+  expect(taken < committed && committed < given).toBe(true);
 });
 
 describe('opening a ticket', () => {

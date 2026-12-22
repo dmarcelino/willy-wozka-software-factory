@@ -6,7 +6,7 @@ Turns the events the poller recorded into runs: which event of which ticket star
 ## Requirements
 
 ### Requirement: Which events start runs
-The factory SHALL start a run only for these: a trigger event of a ticket in `triage`; a comment event of a ticket in `triage` or `questions`; the chosen workflow of a ticket in `spec` whose event was routed and not yet run; a comment event of a ticket in `spec`, `spec-approval` or `build` whose latest run, not a fix run, failed, reached its time limit, or was refused because the repo has files that wait for the developer's approval; in `spec-approval`, a valid approval of the spec pull request, or else a review or comment event, as the spec approval says; a review or comment event of a ticket in `review`; for a pull request ticket, its trigger in `triage` once its CI no longer waits, as the pull request tickets say. A close of the issue of a ticket in `triage` or `questions` SHALL end the ticket. A merge event of its code pull request, or a close event of the issue, of a ticket in `spec`, `spec-approval`, `build` or `review` SHALL end it. A close event without a merge of its code pull request, of a ticket in `build` or `review`, or of its spec pull request, of a ticket in `spec-approval`, SHALL start it over, as the close stage says. A merge or a close of the pull request of a pull request ticket SHALL end it in any stage, and SHALL NOT start it over. Every other event SHALL stay new and start nothing, apart from the events of a spec pull request that the spec approval marks done.
+The factory SHALL start a run only for these: a trigger event of a ticket in `triage`; a comment event of a ticket in `triage` or `questions`; the chosen workflow of a ticket in `spec` whose event was routed and not yet run; a comment event of a ticket in `spec`, `spec-approval` or `build` whose latest run, not a fix run, failed, reached its time limit, or was refused because the repo has files that wait for the developer's approval; in `spec-approval`, a valid approval of the spec pull request, or else a review or comment event, as the spec approval says; a review or comment event of a ticket in `review`; for a pull request ticket, its trigger in `triage` once its CI no longer waits, as the pull request tickets say; for a developer's spec on GitHub, its trigger, or a comment after a failed check, in `triage`, once its check passes; for a terminal spec, its `handed-over` event in `spec`; for a developer's spec in `spec` or `build` whose latest run failed, a comment event, or for a terminal spec a new `handed-over` event, which starts `story-build` again. A close of the issue of a ticket in `triage` or `questions` SHALL end the ticket. A merge event of its code pull request, or a close event of the issue, of a ticket in `spec`, `spec-approval`, `build` or `review` SHALL end it. A close event without a merge of its code pull request, of a ticket in `build` or `review`, or of its spec pull request, of a ticket in `spec-approval`, SHALL start it over, as the close stage says. A merge or a close of the pull request of a pull request ticket SHALL end it in any stage, and SHALL NOT start it over. A merge or a close of the spec pull request of a developer's spec before its code pull request exists, and a merge or a close of its code pull request, SHALL end it, and SHALL NOT start it over. Every other event SHALL stay new and start nothing, apart from the events of a spec pull request that the spec approval marks done.
 
 #### Scenario: A review before any pull request exists
 - **WHEN** a ticket in `questions` gets an approval or review event
@@ -71,6 +71,30 @@ The factory SHALL start a run only for these: a trigger event of a ticket in `tr
 #### Scenario: A pull request closed
 - **WHEN** the pull request of a pull request ticket in `review` is closed without a merge
 - **THEN** no run starts, and the ticket ends
+
+#### Scenario: A developer's spec
+- **WHEN** the developer triggers a pull request that adds only `openspec/changes/export-orders/`, and its check passes
+- **THEN** a run of `story-build` starts for the trigger, without a triage, a spec run or an approval
+
+#### Scenario: A developer's spec that fails its check
+- **WHEN** the check of a triggered spec pull request fails
+- **THEN** nothing starts, the trigger is done, and the ticket stays in `triage`
+
+#### Scenario: A spec handed over from the terminal
+- **WHEN** `wozka spec hand-off export-orders` recorded its event
+- **THEN** a run of `story-build` starts for it
+
+#### Scenario: A spec handed over again after a failed build
+- **WHEN** the `story-build` run of `spec-export-orders` failed, and the developer runs `wozka spec hand-off export-orders` again
+- **THEN** a run of `story-build` starts for the new event
+
+#### Scenario: A developer's spec closed before its code
+- **WHEN** the spec pull request of a developer's spec in `build` is closed without a merge, and no code pull request exists
+- **THEN** no run starts, the active run is cancelled, and the ticket ends
+
+#### Scenario: A developer's spec closed by the factory
+- **WHEN** `close-spec` closed the spec pull request of a developer's spec after opening its code pull request
+- **THEN** that close starts nothing and ends nothing, and the event is done
 
 ### Requirement: Order and fairness
 Events SHALL be taken per ticket, oldest ticket first. A ticket SHALL have at most one run at a time. When the engine answers that the machine is full or the ticket is paused, the event SHALL stay new and be tried at a later pass.

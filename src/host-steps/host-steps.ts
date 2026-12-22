@@ -15,6 +15,7 @@ import { readRecord, type VouchedReviewComment } from '../poller/thread.ts';
 import { claimNotice, Paused, pauseOf } from '../state/breaker.ts';
 import { claimTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
 import { type Announcement, announceComment, confirmComment, countRepliesStep, isOwnIn, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../state/comments.ts';
+import { isDeveloperSpec, isTerminalTicket } from '../spec/developer.ts';
 import { closeSpecIn, findSpec, recordSpecPullIn, recordSpecPushedAtIn } from '../spec/records.ts';
 import { isWorkflowName, latestRun } from '../state/runs.ts';
 import { findThread, recordThreadIn, threadsOf } from '../state/threads.ts';
@@ -22,7 +23,7 @@ import { findTicket, moveTicketIn, type Ref } from '../state/tickets.ts';
 import { CHANGE_FILE, CONFLICT_FILE, writeInputFile } from '../work/input.ts';
 import { Clone } from '../worktree/clone.ts';
 import { type CommitResult, commitWorktree, hasChanges, mergeIsWaiting } from '../worktree/commit.ts';
-import { type PushResult, pushWorktree } from '../worktree/push.ts';
+import { assertNotSpecBranch, type PushResult, pushWorktree } from '../worktree/push.ts';
 import { changesIn } from '../worktree/worktrees.ts';
 import { findWorktree } from '../state/worktrees.ts';
 import { findPull } from '../pull/records.ts';
@@ -197,6 +198,8 @@ export async function pushWork(options: HostStepOptions, ticket: Ref, { spec = f
   return await step(options, ticket, async ({ repo }, secrets) => {
     // Before it connects: the token reaches only the repo, and a branch of the same name there is not the fork's.
     if (findPull(options.store, ticket)?.fork === true) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is a pull request from a fork, and the factory cannot push to a fork. Nothing was pushed.`);
+    // Before it connects too: a developer's spec branch is the developer's, also when the spec comes from a fork.
+    assertNotSpecBranch(options.store, ticket, { spec });
     const gitHub = gitHubFor(options, repo);
     await gitHub.checkToken();
     const pushed = await pushWorktree(options, ticket, secrets, { spec });
@@ -228,9 +231,17 @@ export async function openPullRequest(
   if (then !== undefined && !isWorkflowName(then)) throw new Error(`"${visible(then.slice(0, 100))}" is no workflow. No pull request was opened.`);
   if (spec) return await openSpecPullRequest(options, ticket, { text: name, then: then! });
   return await step(options, ticket, async ({ folder, repo, branch, base }, secrets) => {
+    // A developer's spec: the code pull request comes from the factory's own branch, and is never the spec pull request.
+    const specRecord = findSpec(options.store, ticket);
+    const developer = isDeveloperSpec(specRecord) || isTerminalTicket(ticket);
+    if (developer && specRecord?.thread !== undefined && specRecord.branch.toLowerCase() === branch.toLowerCase()) {
+      throw new Error(`${branch} is the branch of the developer's spec, and the code pull request of ticket ${ticket.key} of ${ticket.tracker} is opened only from the factory's own branch. None was opened.`);
+    }
     const gitHub = gitHubFor(options, repo);
     await gitHub.checkToken();
-    const open = await gitHub.openPullRequest(branch, base);
+    const found = await gitHub.openPullRequest(branch, base);
+    // A second guard: whatever GitHub answered for the branch, the spec pull request is not taken for the code's.
+    const open = developer && found !== undefined && specRecord?.thread === String(found.number) ? undefined : found;
     // Before the text is read: it is gone when the step was killed at its very end and is repeated.
     if (open !== undefined) {
       const { answeredAt, draft: _, ...found } = open;
@@ -243,9 +254,11 @@ export async function openPullRequest(
     const [first = '', ...rest] = file.text.trimStart().split('\n');
     const title = Outgoing.title(first);
     if (title.text === '') throw new Error(`The first line of ${name} has to be the title of the pull request. None was opened.`);
-    // A story's code pull request links its spec pull request, which is still open then.
-    const specRecord = findSpec(options.store, ticket);
-    const text = Outgoing.pullRequest(rest.join('\n'), repo, ticket, specRecord?.closed === false ? specRecord.thread : undefined);
+    // A story's code pull request links its spec pull request, which is still open then. A developer's spec closes no
+    // issue: it links its spec pull request, when there is one, and the factory's mark is all from the terminal.
+    const text = developer
+      ? Outgoing.developerPullRequest(rest.join('\n'), repo, specRecord?.thread)
+      : Outgoing.pullRequest(rest.join('\n'), repo, ticket, specRecord?.closed === false ? specRecord.thread : undefined);
     for (const part of [title, text]) assertNoSecret(secrets, part, name);
     const made = await gitHub.createPullRequest({ branch, base, title, text, draft });
     // So that the poller follows its comments, reviews, merge and close. Killed before this, the repeated step finds it.
@@ -322,12 +335,14 @@ export const specClosedComment = (link: string): string =>
 
 /**
  * Closes the ticket's spec pull request without a merge once its code pull request is recorded, with one comment that
- * links that one. A spec pull request that is closed on GitHub already gets no comment. Nothing to do without a spec.
+ * links that one. A spec pull request that is closed on GitHub already gets no comment. Nothing to do without a spec,
+ * or for a developer's spec from the terminal, which has no spec pull request. A developer's spec pull request is closed
+ * the same way, and its branch, the developer's, stays: this step deletes no branch.
  */
 export async function closeSpec(options: HostStepOptions, ticket: Ref): Promise<{ result: 'closed' | 'nothing' }> {
   return await step(options, ticket, async () => {
     const record = findSpec(options.store, ticket);
-    if (record?.thread === undefined) return { result: 'nothing' };
+    if (isTerminalTicket(ticket) || record?.thread === undefined) return { result: 'nothing' };
     const spec = { tracker: record.repo, key: record.thread };
     const isSpec = (thread: { tracker: string; key: string }) => thread.tracker.toLowerCase() === spec.tracker.toLowerCase() && thread.key === spec.key;
     const code = threadsOf(options.store, ticket).filter(thread => thread.kind === 'pull-request' && !isSpec(thread)).at(-1);
@@ -724,7 +739,9 @@ export async function moveStatus(options: HostStepOptions, ticket: Ref, moment: 
   // starts its build after the approval of its spec. A pull request handed to the factory opens no pull request, so its
   // ticket reaches review here.
   if (moment === 'started') options.store.transaction(db => moveTicketIn(db, ticket, 'spec', 'build') || moveTicketIn(db, ticket, 'spec-approval', 'build'));
-  if (moment === 'review' && findPull(options.store, ticket) !== undefined) options.store.transaction(db => moveTicketIn(db, ticket, 'build', 'review'));
+  // A developer's spec reaches it here too, also from the terminal, when its pull request did not move it.
+  const reaches = findPull(options.store, ticket) !== undefined || isDeveloperSpec(findSpec(options.store, ticket)) || isTerminalTicket(ticket);
+  if (moment === 'review' && reaches) options.store.transaction(db => moveTicketIn(db, ticket, 'build', 'review'));
   return result;
 }
 
@@ -735,8 +752,11 @@ async function moveOnProjects(options: HostStepOptions, ticket: Ref, moment: Mom
     const onGitHub = /^github\.com\/[^/]+\/[^/]+$/.test(ticket.tracker) && /^[1-9]\d*$/.test(ticket.key);
     const thread = findThread(options.store, ticket);
     const ownPull = thread?.kind === 'pull-request' && thread.ticket.tracker === ticket.tracker && thread.ticket.key === ticket.key;
-    const kind = findPull(options.store, ticket) !== undefined || ownPull ? 'pull-request' : 'issue';
+    // A developer's spec on GitHub is its spec pull request: its own items move, never those of the code or of an issue.
+    const kind = findPull(options.store, ticket) !== undefined || ownPull || isDeveloperSpec(findSpec(options.store, ticket)) ? 'pull-request' : 'issue';
     const result: StatusResult = { moment, ticket: `${ticket.tracker}#${ticket.key}`, looked: [], projects: [], unseen: 0, more: false };
+    // A developer's spec from the terminal has no issue and no Project item.
+    if (isTerminalTicket(ticket)) return { ...result, nothing: 'no-issue' };
     if (!onGitHub) return { ...result, nothing: 'not-an-issue' };
     // Read at each move, so that a change counts from the next one. A mistake in the file throws before anything is sent.
     const looked = readStatusNames(options.layout.config, ticket.tracker)[moment];

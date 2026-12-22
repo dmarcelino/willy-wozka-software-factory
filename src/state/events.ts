@@ -6,15 +6,18 @@ import { type Ref, type Stage, ticketId } from './tickets.ts';
 // until whoever acts on it marks it done or sets it aside. The store holds no text: keys, ids, numbers, times, commits
 // and tags.
 
-/** An older release refuses a kind it does not know, and names it: `ready` came with the review loop. */
-export const EVENT_KINDS = ['triggered', 'comment', 'approval', 'review', 'merged', 'closed', 'ticket-closed', 'ready'] as const;
+/**
+ * An older release refuses a kind it does not know, and names it: `ready` came with the review loop, `handed-over` with a
+ * developer's spec from the terminal.
+ */
+export const EVENT_KINDS = ['triggered', 'comment', 'approval', 'review', 'merged', 'closed', 'ticket-closed', 'ready', 'handed-over'] as const;
 export type EventKind = (typeof EVENT_KINDS)[number];
 
 /**
  * How an event came. `kind` says what it means, `via` where it came from, and `comment` which comment caused it. Code
  * that acts on events reads these, never the key.
  */
-export const VIAS = ['label', 'assignment', 'comment', 'review', 'merge', 'close', 'ready'] as const;
+export const VIAS = ['label', 'assignment', 'comment', 'review', 'merge', 'close', 'ready', 'terminal'] as const;
 export type Via = (typeof VIAS)[number];
 
 /** `new` until it is done, or set aside: then it starts nothing. */
@@ -27,14 +30,17 @@ export interface NewEvent {
   /** Unique in the tracker, such as `comment-1234` or `approval-label-987`. */
   key: string;
   ticket: Ref;
-  /** The issue or pull request it happened in, such as `12`. */
+  /**
+   * The issue or pull request it happened in, such as `12`. For a spec handed over from the terminal, the ticket's own key,
+   * such as `spec-export-orders`, which no thread on GitHub can have.
+   */
   thread: string;
   kind: EventKind;
   /** GitHub's id of whoever did it, when GitHub says. */
   actor: number | null;
   /** GitHub's time of it. */
   happenedAt: string;
-  /** For an approval or a review: the commit it is for. */
+  /** For an approval or a review: the commit it is for. For a trigger on a pull request: its head when the poller read it. */
   commit?: string | undefined;
   via: Via;
   /**
@@ -54,6 +60,8 @@ export interface RecordedEvent extends Omit<NewEvent, 'via'> {
 
 const KEY = /^[a-z]+(?:-[a-z]+)*-[1-9]\d{0,18}$/;
 const THREAD = /^[1-9]\d{0,9}$/;
+/** The key of a ticket of a spec from the terminal: `spec-` and a plain name. */
+export const TERMINAL_KEY = /^spec-[A-Za-z0-9][\w.-]{0,39}$/;
 const TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/;
 const COMMIT = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 /**
@@ -128,6 +136,14 @@ export function newEventsOfReview(store: Store, limit: number): RecordedEvent[] 
   );
 }
 
+/**
+ * The new handoffs of specs from the terminal, of tickets in `spec` or `build`: each starts `story-build`, the first one
+ * and one after a failed build (docs/stories.md). Oldest first.
+ */
+export function newHandOvers(store: Store, limit: number): RecordedEvent[] {
+  return store.transaction(db => select(db, `WHERE event.state = 'new' AND event.kind = 'handed-over' AND ticket.stage IN ('spec', 'build') ORDER BY event.id LIMIT ?`, [limit]));
+}
+
 /** All events of a ticket, oldest first. */
 export function eventsOf(store: Store, ticket: Ref): RecordedEvent[] {
   return store.transaction(db => select(db, 'WHERE event.ticket_id = ? ORDER BY event.id', [ticketId(db, ticket)]));
@@ -186,7 +202,11 @@ export function keepFeedIn(db: Database, tracker: string, list: string, { positi
 /** Refuses anything that could be text of a ticket. Does not repeat what it got. */
 function assertEvent({ key, thread, kind, actor, happenedAt, commit, via, comment }: NewEvent): void {
   if (!KEY.test(key)) throw new Error('This is not the key of an event, so nothing was recorded');
-  if (!THREAD.test(thread)) throw new Error('This is not the number of an issue or a pull request, so nothing was recorded');
+  // Only a handoff from the terminal is of no thread on GitHub, and it comes from nothing else.
+  const terminal = kind === 'handed-over' || via === 'terminal';
+  if (terminal ? kind !== 'handed-over' || via !== 'terminal' || !TERMINAL_KEY.test(thread) || thread.includes('..') : !THREAD.test(thread)) {
+    throw new Error('This is not the number of an issue or a pull request, so nothing was recorded');
+  }
   if (!EVENT_KINDS.includes(kind)) throw new Error('This is not a kind of event, so nothing was recorded');
   if (actor !== null && (!Number.isSafeInteger(actor) || actor < 1)) throw new Error('This is not the id of a person, so nothing was recorded');
   if (!TIME.test(happenedAt)) throw new Error('This is not a time of GitHub, so nothing was recorded');

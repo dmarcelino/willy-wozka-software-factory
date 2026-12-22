@@ -266,7 +266,8 @@ Always write \`.wozka/out/replies.json\`, as JSON:
 /**
  * A story: docs/stories.md. `story` writes the spec and opens its draft pull request, tagged `ticket` so that triage can
  * choose it. The setup runs only in a repo without `openspec/`; a skipped step skips those after it, so `propose` runs
- * after a skipped setup, and never after one that failed. `spec-fix` and `story-build` are started by the dispatcher.
+ * after a skipped setup, and never after one that failed. `spec-fix` and `story-build` are started by the dispatcher,
+ * `story-build` also for a developer's own spec, with no spec run before it.
  */
 const STORY_WORKFLOW = `name: story
 description: Use this when the ticket asks for a new feature or a change of behaviour that deserves a spec a person approves before the build.
@@ -316,7 +317,7 @@ nodes:
 `;
 
 const STORY_BUILD_WORKFLOW = `name: story-build
-description: Builds the approved spec of a story and opens its pull request. The factory runs it on an approval, never triage.
+description: Builds the approved spec of a story, or a spec the developer handed over, and opens its pull request. The factory runs it on an approval or a handoff, never triage.
 nodes:
   - id: started
     bash: '"$WOZKA_BIN/wozka" host-step status --to started'
@@ -365,12 +366,19 @@ const THE_SPEC = `## The spec
 
 \`.wozka/in/spec.json\`, written by the factory from its own records, names the story's OpenSpec change:
 
-- \`pullRequest\`: the number of the spec pull request.
+- \`pullRequest\`: the number of the spec pull request. Left out when there is none, for a spec handed over from the
+  terminal.
 - \`change\`: the name of the ticket's OpenSpec change.
 - \`folder\`: where it is, \`openspec/changes/<change>\`.
 - \`commit\`: the commit of the spec that was last pushed, and approved for a build.
+- \`by\`: \`"developer"\` when the developer wrote the spec and handed it over. Then the factory approved nothing:
+  \`commit\` is the developer's commit as it was handed over, and the spec was not checked beyond its form. Left out when
+  the factory wrote the spec.
 
 Work on that change only. Any other change in \`openspec/changes/\` is not this ticket's: leave it as it is.
+
+When there is no \`.wozka/in/ticket.json\`, as for a spec handed over from the terminal, there is no ticket: the spec is
+the whole request. Read nothing else as the ticket, and where these instructions name the ticket, take the spec.
 `;
 
 const OPENSPEC_SETUP_COMMAND = `You set up OpenSpec in this repo for a software factory, so that its stories can have specs. The current folder is
@@ -461,12 +469,17 @@ Always write \`.wozka/out/replies.json\`, as JSON:
 - Write in plain words. No secret, token or password, and no comment that says only "approved".
 `;
 
-const STORY_APPLY_COMMAND = `You build one story in this repo for a software factory: the OpenSpec change that a person approved. The current
-folder is the ticket's worktree.
+const STORY_APPLY_COMMAND = `You build one story in this repo for a software factory: the OpenSpec change that a person approved, or that the
+developer wrote and handed over. The current folder is the ticket's worktree.
 
 ${THE_TICKET}
 ${SPEC_COMMENTS}
 ${THE_SPEC}
+## Validate first
+
+Before anything else, run \`openspec validate <change> --strict\`. When it fails, stop there: change nothing, write
+nothing in \`.wozka/out/\`, and end with the reason, as the validation gave it. The change is not built then.
+
 ## What you do
 
 1. Read the ticket and the change: its proposal, specs, design and tasks. \`openspec instructions apply --change <change>
@@ -502,6 +515,13 @@ anything else, resolve each file it lists: read both sides, keep the intent of b
 4. Run the relevant tests again, on these merged files, also when you changed nothing, and fix what fails until they
    pass.
 
+Without \`.wozka/in/ticket.json\` there is no ticket: check the change against the spec alone, its proposal and each
+requirement and scenario of its specs.
+
+When the change does not pass \`openspec validate <change> --strict\`, the apply step stopped without building it. Then
+change nothing, archive nothing, write nothing in \`.wozka/out/\`, and end with the reason. The factory opens no pull
+request without \`pull-request.md\`, and the run fails.
+
 ## The archive, last
 
 Once the tests pass on the merged files, archive the change: \`openspec archive <change> -y\`. It moves the change to
@@ -521,7 +541,9 @@ The rest is its description, with these parts:
 6. **Diagram**: when the change alters how components interact, a Mermaid diagram (in a \`mermaid\` code block) of how
    they interact now. Leave this part out otherwise.
 
-The factory adds its mark, the link to the ticket and the link to the spec pull request below it.
+The factory adds its mark, the link to the ticket and the link to the spec pull request below it. For a spec the
+developer wrote, it adds no link to a ticket: only the link to the spec pull request, when there is one. Without a ticket,
+leave out the part **Against the ticket**.
 `;
 
 /**

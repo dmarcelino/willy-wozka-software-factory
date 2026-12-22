@@ -7,8 +7,9 @@ import { canStart, type Who } from '../poller/rules.ts';
 import { decidePull, type PullDecision, type SpecMemory } from '../pull/decide.ts';
 import { askedForFork, type ForRun, isPullTicket, preparePull, pullWish, readForRun, tellCiUnreadable, tellFork } from '../pull/tickets.ts';
 import type { CiRead } from '../github/ci.ts';
+import type { TicketWish } from '../sandbox/ticket-sandbox.ts';
 import { recordPullIn, type PullRecord } from '../pull/records.ts';
-import { eventIn, eventsOf, finishEventIn, newEvents, newCommentsAfterFailedWork, newEventsOfReview, type RecordedEvent } from '../state/events.ts';
+import { eventIn, eventsOf, finishEventIn, newEvents, newCommentsAfterFailedWork, newEventsOfReview, newHandOvers, type RecordedEvent } from '../state/events.ts';
 import { isTicketNoticeSaid } from '../state/notices.ts';
 import { failedWorkRuns, latestRun, type RunRecord, runningRuns, waitingRuns } from '../state/runs.ts';
 import type { Store } from '../state/store.ts';
@@ -18,8 +19,12 @@ import { prepareReviewFix } from '../review/input.ts';
 import { REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
 import { endClosed, tellHeldBack, triage, type Triaged, type TriageOptions } from '../triage/triage.ts';
 import { judgeApproval, tellStaleApproval } from '../spec/approval.ts';
-import { prepareSpec, readsSpec, SPEC_FIX_WORKFLOW } from '../spec/input.ts';
+import { prepareSpec, readsSpec, SPEC_FIX_WORKFLOW, STORY_BUILD_WORKFLOW } from '../spec/input.ts';
+import { beginDeveloperSpecIn, isDeveloperSpec, isTerminalTicket } from '../spec/developer.ts';
+import { tellSpecCheck, tellSpecStart } from '../spec/developer-notices.ts';
+import { findWorktree } from '../state/worktrees.ts';
 import { findSpec, isOfSpec, type SpecRecord } from '../spec/records.ts';
+import { takeSpecCommits } from '../spec/take.ts';
 import { branchCommit } from '../worktree/push.ts';
 import { prepareWork } from '../work/input.ts';
 import { isWorkFailedTold, tellWorkFailed, workFailed, workRefused, workStopped } from '../work/notices.ts';
@@ -49,8 +54,11 @@ type Step =
   | { kind: 'continue'; run: RunRecord; workflow: string }
   | { kind: 'again'; event: RecordedEvent; covers: number[]; workflow: string }
   | { kind: 'close'; event: RecordedEvent }
-  /** A merge or a close of the issue of a ticket at work, or of the pull request of a pull request ticket: the close stage. */
-  | { kind: 'end'; events: RecordedEvent[]; pull?: boolean | undefined }
+  /**
+   * A merge or a close of the issue of a ticket at work, or of the pull request of a pull request ticket, or the end of a
+   * developer's spec: the close stage.
+   */
+  | { kind: 'end'; events: RecordedEvent[]; pull?: boolean | undefined; developer?: boolean | undefined }
   /** A pull request closed without a merge: the ticket starts over. */
   | { kind: 'over'; event: RecordedEvent }
   /** Events that start nothing and are done: a draft marked ready moves the ticket from `build` to `review`. `line` is said. */
@@ -68,7 +76,11 @@ type Step =
   /** A pull request ticket whose CI cannot be read: the pull request is told once, and the events are done. */
   | { kind: 'ci-unreadable'; event: RecordedEvent; events: RecordedEvent[]; reason: string }
   /** A fork's pull request asked for a change: told once that the factory cannot push to a fork, and the events are done. */
-  | { kind: 'fork'; event: RecordedEvent; events: RecordedEvent[] };
+  | { kind: 'fork'; event: RecordedEvent; events: RecordedEvent[] }
+  /** A developer's spec whose light check failed at `commit`: told once, the events are done, and the ticket stays in `triage`. */
+  | { kind: 'spec-check'; event: RecordedEvent; events: RecordedEvent[]; commit: string; problems: string[] }
+  /** A developer's spec whose check passed: `story-build` from `commit`, and the record written at its admission. */
+  | { kind: 'developer-spec'; event: RecordedEvent; covers: number[]; commit: string; ref: string; change: string; branch: string; base: string };
 
 const NEW_EVENTS = 1_000;
 
@@ -134,8 +146,11 @@ export class Dispatcher {
         // free it waits unread: a decision that a run would use is not read, nor the logs of its CI, only to be dropped.
         const wants = this.wantsDecision(ticket, events);
         if (wants && runs() + others >= parallel) continue;
-        const decided = wants ? await decidePull(this.options, ticket, this.specs) : undefined;
-        step = this.stepFor(ticket, events, decided);
+        const decided = wants ? await decidePull(this.options, ticket, this.specs, { build: buildCommitOf(events) }) : undefined;
+        // A person's commits on the factory's spec branch, taken or told first: design decision 9 of developer-spec.
+        const kept = await this.takeSpec(ticket, events);
+        if (kept === undefined) continue;
+        step = this.stepFor(ticket, kept, decided);
       } catch (error) {
         // One ticket whose records cannot be read stops no other.
         const message = (error as Error).message.replace(/\.$/, '');
@@ -143,7 +158,7 @@ export class Dispatcher {
         continue;
       }
       if (step === undefined) continue;
-      const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again' || step.kind === 'fix' || step.kind === 'build' || step.kind === 'pull';
+      const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again' || step.kind === 'fix' || step.kind === 'build' || step.kind === 'pull' || step.kind === 'developer-spec';
       if (run && runs() + others >= parallel) continue;
       this.launch(ticket, step, run);
     }
@@ -189,6 +204,8 @@ export class Dispatcher {
       const known = add(event.ticket);
       if (!known.events.some(({ id }) => id === event.id)) known.events.push(event);
     }
+    // A spec handed over from the terminal, in `spec` or after a failed build.
+    for (const event of newHandOvers(store, NEW_EVENTS)) add(event.ticket).events.push(event);
     for (const { run } of waitingRuns(store)) add(run.ticket);
     // A failed run whose notice could not be posted: it is tried again.
     for (const run of failedWorkRuns(store, TRIAGE_WORKFLOW)) if (!isWorkFailedTold(this.options, run)) add(run.ticket);
@@ -231,6 +248,10 @@ export class Dispatcher {
     }
     // A close comes first: before a run that waits is continued, a fix run starts or the work starts again.
     const spec = findSpec(store, ticket);
+    if (isDeveloperSpec(spec) || isTerminalTicket(ticket)) {
+      const developer = this.developerStep(ticket, events, stage, latest, waiting, spec);
+      if (developer !== undefined) return developer;
+    }
     const { current, stale } = ofLatestPull(store, ticket, events, stage, spec);
     const closing = closingStep(stage, current, spec);
     if (closing !== undefined) return closing;
@@ -281,8 +302,9 @@ export class Dispatcher {
           this.sayOnce(`${keyOf(ticket)} own`, `${at}: a pull request of the factory's, for ticket ${decided.of.key} of ${decided.of.tracker}. A trigger on it starts nothing, and its events wait.`);
           return undefined;
         case 'spec':
-          this.sayOnce(`${keyOf(ticket)} spec`, `${at}: every change of this pull request is under openspec/changes/. A developer's spec is not worked on yet, so its events wait.`);
-          return undefined;
+          // A developer's spec: never triaged, and its CI is not read. Design decision 2 of developer-spec.
+          if (decided.problems.length > 0 || decided.change === undefined) return { kind: 'spec-check', event, events: asked, commit: decided.commit, problems: decided.problems };
+          return { kind: 'developer-spec', event, covers, commit: decided.commit, ref: decided.ref, change: decided.change, branch: decided.read.record.headBranch, base: decided.read.record.base };
         case 'unreadable':
           return { kind: 'ci-unreadable', event, events: asked, reason: decided.reason };
         case 'waiting':
@@ -319,6 +341,27 @@ export class Dispatcher {
   }
 
   /**
+   * The rows of a developer's spec from `spec` on, ahead of the others: design decision 10 of developer-spec. Before its
+   * code pull request exists, a merge or a close of its spec pull request ends it; after, the spec pull request's events
+   * are done, and a merge or a close of the code pull request ends it, with no start over. A handoff from the terminal
+   * starts `story-build`, the first time and after a failed build. Anything else: the rows of a story.
+   */
+  private developerStep(ticket: Ref, events: RecordedEvent[], stage: Stage, latest: RunRecord | undefined, waiting: { run: RunRecord; workflow: string } | undefined, spec: SpecRecord | undefined): Step | undefined {
+    const { ends, done } = developerEnds(this.options.store, ticket, events, spec);
+    if (ends.length > 0) return { kind: 'end', events: ends, developer: true };
+    if (done.length > 0) return { kind: 'done', events: done, ready: false, line: 'events of its spec pull request started nothing: its code pull request is open' };
+    const handOvers = events.filter(({ kind }) => kind === 'handed-over');
+    if (handOvers.length === 0) return undefined;
+    const covers = handOvers.slice(0, -1).map(({ id }) => id);
+    if (waiting !== undefined && waiting.workflow !== TRIAGE_WORKFLOW) return { kind: 'continue', ...waiting };
+    // The first handoff, or one after a build that failed: `wozka spec hand-off` refuses otherwise.
+    const first = latest === undefined && stage === 'spec';
+    const again = latest !== undefined && latest.workflow !== TRIAGE_WORKFLOW && workStopped(latest) && (stage === 'spec' || stage === 'build');
+    if (first || again) return { kind: 'again', event: handOvers.at(-1)!, covers, workflow: STORY_BUILD_WORKFLOW };
+    return { kind: 'done', events: handOvers, ready: false, line: 'a handoff while its build is not stopped started nothing' };
+  }
+
+  /**
    * Work that failed, or was refused for files that wait for approval: the newest comment since starts the workflow of
    * that run again, for all of them. Otherwise its notice, when it could not be posted after the run.
    */
@@ -327,6 +370,31 @@ export class Dispatcher {
     if (comments.length > 0) return { kind: 'again', event: comments.at(-1)!, covers: comments.slice(0, -1).map(({ id }) => id), workflow: latest.workflow };
     if (!isWorkFailedTold(this.options, latest)) return { kind: 'work-failed', run: latest };
     return undefined;
+  }
+
+  /**
+   * For a ticket in `spec-approval` with approvals, reviews or comments and no run active or waiting: takes the commits a
+   * person added on its spec branch, or tells why not. Not taken: those events are done, and the rest are returned. The
+   * notice could not be posted: undefined, the events stay new, and the next pass tries again.
+   */
+  private async takeSpec(ticket: Ref, events: RecordedEvent[]): Promise<RecordedEvent[] | undefined> {
+    const { store } = this.options;
+    const asked = events.filter(({ kind }) => kind === 'approval' || kind === 'review' || kind === 'comment' || kind === 'triggered');
+    const closing = events.some(({ kind }) => kind === 'merged' || kind === 'closed' || kind === 'ticket-closed');
+    if (asked.length === 0 || closing || findTicket(store, ticket)?.stage !== 'spec-approval' || waitingOf(store, ticket) !== undefined) return events;
+    const taken = await takeSpecCommits(this.options, ticket);
+    if (taken.result === 'taken') this.options.out(`${ticket.tracker} #${ticket.key}: took the commits a person pushed to its spec branch, up to ${taken.commit.slice(0, 7)}`);
+    if (taken.result === 'moved') this.sayOnce(`${keyOf(ticket)} not-taken moved`, taken.line);
+    if (taken.result !== 'refused') return events;
+    if (taken.notPosted !== undefined) {
+      this.sayOnce(`${keyOf(ticket)} not-taken ${taken.head} not posted`, taken.notPosted);
+      return undefined;
+    }
+    this.sayOnce(`${keyOf(ticket)} not-taken ${taken.head}`, taken.line);
+    store.transaction(db => {
+      for (const event of asked) finishEventIn(db, event.id);
+    });
+    return events.filter(event => !asked.includes(event));
   }
 
   /** The rows for a ticket in `spec-approval`, after the close rows: design decision 7 of story-and-spec-pr. */
@@ -395,7 +463,7 @@ export class Dispatcher {
     }
     if (step.kind === 'end' || step.kind === 'over') {
       const close = { ...this.options, say: (line: string) => this.options.err(line) };
-      const closed = step.kind === 'end' ? await closeTicket(close, ticket, step.events, { pull: step.pull === true }) : await startOver(close, ticket, step.event);
+      const closed = step.kind === 'end' ? await closeTicket(close, ticket, step.events, { pull: step.pull === true, developer: step.developer === true }) : await startOver(close, ticket, step.event);
       const line = closedLine(step, closed);
       if (line !== undefined) out(`${at}: ${line}`);
       this.cancelled.delete(keyOf(ticket));
@@ -411,6 +479,17 @@ export class Dispatcher {
       });
       if (step.kind === 'fork') out(`${at}: a fork's pull request was asked for a change, which starts nothing: it was told that the factory cannot push to a fork`);
       else err(`${at}: its CI cannot be read, so nothing started. ${step.reason} The pull request was told which rights the token needs.`);
+      return;
+    }
+    if (step.kind === 'spec-check') {
+      const { store } = this.options;
+      const notPosted = await tellSpecCheck(this.options, ticket, step.event, step.commit, step.problems);
+      // Not posted: the events stay new, and the next pass tries again.
+      if (notPosted !== undefined) return this.sayOnce(`${keyOf(ticket)} spec-check ${step.event.id}`, notPosted);
+      store.transaction(db => {
+        for (const event of step.events) finishEventIn(db, event.id);
+      });
+      err(`${at}: a developer's spec that cannot be built yet, at ${step.commit.slice(0, 12)}, so nothing started. The pull request was told what is missing; a comment checks it again.`);
       return;
     }
     if (step.kind === 'done') {
@@ -445,14 +524,22 @@ export class Dispatcher {
         return;
       }
     }
-    const workflow = step.kind === 'triage' ? TRIAGE_WORKFLOW : step.workflow;
-    const pulling = step.kind !== 'triage' && isPullTicket(this.options, ticket);
+    const workflow = step.kind === 'triage' ? TRIAGE_WORKFLOW : step.kind === 'developer-spec' ? STORY_BUILD_WORKFLOW : step.workflow;
+    // A developer's spec is a pull request ticket until the admission of its build writes its record: not from then on.
+    const pulling = step.kind !== 'triage' && step.kind !== 'developer-spec' && isPullTicket(this.options, ticket);
     const admitted = (run: number) => {
       // The admission finishes the comments and reviews a run covers; a revision or a build of a spec covers approvals
       // and triggers as well.
       if (step.kind === 'fix' || step.kind === 'build') finishCovered(this.options.store, step.covers);
       // A pull request ticket is routed by the admission of its run, as a triage routes a ticket.
       if (pulling) moveTicket(this.options.store, ticket, 'triage', 'spec');
+      // A developer's spec: its record, and the move to `spec`, in one transaction. Design decision 3 of developer-spec.
+      if (step.kind === 'developer-spec') {
+        this.options.store.transaction(db => {
+          beginDeveloperSpecIn(db, ticket, { repo: ticket.tracker, branch: step.branch, commit: step.commit, change: step.change, thread: ticket.key, sourceRef: step.ref });
+          moveTicketIn(db, ticket, 'triage', 'spec');
+        });
+      }
       this.forget(ticket);
       out(`${at}: ${workflow} started (run ${run})`);
     };
@@ -484,9 +571,11 @@ export class Dispatcher {
       step.kind === 'fix' ? [step.event, ...step.covers.map(id => store.transaction(db => eventIn(db, id)))] : fixing && step.kind === 'continue' ? coveredBy(store, ticket, step.run) : [];
     // Only reviews and comments are answered: an approval or a trigger it covers is not.
     const started = startedBy.flatMap(event => (event?.comment === undefined || (event.kind !== 'review' && event.kind !== 'comment') ? [] : [event.comment]));
-    const title = record?.title ?? `Ticket ${ticket.key}`;
+    // A terminal spec's branch is `wozka/spec-<name>`: no title.
+    const title = isTerminalTicket(ticket) ? '' : (record?.title ?? `Ticket ${ticket.key}`);
+    const wish = forRun !== undefined ? pullWish(ticket, title, forRun.pull, { continuing: step.kind === 'continue' }) : this.developerWish(ticket, title, step) ?? { repo: ticket.tracker, title };
     const start = await this.options.engine.start({
-      ...which, workflow, admitted, wish: forRun === undefined ? { repo: ticket.tracker, title } : pullWish(ticket, title, forRun.pull, { continuing: step.kind === 'continue' }),
+      ...which, workflow, admitted, wish,
       // What the run's agents read: the ticket as last vouched. A throw fails the run before Archon starts.
       prepare: async worktree => {
         if (fixing) prepareReviewFix({ store, layout }, ticket, worktree.folder, workflow, started);
@@ -500,6 +589,9 @@ export class Dispatcher {
         // Which spec it works on, from the factory's record: docs/stories.md.
         const continuing = step.kind === 'continue';
         if (readsSpec(store, ticket, workflow, { continuing })) prepareSpec(store, ticket, worktree.folder, { continuing });
+        // The first build of a developer's spec pull request is said on it once, also when its run is continued.
+        const eventId = step.kind === 'continue' ? step.run.event : step.event.id;
+        if (workflow === STORY_BUILD_WORKFLOW && eventId !== null) await this.tellStart(ticket, eventId);
       },
     });
     const line = endedLine(workflow, start);
@@ -535,7 +627,11 @@ export class Dispatcher {
     const stage = findTicket(this.options.store, ticket)?.stage;
     const spec = findSpec(this.options.store, ticket);
     const { current } = ofLatestPull(this.options.store, ticket, events, stage, spec);
-    const closing = isPullTicket(this.options, ticket) ? closingOfPull(ticket, events).length > 0 : closingStep(stage, current, spec) !== undefined;
+    const closing = isPullTicket(this.options, ticket)
+      ? closingOfPull(ticket, events).length > 0
+      : isDeveloperSpec(spec) || isTerminalTicket(ticket)
+        ? developerEnds(this.options.store, ticket, events, spec).ends.length > 0
+        : closingStep(stage, current, spec) !== undefined;
     if (this.cancelled.has(key) || !closing) return;
     this.cancelled.add(key);
     this.options.err(`${ticket.tracker} #${ticket.key}: closed on GitHub, so its run is cancelled`);
@@ -543,6 +639,27 @@ export class Dispatcher {
       this.cancelled.delete(key);
       this.options.err(`${ticket.tracker} #${ticket.key}: its run could not be cancelled. ${error.message}`);
     });
+  }
+
+  /**
+   * Where a run of a developer's spec works: on a new branch of the factory's own from the commit that was checked, while
+   * it has no worktree yet. Undefined for any other ticket.
+   */
+  private developerWish(ticket: Ref, title: string, step: Step): TicketWish | undefined {
+    const { store } = this.options;
+    if (step.kind === 'developer-spec') return { repo: ticket.tracker, title, base: step.base, start: { ref: step.ref, commit: step.commit } };
+    const spec = findSpec(store, ticket);
+    if (!isDeveloperSpec(spec) || spec!.sourceRef === undefined || spec!.pushedCommit === undefined || findWorktree(store, ticket) !== undefined) return undefined;
+    return { repo: ticket.tracker, title, start: { ref: spec!.sourceRef, commit: spec!.pushedCommit } };
+  }
+
+  /** The start comment of a developer's spec pull request, for the event its first build is for. Not posted: said once. */
+  private async tellStart(ticket: Ref, eventId: number): Promise<void> {
+    const { store } = this.options;
+    const spec = findSpec(store, ticket);
+    if (!isDeveloperSpec(spec) || spec!.thread === undefined || spec!.change === undefined || spec!.pushedCommit === undefined || !isFirstBuild(store, ticket, eventId)) return;
+    const notPosted = await tellSpecStart(this.options, ticket, eventId, spec!.change, spec!.pushedCommit);
+    if (notPosted !== undefined) this.sayOnce(`${keyOf(ticket)} spec-start ${eventId}`, notPosted);
   }
 
   /** Posts the notice of a failed run. When it cannot be posted, that is said once, and the next passes try again. */
@@ -582,6 +699,36 @@ function droppedLine(commits: readonly string[]): string {
   const ids = commits.slice(0, 10).map(commit => commit.slice(0, 12)).join(', ');
   const more = commits.length > 10 ? ` and ${commits.length - 10} more` : '';
   return `${commits.length === 1 ? 'the commit' : `${commits.length} commits`} ${ids}${more} of an earlier run that ${commits.length === 1 ? 'was' : 'were'} never pushed ${commits.length === 1 ? 'was' : 'were'} dropped`;
+}
+
+/** The commit a trigger vouched for, when the trigger is the event the decision is for: the poller records it with it. */
+function buildCommitOf(events: readonly RecordedEvent[]): string | undefined {
+  return events.find(({ kind }) => kind === 'triggered')?.commit;
+}
+
+/**
+ * Of a developer's spec: the events that end it (`ends`), and the events of its spec pull request that are done once its
+ * code pull request exists (`done`). A merge or a close of the spec pull request ends it only before that.
+ */
+function developerEnds(store: Store, ticket: Ref, events: readonly RecordedEvent[], spec: SpecRecord | undefined): { ends: RecordedEvent[]; done: RecordedEvent[] } {
+  const code = threadsOf(store, ticket).filter(({ kind, key }) => kind === 'pull-request' && key !== spec?.thread).at(-1)?.key;
+  const closes = (event: RecordedEvent) => event.kind === 'merged' || event.kind === 'closed' || event.kind === 'ticket-closed';
+  const ofSpec = (event: RecordedEvent) => isOfSpec(spec, event);
+  if (code === undefined) return { ends: events.filter(event => ofSpec(event) && closes(event)), done: [] };
+  const ends = events.filter(event => event.thread === code && event.tracker === ticket.tracker && closes(event));
+  return { ends, done: ends.length > 0 ? [] : events.filter(ofSpec) };
+}
+
+/** Whether the run for `eventId` is the first `story-build` of the ticket: all its builds were for that event. */
+function isFirstBuild(store: Store, ticket: Ref, eventId: number): boolean {
+  return store.transaction(
+    db =>
+      db
+        .query<{ n: number }, [string, string, string, number]>(
+          'SELECT count(*) AS n FROM run WHERE ticket_id = (SELECT id FROM ticket WHERE tracker = ? AND key = ?) AND workflow = ? AND event_id IS NOT ?'
+        )
+        .get(ticket.tracker, ticket.key, STORY_BUILD_WORKFLOW, eventId)!.n === 0
+  );
 }
 
 /** A merge or a close of a pull request ticket's own pull request, among its events. */
@@ -648,11 +795,16 @@ function closingStep(stage: Stage | undefined, events: RecordedEvent[], spec: Sp
 }
 
 /** The end of a ticket, or its start over, in words. */
-function closedLine(step: { kind: 'end'; events: RecordedEvent[]; pull?: boolean | undefined } | { kind: 'over'; pull?: undefined }, closed: Closed): string | undefined {
+function closedLine(step: { kind: 'end'; events: RecordedEvent[]; pull?: boolean | undefined; developer?: boolean | undefined } | { kind: 'over'; pull?: undefined; developer?: undefined }, closed: Closed): string | undefined {
   if (closed.result === 'nothing') return undefined;
   const removed = 'its sandbox, worktree and Archon\'s folders were removed';
   if (step.kind === 'over') return `its pull request was closed without a merge, so ${removed}, and the ticket starts over in questions`;
   const merged = step.events.some(({ kind }) => kind === 'merged');
+  if (step.developer === true) {
+    const what = closed.branch === 'none' ? 'nothing had started for it' : `${removed}, and the developer's spec branch was left as it is`;
+    const after = !merged && closed.codeClosed === true ? '. The spec stays in the closed pull requests' : '';
+    return `${merged ? 'its pull request was merged' : 'its pull request was closed without a merge'}, so the ticket ended: ${what}${after}`;
+  }
   if (step.pull === true) {
     const what = closed.branch === 'none' ? 'nothing had started for it' : `${removed}, and its branch is left to GitHub`;
     return `${merged ? 'its pull request was merged' : 'its pull request was closed without a merge'}, so the ticket ended: ${what}`;

@@ -17,7 +17,7 @@ import { askCancel, endRun, latestRun, recordRunIn, runOf, runningRuns, setEngin
 import { claimTicketNotice, forgetTicketNotice, isTicketNoticeSaid, routeTicketIn } from '../src/state/notices.ts';
 import { eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn, setAsideIn } from '../src/state/events.ts';
 import { findThread, openPullRequestsIn, recordThread, setThreadOpen, threadsOf } from '../src/state/threads.ts';
-import { beginSpecIn, closeSpecIn, findSpec, recordSpecPullIn, recordSpecPushedAtIn, recordSpecPushIn } from '../src/spec/records.ts';
+import { beginSpecIn, closeSpecIn, findSpec, recordDeveloperSpecIn, recordSpecPullIn, recordSpecPushedAtIn, recordSpecPushIn, recordSpecTakenIn } from '../src/spec/records.ts';
 import { findPull, recordPullIn } from '../src/pull/records.ts';
 import { tempDir } from './helpers.ts';
 
@@ -1232,7 +1232,7 @@ describe('the spec of a story', () => {
     expect(findTicket(store, TICKET)).toBeDefined();
     expect(findSpec(store, TICKET)).toBeUndefined();
     store.transaction(db => beginSpecIn(db, TICKET, { repo: REPO, branch: BRANCH, exists: false }));
-    expect(findSpec(store, TICKET)).toEqual({ repo: REPO, branch: BRANCH, ownBranch: true, closed: false });
+    expect(findSpec(store, TICKET)).toEqual({ repo: REPO, branch: BRANCH, ownBranch: true, closed: false, byDeveloper: false });
     store.close();
     // A release from before this step cannot use the store any more.
     expect(() => openStore(layout, { steps: STEPS.slice(0, -1) })).toThrow('was changed by a newer version of the factory');
@@ -1248,7 +1248,7 @@ describe('the spec of a story', () => {
     store.transaction(db => beginSpecIn(db, TICKET, { repo: REPO, branch: BRANCH, exists: true }));
     store.transaction(db => recordSpecPushIn(db, TICKET, { commit: TWO, change: 'add-order-export' }));
     expect(findSpec(store, TICKET)).toEqual({
-      repo: REPO, branch: BRANCH, ownBranch: true, pushedCommit: TWO, change: 'add-order-export', thread: '40', thenWorkflow: 'story-build', closed: false,
+      repo: REPO, branch: BRANCH, ownBranch: true, pushedCommit: TWO, change: 'add-order-export', thread: '40', thenWorkflow: 'story-build', closed: false, byDeveloper: false,
     });
   });
 
@@ -1287,7 +1287,7 @@ describe('the spec of a story', () => {
     // Nothing is written to a closed record.
     expect(() => store.transaction(db => recordSpecPushIn(db, TICKET, { commit: TWO, change: 'add-order-export' }))).toThrow('no open spec record');
     store.transaction(db => beginSpecIn(db, TICKET, { repo: REPO, branch: 'wozka/12-export-orders-2-spec', exists: true }));
-    expect(findSpec(store, TICKET)).toEqual({ repo: REPO, branch: 'wozka/12-export-orders-2-spec', ownBranch: false, closed: false });
+    expect(findSpec(store, TICKET)).toEqual({ repo: REPO, branch: 'wozka/12-export-orders-2-spec', ownBranch: false, closed: false, byDeveloper: false });
   });
 
   test('text in place of a commit, a change, a number or a workflow is refused and not repeated', () => {
@@ -1299,7 +1299,7 @@ describe('the spec of a story', () => {
     }
     expect(() => store.transaction(db => recordSpecPullIn(db, TICKET, { thread: 'Some text', then: 'story-build' }))).toThrow('This is not the number of a pull request, so it was not recorded');
     expect(() => store.transaction(db => recordSpecPullIn(db, TICKET, { thread: '40', then: '../story-build' }))).toThrow('This is no workflow, so it was not recorded');
-    expect(findSpec(store, TICKET)).toEqual({ repo: REPO, branch: BRANCH, ownBranch: true, closed: false });
+    expect(findSpec(store, TICKET)).toEqual({ repo: REPO, branch: BRANCH, ownBranch: true, closed: false, byDeveloper: false });
   });
 });
 
@@ -1345,5 +1345,87 @@ describe('the pull request of a pull request ticket', () => {
     }
     expect(() => store.transaction(db => recordPullIn(db, PULL, { ...OWN, headRepo: 'Some text' }))).toThrow('This is not a repo on GitHub, so it was not recorded');
     expect(findPull(store, PULL)).toBeUndefined();
+  });
+});
+
+describe('a developer\'s spec', () => {
+  const REPO = 'github.com/acme/webshop';
+  const ONE = 'a'.repeat(40);
+  const TWO = 'b'.repeat(40);
+  const SPEC = { tracker: REPO, key: '57' };
+  const TERMINAL = { tracker: REPO, key: 'spec-export-orders' };
+
+  test('a store of the previous form keeps its specs, records a developer\'s spec with and without a thread and a handoff, and an older release refuses it', () => {
+    const layout = place();
+    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    recordTicket(before, TICKET);
+    // As the previous release wrote it: this one's reads need the new columns.
+    before.transaction(db => db.run("INSERT INTO spec (ticket_id, repo, branch, own_branch) VALUES ((SELECT id FROM ticket WHERE key = '12'), ?, ?, 1)", [REPO, 'wozka/12-export-orders-spec']));
+    before.close();
+    const store = openStore(layout);
+    // A story's spec from before is no developer's.
+    expect(findSpec(store, TICKET)).toEqual({ repo: REPO, branch: 'wozka/12-export-orders-spec', ownBranch: true, closed: false, byDeveloper: false });
+    recordTicket(store, SPEC);
+    store.transaction(db => recordDeveloperSpecIn(db, SPEC, { repo: REPO, branch: 'ana/export-orders', commit: ONE, change: 'export-orders', thread: '57', sourceRef: 'refs/heads/ana/export-orders', then: 'story-build' }));
+    expect(findSpec(store, SPEC)).toEqual({
+      repo: REPO, branch: 'ana/export-orders', ownBranch: false, pushedCommit: ONE, change: 'export-orders', thread: '57', thenWorkflow: 'story-build', closed: false, byDeveloper: true, sourceRef: 'refs/heads/ana/export-orders',
+    });
+    recordTicket(store, TERMINAL);
+    store.transaction(db => recordDeveloperSpecIn(db, TERMINAL, { repo: REPO, branch: 'wozka/spec-export-orders', commit: ONE, change: 'export-orders', then: 'story-build' }));
+    expect(findSpec(store, TERMINAL)).toEqual({
+      repo: REPO, branch: 'wozka/spec-export-orders', ownBranch: false, pushedCommit: ONE, change: 'export-orders', thenWorkflow: 'story-build', closed: false, byDeveloper: true,
+    });
+    // A handoff from the terminal: the ticket's key is its thread, which no thread of GitHub can have.
+    const handedOver: NewEvent = { tracker: REPO, key: 'handed-over-1766300000000', ticket: TERMINAL, thread: TERMINAL.key, kind: 'handed-over', actor: null, happenedAt: AT, via: 'terminal' };
+    expect(recordEvent(store, handedOver)).toBe(true);
+    expect(eventsOf(store, TERMINAL)).toMatchObject([{ kind: 'handed-over', via: 'terminal', thread: 'spec-export-orders', state: 'new' }]);
+    store.close();
+    // A release from before this step cannot use the store any more, and one that knows the store but not the kind names it.
+    expect(() => openStore(layout, { steps: STEPS.slice(0, -1) })).toThrow('was changed by a newer version of the factory');
+  });
+
+  test('a handoff is only of a terminal ticket\'s key, and nothing else comes from the terminal', () => {
+    const store = openStore(place());
+    recordTicket(store, TERMINAL);
+    const base: NewEvent = { tracker: REPO, key: 'handed-over-1766300000000', ticket: TERMINAL, thread: TERMINAL.key, kind: 'handed-over', actor: null, happenedAt: AT, via: 'terminal' };
+    const refused = 'This is not the number of an issue or a pull request, so nothing was recorded';
+    for (const thread of ['12', 'spec-../x', 'spec-.hidden', 'Some text', `spec-${'a'.repeat(41)}`]) expect(() => recordEvent(store, { ...base, thread })).toThrow(refused);
+    expect(() => recordEvent(store, { ...base, kind: 'comment' })).toThrow(refused);
+    expect(() => recordEvent(store, { ...base, via: 'comment' })).toThrow(refused);
+    expect(() => recordEvent(store, { ...base, thread: '12', kind: 'comment', via: 'terminal' })).toThrow(refused);
+    expect(eventsOf(store, TERMINAL)).toEqual([]);
+  });
+
+  test('an open record is not replaced; a handoff again moves the commit of a developer\'s spec only', () => {
+    const store = openStore(place());
+    recordTicket(store, TERMINAL);
+    const spec = { repo: REPO, branch: 'wozka/spec-export-orders', commit: ONE, change: 'export-orders', then: 'story-build' };
+    store.transaction(db => recordDeveloperSpecIn(db, TERMINAL, spec));
+    expect(() => store.transaction(db => recordDeveloperSpecIn(db, TERMINAL, { ...spec, commit: TWO }))).toThrow('has an open spec recorded already');
+    store.transaction(db => recordDeveloperSpecIn(db, TERMINAL, { ...spec, commit: TWO }, { again: true }));
+    expect(findSpec(store, TERMINAL)?.pushedCommit).toBe(TWO);
+    expect(() => store.transaction(db => recordDeveloperSpecIn(db, TERMINAL, { ...spec, change: 'other' }, { again: true }))).toThrow('has an open spec recorded already');
+    // A story's open spec is never turned into a developer's.
+    recordTicket(store, TICKET);
+    store.transaction(db => beginSpecIn(db, TICKET, { repo: REPO, branch: 'wozka/12-export-orders-spec', exists: false }));
+    expect(() => store.transaction(db => recordDeveloperSpecIn(db, TICKET, { ...spec, branch: 'wozka/12-export-orders-spec' }, { again: true }))).toThrow('has an open spec recorded already');
+    for (const wrong of [{ commit: 'Some text' }, { change: '../x' }, { thread: 'Some text' }, { sourceRef: 'refs/tags/v1' }, { then: '../x' }]) {
+      expect(() => store.transaction(db => recordDeveloperSpecIn(db, PR, { ...spec, ...wrong }))).toThrow(/^This is (not|no) /);
+    }
+  });
+
+  test('a person\'s commit taken is recorded once, with its time, and a push of the factory\'s forgets it', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    store.transaction(db => beginSpecIn(db, TICKET, { repo: REPO, branch: 'wozka/12-export-orders-spec', exists: false }));
+    store.transaction(db => recordSpecPushIn(db, TICKET, { commit: ONE, change: 'export-orders' }));
+    expect(store.transaction(db => recordSpecTakenIn(db, TICKET, { from: ONE, commit: TWO, at: '2026-01-05T08:00:10Z' }))).toBe(true);
+    // Read again at a later pass: the record has moved on, and nothing changes.
+    expect(store.transaction(db => recordSpecTakenIn(db, TICKET, { from: ONE, commit: TWO, at: '2026-01-05T08:09:00Z' }))).toBe(false);
+    expect(findSpec(store, TICKET)).toMatchObject({ pushedCommit: TWO, takenAt: '2026-01-05T08:00:10Z' });
+    const three = 'c'.repeat(40);
+    store.transaction(db => recordSpecPushIn(db, TICKET, { commit: three, change: 'export-orders' }));
+    expect(findSpec(store, TICKET)?.takenAt).toBeUndefined();
+    expect(() => store.transaction(db => recordSpecTakenIn(db, TICKET, { from: three, commit: 'Some text', at: AT }))).toThrow('This is not a commit');
   });
 });

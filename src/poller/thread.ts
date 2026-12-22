@@ -1,3 +1,4 @@
+import { isTerminalTicket } from '../spec/developer.ts';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { commentFingerprint, type GitHub } from '../github/api.ts';
@@ -169,14 +170,16 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
   // A colleague's review vouches for itself only: the cut-off for the text of others stays where it was.
   const vouchedAt = action.kind !== 'review' || canStart(who, action.by) ? action.at : (previous?.vouchedAt ?? previous?.action.at ?? action.at);
   checkStop();
-  const issue = issueOf(await gitHub.issue(Number(ticket.key)));
+  // A spec from the terminal has no issue: its record holds only the threads the factory opened, and no title or text.
+  const terminal = isTerminalTicket(ticket);
+  const issue = terminal ? undefined : issueOf(await gitHub.issue(Number(ticket.key)));
   checkStop();
-  const events = await gitHub.list(`/issues/${issue.number}/events?per_page=100`, { pages: LABEL_PAGES });
-  const labels = labelsOf(issue.labels, events.modified ? events.items.map(item => issueEventOf(item, issue)) : [], who);
+  const events = issue === undefined ? undefined : await gitHub.list(`/issues/${issue.number}/events?per_page=100`, { pages: LABEL_PAGES });
+  const labels = issue === undefined ? [] : labelsOf(issue.labels, events!.modified ? events!.items.map(item => issueEventOf(item, issue)) : [], who);
   const comments: VouchedComment[] = [];
   const heldBack: HeldBack[] = [];
   const earlier = new Map((previous?.comments ?? []).map(comment => [`${comment.thread}#${comment.id}`, comment]));
-  const numbers = new Set([Number(ticket.key), ...threadsOf(store, ticket).filter(({ tracker }) => tracker.toLowerCase() === repo.toLowerCase()).map(({ key }) => Number(key))]);
+  const numbers = new Set([...(terminal ? [] : [Number(ticket.key)]), ...threadsOf(store, ticket).filter(({ tracker }) => tracker.toLowerCase() === repo.toLowerCase()).map(({ key }) => Number(key))]);
   for (const number of numbers) {
     checkStop();
     const listed = await gitHub.list(`/issues/${number}/comments?per_page=100`);
@@ -211,9 +214,11 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
   }
   const { reviews, reviewComments } = await reviewsOf(options, ticket, heldBack);
 
-  let { title, body: text } = issue;
+  let { title, body: text } = issue ?? { title: '', body: '' };
   let textNote: string | undefined;
-  if (previous === undefined) {
+  if (issue === undefined) {
+    textNote = 'A spec from the terminal has no issue: there is no title or text, and the spec is the whole request.';
+  } else if (previous === undefined) {
     textNote = 'The title and text are as read after the action. A change made between the action and the reading cannot be seen.';
   } else if ((previous.title !== title || previous.text !== text) && issue.updatedAt > vouchedAt) {
     heldBack.push({ what: 'text', thread: issue.number, at: issue.updatedAt });
@@ -222,7 +227,7 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
   const record: ThreadRecord = {
     version: 1, ticket: { tracker: ticket.tracker, key: ticket.key }, takenAt: new Date().toISOString(),
     action: { key: action.key, kind: action.kind, by: person(action.by), at: action.at }, vouchedAt,
-    title, text, ...(textNote !== undefined && { textNote }), comments, heldBack, labels, pullRequest: issue.isPull, reviews, reviewComments,
+    title, text, ...(textNote !== undefined && { textNote }), comments, heldBack, labels, pullRequest: issue?.isPull ?? false, reviews, reviewComments,
   };
   writeRecord(recordPath(options, ticket), record);
   return record;

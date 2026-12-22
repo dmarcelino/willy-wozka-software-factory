@@ -46,7 +46,7 @@ The spec goes to its own branch, the ticket's branch with `-spec` after it, such
 - pushes without force, with the checks and LFS uploads of every push. When GitHub has that branch with commits the worktree does not have, nothing is pushed, and the factory records that the branch is not its own;
 - records the commit GitHub accepted, and the change, in the spec record.
 
-The factory deletes the spec branch at the end of the ticket, and when it starts over, only when its own first push made it (`test/commit-push.test.ts`, "the spec branch"; `test/ticket-close.test.ts`, "a story at the end and at a start over").
+The factory deletes the spec branch at the end of the ticket, and when it starts over, only when its own first push made it, and only while its head is a commit the factory pushed or took (`test/commit-push.test.ts`, "the spec branch"; `test/ticket-close.test.ts`, "a story at the end and at a start over" and "a spec branch with commits of others is kept").
 
 ## The spec pull request
 
@@ -62,8 +62,8 @@ Add the label `approved` to the spec pull request, or comment `approved` on it. 
 
 - it comes from someone who can start work ([poller.md](poller.md#who-can-start-work)). A label or comment of anyone else is not an approval;
 - it is on the ticket's spec pull request;
-- GitHub's head of the spec pull request, when the poller read the approval, is the commit the factory pushed last. A commit someone else pushed to the spec branch makes it another version;
-- GitHub's time of the approval is later than GitHub's time that the factory asked for right after that push. The poller learns the head only when it reads the approval, which can be after a revision was pushed: an approval made before the push is for the version before, even when the head is the new commit by then. An approval in the same second as the push counts as before it, so approve again if you are told so;
+- GitHub's head of the spec pull request, when the poller read the approval, is the commit the factory pushed last, or the commit of a person's that it took last ([Pushing to the spec branch](#pushing-to-the-spec-branch)). Any other commit on the spec branch makes it another version;
+- GitHub's time of the approval is later than GitHub's time that the factory asked for right after that push, or, for a commit it took, when it first read that commit. The poller learns the head only when it reads the approval, which can be after a revision was pushed: an approval made before the push is for the version before, even when the head is the new commit by then. An approval in the same second as the push counts as before it, so approve again if you are told so;
 - the ticket's branch in the factory's clone is still at that commit. A revision that committed and whose push failed leaves it ahead: then nothing starts, the approval is done, and `wozka watch` says why. A comment starts the revision again.
 
 An approving review of a colleague is a review, not an approval: it is answered by a revision, like a comment. Taking an approving review as an approval is left for later.
@@ -88,6 +88,30 @@ An approval of a commit before the one the factory pushed last, such as `approve
 
 `wozka watch` says so too. Approve again to start the build.
 
+## Pushing to the spec branch
+
+You can edit the spec yourself while it waits for an approval: push commits to the factory's spec branch, such as `wozka/12-export-orders-spec`, on top of the commit it pushed last. The factory takes them, or tells you why not. It decides from its own git, never from a text.
+
+**When.** Before it judges an approval or starts `spec-fix`, at a pass of `wozka watch` with an approval, review or comment for a ticket in `spec-approval` and no run active or waiting, the factory reads the spec branch on GitHub. When the head is the commit it pushed or took last, nothing happens.
+
+**What is taken.** Commits added on top of that commit, which together change only files in the ticket's change folder, `openspec/changes/<change>/`, with no link or submodule among the files they change. Then, with the sandbox stopped, the factory checks that the ticket's branch is at its own last commit and has nothing that is not committed, fast-forwards the worktree to the head, and records the head with GitHub's time when it first read it. `wozka watch` says that it took them. The next revision is pushed on top of your commits, without force, and an approval of the head starts the build.
+
+**An approval needs to come after the factory read your commit.** An approval given on GitHub before the factory first read the head is for an earlier version, even when it names the head: the spec pull request gets the comment that the current version needs approving. So after a push, a first approval is usually answered with that comment, because the approval is what makes the factory read the branch; approve again. A comment after your push also gets it read, and starts a revision.
+
+**What is refused.** Nothing is taken when:
+
+- the branch was rewritten, so that the factory's last commit is no longer in it, such as after a force push;
+- the added commits together change a file outside the change folder, such as `src/orders.ts`;
+- they add or change a link or a submodule, also inside the change folder.
+
+The spec pull request then gets one comment per head, which says why and names the files with plain names; other names are only counted. `wozka watch` says it once. Approvals, reviews and comments for the ticket are done and start nothing, neither the build nor a revision, until the head changes.
+
+**How to go on.** Push the branch back to the factory's last commit, which the comment names, with or without your commits of the change folder on top of it; or close the spec pull request to start over. A commit that undoes the changes outside the change folder also works, since only what the commits change together counts.
+
+**At the end.** The spec branch is deleted at the end of the ticket or at a start over only while its head is a commit the factory pushed or took. With commits it did not take, the branch stays on GitHub, and `wozka watch` says that it holds commits the factory did not take.
+
+Tests: `test/spec-approval.test.ts`, "a person's commits on the spec branch are taken" (a person edits the spec, taken once, the approval of a taken commit, and the escape of an approval given before the factory read the commit) and "commits that cannot be taken are told" (the escapes of a commit outside the change and of a rewritten branch, and a link inside the change folder); `test/ticket-close.test.ts`, "a spec branch with commits of others is kept". The code is in `src/spec/take.ts`.
+
 ## A rejected spec
 
 Close the spec pull request without merging it to reject the spec. The ticket starts over, as a code pull request closed without a merge does ([review.md](review.md#a-pull-request-closed-without-a-merge)): the issue gets the comment with the link to the spec pull request, the spec branch is deleted, the worktree and sandbox are removed, and your next comment is triaged again.
@@ -105,6 +129,61 @@ Do not merge it. GitHub merges no draft, so a merge needs someone to mark it rea
 The spec's files reach the base branch with the code pull request, already archived. A spec pull request that is still open when the ticket ends, because `close-spec` failed, is closed then with a comment of its own ([review.md](review.md#the-end-of-a-ticket)).
 
 A `story-build` that fails before it moved the ticket to `build` leaves it in `spec-approval`: a comment starts `story-build` again, not a revision. One that fails later is started again by a comment like any work ([workflows.md](workflows.md#when-a-run-fails)).
+
+## A spec you wrote yourself
+
+You can write the spec yourself, for example with `/openspec-explore`, and hand it over. The factory then skips triage, the spec run and the approval: you wrote the spec, so it builds it with `story-build`. There are two routes. Both end in a code pull request on a branch of the factory's own.
+
+**What a spec is.** One OpenSpec change: exactly one folder under `openspec/changes/`, with a plain name, a `proposal.md`, and a `tasks.md` with at least one open task (`- [ ]`). It holds only plain files, no link and no submodule, and at most 1 MB. It changes no other change. In a repo whose base branch has no `openspec/` yet, a spec may also add the rest of `openspec/`, such as `openspec/config.yaml`. In a repo that has it, a change to `openspec/config.yaml` or `openspec/specs/` makes the pull request a handed-over pull request, not a spec ([pull-requests.md](pull-requests.md)). The factory decides all of this from its own git, never from a text (`src/spec/developer.ts`).
+
+### From GitHub: a spec pull request
+
+1. Push a branch, such as `ana/export-orders`, whose commits add only the change under `openspec/changes/`.
+2. Open a draft pull request for it, and trigger the factory on it, as for an issue.
+
+**The light check.** At the next pass the factory checks the spec at the commit it builds. When something is missing, the spec pull request gets one comment that lists it, and nothing starts:
+
+> This spec cannot be built yet:
+>
+> - The change has no open task: `tasks.md` has no line `- [ ]`.
+>
+> Push the missing parts to this branch, then comment on this pull request: the factory checks it again as it is then.
+
+A comment from someone who can start work checks it again. A push alone does not.
+
+**Which commit is built.** The commit that was vouched for: for the trigger, the head that the poller read and recorded with it; for a comment, the head when the factory reads it at that pass. A push after the trigger, by anyone, is not built unless a comment of someone who can start work comes after it. When GitHub no longer has the trigger's commit, as after a force push, the factory checks the pull request as it is now, and its comment says so. The tests: `test/developer-spec.test.ts`, "The spec built is the vouched commit": the escape "a push after the trigger is not taken", with its control.
+
+**The build.** When the check passes, the spec pull request gets one comment:
+
+> The factory builds the change `export-orders` at commit `3f2a9c1d0e4b`.
+>
+> - Later pushes to this branch are not taken.
+> - Changes go through the code pull request that the factory opens.
+> - This pull request will be closed once the code pull request exists. Its branch stays.
+
+`story-build` runs in a worktree on the factory's own branch, such as `wozka/57-export-orders`, which starts at that commit; your branch is never pushed to. The code pull request holds your spec's commits, the code and the archived change. It is ready for review, links the spec with `Spec: #57`, and closes nothing. Then `close-spec` closes the spec pull request without a merge, with one comment, and leaves its branch. From there on it is the review loop of any story: ask for changes on the code pull request ([review.md](review.md)).
+
+A build that fails is told on the spec pull request, once; a comment there starts it again, in the same worktree. The ends of a developer's spec start nothing over: [review.md](review.md#a-developers-spec).
+
+The tests: `test/developer-spec.test.ts` (the check, the vouched commit, the start comment once, no approval), `test/pull-request-tickets.test.ts`, "a developer's spec", and `test/dispatch.test.ts`, "a developer's spec".
+
+### From the terminal
+
+Three commands, each with `--json` for a script:
+
+```sh
+wozka spec start github.com/acme/webshop export-orders
+wozka spec hand-off export-orders
+wozka spec drop export-orders
+```
+
+- **`wozka spec start <repo> <name>`** makes a worktree on `wozka/spec-export-orders`, from the latest base branch, with its sandbox, and prints its folder. The ticket is `spec-export-orders`. A name is plain, at most 40 characters, and is never used again in that repo, also not in other upper and lower case. Write the change there with your own tools, or in its sandbox with `wozka shell spec-export-orders` ([sandboxes.md](sandboxes.md)).
+- **`wozka spec hand-off <name>`** commits what changed under `openspec/`, with the author of the machine configuration, checks the spec as above, and hands it over: `wozka watch` builds it at its next pass, and opens the code pull request. Only plain files under `openspec/` are taken: a file outside it, a link, or a changed `.git` file is named and refused, and nothing is committed or handed over. When the check fails, the commit stays and nothing is handed over: fix the spec and hand it over again. After a failed build, the same command starts the build again: it commits only what changed under `openspec/` and checks the spec again, except that every task may be done, and says which files the failed build left outside it, which stay in the worktree for the next build.
+- **`wozka spec drop <name>`** ends a spec whose code pull request does not exist yet: it removes the worktree, the sandbox and the local branch, and deletes the branch on GitHub if a run pushed it.
+
+`hand-off` and `drop` refuse while a run, a step or a shell holds the spec's sandbox, and once the code pull request is open; from then on, ask for changes with a comment there. Nothing reads a ticket for such a spec: the spec is the whole request. It has no thread on GitHub before its code pull request, so a failed build is said only in `wozka watch`, with the command that starts it again. A spec from the terminal cannot be linked to an issue yet.
+
+The tests: `test/spec-cli.test.ts`, `test/cli.test.ts`, "wozka spec", `test/dispatch.test.ts`, "a spec from the terminal", and `test/review-loop.test.ts`, "The code pull request is the record of a terminal spec". In the real sbx: `sandbox/spec.test.ts`. A test checks that every `wozka spec` command shown here exists with that usage (`test/spec-cli.test.ts`, "the commands in docs/stories.md").
 
 ## The OpenSpec CLI's version
 

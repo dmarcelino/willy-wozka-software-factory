@@ -62,6 +62,25 @@ A pull request that you handed to the factory, such as one from Dependabot, is a
 
 **The end.** A merge of the pull request, or a close without a merge, ends a pull request ticket in any stage from `triage` to `review`, also while the factory waits for its CI. There is no start over: the pull request was its only thread. Nothing is posted, closed or deleted on GitHub: the branch is its author's, and stays. The sandbox, the worktree with its local branch, and Archon's folders are removed, as at any end (`test/ticket-close.test.ts`, "a pull request ticket ends without a start over": "closed after a verdict", the escape "the pull request's branch stays on GitHub after its merge" with its control, "merged during a pr-fix run", "closed while CI waits" and "killed during the end").
 
+## A developer's spec
+
+A spec you wrote yourself ([stories.md](stories.md#a-spec-you-wrote-yourself)) ends without a start over. There is no issue to start over on.
+
+| What happened | On GitHub | Here |
+|---|---|---|
+| The spec pull request was merged or closed, before the code pull request exists | Nothing is posted or closed | An active run is cancelled; the sandbox, the worktree with its local branch, and Archon's folders are removed, and the ticket ends |
+| The code pull request was merged | The factory's branch, `wozka/57-export-orders`, is deleted | The same |
+| The code pull request was closed without a merge | The factory's branch is deleted. Nothing is posted | The same. `wozka watch` says that the spec stays in the closed pull requests |
+| The spec pull request was closed by `close-spec`, or got a comment, once the code pull request exists | Nothing | Nothing: the events are done |
+
+- **Your spec branch is never deleted.** It is yours: the factory never pushes to it, and it stays at the end (`test/ticket-close.test.ts`, "a developer's spec ends without a start over": "escape: the developer's spec branch" is in "code pull request merged", with the factory's branch deleted as its control).
+- **The end can be repeated**, as any end ("killed during the end, after the worktree was removed").
+- The other tests: "the spec pull request closed during the build", "code pull request closed without a merge", "the spec pull request's events after the code".
+
+## A spec branch with commits of others
+
+The factory deletes a story's spec branch at the end or at a start over only while the branch's head on GitHub is a commit that the factory pushed, or one of a person's that it took ([stories.md](stories.md)). When someone pushed commits there that the factory did not take, the branch stays, and `wozka watch` says that it holds commits the factory did not take (`test/ticket-close.test.ts`, "a spec branch with commits of others is kept": the escape with its control, "the same at a start over", and "a taken commit").
+
 ## What is kept
 
 - In the state store: the ticket, its runs, events, comments and notices, and the ended ticket's stage, `ended`. Nothing of the store is deleted.

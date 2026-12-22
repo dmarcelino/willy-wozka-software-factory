@@ -10,7 +10,7 @@ A triggered pull request is a ticket of its own: the pull request is its issue. 
 
 1. **Closed or merged:** nothing starts. Its close ends the ticket.
 2. **A pull request of the factory's,** opened for another ticket, or from the branch of another ticket: nothing starts. `wozka watch` says so once, and its events wait.
-3. **A developer's spec:** every file it changes is under `openspec/changes/`, as the factory's own git finds it. Nothing starts yet; `wozka watch` says so once, and its events wait for a later version of the factory.
+3. **A developer's spec:** every file it changes is under `openspec/changes/`, or under `openspec/` when the base branch has no `openspec/` yet, as the factory's own git finds it. It is no pull request ticket: its CI is not read, and nothing of it is recorded here. The factory checks the spec, and when the check passes it builds it with `story-build`, with no triage and no approval ([stories.md](stories.md#a-spec-you-wrote-yourself)). A change to `openspec/config.yaml` or `openspec/specs/` of a repo that has OpenSpec makes a pull request ticket, not a spec (`test/developer-spec.test.ts`, "escape: the settings of a repo with OpenSpec make no spec"; `test/pull-request-tickets.test.ts`, "a developer's spec: its CI is not read, no pull request ticket is recorded, and it is checked as a developer's spec").
 4. **CI that cannot be read:** the pull request gets one comment that names the rights the token needs ([below](#the-rights)), and nothing starts. A comment from someone who can start work, after the rights are given, decides again.
 5. **CI that waits:** nothing starts. `wozka watch` says once per head commit why, and each pass looks again. A new commit is decided on its own CI.
 6. **Otherwise** a run starts, for the trigger: `pr-fix` when CI is red, `pr-check` when CI is green or there is none. A fork's pull request always gets `pr-check`. The ticket moves to `spec` when the run is admitted, as a triaged ticket does, and the run's first step moves it to `build`.
@@ -29,7 +29,7 @@ The factory reads the check runs of the head commit, the latest of each check, a
 
 Waiting wins: a pull request with one red check and one that still runs waits. The decision is made once nothing waits, on the whole picture.
 
-A triggered pull request is read only when a run could start: while `parallel` runs already run, it waits unread, so its CI and the logs of failed jobs are not read and then dropped. Whether its head commit changes only a spec is found once for each head commit and base branch: a spec that waits, or CI that waits, does not fetch the same commit into the factory's clone at every pass (`test/pull-request-tickets.test.ts`, "a pull request waits for a free run slot before it is read" and "a developer's spec is fetched once for its head commit").
+A triggered pull request is read only when a run could start: while `parallel` runs already run, it waits unread, so its CI and the logs of failed jobs are not read and then dropped. Whether its head commit is a developer's spec, and what the check of that spec found, is found once for each head commit and base branch: a spec checked again, or CI that waits, does not fetch the same commit into the factory's clone at every pass (`test/pull-request-tickets.test.ts`, "a pull request waits for a free run slot before it is read" and "a developer's spec is fetched once for its head commit").
 
 ## The fix: `pr-fix`
 

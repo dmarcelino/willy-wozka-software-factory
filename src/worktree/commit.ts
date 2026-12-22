@@ -24,6 +24,8 @@ export interface Commit {
   message: Outgoing<'message'>;
   /** No commit may hold one of these. */
   secrets: KnownSecrets;
+  /** Only the names under this folder, such as `openspec/`, are committed; the others stay as they are. */
+  under?: string | undefined;
 }
 
 export type CommitResult = { result: 'committed'; commit: string } | { result: 'nothing' };
@@ -33,13 +35,15 @@ export type CommitResult = { result: 'committed'; commit: string } | { result: '
  * factory never commits. No program may be running in the ticket's sandbox. A merge that waits is committed as a merge,
  * with the base commit as its second parent, once no conflicting file holds a conflict marker.
  */
-export async function commitWorktree(options: CommitOptions, ticket: Ref, { author, message, secrets }: Commit): Promise<CommitResult> {
+export async function commitWorktree(options: CommitOptions, ticket: Ref, { author, message, secrets, under }: Commit): Promise<CommitResult> {
   const { layout, store, onStep } = options;
   const { repo } = recorded(ticket, findWorktree(store, ticket));
   if (author.name.trim() === '' || author.email.trim() === '') throw new Error('A commit needs a name and an email address for its author. Nothing was committed.');
   if (message.text === '') throw new Error('The message of the commit is empty. Nothing was committed.');
   return await Clone.use(layout, repo, options, async clone => {
-    const { folder, worktree, branch, changes, merge } = await toCommit(options, clone, ticket);
+    const { folder, worktree, branch, changes: all, merge } = await toCommit(options, clone, ticket);
+    if (under !== undefined && merge !== undefined) throw new Error('A merge that waits is committed whole. Nothing was committed.');
+    const changes = under === undefined ? all : all.filter(({ name }) => name.startsWith(under));
     if (merge !== undefined) {
       // The files come from the factory's own records, never from a file an agent can write.
       const marked = withMarkers(folder, merge.files);

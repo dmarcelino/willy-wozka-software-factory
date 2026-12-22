@@ -175,20 +175,23 @@ describe('pull requests that are left alone', () => {
     expect(at.err.filter(line => line.includes("a pull request of the factory's"))).toHaveLength(1);
   });
 
-  test("a developer's spec: nothing starts, said once, and the events stay new; control: a change beside it starts a run", async () => {
+  test("a developer's spec: its CI is not read, no pull request ticket is recorded, and it is checked as a developer's spec; control: a change beside it is a pull request ticket", async () => {
     const at = await pullAt();
+    // No `tasks.md`: the check fails, and says so on the pull request.
     const spec = await at.pull({ head: 'spec/export', files: { 'openspec/changes/export-orders/proposal.md': '## Why\n' }, by: 'ana', draft: true });
     at.trigger(spec.number);
     await at.pass();
-    await at.pass();
     expect(at.workflows(spec.ref)).toEqual([]);
-    expect(at.events(spec.ref, 'triggered')).toEqual(['new']);
-    expect(at.err.filter(line => line.includes("A developer's spec is not worked on yet"))).toHaveLength(1);
+    expect(at.record(spec.ref)).toBeUndefined();
+    expect(at.gitHub.requests.filter(request => request.includes(`/commits/${spec.sha}/`))).toEqual([]);
+    expect(at.gitHub.comments.filter(({ number }) => number === spec.number).map(({ body }) => body)).toEqual([expect.stringMatching(/^This spec cannot be built yet:\n\n- The change has no `tasks.md`\./)]);
+    expect(at.events(spec.ref, 'triggered')).toEqual(['done']);
     // Control.
     const both = await at.pull({ head: 'spec/and-code', files: { 'openspec/changes/export-orders/proposal.md': '## Why\n', 'src/export.ts': 'export {}\n' }, by: 'ana' });
     at.trigger(both.number);
     await at.pass();
     expect(at.workflows(both.ref).map(({ workflow }) => workflow)).toEqual(['pr-check']);
+    expect(at.record(both.ref)).toBeDefined();
   });
 
   test("a developer's spec is fetched once for its head commit, and again for a new one", async () => {
@@ -198,12 +201,14 @@ describe('pull requests that are left alone', () => {
     await at.pass();
     const fetches = () => at.gitHub.requests.filter(request => request.includes('git-upload-pack')).length;
     const before = fetches();
-    await at.pass();
+    // Asked again at the same head: checked again, from what the clone has.
+    at.gitHub.act.comment(spec.number, 'Please check again', 'ana');
     await at.pass();
     expect(fetches()).toBe(before);
     expect(at.workflows(spec.ref)).toEqual([]);
     // A new commit with code beside the spec: fetched, decided again, and a run starts.
     await at.pushed({ 'openspec/changes/export-orders/proposal.md': '## Why\n', 'src/export.ts': 'export {}\n' }, { branch: 'spec/export', onto: 'spec/export' });
+    at.gitHub.act.comment(spec.number, 'Please check again', 'ana');
     await at.pass();
     expect(fetches()).toBeGreaterThan(before);
     expect(at.workflows(spec.ref).map(({ workflow }) => workflow)).toEqual(['pr-check']);
@@ -224,9 +229,10 @@ describe('a pull request waits for a free run slot before it is read', () => {
     at.trigger(red.number);
     const before = at.gitHub.requests.length;
     await at.start();
-    // The dispatcher's reads: the pull request itself, its commit's CI and the logs. The poller reads its reviews as always.
+    // The dispatcher's reads: the pull request itself, its commit's CI and the logs. The poller reads its reviews as always,
+    // and the pull request once, for its trigger and the head recorded with it (design decision 2 of developer-spec).
     const read = at.gitHub.requests.slice(before).filter(request => request.endsWith(`/pulls/${red.number}`) || request.includes(red.sha) || request.includes('/logs'));
-    expect(read).toEqual([]);
+    expect(read).toEqual([`GET /api/repos/acme/webshop/pulls/${red.number}`]);
     expect(at.workflows(red.ref)).toEqual([]);
     writeFileSync(at.mark('go'), '');
     await at.dispatcher.settled();

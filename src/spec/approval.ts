@@ -14,8 +14,8 @@ export const SPEC_FIX_FAILED_COMMENT = 'The changes to the spec did not finish. 
 /**
  * What an approval event of a ticket in `spec-approval` does. `valid`: it starts `workflow`, once the worktree's branch
  * is found at `commit`. `elsewhere`: not of the spec pull request. `stale`: for another commit than the one the factory
- * last pushed, or made before GitHub's time after that push, or that time is not known. `nothing`: there is no open spec
- * pull request to approve, or no workflow for it.
+ * last pushed or took, or made before GitHub's time after that push or when it first read the commit it took, or that
+ * time is not known. `nothing`: there is no open spec pull request to approve, or no workflow for it.
  */
 export type Verdict = { result: 'valid'; workflow: string; commit: string } | { result: 'elsewhere' | 'stale' | 'nothing' };
 
@@ -25,8 +25,10 @@ export function judgeApproval(record: SpecRecord | undefined, event: Pick<Record
   // The head that GitHub said when the poller read the approval, against the factory's own record of its push.
   if (event.commit === undefined || event.commit !== record.pushedCommit) return { result: 'stale' };
   // The poller reads the head when it reads the approval, which can be after a push that came later than the approval.
-  // Both times are GitHub's, in whole seconds: one in the same second as the push counts as before it.
-  if (record.pushedAt === undefined || !(Date.parse(event.happenedAt) > Date.parse(record.pushedAt))) return { result: 'stale' };
+  // Both times are GitHub's, in whole seconds: one in the same second as the push counts as before it. For a person's
+  // commit that the factory took, the time it first read that commit: src/spec/take.ts.
+  const since = record.takenAt ?? record.pushedAt;
+  if (since === undefined || !(Date.parse(event.happenedAt) > Date.parse(since))) return { result: 'stale' };
   if (record.thenWorkflow === undefined) return { result: 'nothing' };
   return { result: 'valid', workflow: record.thenWorkflow, commit: record.pushedCommit };
 }
@@ -51,7 +53,7 @@ export async function postOnSpecOnce(
   options: HostStepOptions,
   ticket: Ref,
   record: SpecRecord | undefined,
-  { kind, fingerprint, text, what }: { kind: 'stale-approval'; fingerprint: string; text: string; what: string }
+  { kind, fingerprint, text, what }: { kind: 'stale-approval' | 'not-taken'; fingerprint: string; text: string; what: string }
 ): Promise<string | undefined> {
   const pull = specPullOf(record);
   if (pull === undefined || !claimTicketNotice(options.store, ticket, kind, fingerprint)) return undefined;

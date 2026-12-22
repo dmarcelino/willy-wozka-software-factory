@@ -1,6 +1,8 @@
 import { type KnownSecrets, searchCommits } from '../outgoing/secrets.ts';
 import { findPull } from '../pull/records.ts';
-import { beginSpecIn, isChangeName, recordSpecPushIn, specBranchOf } from '../spec/records.ts';
+import { changeOf, isDeveloperSpec, isTerminalSpec } from '../spec/developer.ts';
+import { beginSpecIn, findSpec, recordSpecPushIn, specBranchOf } from '../spec/records.ts';
+import type { Store } from '../state/store.ts';
 import type { Ref } from '../state/tickets.ts';
 import { findWorktree } from '../state/worktrees.ts';
 import { visibleName } from '../visible.ts';
@@ -18,9 +20,6 @@ export interface PushResult {
   change?: string | undefined;
 }
 
-/** Where a story's changes are: docs/stories.md. */
-const CHANGES = 'openspec/changes';
-
 /**
  * Pushes the commits of a ticket to the branch that is recorded for it, with their LFS files, or with `spec` to its spec
  * branch. Never by force, and nothing else. Throws, and pushes nothing, when one of the secrets is in them, or for the
@@ -36,6 +35,7 @@ export async function pushWorktree(
   const { repo } = recorded(ticket, findWorktree(store, ticket));
   // Before anything connects: the token reaches only the repo, and a branch of the same name there is not the fork's.
   if (findPull(store, ticket)?.fork === true) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is a pull request from a fork, and the factory cannot push to a fork. Nothing was pushed.`);
+  assertNotSpecBranch(store, ticket, { spec });
   return await Clone.use(layout, repo, options, async clone => {
     const { branch: own, base } = readyWorktree(clone, ticket, findWorktree(store, ticket));
     const branch = spec ? specBranchOf(own) : own;
@@ -69,36 +69,27 @@ export async function pushWorktree(
   });
 }
 
+/**
+ * Refuses, before anything connects, a push of a developer's spec pull request anywhere but to the factory's own branch
+ * of its worktree: never to the spec's branch, which is the developer's, also when the spec comes from a fork, and never
+ * to a spec branch of the factory's, which a developer's spec has none of. A developer's spec from the terminal is on
+ * the ticket's own branch, which it pushes.
+ */
+export function assertNotSpecBranch(store: Store, ticket: Ref, { spec = false }: { spec?: boolean | undefined } = {}): void {
+  const record = findSpec(store, ticket);
+  if (!isDeveloperSpec(record)) return;
+  const at = `Ticket ${ticket.key} of ${ticket.tracker}`;
+  if (spec) throw new Error(`${at} is a developer's spec, which has no spec branch of the factory's. Nothing was pushed.`);
+  if (isTerminalSpec(record)) return;
+  const worktree = recorded(ticket, findWorktree(store, ticket));
+  if (worktree.branch.toLowerCase() === record!.branch.toLowerCase() || !worktree.ownBranch) {
+    throw new Error(`${at} is a developer's spec, and its worktree is not on a branch of the factory's own: the factory never pushes to the developer's branch ${visibleName(record!.branch)}. Nothing was pushed.`);
+  }
+}
+
 /** The commit of the ticket's branch in the factory's clone, as the next push would send it. Throws without a worktree. */
 export async function branchCommit(options: Pick<WorktreeOptions, 'layout' | 'store' | 'remote' | 'gitLfs' | 'tokens' | 'signal' | 'waitMs'>, ticket: Ref): Promise<string> {
   const { layout, store } = options;
   const { repo, branch } = recorded(ticket, findWorktree(store, ticket));
   return await Clone.use(layout, repo, options, async clone => await clone.commitOf(`refs/heads/${branch}`));
-}
-
-/**
- * The OpenSpec change that the ticket's commits add: the one folder directly under `openspec/changes/` that is there in
- * `commit` and not where it branched from the latest base branch, `archive` left out. Its name is data, never run.
- */
-async function changeOf(clone: Clone, commit: string, base: string): Promise<string> {
-  await clone.fetch(base);
-  const from = (await clone.git.text(['merge-base', await clone.fetched(base), commit])).trim();
-  const entries = async (at: string) => {
-    const listed = await clone.git.text(['ls-tree', '-z', at, `${CHANGES}/`]);
-    return new Map(listed.split('\0').filter(Boolean).map(line => {
-      const [info = '', path = ''] = line.split('\t');
-      return [path.slice(CHANGES.length + 1), info.split(' ')[1]!] as const;
-    }));
-  };
-  const before = await entries(from);
-  const added = [...await entries(commit)].filter(([name]) => name !== 'archive' && !before.has(name));
-  const wrong = added.filter(([name, kind]) => kind !== 'tree' || !isChangeName(name));
-  if (wrong.length > 0) {
-    throw new Error(`Under ${CHANGES}/, the spec adds what is no OpenSpec change: ${wrong.map(([name]) => visibleName(name)).join(', ')}. Only a folder with a plain name is one. Nothing was pushed.`);
-  }
-  if (added.length !== 1) {
-    const found = added.length === 0 ? 'none' : added.map(([name]) => name).join(', ');
-    throw new Error(`The spec has to add exactly one OpenSpec change under ${CHANGES}/, and adds ${found}. Nothing was pushed.`);
-  }
-  return added[0]![0];
 }

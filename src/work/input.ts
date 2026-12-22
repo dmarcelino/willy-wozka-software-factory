@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdi
 import { join } from 'node:path';
 import type { Layout } from '../layout.ts';
 import { readRecord, type ThreadRecord } from '../poller/thread.ts';
+import { isTerminalTicket } from '../spec/developer.ts';
 import { type RoutedBy, routedRun } from '../state/runs.ts';
 import type { Store } from '../state/store.ts';
 import type { Ref } from '../state/tickets.ts';
@@ -44,9 +45,15 @@ export function workInput(record: ThreadRecord, repo: string, workflow: WorkInpu
 
 /**
  * Empties `.wozka/in/` of the worktree and writes the ticket into it, for a run of `workflow`. Throws when the ticket has
- * no vouched record. Nothing may run in the ticket's sandbox meanwhile.
+ * no vouched record. A developer's spec from the terminal has no ticket text: its folder is only emptied, so that no
+ * `ticket.json` is there, also not one written in the worktree before, and the spec is the whole request. Nothing may
+ * run in the ticket's sandbox meanwhile.
  */
 export function prepareWork(options: { store: Store; layout: Pick<Layout, 'tickets'> }, ticket: Ref, folder: string, workflow: string): void {
+  if (isTerminalTicket(ticket)) {
+    clearInput(folder);
+    return;
+  }
   const record = readRecord(options, ticket);
   if (record === undefined) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no vouched record, so its agent would have nothing to read. Nothing was started.`);
   const routed = routedRun(options.store, ticket);

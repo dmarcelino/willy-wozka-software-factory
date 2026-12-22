@@ -54,8 +54,8 @@ export interface StatusResult {
   ticket: string;
   /** The names looked for, in order. */
   looked: string[];
-  /** Why nothing was done at all. */
-  nothing?: 'off' | 'not-an-issue' | 'no-project' | undefined;
+  /** Why nothing was done at all. `no-issue`: a developer's spec from the terminal, which has nothing on GitHub to move. */
+  nothing?: 'off' | 'not-an-issue' | 'no-issue' | 'no-project' | undefined;
   projects: ProjectResult[];
   /** Items of Projects that GitHub counted but did not show to the token. */
   unseen: number;

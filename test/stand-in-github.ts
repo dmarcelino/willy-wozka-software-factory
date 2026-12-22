@@ -475,9 +475,11 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     pull_request_url: `https://api.github.com/repos/${name}/pulls/${comment.number}`, author_association: comment.user.permission === 'none' ? 'NONE' : 'MEMBER',
   });
   const signedIn = (request: Request) => [`Bearer ${TOKEN}`, `Basic ${Buffer.from(`x-access-token:${TOKEN}`).toString('base64')}`].includes(request.headers.get('authorization') ?? '');
+  // As on GitHub, a pull request has an id of its own, another than its issue's, and the labels, assignees and author of its issue.
   const shown = (pull: Pull, sha = '') => ({
-    id: pull.id, number: pull.number, html_url: `https://github.com/${name}/pull/${pull.number}`, state: pull.state, draft: pull.draft, title: pull.title, body: pull.body,
+    id: 800_000 + pull.id, number: pull.number, html_url: `https://github.com/${name}/pull/${pull.number}`, state: pull.state, draft: pull.draft, title: pull.title, body: pull.body,
     merged: pull.merged, head: { ref: pull.head, sha, repo: { full_name: pull.fork ?? name } }, base: { ref: pull.base },
+    user: userOf(pull.user), labels: pull.labels.map(name => ({ name })), assignees: pull.assignees.map(userOf), created_at: pull.created_at, updated_at: pull.updated_at,
   });
 
   /** The calls that only read, or undefined for another. */

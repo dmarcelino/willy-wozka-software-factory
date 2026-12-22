@@ -50,6 +50,18 @@ export class Outgoing<Kind extends 'text' | 'title' | 'message' = 'text' | 'titl
   }
 
   /**
+   * The description of the code pull request of a developer's spec: below it the factory's mark and, for a spec pull
+   * request, `Spec: #n`, which links it without closing it. No closing words: the ticket is no issue, and the agent's are
+   * broken as in every text.
+   */
+  static developerPullRequest(text: string, repo: string, spec?: string | undefined): Outgoing<'text'> {
+    if (spec !== undefined && !/^[1-9]\d*$/.test(spec)) throw new Error(`"${spec}" is not the number of a pull request`);
+    const own = `\n\n---\n\n${MARK}${spec === undefined ? '' : `\n\nSpec: #${spec}`}`;
+    const { written, shown } = rewrite(text, repo, TEXT_LIMIT - own.length);
+    return new Outgoing('text', written + own, [text, shown, written]);
+  }
+
+  /**
    * The description of a story's spec pull request: what the factory says below it links the ticket without closing
    * it, and says how to approve. `label` is the approval label of the machine configuration.
    */

@@ -1,3 +1,4 @@
+import { isTerminalTicket } from '../spec/developer.ts';
 import type { Database } from 'bun:sqlite';
 import { type Account, commentFingerprint, type GitHub, GitHubError, type Listed, type Rights } from '../github/api.ts';
 import type { Layout } from '../layout.ts';
@@ -6,7 +7,7 @@ import { eventsOf, feedIn, feedOf, isKnownEvent, keepFeedIn, type NewEvent, reco
 import type { Store } from '../state/store.ts';
 import { findThread, findThreadIn, openPullRequestsIn, recordThreadIn, setThreadOpen, type Thread } from '../state/threads.ts';
 import { openTickets, type Ref, recordTicketIn } from '../state/tickets.ts';
-import { type CommentItem, commentOf, headOf, issueEventOf, issueOf, type ReviewItem, reviewOf } from './items.ts';
+import { type CommentItem, commentOf, headOf, issueEventOf, type IssueItem, issueOf, pullAsIssueOf, type ReviewItem, reviewOf } from './items.ts';
 import { commentDecision, type Decision, type Labels, mayBeOwn, ownCommentId, ownReviewId, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from './rules.ts';
 import { holdBack, readRecord, takeRecord } from './thread.ts';
 
@@ -138,6 +139,9 @@ function ticketSince(store: Store, ticket: Thread['ticket']): string {
  * recorded. What happened in a thread before the factory knew it starts nothing.
  */
 export function threadSince(store: Store, thread: Thread): string {
+  // A spec from the terminal has no trigger: its threads on GitHub are its code pull requests, which the factory opened.
+  // GitHub's time of that answer is the start, not this machine's time of the ticket.
+  if (thread.recordedAt !== undefined && isTerminalTicket(thread.ticket)) return thread.recordedAt;
   const ticket = ticketSince(store, thread.ticket);
   return thread.recordedAt !== undefined && thread.recordedAt > ticket ? thread.recordedAt : ticket;
 }
@@ -149,6 +153,14 @@ async function headOfPull(pass: Pass, number: number): Promise<string> {
   const head = headOf(await pass.reader.gitHub.pullRequest(number));
   pass.heads.set(number, head);
   return head;
+}
+
+/** A pull request read as its issue, for the trigger rule. Its head is kept for the pass, as `headOfPull` keeps it. */
+async function pullAsIssue(pass: Pass, number: number, issueId: number): Promise<IssueItem> {
+  pass.reader.checkStop?.();
+  const pull = await pass.reader.gitHub.pullRequest(number);
+  pass.heads.set(number, headOf(pull));
+  return pullAsIssueOf(pull, issueId);
 }
 
 function toEvent(pass: Pass, decision: Extract<Decision, { result: 'event' }>, ticket: Ref, commit?: string): NewEvent {
@@ -217,12 +229,13 @@ async function readEvents(pass: Pass): Promise<void> {
     }
   }
   const found: Found = { events: [], open: [] };
-  const looks = new Set<number>();
+  /** Issues and pull requests that may have been triggered, with what the repo's list says of them. */
+  const looks = new Map<number, { issueId: number; isPull: boolean }>();
   for (const event of fresh) {
     const ref = { tracker: repo, key: String(event.number) };
     const thread = findThread(store, ref);
     if (thread === undefined) {
-      if (wantsTriggerLook(event, who, labels)) looks.add(event.number);
+      if (wantsTriggerLook(event, who, labels)) looks.set(event.number, { issueId: event.issueId, isPull: event.isPull });
       continue;
     }
     if (event.event === 'reopened') found.open.push({ thread: ref, open: true });
@@ -237,15 +250,18 @@ async function readEvents(pass: Pass): Promise<void> {
     const commit = decision.kind === 'approval' ? await headOfPull(pass, event.number) : undefined;
     found.events.push({ event: toEvent(pass, decision, thread.ticket, commit), by: decision.actor, ticket: undefined });
   }
-  for (const number of looks) {
+  for (const [number, { issueId, isPull }] of looks) {
     reader.checkStop?.();
-    const issue = issueOf(await gitHub.issue(number));
+    // A pull request is read as one, in the place of its issue: the same call gives the head commit, which its trigger
+    // records (design decision 2 of developer-spec).
+    const issue = isPull ? await pullAsIssue(pass, number, issueId) : issueOf(await gitHub.issue(number));
     const own = await listed(pass, `issue ${number}`, () => gitHub.list(`/issues/${number}/events?per_page=${PAGE}`, { pages: MAX_PAGES }));
     const decision = triggerOf(issue, own.modified ? own.items.map(item => issueEventOf(item, issue)) : [], who, labels);
     tell(pass, decision, `${repo} trigger ${issue.id} ${decision.result === 'ignored' ? decision.why : ''}`);
     if (decision.result !== 'event') continue;
     const ticket = { tracker: repo, key: String(number) };
-    found.events.push({ event: toEvent(pass, decision, ticket), by: decision.actor, ticket: { thread: ticket, kind: issue.isPull ? 'pull-request' : 'issue' } });
+    const commit = issue.isPull ? pass.heads.get(number) : undefined;
+    found.events.push({ event: toEvent(pass, decision, ticket, commit), by: decision.actor, ticket: { thread: ticket, kind: issue.isPull ? 'pull-request' : 'issue' } });
   }
   // The tag says whether the first page changed. In another order than newest first, that page is the oldest.
   const etag = newestFirst(answer.items) ? answer.etag : undefined;
