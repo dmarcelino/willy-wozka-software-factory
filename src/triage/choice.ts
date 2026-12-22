@@ -1,13 +1,22 @@
-import type { TriageSettings } from '../config/machine.ts';
+import type { RuleKind, TriageRule, TriageSettings } from '../config/machine.ts';
 import type { RecordedLabel } from '../poller/thread.ts';
 import type { RoutedBy } from '../state/runs.ts';
 
 // Which workflow a triaged ticket gets, on plain data: docs/triage.md. A forcing label, then the project's rules, then
-// triage's pick, then the default. Only labels that someone who can start work added count.
+// triage's pick, then the default. Only labels that someone who can start work added count. The issue type and the
+// components of a Jira ticket count as the vouched record holds them, so a change by someone else does not.
 
-export interface ChoiceInput {
-  /** The labels of the vouched record, each with whether someone who can start work added it last. */
+/** What rules look at, all of it from the vouched record. */
+export interface TicketProperties {
+  /** Each with whether someone who can start work added it last. */
   labels: readonly RecordedLabel[];
+  /** The issue type of a Jira ticket. A ticket on GitHub has none, so no rule on one applies to it. */
+  type?: string | undefined;
+  /** The components of a Jira ticket. */
+  components?: readonly string[] | undefined;
+}
+
+export interface ChoiceInput extends TicketProperties {
   /** The trigger label of the machine configuration. A forcing label is `<trigger>:<workflow>`. */
   trigger: string;
   rules: TriageSettings['rules'];
@@ -20,12 +29,12 @@ export interface ChoiceInput {
 }
 
 export type Choice =
-  /** `label` is the forcing label or the rule's label that chose it. */
-  | { workflow: string; by: RoutedBy; label?: string | undefined }
+  /** `label` is the forcing label, or the name in the rule that chose it. `property`, for a rule: what that is the name of. */
+  | { workflow: string; by: RoutedBy; label?: string | undefined; property?: RuleKind | undefined }
   /** Two or more forcing labels, named. */
   | { failed: 'labels'; labels: string[] }
-  /** The workflow chosen is not one that can be chosen. `by` and `label` say what chose it. */
-  | { failed: 'not-listed'; workflow: string; by: RoutedBy; label?: string | undefined; listed: string[] };
+  /** The workflow chosen is not one that can be chosen. `by`, `label` and `property` say what chose it. */
+  | { failed: 'not-listed'; workflow: string; by: RoutedBy; label?: string | undefined; property?: RuleKind | undefined; listed: string[] };
 
 export const isFailed = (choice: Choice): choice is Extract<Choice, { failed: string }> => 'failed' in choice;
 
@@ -41,19 +50,42 @@ export function choose(input: ChoiceInput): Choice {
  * What a label or a rule decides, before triage runs: so the input can say so, and the agent judges only whether the
  * ticket is complete. Undefined when neither decides.
  */
-export function decide({ labels, trigger, rules, listed }: Omit<ChoiceInput, 'picked' | 'fallback'>): Choice | undefined {
-  const counted = labels.filter(({ byStarter }) => byStarter).map(({ name }) => name);
+export function decide({ labels, type, components, trigger, rules, listed }: Omit<ChoiceInput, 'picked' | 'fallback'>): Choice | undefined {
+  const counted = countedOf(labels);
   const prefix = `${trigger.toLowerCase()}:`;
   const forcing = counted.filter(name => name.toLowerCase().startsWith(prefix) && name.length > prefix.length);
   if (forcing.length > 1) return { failed: 'labels', labels: forcing };
   if (forcing.length === 1) return listedOr({ listed }, { workflow: forcing[0]!.slice(prefix.length), by: 'label', label: forcing[0]! });
-  const carried = new Set(counted.map(name => name.toLowerCase()));
-  const rule = rules.find(({ label }) => carried.has(label.toLowerCase()));
-  if (rule !== undefined) return listedOr({ listed }, { workflow: rule.workflow, by: 'rule', label: rule.label });
+  // A rule that names only a repo says nothing about the workflow: a later one can.
+  for (const rule of rules) {
+    if (rule.workflow === undefined || !applies(rule, { labels, type, components })) continue;
+    return listedOr({ listed }, { workflow: rule.workflow, by: 'rule', ...namedBy(rule) });
+  }
   return undefined;
 }
 
-function listedOr({ listed }: Pick<ChoiceInput, 'listed'>, chosen: { workflow: string; by: RoutedBy; label?: string }): Choice {
+/** The repo of the first rule that names one and applies. Undefined when none does: then triage chooses among the project's. */
+export function repoOfRules({ rules, ...ticket }: TicketProperties & Pick<ChoiceInput, 'rules'>): string | undefined {
+  return rules.find(rule => rule.repo !== undefined && applies(rule, ticket))?.repo;
+}
+
+const countedOf = (labels: TicketProperties['labels']): string[] => labels.filter(({ byStarter }) => byStarter).map(({ name }) => name);
+
+/** The one property a rule looks at, and the name it asks for. */
+function namedBy({ label, jiraType, component }: TriageRule): { label: string; property: RuleKind } {
+  if (label !== undefined) return { label, property: 'label' };
+  if (jiraType !== undefined) return { label: jiraType, property: 'jira_type' };
+  if (component !== undefined) return { label: component, property: 'component' };
+  throw new Error('A rule names no label, issue type or component'); // The machine configuration refuses such a rule.
+}
+
+function applies(rule: TriageRule, { labels, type, components }: TicketProperties): boolean {
+  const { label, property } = namedBy(rule);
+  const held = { label: countedOf(labels), jira_type: type === undefined ? [] : [type], component: components ?? [] }[property];
+  return held.some(name => name.toLowerCase() === label.toLowerCase());
+}
+
+function listedOr({ listed }: Pick<ChoiceInput, 'listed'>, chosen: { workflow: string; by: RoutedBy; label?: string; property?: RuleKind }): Choice {
   if (listed.includes(chosen.workflow)) return chosen;
   return { failed: 'not-listed', ...chosen, listed: [...listed] };
 }

@@ -11,6 +11,9 @@ export interface Ref {
   key: string;
 }
 
+/** A ticket in a line for the developer: `github.com/acme/webshop #12`, or `acme.atlassian.net PLAT-7`. */
+export const lineName = ({ tracker, key }: Ref): string => (tracker.includes('/') ? `${tracker} #${key}` : `${tracker} ${key}`);
+
 export interface Ticket extends Ref {
   stage: Stage;
   createdAt: string;
@@ -52,6 +55,14 @@ export function moveTicket(store: Store, ticket: Ref, from: Stage, to: Stage): b
 /** The same within a transaction. */
 export function moveTicketIn(db: Database, ticket: Ref, from: Stage, to: Stage): boolean {
   return db.run('UPDATE ticket SET stage = ?, changed_at = ? WHERE id = ? AND stage = ?', [to, now(), ticketId(db, ticket), from]).changes === 1;
+}
+
+/**
+ * Forgets a ticket that has nothing yet, as if it had never been recorded, within a transaction. One that anything
+ * refers to, such as a worktree or an event, is an error of the store, and stays.
+ */
+export function forgetTicketIn(db: Database, ticket: Ref): void {
+  db.run('DELETE FROM ticket WHERE id = ?', [ticketId(db, ticket)]);
 }
 
 /** For records that belong to a ticket. Throws when the ticket is not recorded. */

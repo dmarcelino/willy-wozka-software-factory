@@ -1,7 +1,7 @@
 import { readRunSettings } from '../config/machine.ts';
 import { EngineRefused, type StartResult, TRIAGE_WORKFLOW } from '../engine/engine.ts';
 import { NotApproved } from '../guard/guard.ts';
-import { readRecord } from '../poller/thread.ts';
+import { readRecord, waitsForRecord } from '../poller/thread.ts';
 import { closedWithoutMerge, closeTicket, type Closed, ENDING, endsTicket, startOver, STARTING_OVER } from '../close/close.ts';
 import { canStart, type Who } from '../poller/rules.ts';
 import { decidePull, type PullDecision, type SpecMemory } from '../pull/decide.ts';
@@ -10,11 +10,14 @@ import type { CiRead } from '../github/ci.ts';
 import type { TicketWish } from '../sandbox/ticket-sandbox.ts';
 import { recordPullIn, type PullRecord } from '../pull/records.ts';
 import { eventIn, eventsOf, finishEventIn, newEvents, newCommentsAfterFailedWork, newEventsOfReview, newHandOvers, type RecordedEvent } from '../state/events.ts';
+import { isJiraTicket } from '../state/jira.ts';
 import { isTicketNoticeSaid } from '../state/notices.ts';
+import { repoIfChosen, repoOf } from '../state/repo.ts';
 import { failedWorkRuns, latestRun, type RunRecord, runningRuns, waitingRuns } from '../state/runs.ts';
 import type { Store } from '../state/store.ts';
-import { threadsOf } from '../state/threads.ts';
-import { findTicket, moveTicket, moveTicketIn, type Ref, type Stage, ticketId } from '../state/tickets.ts';
+import { type Thread, threadsOf } from '../state/threads.ts';
+import { findTicket, lineName, moveTicket, moveTicketIn, type Ref, type Stage, ticketId } from '../state/tickets.ts';
+import { ensureIssue, needsTicket, type WorkToTicket } from '../jira/required.ts';
 import { prepareReviewFix } from '../review/input.ts';
 import { REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
 import { endClosed, tellHeldBack, triage, type Triaged, type TriageOptions } from '../triage/triage.ts';
@@ -154,12 +157,18 @@ export class Dispatcher {
       } catch (error) {
         // One ticket whose records cannot be read stops no other.
         const message = (error as Error).message.replace(/\.$/, '');
-        this.sayOnce(`${keyOf(ticket)} ${message}`, `${ticket.tracker} #${ticket.key}: skipped. ${message}. Nothing starts for it until that changes.`);
+        this.sayOnce(`${keyOf(ticket)} ${message}`, `${lineName(ticket)}: skipped. ${message}. Nothing starts for it until that changes.`);
         continue;
       }
       if (step === undefined) continue;
       const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again' || step.kind === 'fix' || step.kind === 'build' || step.kind === 'pull' || step.kind === 'developer-spec';
       if (run && runs() + others >= parallel) continue;
+      // GitHub or Jira gave the event and then no answer for the record: the run would not see what it is started for, and
+      // its event would count as answered. A run that is continued has its event from before.
+      if (run && step.kind !== 'continue' && events.length > 0 && waitsForRecord(this.options, ticket)) {
+        this.sayOnce(`${keyOf(ticket)} record ${events.at(-1)!.id}`, `${lineName(ticket)}: waits. What was written there could not be read to its end yet. Nothing starts for it until a pass has read it.`);
+        continue;
+      }
       this.launch(ticket, step, run);
     }
   }
@@ -178,7 +187,7 @@ export class Dispatcher {
   async stop(): Promise<void> {
     this.stopping = true;
     if (this.running.size > 0) {
-      const tickets = [...this.running.keys()].map(key => key.replace('#', ' #')).join(', ');
+      const tickets = [...this.running.keys()].map(key => key.replace('#', key.includes('/') ? ' #' : ' ')).join(', ');
       this.options.err(`Ending what runs for ${tickets} first. A second Ctrl-C ends wozka watch at once; the next start continues the runs.`);
       this.options.stopRuns();
     }
@@ -255,6 +264,8 @@ export class Dispatcher {
     const { current, stale } = ofLatestPull(store, ticket, events, stage, spec);
     const closing = closingStep(stage, current, spec);
     if (closing !== undefined) return closing;
+    const old = ofAnotherRepo(store, ticket, current);
+    if (old !== undefined) return { kind: 'done', ...old, ready: false };
     if (stage === 'spec-approval') return this.specStep(ticket, current, latest, waiting, spec);
     // Of a pull request before the latest: it says nothing about the work now.
     if (stale.length > 0 && (stage === 'build' || stage === 'review')) return { kind: 'done', events: stale, ready: false };
@@ -284,7 +295,7 @@ export class Dispatcher {
    * cannot push to a fork.
    */
   private pullStep(ticket: Ref, events: RecordedEvent[], stage: Stage, latest: RunRecord | undefined, waiting: { run: RunRecord; workflow: string } | undefined, decided: PullDecision | undefined): Step | undefined {
-    const at = `${ticket.tracker} #${ticket.key}`;
+    const at = lineName(ticket);
     const closes = closingOfPull(ticket, events);
     if (closes.length > 0) return { kind: 'end', events: closes, pull: true };
     if (stage === 'triage' || stage === 'questions') {
@@ -327,7 +338,7 @@ export class Dispatcher {
       const approvals = events.filter(({ kind }) => kind === 'approval' || kind === 'triggered');
       if (approvals.length > 0) return { kind: 'done', events: approvals, ready: false };
       // A colleague's review is meant for the pull request's author, who is not the factory.
-      const who = this.who?.get(ticket.tracker.toLowerCase());
+      const who = this.who?.get(repoOf(this.options.store, ticket).toLowerCase());
       const others = events.filter(event => event.kind === 'review' && (who === undefined || !canStart(who, event.actor === null ? null : { id: event.actor })));
       if (others.length > 0) return { kind: 'done', events: others, ready: false, line: `${others.length === 1 ? 'a review' : `${others.length} reviews`} of someone who cannot start work started nothing: on a pull request the factory did not open, only those who can start work ask it for changes` };
       const asked = events.filter(({ kind }) => kind === 'review' || kind === 'comment');
@@ -383,7 +394,7 @@ export class Dispatcher {
     const closing = events.some(({ kind }) => kind === 'merged' || kind === 'closed' || kind === 'ticket-closed');
     if (asked.length === 0 || closing || findTicket(store, ticket)?.stage !== 'spec-approval' || waitingOf(store, ticket) !== undefined) return events;
     const taken = await takeSpecCommits(this.options, ticket);
-    if (taken.result === 'taken') this.options.out(`${ticket.tracker} #${ticket.key}: took the commits a person pushed to its spec branch, up to ${taken.commit.slice(0, 7)}`);
+    if (taken.result === 'taken') this.options.out(`${lineName(ticket)}: took the commits a person pushed to its spec branch, up to ${taken.commit.slice(0, 7)}`);
     if (taken.result === 'moved') this.sayOnce(`${keyOf(ticket)} not-taken moved`, taken.line);
     if (taken.result !== 'refused') return events;
     if (taken.notPosted !== undefined) {
@@ -437,8 +448,8 @@ export class Dispatcher {
     const key = keyOf(ticket);
     const done = this.run(ticket, step)
       .catch((error: Error) => {
-        if (error instanceof EngineRefused) this.sayOnce(`${key} ${error.message}`, `${ticket.tracker} #${ticket.key}: nothing was started. ${error.message}`);
-        else this.options.err(`${ticket.tracker} #${ticket.key}: ${error.message}`);
+        if (error instanceof EngineRefused) this.sayOnce(`${key} ${error.message}`, `${lineName(ticket)}: nothing was started. ${error.message}`);
+        else this.options.err(`${lineName(ticket)}: ${error.message}`);
       })
       .finally(() => this.running.delete(key));
     this.running.set(key, { done, run });
@@ -446,7 +457,7 @@ export class Dispatcher {
 
   private async run(ticket: Ref, step: Step): Promise<void> {
     const { out, err } = this.options;
-    const at = `${ticket.tracker} #${ticket.key}`;
+    const at = lineName(ticket);
     if (step.kind === 'close') {
       await endClosed(this.options, step.event);
       out(`${at}: closed, so the ticket ended and its triage sandbox was removed`);
@@ -536,7 +547,7 @@ export class Dispatcher {
       // A developer's spec: its record, and the move to `spec`, in one transaction. Design decision 3 of developer-spec.
       if (step.kind === 'developer-spec') {
         this.options.store.transaction(db => {
-          beginDeveloperSpecIn(db, ticket, { repo: ticket.tracker, branch: step.branch, commit: step.commit, change: step.change, thread: ticket.key, sourceRef: step.ref });
+          beginDeveloperSpecIn(db, ticket, { repo: repoOf(this.options.store, ticket), branch: step.branch, commit: step.commit, change: step.change, thread: ticket.key, sourceRef: step.ref });
           moveTicketIn(db, ticket, 'triage', 'spec');
         });
       }
@@ -573,7 +584,9 @@ export class Dispatcher {
     const started = startedBy.flatMap(event => (event?.comment === undefined || (event.kind !== 'review' && event.kind !== 'comment') ? [] : [event.comment]));
     // A terminal spec's branch is `wozka/spec-<name>`: no title.
     const title = isTerminalTicket(ticket) ? '' : (record?.title ?? `Ticket ${ticket.key}`);
-    const wish = forRun !== undefined ? pullWish(ticket, title, forRun.pull, { continuing: step.kind === 'continue' }) : this.developerWish(ticket, title, step) ?? { repo: ticket.tracker, title };
+    // In a project that requires tickets, before anything of the run is admitted: without an issue the event stays new.
+    if (!(await this.ensureTicket(ticket, workflow, step, forRun, at))) return;
+    const wish = forRun !== undefined ? pullWish(repoOf(store, ticket), title, forRun.pull, { continuing: step.kind === 'continue' }) : this.developerWish(ticket, title, step) ?? { repo: repoOf(store, ticket), title };
     const start = await this.options.engine.start({
       ...which, workflow, admitted, wish,
       // What the run's agents read: the ticket as last vouched. A throw fails the run before Archon starts.
@@ -634,10 +647,10 @@ export class Dispatcher {
         : closingStep(stage, current, spec) !== undefined;
     if (this.cancelled.has(key) || !closing) return;
     this.cancelled.add(key);
-    this.options.err(`${ticket.tracker} #${ticket.key}: closed on GitHub, so its run is cancelled`);
+    this.options.err(`${lineName(ticket)}: closed${isJiraTicket(ticket) ? '' : ' on GitHub'}, so its run is cancelled`);
     this.options.engine.cancel(ticket).catch((error: Error) => {
       this.cancelled.delete(key);
-      this.options.err(`${ticket.tracker} #${ticket.key}: its run could not be cancelled. ${error.message}`);
+      this.options.err(`${lineName(ticket)}: its run could not be cancelled. ${error.message}`);
     });
   }
 
@@ -647,10 +660,35 @@ export class Dispatcher {
    */
   private developerWish(ticket: Ref, title: string, step: Step): TicketWish | undefined {
     const { store } = this.options;
-    if (step.kind === 'developer-spec') return { repo: ticket.tracker, title, base: step.base, start: { ref: step.ref, commit: step.commit } };
+    if (step.kind === 'developer-spec') return { repo: repoOf(store, ticket), title, base: step.base, start: { ref: step.ref, commit: step.commit } };
     const spec = findSpec(store, ticket);
     if (!isDeveloperSpec(spec) || spec!.sourceRef === undefined || spec!.pushedCommit === undefined || findWorktree(store, ticket) !== undefined) return undefined;
-    return { repo: ticket.tracker, title, start: { ref: spec!.sourceRef, commit: spec!.pushedCommit } };
+    return { repo: repoOf(store, ticket), title, start: { ref: spec!.sourceRef, commit: spec!.pushedCommit } };
+  }
+
+  /**
+   * Whether a run of `workflow` has the issue in Jira that the project requires, made and linked now when it had none:
+   * docs/jira.md. Said once when it has not; the event stays new, and a later pass tries again. An issue the ticket is or
+   * has already costs no call.
+   */
+  private async ensureTicket(ticket: Ref, workflow: string, step: Step, forRun: ForRun | undefined, at: string): Promise<boolean> {
+    if (!needsTicket(this.options.store, ticket, workflow)) return true;
+    const spec = findSpec(this.options.store, ticket);
+    const work: WorkToTicket = {
+      title: step.kind === 'developer-spec' || forRun !== undefined ? readRecord(this.options, ticket)?.title : undefined,
+      change: step.kind === 'developer-spec' ? step.change : spec?.change,
+      ...(isTerminalTicket(ticket) ? {} : { pull: { repo: repoOf(this.options.store, ticket), number: Number(ticket.key) } }),
+    };
+    try {
+      const made = await ensureIssue(this.options, ticket, work);
+      if (made.result === 'created' && made.issue !== undefined) this.options.out(`${at}: ${made.issue.key} of ${made.issue.site} was created for it, and is linked to it`);
+      return true;
+    } catch (error) {
+      if (this.stopping) return false;
+      const { message } = error as Error;
+      this.sayOnce(`${keyOf(ticket)} ticket ${message}`, `${at}: nothing was started, as this project requires a ticket in Jira. ${message}`);
+      return false;
+    }
   }
 
   /** The start comment of a developer's spec pull request, for the event its first build is for. Not posted: said once. */
@@ -711,11 +749,11 @@ function buildCommitOf(events: readonly RecordedEvent[]): string | undefined {
  * code pull request exists (`done`). A merge or a close of the spec pull request ends it only before that.
  */
 function developerEnds(store: Store, ticket: Ref, events: readonly RecordedEvent[], spec: SpecRecord | undefined): { ends: RecordedEvent[]; done: RecordedEvent[] } {
-  const code = threadsOf(store, ticket).filter(({ kind, key }) => kind === 'pull-request' && key !== spec?.thread).at(-1)?.key;
+  const code = latestCodePull(store, ticket, spec);
   const closes = (event: RecordedEvent) => event.kind === 'merged' || event.kind === 'closed' || event.kind === 'ticket-closed';
   const ofSpec = (event: RecordedEvent) => isOfSpec(spec, event);
   if (code === undefined) return { ends: events.filter(event => ofSpec(event) && closes(event)), done: [] };
-  const ends = events.filter(event => event.thread === code && event.tracker === ticket.tracker && closes(event));
+  const ends = events.filter(event => isOn(code, event) && closes(event));
   return { ends, done: ends.length > 0 ? [] : events.filter(ofSpec) };
 }
 
@@ -764,6 +802,28 @@ function coveredBy(store: Store, ticket: Ref, run: RunRecord): RecordedEvent[] {
   );
 }
 
+/** Whether an event is of this thread: by its repo too, as pull requests in two repos can have the same number. */
+const isOn = ({ tracker, key }: Pick<Thread, 'tracker' | 'key'>, event: RecordedEvent): boolean => event.thread === key && event.tracker.toLowerCase() === tracker.toLowerCase();
+
+/** The ticket's latest pull request that is not its spec's. */
+function latestCodePull(store: Store, ticket: Ref, spec: SpecRecord | undefined): Thread | undefined {
+  const isSpec = ({ tracker, key }: Thread) => key === spec?.thread && tracker.toLowerCase() === spec.repo.toLowerCase();
+  return threadsOf(store, ticket).filter(thread => thread.kind === 'pull-request' && !isSpec(thread)).at(-1);
+}
+
+/**
+ * The comments, reviews and approvals on pull requests in a repo that a Jira ticket had before it started over in another
+ * one. They start nothing: the record that a run reads has only the pull requests of the repo the work is in now.
+ */
+function ofAnotherRepo(store: Store, ticket: Ref, events: readonly RecordedEvent[]): { events: RecordedEvent[]; line: string } | undefined {
+  const repo = isJiraTicket(ticket) ? repoIfChosen(store, ticket) : undefined;
+  if (repo === undefined) return undefined;
+  const old = events.filter(({ kind, tracker }) => (kind === 'comment' || kind === 'review' || kind === 'approval') && tracker !== ticket.tracker && tracker.toLowerCase() !== repo.toLowerCase());
+  if (old.length === 0) return undefined;
+  const pulls = [...new Set(old.map(({ thread, tracker }) => `#${thread} of ${tracker}`))].join(', ');
+  return { events: old, line: `what was written on ${pulls} started nothing: its work is in ${repo} now` };
+}
+
 /**
  * The closes without a merge and the drafts marked ready of the ticket's latest code pull request, or in `spec-approval`
  * of its spec pull request, with every other event (`current`), apart from those of an earlier pull request (`stale`),
@@ -771,8 +831,8 @@ function coveredBy(store: Store, ticket: Ref, run: RunRecord): RecordedEvent[] {
  * approvals of the spec pull request are stale too: it was closed for the code pull request, and says nothing of it.
  */
 function ofLatestPull(store: Store, ticket: Ref, events: RecordedEvent[], stage: Stage | undefined, spec: SpecRecord | undefined): { current: RecordedEvent[]; stale: RecordedEvent[] } {
-  const pull = threadsOf(store, ticket).filter(({ kind, key }) => kind === 'pull-request' && key !== spec?.thread).at(-1)?.key;
-  const isLatest = (event: RecordedEvent) => (stage === 'spec-approval' ? isOfSpec(spec, event) : event.thread === pull);
+  const pull = latestCodePull(store, ticket, spec);
+  const isLatest = (event: RecordedEvent) => (stage === 'spec-approval' ? isOfSpec(spec, event) : pull !== undefined && isOn(pull, event));
   const isStale = (event: RecordedEvent) =>
     isOfSpec(spec, event) && stage !== 'spec-approval'
       ? event.kind === 'merged' || event.kind === 'closed' || event.kind === 'ready' || event.kind === 'approval'

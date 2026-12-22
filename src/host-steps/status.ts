@@ -1,5 +1,6 @@
 import type { Moment } from '../config/machine.ts';
 import type { StatusField } from '../github/api.ts';
+import type { IssueMove } from '../jira/move.ts';
 
 // Where a ticket's Status goes on one Project: docs/github.md#ticket-statuses. Plain data, no calls.
 
@@ -50,13 +51,15 @@ export interface ProjectResult {
 
 export interface StatusResult {
   moment: Moment;
-  /** Such as `github.com/acme/webshop#12`. */
+  /** Such as `github.com/acme/webshop#12`, or `acme.atlassian.net/PLAT-7`. */
   ticket: string;
   /** The names looked for, in order. */
   looked: string[];
-  /** Why nothing was done at all. `no-issue`: a developer's spec from the terminal, which has nothing on GitHub to move. */
+  /** Why nothing was done at all. `no-issue`: a developer's spec from the terminal without an issue in Jira, which has nothing to move. */
   nothing?: 'off' | 'not-an-issue' | 'no-issue' | 'no-project' | undefined;
   projects: ProjectResult[];
+  /** What was done with the ticket's issue in Jira, its own or the one linked to it. */
+  issue?: IssueMove | undefined;
   /** Items of Projects that GitHub counted but did not show to the token. */
   unseen: number;
   /** The issue is on more Projects than were read. */

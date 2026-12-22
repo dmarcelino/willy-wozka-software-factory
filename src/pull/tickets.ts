@@ -6,9 +6,10 @@ import type { TicketWish } from '../sandbox/ticket-sandbox.ts';
 import type { RecordedEvent } from '../state/events.ts';
 import { claimTicketNotice, forgetTicketNotice, type NoticeKind } from '../state/notices.ts';
 import { findSpec } from '../spec/records.ts';
+import { repoOf } from '../state/repo.ts';
 import { findThread } from '../state/threads.ts';
 import { findWorktree } from '../state/worktrees.ts';
-import type { Ref } from '../state/tickets.ts';
+import { lineName, type Ref } from '../state/tickets.ts';
 import { IN, writeInputFile } from '../work/input.ts';
 import { CI_FILE, writeCiInput } from './ci-state.ts';
 import { readPull } from './decide.ts';
@@ -33,8 +34,8 @@ export function askedForFork({ store }: Pick<HostStepOptions, 'store'>, ticket: 
 }
 
 /** Where a run of a pull request ticket works: on the pull request's branch, or for a fork the factory's local one. */
-export function pullWish(ticket: Ref, title: string, pull: PullRecord, { continuing = false }: { continuing?: boolean } = {}): TicketWish {
-  return { repo: ticket.tracker, title, base: pull.base, branch: worktreeBranchOf(pull), follow: headRefOf(pull), continuing };
+export function pullWish(repo: string, title: string, pull: PullRecord, { continuing = false }: { continuing?: boolean } = {}): TicketWish {
+  return { repo, title, base: pull.base, branch: worktreeBranchOf(pull), follow: headRefOf(pull), continuing };
 }
 
 /** What a run of a pull request ticket is started with: its record, and its CI when GitHub showed it. */
@@ -52,7 +53,7 @@ export interface ForRun {
  * one its worktree was made from.
  */
 export async function readForRun(options: HostStepOptions, ticket: Ref): Promise<ForRun> {
-  const gitHub = gitHubFor(options, ticket.tracker);
+  const gitHub = gitHubFor(options, repoOf(options.store, ticket));
   const read = await readPull(gitHub, ticket);
   if (read.state !== 'open') throw new Error(`Pull request #${ticket.key} of ${ticket.tracker} is closed on GitHub, so nothing was started. Its close ends the ticket.`);
   // Its worktree keeps the base branch it was made from: a run on another base is refused here, said once, not failed.
@@ -73,7 +74,7 @@ export async function preparePull(options: HostStepOptions, ticket: Ref, folder:
   if (ci !== undefined) writeCiInput(folder, ci);
   else writeUnknownCi(folder, note ?? 'The CI of this pull request could not be read.');
   // A check has no `update` step, which writes the change for the other workflows.
-  if (workflow === PR_CHECK_WORKFLOW) await writeChange(options, { repo: ticket.tracker, branch: worktreeBranchOf(pull), base: pull.base, folder });
+  if (workflow === PR_CHECK_WORKFLOW) await writeChange(options, { repo: repoOf(options.store, ticket), branch: worktreeBranchOf(pull), base: pull.base, folder });
 }
 
 /** `ci.json` when GitHub would not show the CI: no checks, and why. As `writeCiInput`, a link in its place is refused. */
@@ -102,6 +103,6 @@ async function tellOnce(options: HostStepOptions, ticket: Ref, kind: NoticeKind,
     return undefined;
   } catch (error) {
     forgetTicketNotice(options.store, ticket, kind, fingerprint);
-    return `${ticket.tracker} #${ticket.key}: ${what} could not be posted. ${(error as Error).message}`;
+    return `${lineName(ticket)}: ${what} could not be posted. ${(error as Error).message}`;
   }
 }

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { commentFingerprint, type GitHub } from '../github/api.ts';
 import type { Layout } from '../layout.ts';
 import { isOwnComment, isOwnIn, openAnnouncements } from '../state/comments.ts';
-import { isKnownEvent } from '../state/events.ts';
+import { eventsOf, isKnownEvent, type RecordedEvent } from '../state/events.ts';
 import type { Store } from '../state/store.ts';
 import { threadsOf } from '../state/threads.ts';
 import { type Ref, ticketId } from '../state/tickets.ts';
@@ -17,15 +17,17 @@ import { canStart, mayBeOwn, ownCommentId, ownReviewCommentId, ownReviewId, type
 export const RECORD_FILE = 'thread.json';
 
 export interface Person {
-  id: number;
-  /** Unknown when the record is taken again after a restart. */
+  /** GitHub's numeric id, or the Jira account id as text. */
+  id: number | string;
+  /** On GitHub the login, in Jira the display name, which is only to read. Unknown when the record is taken again after a restart. */
   login?: string | undefined;
 }
 
 export interface VouchedComment {
-  /** The issue or pull request. */
-  thread: number;
-  id: number;
+  /** The issue or pull request: its number, or for the issue of a Jira ticket the ticket's key. */
+  thread: number | string;
+  /** As text for a comment in Jira. */
+  id: number | string;
   by: Person | null;
   /**
    * `factory`: the factory posted it; `bot`: a bot did; `unsure`: the factory may have posted it, so the poller
@@ -72,14 +74,15 @@ export interface VouchedReviewComment {
 /** Something written or changed after the action by someone who cannot start work. Its text is not kept. */
 export interface HeldBack {
   what: 'comment' | 'edit' | 'text' | 'review' | 'review-comment';
-  thread: number;
-  id?: number | undefined;
+  thread: number | string;
+  id?: number | string | undefined;
   by?: Person | null | undefined;
   at: string;
 }
 
 export interface ThreadRecord {
-  version: 1;
+  /** 2 for a Jira ticket, which has ids as text and the last fields below. An older release refuses it. */
+  version: 1 | 2;
   ticket: Ref;
   /** When the factory took it, on this machine. */
   takenAt: string;
@@ -87,10 +90,14 @@ export interface ThreadRecord {
    * The action it was taken for: of someone who can start work, or a review that counts, by a colleague with write
    * access who cannot start work.
    */
-  action: { key: string; kind: Vouch['kind']; by: Person | null; at: string };
+  action: {
+    key: string; kind: Vouch['kind']; by: Person | null; at: string;
+    /** For a Jira ticket: where it happened, its site or the repo of its pull request. Both number their comments. */
+    tracker?: string | undefined;
+  };
   /**
-   * GitHub's time of the latest action of someone who can start work. Comments of others after it are held back. A
-   * colleague's review does not move it. Missing in a record of a version before the review loop: then the action's time.
+   * GitHub's or Jira's time of the latest action of someone who can start work. Comments of others after it are held back. A
+   * colleague's review does not move it, nor does the answer of someone who can inform. Missing in a record of a version before the review loop: then the action's time.
    */
   vouchedAt?: string | undefined;
   title: string;
@@ -110,11 +117,17 @@ export interface ThreadRecord {
   reviews?: VouchedReview[] | undefined;
   /** The comments of those reviews. Missing as `reviews`. */
   reviewComments?: VouchedReviewComment[] | undefined;
+  /** The issue type of a Jira ticket, as last vouched. */
+  type?: string | undefined;
+  /** The components of a Jira ticket, as last vouched. */
+  components?: string[] | undefined;
+  /** For a Jira ticket: Jira's id of the change that led to `text`, or null for the text it was created with. */
+  textChange?: string | null | undefined;
 }
 
 export interface RecordedLabel {
   name: string;
-  /** Whether someone who can start work added it last. False when GitHub does not tell who did. */
+  /** Whether someone who can start work added it last. False when GitHub or Jira does not tell who did. */
   byStarter: boolean;
 }
 
@@ -153,11 +166,11 @@ export function readRecord(options: { store: Store; layout: Pick<Layout, 'ticket
     // Not the parser's message: it can quote the file, which holds the text of the ticket.
     throw new Error(`${path} is no record the factory wrote`);
   }
-  if (record.version !== 1) throw new Error(`${path} was written by another version of the factory`);
+  if (record.version !== 1 && record.version !== 2) throw new Error(`${path} was written by another version of the factory`);
   return record;
 }
 
-const person = (account: Person | null | undefined): Person | null => (account ? { id: account.id, ...(account.login !== undefined && { login: account.login }) } : null);
+export const person = (account: Person | null | undefined): Person | null => (account ? { id: account.id, ...(account.login !== undefined && { login: account.login }) } : null);
 
 /**
  * Reads the ticket's issue and the comments of each of its threads, and writes the record for this action. Comments
@@ -168,7 +181,7 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
   const { gitHub, store, repo, who, checkStop = () => {} } = options;
   const previous = readRecord(options, ticket);
   // A colleague's review vouches for itself only: the cut-off for the text of others stays where it was.
-  const vouchedAt = action.kind !== 'review' || canStart(who, action.by) ? action.at : (previous?.vouchedAt ?? previous?.action.at ?? action.at);
+  const vouchedAt = action.kind !== 'review' || canStartOnGitHub(who, action.by) ? action.at : (previous?.vouchedAt ?? previous?.action.at ?? action.at);
   checkStop();
   // A spec from the terminal has no issue: its record holds only the threads the factory opened, and no title or text.
   const terminal = isTerminalTicket(ticket);
@@ -176,10 +189,59 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
   checkStop();
   const events = issue === undefined ? undefined : await gitHub.list(`/issues/${issue.number}/events?per_page=100`, { pages: LABEL_PAGES });
   const labels = issue === undefined ? [] : labelsOf(issue.labels, events!.modified ? events!.items.map(item => issueEventOf(item, issue)) : [], who);
-  const comments: VouchedComment[] = [];
   const heldBack: HeldBack[] = [];
-  const earlier = new Map((previous?.comments ?? []).map(comment => [`${comment.thread}#${comment.id}`, comment]));
   const numbers = new Set([...(terminal ? [] : [Number(ticket.key)]), ...threadsOf(store, ticket).filter(({ tracker }) => tracker.toLowerCase() === repo.toLowerCase()).map(({ key }) => Number(key))]);
+  const comments = await commentsOf(options, numbers, vouchedAt, previous, heldBack);
+  const { reviews, reviewComments } = await reviewsOf(options, ticket, heldBack);
+
+  let { title, body: text } = issue ?? { title: '', body: '' };
+  let textNote: string | undefined;
+  if (issue === undefined) {
+    textNote = 'A spec from the terminal has no issue: there is no title or text, and the spec is the whole request.';
+  } else if (previous === undefined) {
+    textNote = 'The title and text are as read after the action. A change made between the action and the reading cannot be seen.';
+  } else if ((previous.title !== title || previous.text !== text) && issue.updatedAt > vouchedAt) {
+    heldBack.push({ what: 'text', thread: issue.number, at: issue.updatedAt });
+    ({ title, text } = previous);
+  }
+  const record: ThreadRecord = {
+    version: 1, ticket: { tracker: ticket.tracker, key: ticket.key }, takenAt: new Date().toISOString(),
+    action: { key: action.key, kind: action.kind, by: person(action.by), at: action.at }, vouchedAt,
+    title, text, ...(textNote !== undefined && { textNote }), comments, heldBack, labels, pullRequest: issue?.isPull ?? false, reviews, reviewComments,
+  };
+  writeRecord(recordPath(options, ticket), record);
+  return record;
+}
+
+/** The last event of a ticket that a record is taken for: a trigger, a comment or a review, unless it was set aside. */
+export function lastVouching(store: Store, ticket: Ref): RecordedEvent | undefined {
+  // An event set aside, such as a comment of the factory's own taken for the developer's, vouches for nothing.
+  return eventsOf(store, ticket).filter(vouches).at(-1);
+}
+
+export const vouches = ({ kind, state }: Pick<RecordedEvent, 'kind' | 'state'>): boolean => (kind === 'triggered' || kind === 'comment' || kind === 'review') && state !== 'set-aside';
+
+/** Whether a record was taken for this event. On a Jira ticket a comment there and one on GitHub can have the same key. */
+export const isTakenFor = ({ action }: Pick<ThreadRecord, 'action'>, event: Pick<RecordedEvent, 'key' | 'tracker'>): boolean => action.key === event.key && (action.tracker === undefined || action.tracker === event.tracker);
+
+/**
+ * Whether a ticket has an event that its record was not taken for yet, as after a pass in which GitHub or Jira gave no
+ * answer. A run started now would not see what it is started for.
+ */
+export function waitsForRecord(options: { store: Store; layout: Pick<Layout, 'tickets'> }, ticket: Ref): boolean {
+  const last = lastVouching(options.store, ticket);
+  if (last === undefined) return false;
+  const record = readRecord(options, ticket);
+  return record === undefined || !isTakenFor(record, last);
+}
+
+/** Whether a person of the record can start work, by GitHub's id. One of Jira's is text, and never counts here. */
+const canStartOnGitHub = (who: Who, by: Person | null): boolean => by !== null && typeof by.id === 'number' && canStart(who, { id: by.id });
+
+/** The vouched comments of these issues and pull requests, marked. What is not vouched goes to `heldBack`. */
+export async function commentsOf({ gitHub, store, repo, who, checkStop = () => {} }: RecordOptions, numbers: Iterable<number>, vouchedAt: string, previous: ThreadRecord | undefined, heldBack: HeldBack[]): Promise<VouchedComment[]> {
+  const comments: VouchedComment[] = [];
+  const earlier = new Map((previous?.comments ?? []).map(comment => [`${comment.thread}#${comment.id}`, comment]));
   for (const number of numbers) {
     checkStop();
     const listed = await gitHub.list(`/issues/${number}/comments?per_page=100`);
@@ -212,25 +274,7 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
     }
     if (listed.more) heldBack.push({ what: 'comment', thread: number, at: vouchedAt });
   }
-  const { reviews, reviewComments } = await reviewsOf(options, ticket, heldBack);
-
-  let { title, body: text } = issue ?? { title: '', body: '' };
-  let textNote: string | undefined;
-  if (issue === undefined) {
-    textNote = 'A spec from the terminal has no issue: there is no title or text, and the spec is the whole request.';
-  } else if (previous === undefined) {
-    textNote = 'The title and text are as read after the action. A change made between the action and the reading cannot be seen.';
-  } else if ((previous.title !== title || previous.text !== text) && issue.updatedAt > vouchedAt) {
-    heldBack.push({ what: 'text', thread: issue.number, at: issue.updatedAt });
-    ({ title, text } = previous);
-  }
-  const record: ThreadRecord = {
-    version: 1, ticket: { tracker: ticket.tracker, key: ticket.key }, takenAt: new Date().toISOString(),
-    action: { key: action.key, kind: action.kind, by: person(action.by), at: action.at }, vouchedAt,
-    title, text, ...(textNote !== undefined && { textNote }), comments, heldBack, labels, pullRequest: issue?.isPull ?? false, reviews, reviewComments,
-  };
-  writeRecord(recordPath(options, ticket), record);
-  return record;
+  return comments;
 }
 
 /**
@@ -239,7 +283,7 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
  * factory's own reviews, those of bots, and those the poller ignored as possibly the factory's are kept, marked. Any
  * other is held back with its comments, by id, author and time. A pending review is left out.
  */
-async function reviewsOf(options: RecordOptions, ticket: Ref, heldBack: HeldBack[]): Promise<{ reviews: VouchedReview[]; reviewComments: VouchedReviewComment[] }> {
+export async function reviewsOf(options: RecordOptions, ticket: Ref, heldBack: HeldBack[]): Promise<{ reviews: VouchedReview[]; reviewComments: VouchedReviewComment[] }> {
   const { gitHub, store, repo, who, checkStop = () => {} } = options;
   const reviews: VouchedReview[] = [];
   const reviewComments: VouchedReviewComment[] = [];
@@ -316,7 +360,7 @@ export function holdBack(options: { store: Store; layout: Pick<Layout, 'tickets'
 }
 
 /** Writes the whole file beside the old one first: killed while writing, the old one is still there and whole. */
-function writeRecord(path: string, record: ThreadRecord): void {
+export function writeRecord(path: string, record: ThreadRecord): void {
   const folder = join(path, '..');
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   const part = `${path}.${process.pid}.part`;

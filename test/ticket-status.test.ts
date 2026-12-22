@@ -182,13 +182,13 @@ describe('the step, against the stand-in for GitHub', () => {
     expect(api()).toEqual([]);
   });
 
-  test('only tickets that are GitHub issues: a Jira ticket sends nothing', async () => {
+  test('a Jira ticket whose issue the factory did not record: nothing is sent to GitHub, and the step says it has no issue', async () => {
     const made = await ticket();
     const jira = { tracker: 'acme.atlassian.example', key: 'PLAT-7' };
     recordTicket(made.at.store, jira);
     await openTicket(made.options, jira, { repo: REPO, title: 'Cart' });
     const { api } = watch(made);
-    expect(await moveStatus(made.options, jira, 'started')).toMatchObject({ nothing: 'not-an-issue', ticket: 'acme.atlassian.example#PLAT-7' });
+    expect(await moveStatus(made.options, jira, 'started')).toMatchObject({ nothing: 'no-issue', ticket: 'acme.atlassian.example/PLAT-7' });
     expect(api()).toEqual([]);
   });
 

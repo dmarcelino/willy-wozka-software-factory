@@ -2,11 +2,14 @@ import { existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { dropTicket } from '../close/close.ts';
-import { readMachineConfig } from '../config/machine.ts';
+import { type Project, projectAt, readMachineConfig } from '../config/machine.ts';
 import { ArchonEngine } from '../engine/archon-engine.ts';
 import type { Engine } from '../engine/engine.ts';
 import { findGitLfs } from '../git.ts';
-import type { HostStepOptions } from '../host-steps/host-steps.ts';
+import { type HostStepOptions, jiraKeyOf } from '../host-steps/host-steps.ts';
+import { jiraFor } from '../jira/connect.ts';
+import { ensureIssue } from '../jira/required.ts';
+import { ISSUE_KEY } from '../jira/types.ts';
 import { macKeychain } from '../keychain.ts';
 import { archonProgram, claudeProgram, type Layout } from '../layout.ts';
 import { tryLock } from '../lock.ts';
@@ -22,11 +25,12 @@ import { findSbx } from '../sbx.ts';
 import { beginDeveloperSpecIn, CHANGES, checkSpec, isTerminalTicket, terminalKey } from '../spec/developer.ts';
 import { findSpec, isChangeName } from '../spec/records.ts';
 import { recordEventIn } from '../state/events.ts';
+import { claimOf, type JiraIssueRef, linkedIssueOf, linkIssueIn, openWorkOfIssueIn, projectKeyOf } from '../state/jira.ts';
 import { latestRun } from '../state/runs.ts';
 import { findSandbox } from '../state/sandboxes.ts';
 import { openStore, type Store } from '../state/store.ts';
 import { threadsOf } from '../state/threads.ts';
-import { moveTicketIn, openTickets, recordTicketIn, type Ref } from '../state/tickets.ts';
+import { findTicket, forgetTicketIn, moveTicketIn, openTickets, recordTicketIn, type Ref } from '../state/tickets.ts';
 import { findWorktree, type WorktreeRecord } from '../state/worktrees.ts';
 import { visibleName } from '../visible.ts';
 import { Clone } from '../worktree/clone.ts';
@@ -64,11 +68,14 @@ const DESCRIPTION: Description = {
     { name: 'action', help: 'start, hand-off or drop' },
     { name: 'arguments', help: 'Those of the action, as above. For hand-off and drop, when two repos have a spec of that name: github.com/acme/webshop/export-orders' },
   ],
-  options: { json: { type: 'boolean', help: 'Answer in JSON' } },
+  options: {
+    json: { type: 'boolean', help: 'Answer in JSON' },
+    ticket: { type: 'string', value: 'key', help: "For start: link this issue of the project's Jira to the work, such as PLAT-7. Its commits and pull request then name it" },
+  },
 };
 
 /** What tests give in the place of GitHub, sbx, the keychain and Archon. */
-export interface SpecElsewhere extends Pick<HostStepOptions, 'remote' | 'tokens' | 'address' | 'keychain'> {
+export interface SpecElsewhere extends Pick<HostStepOptions, 'remote' | 'tokens' | 'address' | 'keychain' | 'jiraTokens' | 'jiraAddress'> {
   driver?: SandboxDriver | undefined;
   engine?: Pick<Engine, 'forget'> | undefined;
 }
@@ -79,7 +86,7 @@ export const specCommand = (elsewhere: SpecElsewhere = {}): Command => ({
   async run(argv, context) {
     let parsed;
     try {
-      parsed = parseArgs({ args: [...argv], options: { json: { type: 'boolean' } }, strict: true, allowPositionals: true });
+      parsed = parseArgs({ args: [...argv], options: { json: { type: 'boolean' }, ticket: { type: 'string' } }, strict: true, allowPositionals: true });
     } catch (error) {
       throw new UsageError((error as Error).message, NAME);
     }
@@ -92,7 +99,10 @@ export const specCommand = (elsewhere: SpecElsewhere = {}): Command => ({
     if (args.length > expected.length) throw new UsageError(`Unexpected argument '${args[expected.length]}'`, NAME);
 
     const run = { context, elsewhere, json: parsed.values.json === true };
-    if (action === 'start') return await start(run, repoNamed(args[0]!, NAME), plainName(args[1]!));
+    const key = parsed.values.ticket;
+    if (key !== undefined && action !== 'start') throw new UsageError(`--ticket is for start only: ${action} keeps the issue that the spec has`, NAME);
+    if (key !== undefined && !ISSUE_KEY.test(key.toUpperCase())) throw new UsageError(`'${visibleName(key)}' is no key of an issue in Jira, such as PLAT-7`, NAME);
+    if (action === 'start') return await start(run, repoNamed(args[0]!, NAME), plainName(args[1]!), key?.toUpperCase());
     return await withStore(run, async (store, layout) => {
       const ticket = terminalNamed(store, args[0]!);
       return action === 'hand-off' ? await handOff(run, layout, store, ticket) : await drop(run, layout, store, ticket);
@@ -145,9 +155,9 @@ async function withStore(run: Run, work: (store: Store, layout: Layout) => Promi
 }
 
 function optionsFor({ context: { env }, elsewhere }: Run, layout: Layout, store: Store, signal?: AbortSignal): HostStepOptions {
-  const { remote, tokens, address, keychain, driver } = elsewhere;
+  const { remote, tokens, address, keychain, driver, jiraTokens, jiraAddress } = elsewhere;
   return {
-    layout, store, signal, remote, tokens, address, keychain,
+    layout, store, signal, remote, tokens, address, keychain, jiraTokens, jiraAddress,
     driver: driver ?? new SbxDriver({ program: findSbx(env.PATH) }),
     gitLfs: findGitLfs(env.PATH),
   };
@@ -167,28 +177,66 @@ async function stoppable<T>(work: (signal: AbortSignal) => Promise<T>): Promise<
 
 // start
 
-async function start(run: Run, repoText: string, name: string): Promise<number> {
+/** The issue that `--ticket` names, as Jira shows it to the developer, or an error before anything is made. */
+async function existingIssue(options: HostStepOptions, project: Project, repo: string, key: string): Promise<JiraIssueRef> {
+  const { tracker } = project;
+  if (tracker === undefined) throw new Error(`The project of ${repo} has no Jira tracker in ${options.layout.config}, so --ticket cannot name an issue of it: docs/jira.md. Nothing was made.`);
+  const other = (found: string) => new Error(`${found} is not of the Jira project ${tracker.project} of ${tracker.site}, which is the one of ${repo}. Nothing was made.`);
+  if (projectKeyOf({ key }) !== tracker.project) throw other(key);
+  const found = await jiraFor(options, tracker.site).issue(key);
+  if (found === undefined) throw new Error(`${tracker.site} shows no issue ${key} to your account. Nothing was made.`);
+  // It can have moved to another project since: Jira then answers with its new key.
+  if (projectKeyOf(found) !== tracker.project) throw other(`${key} is now ${found.key}, which`);
+  return { site: tracker.site, issueId: found.id, key: found.key };
+}
+
+/** A spec whose start was interrupted while its issue was created: it has nothing else yet, and is started again. */
+function isWaitingForIssue(store: Store, ticket: Ref): boolean {
+  return findTicket(store, ticket)?.stage === 'spec' && findWorktree(store, ticket) === undefined && latestRun(store, ticket) === undefined && (claimOf(store, ticket) ?? linkedIssueOf(store, ticket)) !== undefined;
+}
+
+/** The issue that the project requires, before anything else is made. Refused, the spec's name is free again. */
+async function requiredIssue(options: HostStepOptions, ticket: Ref, name: string): Promise<JiraIssueRef | undefined> {
+  const { store } = options;
+  try {
+    return (await ensureIssue(options, ticket, { change: name })).issue;
+  } catch (error) {
+    const { message } = error as Error;
+    // Unknown whether Jira created it: the ticket and its claim stay, so that the same command finds the issue.
+    if (claimOf(store, ticket) !== undefined) throw new Error(`The spec ${name} was not started, as this project requires a ticket in Jira. ${message}\nRun the same command again later: it looks for the issue first.`);
+    store.transaction(db => forgetTicketIn(db, ticket));
+    throw new Error(`The spec ${name} was not started, as this project requires a ticket in Jira. ${message}\nNothing was made.`);
+  }
+}
+
+async function start(run: Run, repoText: string, name: string, key?: string): Promise<number> {
   const { context: { env, out }, json } = run;
   const layout = factoryIn(env);
-  const project = readMachineConfig(layout.config).projects.find(({ repo }) => repo.toLowerCase() === repoText.toLowerCase());
-  if (project === undefined) throw new Error(`${repoText} is not a project of the machine configuration, ${layout.config}. Add it there first: docs/configuration.md. Nothing was made.`);
-  const ticket: Ref = { tracker: project.repo, key: terminalKey(name) };
+  const project = projectAt(readMachineConfig(layout.config), repoText);
+  const repo = project?.repos.find(other => other.toLowerCase() === repoText.toLowerCase());
+  if (project === undefined || repo === undefined) throw new Error(`${repoText} is not a project of the machine configuration, ${layout.config}. Add it there first: docs/configuration.md. Nothing was made.`);
+  const ticket: Ref = { tracker: repo, key: terminalKey(name) };
   const store = openStore(layout);
   try {
+    const given = key === undefined ? undefined : await stoppable(signal => existingIssue(optionsFor(run, layout, store, signal), project, repo, key));
     // A ticket is recorded once: the name of one that ended is taken too. Its folder and branch see no case.
-    store.transaction(db => {
+    if (given !== undefined || !isWaitingForIssue(store, ticket)) store.transaction(db => {
       const used = db.query<{ key: string }, [string, string]>('SELECT key FROM ticket WHERE lower(tracker) = lower(?) AND lower(key) = lower(?)').get(ticket.tracker, ticket.key);
-      if (used !== null) throw new Error(`${project.repo} has a ticket ${used.key} already, and a name is used once. Pick another name. Nothing was made.`);
+      if (used !== null) throw new Error(`${repo} has a ticket ${used.key} already, and a name is used once. Pick another name. Nothing was made.`);
+      const work = given === undefined ? undefined : openWorkOfIssueIn(db, given.site, given.issueId);
+      if (work !== undefined) throw new Error(`${given!.key} is worked on already, by ticket ${work.key} of ${work.tracker}, which is in ${work.stage}. It can be linked once that has ended. Nothing was made.`);
       recordTicketIn(db, ticket);
       moveTicketIn(db, ticket, 'triage', 'spec');
+      if (given !== undefined) linkIssueIn(db, ticket, given);
     });
+    const issue = given ?? (await stoppable(signal => requiredIssue(optionsFor(run, layout, store, signal), ticket, name)));
     const worktree = await stoppable(async signal => {
       const options = optionsFor(run, layout, store, signal);
       try {
         // It leaves the sandbox stopped.
-        return await openTicket(options, ticket, { repo: project.repo, title: '', secrets: [] });
+        return await openTicket(options, ticket, { repo, title: '', secrets: [] });
       } catch (error) {
-        let after = `Its worktree and sandbox were removed, and ticket ${ticket.key} of ${ticket.tracker} ended, so start again with another name.`;
+        let after = `Its worktree and sandbox were removed, and ticket ${ticket.key} of ${ticket.tracker} ended, so start again with another name.${issue === undefined ? '' : ` The issue ${issue.key} stays in Jira: name it with --ticket.`}`;
         try {
           await endTicket({ ...options, signal: undefined }, ticket);
         } catch (problem) {
@@ -198,9 +246,10 @@ async function start(run: Run, repoText: string, name: string): Promise<number> 
         throw new Error(`The spec ${name} was not started: ${(error as Error).message}\n${after}`);
       }
     });
-    if (json) out(JSON.stringify({ repo: ticket.tracker, ticket: ticket.key, branch: worktree.branch, folder: worktree.folder }, null, 2));
+    if (json) out(JSON.stringify({ repo: ticket.tracker, ticket: ticket.key, branch: worktree.branch, folder: worktree.folder, ...(issue !== undefined && { issue: issue.key }) }, null, 2));
     else {
       out(worktree.folder);
+      if (issue !== undefined) out(`${given === undefined ? 'Its issue in Jira, which this project requires' : 'It is linked to the issue'}: https://${issue.site}/browse/${issue.key}`);
       out(`Write the OpenSpec change of spec ${name} there, under ${CHANGES}/, on this machine or in its sandbox: wozka shell ${ticket.key}`);
       out(`Then hand it over: wozka spec hand-off ${name}`);
     }
@@ -343,7 +392,7 @@ async function commitSpec(layout: Layout, options: HostStepOptions, ticket: Ref,
     throw new Error(`The factory has no author for its commits, so spec ${name} was not committed. Name one with \`author\` (a name and an email address) in ${layout.config}: docs/configuration.md. Nothing was committed.`);
   }
   const secrets = await secretsIn(findSandbox(options.store, ticket, 'work')?.secrets ?? [], options.keychain ?? macKeychain());
-  const result = await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message: Outgoing.message(HAND_OFF_MESSAGE), secrets, under });
+  const result = await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message: Outgoing.message(HAND_OFF_MESSAGE, jiraKeyOf(options, ticket)), secrets, under });
   return result.result === 'committed' ? result.commit : undefined;
 }
 

@@ -4,6 +4,8 @@ import type { Layout } from '../layout.ts';
 import { readRecord, type ThreadRecord } from '../poller/thread.ts';
 import { isTerminalTicket } from '../spec/developer.ts';
 import { type RoutedBy, routedRun } from '../state/runs.ts';
+import { isJiraTicket } from '../state/jira.ts';
+import { repoOf } from '../state/repo.ts';
 import type { Store } from '../state/store.ts';
 import type { Ref } from '../state/tickets.ts';
 import { capped, commentOf, type InputComment } from '../triage/input.ts';
@@ -18,7 +20,8 @@ export const CHANGE_FILE = 'change.diff';
 export const CONFLICT_FILE = 'conflict.json';
 
 export interface WorkInput {
-  ticket: { repo: string; number: number };
+  /** `number` for an issue or a pull request on GitHub, `key` for an issue in Jira, such as `PLAT-7`. The other one is null. */
+  ticket: { repo: string; number: number | null; key: string | null };
   title: string;
   text: string;
   comments: InputComment[];
@@ -33,7 +36,7 @@ export interface WorkInput {
 /** The input of a run for work from the ticket's vouched record, with the caps of triage. */
 export function workInput(record: ThreadRecord, repo: string, workflow: WorkInput['workflow']): WorkInput {
   return capped({
-    ticket: { repo, number: Number(record.ticket.key) },
+    ticket: { repo, ...(isJiraTicket(record.ticket) ? { number: null, key: record.ticket.key } : { number: Number(record.ticket.key), key: null }) },
     title: record.title,
     text: record.text,
     comments: record.comments.map(commentOf),
@@ -57,7 +60,7 @@ export function prepareWork(options: { store: Store; layout: Pick<Layout, 'ticke
   const record = readRecord(options, ticket);
   if (record === undefined) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no vouched record, so its agent would have nothing to read. Nothing was started.`);
   const routed = routedRun(options.store, ticket);
-  const input = workInput(record, ticket.tracker, { name: workflow, by: routed?.routedTo === workflow ? routed.routedBy : null });
+  const input = workInput(record, repoOf(options.store, ticket), { name: workflow, by: routed?.routedTo === workflow ? routed.routedBy : null });
   clearInput(folder);
   writeInputFile(folder, TICKET_FILE, `${JSON.stringify(input, null, 2)}\n`);
 }

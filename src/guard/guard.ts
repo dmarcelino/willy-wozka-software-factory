@@ -38,6 +38,8 @@ export class NotApproved extends Error {
   readonly ticket: Ref | undefined;
   /** What the developer can run to see and approve all of it. Undefined when nothing of it can be approved. */
   readonly command: string | undefined;
+  /** The same of the other repos, when a triage reads several and more than one has such files. */
+  readonly others?: readonly NotApproved[];
 
   constructor(subject: Subject, readonly missing: readonly Missing[], consequence: string) {
     const command = missing.some(({ problem }) => problem === undefined) ? commandFor(subject) : undefined;

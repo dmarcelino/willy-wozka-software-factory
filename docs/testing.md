@@ -1,6 +1,6 @@
 # Testing
 
-There are four suites. They differ in what they need.
+There are five suites. They differ in what they need.
 
 | Command | Folder | Needs | Runs in CI |
 |---|---|---|---|
@@ -8,6 +8,7 @@ There are four suites. They differ in what they need.
 | `bun run test:e2e` | `e2e/` | The Archon package: [releasing.md](releasing.md), "Build one locally" | Yes |
 | `bun run test:sandbox` | `sandbox/` | sbx ready, and the files of a release | No |
 | `bun run test:github` | `github/` | A repo on GitHub made for tests, and a token for it. Skipped unless you name the repo | No |
+| `bun run test:jira` | `jira/` | A Jira project made for tests, and a token for its site. Skipped unless you name the project | No |
 
 `bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`), because most of its time goes to waiting for programs to end. CI runs the same tests four files at a time with `bun run test:ci`, because its runner has few cores. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
 
@@ -47,6 +48,7 @@ bun --no-env-file test --preload ./test/cleanup.ts ./sandbox/ticket.test.ts
 | `tools.test.ts` | Each package manager, with only its registries open. Takes a few minutes |
 | `agent-step.test.ts` | Claude Code in a sandbox, started as Archon does it |
 | `shell.test.ts` | `wozka shell` with an application |
+| `jira.test.ts` | A triage with copies of two repos, and that the token of Jira is not in its sandbox |
 
 The suite uses your own sbx, with someone signed in to Claude there (`sbx run claude`, once). It makes sandboxes named `wozka-check-...` and ones of factories in temporary folders, removes only those, and changes no settings or rules that hold for other sandboxes. It connects to a few public sites, so it needs the internet. The image sbx downloads for them stays. When a sandbox could not be removed, the error shows the command that does it.
 
@@ -127,6 +129,40 @@ Without `WOZKA_TEST_GITHUB_CI_LOG` that test is reported as skipped. A commit pu
 
 `github/contract.test.ts` runs the same tests as `test/github-api.test.ts` does with the stand-in. A test that fails with GitHub alone means that the stand-in is wrong, and perhaps the factory too.
 
+## The Jira suite
+
+It writes to Jira, so it only runs when you name a project, and is reported as skipped otherwise. Make a project for this alone, with an issue type that needs no field but a summary, and add [a token](jira.md#the-token) for its site. **Nobody has run it yet:** the client and the stand-in come from Atlassian's documentation.
+
+```bash
+WOZKA_TEST_JIRA=acme.atlassian.net/TEST WOZKA_TEST_JIRA_EMAIL=ana@acme.example bun run test:jira
+```
+
+It makes issues titled `Contract: ...` and deletes them afterwards, for which your account needs the right to delete issues. When that fails, the error names what is left. The site, the key and the people of your project do not belong in this repo.
+
+These say what your project has. What you do not name is reported as skipped:
+
+| Variable | Means |
+|---|---|
+| `WOZKA_TEST_JIRA_TYPE` | The issue type to use. `Task` without it |
+| `WOZKA_TEST_JIRA_OTHER_TYPE`, `WOZKA_TEST_JIRA_COMPONENT` | Another type, and a component, for the tests that change them |
+| `WOZKA_TEST_JIRA_ROLE` | A project role that you are in directly |
+| `WOZKA_TEST_JIRA_OTHER_PROJECT` | The key of a second project, to move an issue to |
+| `WOZKA_TEST_JIRA_ADMINISTERS` | `yes` or `no`: whether your account has the right "Administer Projects" there |
+| `WOZKA_TEST_JIRA_LINKS` | `yes` or `no`: whether links on issues are switched on |
+| `WOZKA_TEST_JIRA_SECOND` | The address of a second account that can see the project, for the escape tests about other people |
+| `WOZKA_TEST_JIRA_SECOND_EDITS`, `WOZKA_TEST_JIRA_SECOND_SHOWN` | `yes` or `no`: whether that account can edit issues, and whether it shows you its address |
+
+The token of the second account is kept for these tests alone:
+
+```bash
+security add-generic-password -s wozka-jira-test-second -a acme.atlassian.net -w
+```
+
+| File | Tries |
+|---|---|
+| `contract.test.ts` | Each call of the client. The same tests as `test/jira-api.test.ts` runs with the stand-in |
+| `poller.test.ts` | A trigger, comments and both statuses. The same tests as `test/jira-flow.test.ts` runs with the stand-in |
+
 ## Stand-ins
 
 The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `test/stand-in-sbx.ts`, which also takes the place of `curl` and `ssh-add` inside its sandboxes, and `test/stand-in-claude.py`. `test/stand-ins.ts` sets them up. A stand-in imitates only the calls the factory makes, and fails with the name of any other. There is none for git: the tests use the real one, with repos on this machine in the place of GitHub (`test/git-repos.ts`) and a small LFS server (`test/lfs-server.ts`).
@@ -136,6 +172,10 @@ The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `
 For ticket statuses it keeps Projects: `gitHub.board('Team board', ['Todo', 'In Progress'])` adds one with a Status field of those options, and `gitHub.addToBoard(board, 12, 'Todo')` puts issue 12 on it. It answers GraphQL only for the factory's operations, by their name: the Projects of an issue, of a pull request, and the move. How GitHub answers a token without the Projects right is **(unverified)**, so it can give both forms: a Project with `hidden: true` has its item left out with an error of type `FORBIDDEN`, and `gitHub.refuseProjects = true` refuses the whole list. The number of a pull request is answered as no issue, and that of an issue as no pull request. `item.shownAs` makes GitHub's answer hold another number than the one asked for.
 
 For the poller it also keeps made-up people (`ana` holds the token and is the developer, `bob` has write access, `eve` read access, `ci-bot[bot]` is a bot), issues, their events, comments and reviews. A test acts as any of them with `gitHub.act`, for example `gitHub.act.label(12, 'wozka', 'bob')`. Its lists have pages, tags and "not modified" answers as GitHub's do, and its clock moves one second per action, so times never tie.
+
+`test/stand-in-jira.ts` is a server in the place of one Jira site and of `api.atlassian.com`. Its first lines say what it does not show and what in it is a guess. It keeps people (`ana` holds the token, `rui` is on the project's list, `bob` can edit issues, `eve` can only comment, `robot` is an app, `cleo` a customer of a service desk), the projects `PLAT` and `SHOP`, issues with their history, comments and transitions. A test acts with `jira.act`, for example `jira.act.label('PLAT-7', 'wozka', 'ana')`, lets the search be behind with `jira.lag = true`, and reads what was changed from `jira.writes()`. When the factory starts to use another call, add it to `test/jira-contract.ts` first, and run the Jira suite.
+
+For a ticket in Jira, take `test/ticket-at-jira.ts` (one ticket with its worktree), `test/jira-at.ts` (the poller alone), `test/jira-triage-at.ts` (with triage and two repos) or `test/jira-dispatch-at.ts` (all of it, with the dispatcher). `e2e/jira.test.ts` takes a ticket from its trigger to the merge with the real Archon.
 
 When the factory starts to use something new of sbx:
 

@@ -1,6 +1,7 @@
 import type { GitHub } from '../github/api.ts';
 import { type CiRead, readCi } from '../github/ci.ts';
 import { gitHubFor, type HostStepOptions } from '../host-steps/host-steps.ts';
+import { repoIn, repoOf } from '../state/repo.ts';
 import { findThread } from '../state/threads.ts';
 import type { Ref } from '../state/tickets.ts';
 import { checkSpec, isSpecCommit } from '../spec/developer.ts';
@@ -81,7 +82,7 @@ export async function readPull(gitHub: GitHub, ticket: Ref): Promise<PullRead> {
  * GitHub and fetches the pull request's head into the factory's clone.
  */
 export async function decidePull(options: DecideOptions, ticket: Ref, memory?: SpecMemory, { build }: { build?: string | undefined } = {}): Promise<PullDecision> {
-  const gitHub = gitHubFor(options, ticket.tracker);
+  const gitHub = gitHubFor(options, repoOf(options.store, ticket));
   const read = await readPull(gitHub, ticket);
   if (read.state !== 'open') return { result: 'closed' };
   const of = ownedBy(options, ticket, read.record);
@@ -117,7 +118,7 @@ function ownedBy({ store }: DecideOptions, ticket: Ref, pull: PullRecord): Ref |
     const query = (table: string) =>
       db
         .query<Ref, [string, string, string, string]>(`SELECT tracker, key FROM ${table} JOIN ticket ON ticket.id = ticket_id WHERE repo = ? AND branch = ? AND NOT (tracker = ? AND key = ?)`)
-        .get(ticket.tracker, pull.headBranch, ticket.tracker, ticket.key);
+        .get(repoIn(db, ticket), pull.headBranch, ticket.tracker, ticket.key);
     return query('worktree') ?? query('spec') ?? undefined;
   });
 }
@@ -130,7 +131,7 @@ function ownedBy({ store }: DecideOptions, ticket: Ref, pull: PullRecord): Ref |
 async function specOf(options: DecideOptions, ticket: Ref, { record, commit: head }: PullRead, commit: string): Promise<SpecFound> {
   // The ref the worktree would start from: the branch of the repo, or for a fork the head GitHub keeps for the pull request.
   const ref = headRefOf(record);
-  return await Clone.use(options.layout, ticket.tracker, options, async clone => {
+  return await Clone.use(options.layout, repoOf(options.store, ticket), options, async clone => {
     await clone.fetch(record.base);
     await clone.fetchRef(ref);
     const [base, fetched] = [await clone.fetched(record.base), await clone.fetchedRef(ref)];

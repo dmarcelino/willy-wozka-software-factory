@@ -1,10 +1,18 @@
-import { ConfigError, type MachineConfig, readMachineConfig } from '../config/machine.ts';
+import { ConfigError, type MachineConfig, placeOf, type Project, readMachineConfig } from '../config/machine.ts';
 import { type Account, type GitHub, GitHubError } from '../github/api.ts';
+import { Jira, JiraError } from '../jira/api.ts';
+import { type InformPlace, jiraStart, resolvePeople, UnknownPerson } from '../jira/people.ts';
+import { keychainJiraTokens } from '../jira/token.ts';
+import type { JiraWho } from '../jira/types.ts';
 import type { Layout } from '../layout.ts';
 import { tryLock } from '../lock.ts';
 import type { Swept } from '../sandbox/ticket-sandbox.ts';
 import type { Store } from '../state/store.ts';
 import { pausedTickets } from '../state/breaker.ts';
+import { isJiraTicket } from '../state/jira.ts';
+import { lineName, type Ref } from '../state/tickets.ts';
+import { type JiraMemory, type JiraRecorded, newJiraMemory, readJira } from './jira/read.ts';
+import { nameOf } from './jira/rules.ts';
 import { newMemory, type ReaderMemory, type Recorded, readRepo } from './read.ts';
 import type { Labels, Who } from './rules.ts';
 
@@ -16,6 +24,8 @@ export interface WatchOptions {
   openStore: () => Store;
   /** GitHub for a repo, with the signal that stops the call in progress. */
   gitHubFor: (repo: string, signal: AbortSignal) => GitHub;
+  /** The same for a Jira site, as the account with this address. Without it, with the token in the keychain. */
+  jiraFor?: (site: string, email: string, signal: AbortSignal) => Jira;
   /** The sweeper of the sandbox driver. */
   sweep: (store: Store) => Promise<Swept>;
   out: (line: string) => void;
@@ -46,6 +56,25 @@ interface Watched {
   gitHub: GitHub;
   who: Who;
   memory: ReaderMemory;
+}
+
+const jiraWithKeychain = (site: string, email: string, signal: AbortSignal): Jira => new Jira({ site, email, signal, tokens: keychainJiraTokens() });
+
+/** A Jira project that is watched, with whom it counts there. */
+interface WatchedJira {
+  site: string;
+  project: string;
+  jira: Jira;
+  /** Those of its entry, also one that is not watched. */
+  repos: string[];
+  who: JiraWho;
+  informs: Pick<InformPlace, 'inform' | 'roleMembers'>;
+  memory: JiraMemory;
+}
+
+interface Sources {
+  repos: Watched[];
+  jira: WatchedJira[];
 }
 
 class Stopped extends Error {}
@@ -85,37 +114,41 @@ export async function watch(options: WatchOptions): Promise<number> {
 }
 
 /** The checks at the start: the tokens, whose they are, and the people. Undefined when it is not to go on. */
-async function start(options: WatchOptions, config: MachineConfig): Promise<Watched[] | undefined> {
+async function start(options: WatchOptions, config: MachineConfig): Promise<Sources | undefined> {
   const { gitHubFor, err, signal } = options;
-  const ready: { repo: string; gitHub: GitHub; people: string[] }[] = [];
+  const ready: { repo: string; gitHub: GitHub; project: Project }[] = [];
   let owner: Account | undefined;
-  for (const { repo, people } of config.projects) {
-    if (signal.aborted) return undefined;
-    const gitHub = gitHubFor(repo, signal);
-    let theirs: Account;
-    try {
-      await gitHub.checkToken();
-      theirs = await gitHub.tokenOwner();
-    } catch (error) {
+  for (const project of config.projects) {
+    for (const repo of project.repos) {
       if (signal.aborted) return undefined;
-      err(`${repo} is not watched: ${(error as Error).message}`);
-      continue;
+      const gitHub = gitHubFor(repo, signal);
+      let theirs: Account;
+      try {
+        await gitHub.checkToken();
+        theirs = await gitHub.tokenOwner();
+      } catch (error) {
+        if (signal.aborted) return undefined;
+        err(`${repo} is not watched: ${(error as Error).message}`);
+        continue;
+      }
+      if (owner !== undefined && theirs.id !== owner.id) {
+        err(`${repo} is not watched: its token belongs to ${theirs.login}, and the tokens before it to ${owner.login}. The factory works for one GitHub account; give it a token of ${owner.login} for ${repo}.`);
+        continue;
+      }
+      owner = theirs;
+      ready.push({ repo, gitHub, project });
     }
-    if (owner !== undefined && theirs.id !== owner.id) {
-      err(`${repo} is not watched: its token belongs to ${theirs.login}, and the tokens before it to ${owner.login}. The factory works for one GitHub account; give it a token of ${owner.login} for ${repo}.`);
-      continue;
-    }
-    owner = theirs;
-    ready.push({ repo, gitHub, people });
   }
   if (owner === undefined) {
     err('No repo can be watched. Nothing was read.');
     return undefined;
   }
-  const watched: Watched[] = [];
-  for (const { repo, gitHub, people } of ready) {
-    const ids = new Set<number>();
-    for (const login of people) {
+  const repos: Watched[] = [];
+  /** The people of a project, looked up once for all its repos. */
+  const people = new Map<Project, Set<number>>();
+  for (const { repo, gitHub, project } of ready) {
+    const ids = people.get(project) ?? new Set<number>();
+    for (const { github: login } of people.has(project) ? [] : project.people) {
       if (signal.aborted) return undefined;
       let account: Account | undefined;
       try {
@@ -131,7 +164,64 @@ async function start(options: WatchOptions, config: MachineConfig): Promise<Watc
       }
       ids.add(account.id);
     }
-    watched.push({ repo, gitHub, who: { developer: owner.id, people: ids }, memory: newMemory() });
+    people.set(project, ids);
+    repos.push({ repo, gitHub, who: { developer: owner.id, people: ids }, memory: newMemory() });
+  }
+  const jira = await startJira(options, config, repos);
+  return jira && { repos, jira };
+}
+
+/**
+ * The same for the Jira projects: a site that cannot be used is named and not read, and so is a project that Jira does not
+ * show. A listed person that Jira does not know stops the start. Undefined when it is not to go on.
+ */
+async function startJira({ layout, jiraFor = jiraWithKeychain, err, signal }: WatchOptions, config: MachineConfig, repos: readonly Watched[]): Promise<WatchedJira[] | undefined> {
+  const watched: WatchedJira[] = [];
+  /** Each site is asked once whose its token is. Undefined for one that cannot be used. */
+  const sites = new Map<string, { jira: Jira; developer: string } | undefined>();
+  for (const { tracker, repos: theirs, people, inform, tickets } of config.projects) {
+    if (tracker === undefined) continue;
+    const { site, project } = tracker;
+    const place = `${site} ${project}`;
+    if (signal.aborted) return undefined;
+    if (!sites.has(site)) {
+      sites.set(site, undefined);
+      try {
+        const jira = jiraFor(site, config.jira[site]!.email, signal);
+        const developer = await jira.myself();
+        if (developer.type !== 'atlassian') throw new Error('Its token belongs to an app or a customer of a service desk, and has to be that of a person.');
+        sites.set(site, { jira, developer: developer.id });
+      } catch (error) {
+        if (signal.aborted) return undefined;
+        err(`${site} is not watched. The repos of its projects are read on GitHub as usual. ${(error as Error).message}`);
+      }
+    }
+    const at = sites.get(site);
+    if (at === undefined) continue;
+    if (!theirs.some(repo => repos.some(other => other.repo === repo))) {
+      err(`${place} is not watched: none of the repos for its tickets is.`);
+      continue;
+    }
+    const { jira, developer } = at;
+    try {
+      if ((await jira.project(project)) === undefined) {
+        err(`${place} is not watched: Jira does not show the project ${project} to your account at ${site}. Correct \`tracker.project\` in ${layout.config}, or ask for the right to see it.`);
+        continue;
+      }
+      const found = await resolvePeople(jira, people);
+      if (found.without.length > 0) err(`${place}: ${found.without.join(', ')} can start work on GitHub only, because the list names no \`email\` and no \`jira\` account id for them.`);
+      const { lines, roleMembers } = await jiraStart(jira, { project, developer, inform, tickets });
+      for (const line of lines) err(line);
+      watched.push({ site, project, jira, repos: theirs, who: { developer, people: found.people }, informs: { inform, roleMembers }, memory: newJiraMemory() });
+    } catch (error) {
+      if (signal.aborted) return undefined;
+      if (error instanceof UnknownPerson) {
+        err(`${error.message} The list is in ${layout.config}. Nothing was read.`);
+        return undefined;
+      }
+      if (!(error instanceof JiraError)) throw error;
+      err(`${place} is not watched until wozka watch is started again. Its repos are read on GitHub as usual. ${error.message}`);
+    }
   }
   return watched;
 }
@@ -142,7 +232,7 @@ async function swept({ sweep, signal }: WatchOptions, store: Store): Promise<str
   return [...done, ...failed.map(line => `Could not clean up: ${line}`)];
 }
 
-async function passes(options: WatchOptions, store: Store, config: MachineConfig, watched: Watched[]): Promise<number> {
+async function passes(options: WatchOptions, store: Store, config: MachineConfig, watched: Sources): Promise<number> {
   const dispatcher = options.once ? undefined : options.dispatch?.(store);
   try {
     return await passesWith(options, store, config, watched, dispatcher);
@@ -152,42 +242,81 @@ async function passes(options: WatchOptions, store: Store, config: MachineConfig
   }
 }
 
-async function passesWith(options: WatchOptions, store: Store, config: MachineConfig, watched: Watched[], dispatcher: Dispatch | undefined): Promise<number> {
+async function passesWith(options: WatchOptions, store: Store, config: MachineConfig, { repos, jira: projects }: Sources, dispatcher: Dispatch | undefined): Promise<number> {
   const { out, err, signal, once, json, now = Date.now, sleep = abortableSleep } = options;
   const labels: Labels = { trigger: config.trigger.label, approved: config.labels.approved, mode: config.trigger.mode };
   const checkStop = () => {
     if (signal.aborted) throw new Stopped();
   };
-  /** When GitHub said to wait, per repo. */
+  /** When GitHub said to wait, per repo, and Jira, per site. */
   const waits = new Map<string, number>();
   /** The pauses that were said, by ticket and moment: a new pause of the same ticket is said again. */
   const paused = new Set<string>();
-  const printed: Recorded[] = [];
-  const print = (events: Recorded[]) => {
+  const printed: AnyRecorded[] = [];
+  const print = (events: AnyRecorded[]) => {
     if (json) printed.push(...events);
     else for (const event of events) out(lineOf(event));
+  };
+  const waiting = (name: string) => (waits.get(name) ?? 0) > now();
+  /** Says why a read failed. Until when to wait is kept, and said once. Throws an error that is neither GitHub's nor Jira's. */
+  const failed = (error: unknown, name: string, place: string) => {
+    if (!(error instanceof GitHubError) && !(error instanceof JiraError)) throw error;
+    if (error.waitUntil === undefined) {
+      err(`${place}: ${error.message} It is read again in the next pass, from where reading stopped.`);
+      return;
+    }
+    if (!waiting(name)) err(`${name}: ${error instanceof JiraError ? 'Jira' : 'GitHub'} asks to wait until ${new Date(error.waitUntil).toISOString()}. It is read again then.`);
+    waits.set(name, error.waitUntil);
+  };
+  /** A repo as the record of a Jira ticket reads it. */
+  const gitHubOf = (repo: string) => {
+    const found = repos.find(other => other.repo.toLowerCase() === repo.toLowerCase());
+    if (found !== undefined && waiting(found.repo)) throw new RepoWaits(found.repo, waits.get(found.repo)!);
+    const error = silent.get(repo.toLowerCase());
+    if (error !== undefined) throw error;
+    return found;
+  };
+  /** The repos for which GitHub gave no answer in this pass, for the record of a Jira ticket. Not asked again for the next ticket: each try can take a minute. */
+  const silent = new Map<string, GitHubError>();
+  const gitHubFailed = (repo: string, error: GitHubError) => {
+    const name = repos.find(other => other.repo.toLowerCase() === repo.toLowerCase())?.repo ?? repo;
+    if (error.waitUntil !== undefined) failed(error, name, name);
+    else if (error.status === undefined || error.status >= 500) silent.set(repo.toLowerCase(), error);
   };
   try {
     while (!signal.aborted) {
       const started = now();
-      for (const { repo, gitHub, who, memory } of watched) {
+      silent.clear();
+      for (const { repo, gitHub, who, memory } of repos) {
         if (signal.aborted) break;
-        if ((waits.get(repo) ?? 0) > now()) continue;
+        if (waiting(repo)) continue;
         try {
           print(await readRepo({ repo, gitHub, store, layout: options.layout, who, labels, memory, say: err, checkStop, now }));
         } catch (error) {
           if (error instanceof Stopped || signal.aborted) break;
-          if (!(error instanceof GitHubError)) throw error;
-          if (error.waitUntil !== undefined) {
-            if (!waits.has(repo) || waits.get(repo)! <= now()) err(`${repo}: GitHub asks to wait until ${new Date(error.waitUntil).toISOString()}. It is read again then.`);
-            waits.set(repo, error.waitUntil);
-          } else {
-            err(`${repo}: ${error.message} It is read again in the next pass, from where reading stopped.`);
-          }
+          failed(error, repo, repo);
         }
       }
-      if (!signal.aborted) for (const line of pausedLines(store, watched, paused)) err(line);
-      if (!signal.aborted) await dispatcher?.pass(new Map(watched.map(({ repo, who }) => [repo.toLowerCase(), who])));
+      // After GitHub: the record of a Jira ticket holds what happened on its pull requests too.
+      for (const { site, project, ...from } of projects) {
+        if (signal.aborted) break;
+        if (waiting(site)) continue;
+        const events: JiraRecorded[] = [];
+        let failure: unknown;
+        try {
+          await readJira({ site, project, ...from, store, layout: options.layout, labels, gitHubOf, gitHubFailed, say: err, checkStop, now }, events);
+        } catch (error) {
+          failure = error;
+        }
+        // What was recorded before the failure is said too.
+        print(events);
+        if (failure instanceof Stopped || signal.aborted) break;
+        // That GitHub asks to wait was said for the repo, and the repo alone waits: Jira is read on.
+        if (failure === undefined || (failure instanceof GitHubError && failure.waitUntil !== undefined)) continue;
+        failed(failure, site, `${site} ${project}`);
+      }
+      if (!signal.aborted) for (const line of pausedLines(store, { repos, jira: projects }, paused)) err(line);
+      if (!signal.aborted) await dispatcher?.pass(new Map(repos.map(({ repo, who }) => [repo.toLowerCase(), who])));
       if (once) break;
       await sleep(Math.max(0, started + config.interval * 1000 - now()), signal);
     }
@@ -200,29 +329,51 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
   return 0;
 }
 
-/** A line for each paused ticket of a watched repo that was not said yet. Never a text of GitHub. */
-function pausedLines(store: Store, watched: Watched[], said: Set<string>): string[] {
+/** A line for each paused ticket of a watched repo or Jira project that was not said yet. Never a text of GitHub or Jira. */
+function pausedLines(store: Store, { repos: watched, jira }: Sources, said: Set<string>): string[] {
   const repos = new Set(watched.map(({ repo }) => repo.toLowerCase()));
+  const isWatched = (ticket: Ref) => {
+    const place = placeOf(ticket);
+    return typeof place === 'string' ? repos.has(place.toLowerCase()) : jira.some(({ site, project }) => site === place.site && project === place.project);
+  };
   const lines: string[] = [];
   for (const { id, ticket, reason, pausedAt } of pausedTickets(store)) {
     const key = `${id} ${pausedAt}`;
-    if (!repos.has(ticket.tracker.toLowerCase()) || said.has(key)) continue;
+    if (!isWatched(ticket) || said.has(key)) continue;
     said.add(key);
     lines.push(
-      `${ticket.tracker} #${ticket.key}: paused, because the factory ${reason === 'runs' ? 'started more runs' : 'posted more comments'} on it than the limits allow. ` +
+      `${lineName(ticket)}: paused, because the factory ${reason === 'runs' ? 'started more runs' : 'posted more comments'} on it than the limits allow. ` +
         `Nothing more happens on it until you run: wozka resume ${ticket.tracker}/${ticket.key}`
     );
   }
   return lines;
 }
 
-/** One line per event: never a text of GitHub but the login. */
-export function lineOf({ repo, thread, kind, key, by, ticket }: Recorded): string {
-  const of = ticket.key === String(thread) ? '' : ` (ticket #${ticket.key})`;
+/** What a pass recorded, from GitHub or from Jira. */
+export type AnyRecorded = Recorded | JiraRecorded;
+
+/** One line per event: never a text of GitHub or Jira but the login or the display name. */
+export function lineOf(event: AnyRecorded): string {
+  const { kind, key, ticket } = event;
+  if ('site' in event) return `${event.site} ${event.thread}: ${kind} by ${event.by === null ? 'nobody Jira names' : nameOf(event.by)} [${key}]`;
+  const { repo, thread, by } = event;
+  const of = isJiraTicket(ticket) ? ` (ticket ${lineName(ticket)})` : ticket.key === String(thread) ? '' : ` (ticket #${ticket.key})`;
   return `${repo} #${thread}${of}: ${kind} by ${by?.login ?? 'nobody GitHub names'} [${key}]`;
 }
 
-const jsonOf = ({ repo, thread, kind, key, by, ticket }: Recorded) => ({ repo, thread, ticket: Number(ticket.key), kind, key, by: by?.login ?? null });
+/** A Jira ticket is its key, as text. A ticket on GitHub is its number. */
+const jsonOf = (event: AnyRecorded) => {
+  const { thread, ticket, kind, key } = event;
+  const shown = { thread, ticket: isJiraTicket(ticket) ? ticket.key : Number(ticket.key), kind, key };
+  return 'site' in event ? { site: event.site, ...shown, by: event.by?.name ?? null } : { repo: event.repo, ...shown, by: event.by?.login ?? null };
+};
+
+/** A repo that the record of a Jira ticket needs, while GitHub asked to wait for it. */
+class RepoWaits extends GitHubError {
+  constructor(repo: string, until: number) {
+    super(`${repo} is read again after ${new Date(until).toISOString()}.`, undefined, false, until);
+  }
+}
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise(resolve => {

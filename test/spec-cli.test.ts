@@ -1,7 +1,7 @@
 // `wozka spec start`, `hand-off` and `drop` (spec developer-spec, "The terminal route ..." and "A terminal spec is dropped"),
 // against the stand-ins for sbx and GitHub. What `wozka watch` does with the event is in test/dispatch-events.test.ts. Escape
 // tests are marked: each has its control.
-import { describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, linkSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { runCli } from '../src/cli.ts';
@@ -11,16 +11,19 @@ import { tryLock } from '../src/lock.ts';
 import { findSpec } from '../src/spec/records.ts';
 import { eventsOf, finishEvent } from '../src/state/events.ts';
 import { endRun, recordRunIn } from '../src/state/runs.ts';
+import { claimOf, linkedIssueOf, recordJiraTicketIn } from '../src/state/jira.ts';
 import { findSandbox } from '../src/state/sandboxes.ts';
 import { recordThread } from '../src/state/threads.ts';
-import { findTicket, moveTicket, recordTicket, type Ref } from '../src/state/tickets.ts';
+import { findTicket, moveTicket, recordTicket, recordTicketIn, type Ref } from '../src/state/tickets.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
 import { Clone } from '../src/worktree/clone.ts';
 import { commitRaw } from './git-repos.ts';
 import { exampleManifest, tempDir } from './helpers.ts';
 import { standInGitHub, TOKEN } from './stand-in-github.ts';
+import { JIRA_TOKEN, standInJira, type StandInJira } from './stand-in-jira.ts';
 import type { SbxStandIn } from './stand-ins.ts';
 import { inTerminal } from './terminal.ts';
+import { jiraConfig, SITE, writeConfig } from './ticket-at-jira.ts';
 import { REPO, ticketFactory, writeFiles } from './ticket-factory.ts';
 
 setDefaultTimeout(120_000);
@@ -34,7 +37,7 @@ const FIRST = 'change README.md';
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 
 /** A factory with the webshop in its machine configuration, GitHub's stand-in with the repo, and `wozka spec` in this process. */
-async function specAt({ author = true, sbx, raw }: { author?: boolean; sbx?: SbxStandIn; raw?: Record<string, string> } = {}) {
+async function specAt({ author = true, sbx, raw, jira }: { author?: boolean; sbx?: SbxStandIn; raw?: Record<string, string>; jira?: StandInJira } = {}) {
   const at = await ticketFactory(sbx === undefined ? {} : { sbx });
   // Files committed as they are, with no filter of git's.
   if (raw !== undefined) await commitRaw(at.upstream.dir, raw);
@@ -44,6 +47,7 @@ async function specAt({ author = true, sbx, raw }: { author?: boolean; sbx?: Sbx
   const forgotten: string[] = [];
   const command = specCommand({
     remote: () => ({ url: gitHub.url, lfsUrl: gitHub.lfsUrl, protocol: 'http' }), tokens: async () => TOKEN, address: gitHub.address,
+    ...(jira !== undefined && { jiraTokens: async () => JIRA_TOKEN, jiraAddress: jira.address }),
     driver: at.driver, engine: { forget: async folders => (forgotten.push(...folders), []) },
   });
   const wozka = async (...args: string[]) => {
@@ -511,5 +515,144 @@ describe('the docs', () => {
       // Each example gives as many arguments as the usage names.
       expect(shown.find(([shownAction]) => shownAction === action)!.length - 1).toBe(args.length);
     }
+  });
+});
+
+// Spec required-tickets, "Linking an existing issue" and "A spec from the terminal".
+describe('a spec from the terminal and Jira', () => {
+  const stops: (() => Promise<void>)[] = [];
+  afterEach(async () => {
+    for (const stop of stops.splice(0)) await stop();
+  });
+  const AUTHOR_LINES = 'author:\n  name: Ana\n  email: ana@acme.example\n';
+  const REQUIRED = '    tickets: { required: true, type: Task }\n';
+  /** The webshop in a project with the Jira project PLAT, which holds PLAT-7. `more` are lines of its entry. */
+  async function withJira(more = '') {
+    const jira = await standInJira({ site: SITE });
+    stops.push(jira.stop);
+    const at = await specAt({ jira });
+    writeConfig(at.layout.config, jiraConfig(more) + AUTHOR_LINES);
+    const issue = jira.act.create({ project: 'PLAT', key: 'PLAT-7', by: 'bob', summary: 'Export orders' });
+    return { ...at, jira, issue };
+  }
+  const nothingMade = async (at: SpecAt) => {
+    // A worktree belongs to a ticket that is recorded.
+    expect(findTicket(at.store, SPEC)).toBeUndefined();
+    expect(existsSync(at.folder)).toBe(false);
+    expect(await at.driver.list()).toEqual([]);
+  };
+
+  test('--ticket: linked, no issue is created, and the command prints its key; its commit names it', async () => {
+    const at = await withJira(REQUIRED);
+    const { code, out, err } = await at.wozka('start', REPO, 'export-orders', '--ticket', 'plat-7');
+    expect({ code, err }).toEqual({ code: 0, err: '' });
+    expect(out).toContain(`https://${SITE}/browse/PLAT-7`);
+    expect(linkedIssueOf(at.store, SPEC)).toEqual({ site: SITE, issueId: at.issue.id, key: 'PLAT-7' });
+    expect(at.jira.issues).toHaveLength(1);
+    expect(at.jira.writes()).toEqual([]);
+    at.write(COMPLETE);
+    expect(await at.wozka('hand-off', 'export-orders')).toMatchObject({ code: 0 });
+    expect(await at.file(await at.head(), 'openspec/changes/export-orders/tasks.md')).toContain('Write the export');
+    const git = new Git(Clone.reader(at.layout, REPO).worktreeData(at.folder)!, { worktree: at.folder });
+    expect((await git.text(['log', '-1', '--format=%B'])).trimEnd().split('\n')).toEqual([HAND_OFF_MESSAGE, '', 'Ticket: PLAT-7']);
+  });
+
+  test('--ticket works in a project that does not require tickets, and --json names the issue', async () => {
+    const at = await withJira();
+    const { code, out } = await at.wozka('start', REPO, 'export-orders', '--ticket', 'PLAT-7', '--json');
+    expect(code).toBe(0);
+    expect(JSON.parse(out)).toEqual({ repo: REPO, ticket: SPEC.key, branch: BRANCH, folder: at.folder, issue: 'PLAT-7' });
+  });
+
+  test('a key that Jira does not show, one of another project, and one that moved there: an error, and nothing is made; control: PLAT-7 is linked', async () => {
+    const at = await withJira(REQUIRED);
+    at.jira.act.create({ project: 'SHOP', key: 'SHOP-4', by: 'bob' });
+    const moved = at.jira.act.create({ project: 'PLAT', key: 'PLAT-8', by: 'bob' });
+    at.jira.act.moveProject(moved.id, 'SHOP', 'bob');
+    for (const [key, why] of [['PLAT-999', 'shows no issue PLAT-999'], ['SHOP-4', 'is not of the Jira project PLAT'], ['PLAT-8', 'PLAT-8 is now SHOP-']] as const) {
+      const { code, err } = await at.wozka('start', REPO, 'export-orders', '--ticket', key);
+      expect(code).toBe(1);
+      expect(err).toContain(why);
+      await nothingMade(at);
+    }
+    expect(at.jira.writes()).toEqual([]);
+    expect(await at.wozka('start', REPO, 'export-orders', '--ticket', 'PLAT-7')).toMatchObject({ code: 0 });
+  });
+
+  test('an issue that is worked on, as a ticket or linked to another spec: an error that names the work, and nothing is made; control: once that has ended it is linked', async () => {
+    const at = await withJira();
+    const own: Ref = { tracker: SITE, key: 'PLAT-7' };
+    at.store.transaction(db => {
+      recordTicketIn(db, own);
+      recordJiraTicketIn(db, own, { issueId: at.issue.id, repo: REPO });
+    });
+    const start = (name: string) => at.wozka('start', REPO, name, '--ticket', 'PLAT-7');
+    const ticket = await start('export-orders');
+    expect(ticket.code).toBe(1);
+    expect(ticket.err).toContain(`PLAT-7 is worked on already, by ticket PLAT-7 of ${SITE}`);
+    await nothingMade(at);
+    moveTicket(at.store, own, 'triage', 'ended');
+    expect(await start('export-orders')).toMatchObject({ code: 0 });
+    const linked = await start('other');
+    expect(linked.code).toBe(1);
+    expect(linked.err).toContain(`PLAT-7 is worked on already, by ticket ${SPEC.key} of ${REPO}`);
+    expect(findTicket(at.store, { tracker: REPO, key: SPEC.key.replace('export-orders', 'other') })).toBeUndefined();
+    moveTicket(at.store, SPEC, 'spec', 'ended');
+    expect(await start('other')).toMatchObject({ code: 0 });
+  });
+
+  test('a repo whose project has no tracker, a text that is no key, and --ticket with another action', async () => {
+    const at = await specAt();
+    const none = await at.wozka('start', REPO, 'export-orders', '--ticket', 'PLAT-7');
+    expect(none.code).toBe(1);
+    expect(none.err).toContain('has no Jira tracker');
+    await nothingMade(at);
+    expect(await at.wozka('start', REPO, 'export-orders', '--ticket', 'seven')).toMatchObject({ code: 2 });
+    expect(await at.wozka('hand-off', 'export-orders', '--ticket', 'PLAT-7')).toMatchObject({ code: 2 });
+  });
+
+  test('without --ticket in a project that requires tickets: an issue is created and its key printed; control: without the requirement none is', async () => {
+    const at = await withJira(REQUIRED);
+    const { code, out } = await at.wozka('start', REPO, 'export-orders');
+    expect(code).toBe(0);
+    const made = at.jira.issues.find(({ key }) => key !== 'PLAT-7')!;
+    expect(made.summary).toBe('export-orders');
+    expect(out).toContain(`https://${SITE}/browse/${made.key}`);
+    expect(linkedIssueOf(at.store, SPEC)?.key).toBe(made.key);
+    writeConfig(at.layout.config, jiraConfig() + AUTHOR_LINES);
+    expect(await at.wozka('start', REPO, 'other')).toMatchObject({ code: 0 });
+    expect(at.jira.issues).toHaveLength(2);
+  });
+
+  test('a field is missing: named, nothing is made, and the same name can be used once it is corrected', async () => {
+    const at = await withJira(REQUIRED);
+    at.jira.projects.get('PLAT')!.types.find(({ name }) => name === 'Task')!.fields.push({ id: 'customfield_10011', name: 'Team', required: true, hasDefault: false });
+    const { code, err } = await at.wozka('start', REPO, 'export-orders');
+    expect(code).toBe(1);
+    expect(err).toContain('tickets.fields.customfield_10011');
+    await nothingMade(at);
+    writeConfig(at.layout.config, jiraConfig('    tickets: { required: true, type: Task, fields: { customfield_10011: Shop } }\n') + AUTHOR_LINES);
+    expect(await at.wozka('start', REPO, 'export-orders')).toMatchObject({ code: 0 });
+  });
+
+  test('no answer after Jira created it: the same command again finds the issue, and starts the spec with it', async () => {
+    const at = await withJira(REQUIRED);
+    at.jira.intercept = async (request, body) => {
+      if (request.method !== 'POST' || !new URL(request.url).pathname.endsWith('/issue')) return undefined;
+      const { fields } = JSON.parse(body) as { fields: { summary: string; description: unknown } };
+      at.jira.act.create({ project: 'PLAT', by: 'ana', summary: fields.summary, description: fields.description });
+      return new Response('nothing readable', { status: 502 });
+    };
+    const { code, err } = await at.wozka('start', REPO, 'export-orders');
+    expect(code).toBe(1);
+    expect(err).toContain('Run the same command again later');
+    expect(claimOf(at.store, SPEC)).toBeDefined();
+    expect(findWorktree(at.store, SPEC)).toBeUndefined();
+    at.jira.intercept = undefined;
+    expect(await at.wozka('start', REPO, 'export-orders')).toMatchObject({ code: 0 });
+    expect(at.jira.issues).toHaveLength(2);
+    expect(findWorktree(at.store, SPEC)?.state).toBe('ready');
+    // And then its name is in use, as that of any spec.
+    expect(await at.wozka('start', REPO, 'export-orders')).toMatchObject({ code: 1 });
   });
 });

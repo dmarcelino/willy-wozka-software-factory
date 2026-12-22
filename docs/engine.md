@@ -71,11 +71,14 @@ await engine.start({ event, workflow: 'bugfix', wish, prepare: worktree => prepa
 
 ```ts
 await engine.start({ event, workflow: 'triage', triage: { repo, prepare, answered } });
+// Among several repos, of which the triage chooses one:
+await engine.start({ event, workflow: 'triage', triage: { repos, prepare, answered } });
 ```
 
 The same order as any start up to the admission, with these differences:
 
 - No worktree and no sandbox for work are made. The ticket's triage sandbox is opened with `openTriage`, which checks the base branch's `.archon/` content first: unapproved content records the run as `refused` with `not-approved`, and no step runs. Archon runs with `--cwd` at the triage's copy of the base branch, which nothing in the sandbox can write to.
+- With several `repos`, the token of each is checked, the content of each has to be approved, and the triage's folder holds a copy of each. The run's workflows are then the factory's and yours alone: a repo's `.archon/` is approved for that repo, and the work may be for another (`test/jira-repos.test.ts`). `prepare` finds in `copies` which folder is which repo.
 - `prepare` gets the place of the triage, with the sandbox stopped: the copy (`folder`), `input`, `answer` and the folder of the run's workflows (`source`). It writes the input there. `answer` is empty by then. An agent reaches them as `../input/` and `../answer/` ([sandboxes.md](sandboxes.md#a-triage)).
 - When Archon's run succeeded, the triage sandbox is stopped, and then `answered` reads the answer. What it throws makes the run `failed` with that error. What it returns is written in the transaction that records the end, so a route and the run's end are written together or not at all.
 - A ticket never has a triage and a run for work at once: each takes its own lock and then checks the other's, and a start while either is active is refused with `active`.

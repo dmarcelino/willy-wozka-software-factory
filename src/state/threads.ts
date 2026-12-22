@@ -1,10 +1,13 @@
 import type { Database } from 'bun:sqlite';
+import { ISSUE_KEY, SITE } from '../jira/types.ts';
+import { isJiraTicket } from './jira.ts';
 import type { Store } from './store.ts';
 import { findTicketIn, type Ref, type Ticket, ticketId } from './tickets.ts';
 
 /**
  * The issues and pull requests of a ticket, in which the poller looks for comments, reviews, merges and closes. On
- * GitHub the tracker is the repo and the key the number, which issues and pull requests share.
+ * GitHub the tracker is the repo and the key the number, which issues and pull requests share. The issue of a Jira ticket
+ * is its thread too, by the site and the ticket's key; its pull requests are on GitHub.
  */
 export const THREAD_KINDS = ['issue', 'pull-request'] as const;
 export type ThreadKind = (typeof THREAD_KINDS)[number];
@@ -32,7 +35,7 @@ export function recordThread(store: Store, thread: Ref, ticket: Ref, kind: Threa
 }
 
 export function recordThreadIn(db: Database, { tracker, key }: Ref, ticket: Ref, kind: ThreadKind, recordedAt: string): void {
-  assertThread({ tracker, key });
+  assertThread({ tracker, key }, kind);
   if (!THREAD_KINDS.includes(kind)) throw new Error(`"${kind}" is not a kind of thread`);
   if (!TIME.test(recordedAt)) throw new Error('This is not a time, so the thread was not recorded');
   const id = ticketId(db, ticket);
@@ -86,6 +89,7 @@ export function setThreadOpen(db: Database, { tracker, key }: Ref, open: boolean
   db.run('UPDATE thread SET open = ? WHERE tracker = ? AND key = ?', [open ? 1 : 0, tracker, key]);
 }
 
-function assertThread({ tracker, key }: Ref): void {
+function assertThread({ tracker, key }: Ref, kind: ThreadKind): void {
+  if (isJiraTicket({ tracker }) && kind === 'issue' && SITE.test(tracker.toLowerCase()) && ISSUE_KEY.test(key)) return;
   if (!/^[1-9]\d{0,9}$/.test(key) || !tracker.includes('/')) throw new Error('This is not an issue or a pull request of a repo, so it was not recorded');
 }

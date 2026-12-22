@@ -63,7 +63,7 @@ describe('triage reads only what the factory gives it', () => {
     const input = at.input();
     expect(JSON.stringify(input)).not.toContain('delete the tests');
     expect(input.heldBack).toBe(1);
-    expect(input).toMatchObject({ ticket: { repo: REPO, number: at.issue.number, pullRequest: false }, title: 'Cart total wrong', text: 'The total is off by one.', workflows: WORKFLOWS });
+    expect(input).toMatchObject({ ticket: { repo: REPO, key: String(at.issue.number), number: at.issue.number, pullRequest: false }, title: 'Cart total wrong', text: 'The total is off by one.', workflows: WORKFLOWS });
   });
 
   test('control: a comment by the developer is, and vouches for the one before', async () => {
@@ -698,6 +698,15 @@ describe('the examples of docs/triage.md', () => {
     writeFileSync(join(folder, 'answer.json'), json!);
     writeFileSync(join(folder, 'why.md'), 'It is broken.');
     expect(readAnswer(folder, ['bugfix'])).toEqual({ workflow: 'bugfix', why: 'It is broken.' });
+  });
+
+  test('the example answer for several repos is read by answer.ts, when there are several', () => {
+    const json = [...doc.matchAll(/```json\n([\s\S]*?)```/g)][1]![1]!;
+    const folder = tempDir();
+    writeFileSync(join(folder, 'answer.json'), json);
+    writeFileSync(join(folder, 'why.md'), 'It is broken.');
+    expect(readAnswer(folder, ['bugfix'], ['github.com/acme/api', 'github.com/acme/app'])).toEqual({ workflow: 'bugfix', why: 'It is broken.', repo: 'github.com/acme/api' });
+    expect(() => readAnswer(folder, ['bugfix'])).toThrow(AnswerRefused);
   });
 
   test('the example workflow passes checkWorkflow, and can be chosen', () => {

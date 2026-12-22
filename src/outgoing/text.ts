@@ -1,3 +1,5 @@
+import type { AdfNode, JiraDocument } from '../jira/adf.ts';
+import { ISSUE_KEY } from '../jira/types.ts';
 import type { Ref } from '../state/tickets.ts';
 import { visible } from '../visible.ts';
 import { checkedRepo } from '../worktree/names.ts';
@@ -9,6 +11,8 @@ import { firstOf, isInline, type Part, partsOf, textPart } from './parts.ts';
 const TITLE_LIMIT = 200;
 /** GitHub does not say what it takes. Its known limit is 65,536 characters. */
 const TEXT_LIMIT = 60_000;
+/** Of the JSON of a document for Jira. The smaller of the two limits that Atlassian names is 32,000 characters. */
+const JIRA_LIMIT = 31_999;
 /** More than this of a text is not even read. */
 const READ_LIMIT = 1_000_000;
 const CUT = 'The text was longer than the factory posts, and was cut here.';
@@ -21,16 +25,28 @@ const APART = '\u200B';
  * A text that can be posted. Only the functions here make one, so a function that takes this type cannot be given
  * the text of an agent as it is.
  */
-export class Outgoing<Kind extends 'text' | 'title' | 'message' = 'text' | 'title' | 'message'> {
+export class Outgoing<Kind extends 'text' | 'title' | 'message' | 'jira' = 'text' | 'title' | 'message' | 'jira'> {
   /** Without a private part, any object with the same fields would do. */
   declare private readonly cleaned: true;
 
   private constructor(
     readonly kind: Kind,
+    /** For Jira the JSON of the document. */
     readonly text: string,
     /** Every form in which a secret could be in it: as it came, as a reader sees it, and as it is sent. */
-    readonly forms: readonly string[]
+    readonly forms: readonly string[],
+    /** Only for Jira: the document that `text` is the JSON of. Frozen, so that nobody can change what was cleaned. */
+    readonly document?: JiraDocument
   ) {}
+
+  /** A comment on a Jira issue, or the description of one, in Jira's document format. */
+  static jiraComment(text: string): Outgoing<'jira'> & { readonly document: JiraDocument } {
+    const { written, shown } = rewriteForJira(text);
+    const json = JSON.stringify(written);
+    // In JSON some characters are written in another way, and a secret can hold one.
+    const cleaned = new Outgoing('jira', json, [text, shown, sentTo(written.content), json], frozen(written));
+    return cleaned as typeof cleaned & { readonly document: JiraDocument };
+  }
 
   /** A comment. `repo` is where it is posted. */
   static comment(text: string, repo: string): Outgoing<'text'> {
@@ -40,11 +56,11 @@ export class Outgoing<Kind extends 'text' | 'title' | 'message' = 'text' | 'titl
 
   /**
    * The description of a pull request, with what the factory itself says below it. `spec` is the number of the ticket's
-   * spec pull request in the same repo, which it links.
+   * spec pull request in the same repo, which it links. `jiraKey` is the Jira issue that is linked to a ticket on GitHub.
    */
-  static pullRequest(text: string, repo: string, ticket: Ref, spec?: string | undefined): Outgoing<'text'> {
+  static pullRequest(text: string, repo: string, ticket: Ref, spec?: string | undefined, jiraKey?: string | undefined): Outgoing<'text'> {
     if (spec !== undefined && !/^[1-9]\d*$/.test(spec)) throw new Error(`"${spec}" is not the number of a pull request`);
-    const own = `\n\n---\n\n${MARK}\n\n${linkTo(ticket, repo)}${spec === undefined ? '' : `\n\nSpec: #${spec}`}`;
+    const own = `\n\n---\n\n${MARK}\n\n${linkTo(ticket, repo)}${ticket.tracker.includes('/') ? issueLine(jiraKey) : ''}${spec === undefined ? '' : `\n\nSpec: #${spec}`}`;
     const { written, shown } = rewrite(text, repo, TEXT_LIMIT - own.length);
     return new Outgoing('text', written + own, [text, shown, written]);
   }
@@ -52,11 +68,11 @@ export class Outgoing<Kind extends 'text' | 'title' | 'message' = 'text' | 'titl
   /**
    * The description of the code pull request of a developer's spec: below it the factory's mark and, for a spec pull
    * request, `Spec: #n`, which links it without closing it. No closing words: the ticket is no issue, and the agent's are
-   * broken as in every text.
+   * broken as in every text. `jiraKey` is the Jira issue that is linked to the work, when there is one.
    */
-  static developerPullRequest(text: string, repo: string, spec?: string | undefined): Outgoing<'text'> {
+  static developerPullRequest(text: string, repo: string, spec?: string | undefined, jiraKey?: string | undefined): Outgoing<'text'> {
     if (spec !== undefined && !/^[1-9]\d*$/.test(spec)) throw new Error(`"${spec}" is not the number of a pull request`);
-    const own = `\n\n---\n\n${MARK}${spec === undefined ? '' : `\n\nSpec: #${spec}`}`;
+    const own = `\n\n---\n\n${MARK}${issueLine(jiraKey)}${spec === undefined ? '' : `\n\nSpec: #${spec}`}`;
     const { written, shown } = rewrite(text, repo, TEXT_LIMIT - own.length);
     return new Outgoing('text', written + own, [text, shown, written]);
   }
@@ -81,14 +97,20 @@ export class Outgoing<Kind extends 'text' | 'title' | 'message' = 'text' | 'titl
     return new Outgoing('title', written, [text, line, written]);
   }
 
-  /** The message of a commit. It is no Markdown. The first line is the subject. */
-  static message(text: string): Outgoing<'message'> {
+  /**
+   * The message of a commit. It is no Markdown. The first line is the subject. `jiraKey` is the ticket's issue in Jira, which the
+   * last line names, whatever the agent wrote. A message without text stays empty, so that no commit is made with it.
+   */
+  static message(text: string, jiraKey?: string | undefined): Outgoing<'message'> {
+    const own = issueLine(jiraKey);
+    const limit = TEXT_LIMIT - own.length;
     const [first = '', ...rest] = readable(text.slice(0, READ_LIMIT)).trim().split('\n');
     const subject = Outgoing.title(first).text;
     const lines = [subject, '', ...rest.filter(line => !NAMES_SOMEBODY.test(line))].map(line => line.trimEnd());
     // All lines at once, because a closing word and its issue can be on two.
     let written = apart(lines.join('\n').replace(/\n{3,}/g, '\n\n').trim());
-    if (written.length > TEXT_LIMIT || text.length > READ_LIMIT) written = `${whole(written.slice(0, TEXT_LIMIT - CUT.length - 2)).trimEnd()}\n\n${CUT}`;
+    if (written.length > limit || text.length > READ_LIMIT) written = `${whole(written.slice(0, limit - CUT.length - 2)).trimEnd()}\n\n${CUT}`;
+    if (written !== '') written += own;
     return new Outgoing('message', written, [text, readable(text.slice(0, READ_LIMIT)), written]);
   }
 }
@@ -96,9 +118,19 @@ export class Outgoing<Kind extends 'text' | 'title' | 'message' = 'text' | 'titl
 /** Lines with which a commit names another author or somebody who agreed. */
 const NAMES_SOMEBODY = /^[\s>*-]*(?:[a-z]+(?:-[a-z]+)*-by|on-behalf-of)\s*:/i;
 
+/** Names an issue in Jira, which finds its key in commits and pull requests. */
+function issueLine(key: string | undefined): string {
+  if (key === undefined) return '';
+  if (!ISSUE_KEY.test(key)) throw new Error(`"${visible(key)}" is not the key of a Jira issue. Nothing was sent.`);
+  return `\n\nTicket: ${key}`;
+}
+
+/** Jira would not find a key with a `\` in it. A `_` between letters has no meaning in Markdown. */
+const keyOf = (key: string): string => (ISSUE_KEY.test(key) ? key : escaped(key));
+
 /** For an issue on GitHub, this closes it when the pull request is merged into the default branch. */
 function linkTo({ tracker, key }: Ref, repo: string): string {
-  if (!tracker.includes('/')) return `Ticket: ${escaped(key)}`;
+  if (!tracker.includes('/')) return `Ticket: ${keyOf(key)}`;
   const [, owner, name] = checkedRepo(tracker).split('/');
   if (!/^[1-9]\d*$/.test(key)) throw new Error(`"${key}" is not the number of an issue`);
   return `Closes ${tracker.toLowerCase() === repo.toLowerCase() ? '' : `${owner}/${name}`}#${key}`;
@@ -106,28 +138,42 @@ function linkTo({ tracker, key }: Ref, repo: string): string {
 
 /** Names the ticket without a closing word, so that merging the pull request closes nothing. */
 function forTicket({ tracker, key }: Ref, repo: string): string {
-  if (!tracker.includes('/')) return `For ticket ${escaped(key)}`;
+  if (!tracker.includes('/')) return `For ticket ${keyOf(key)}`;
   const [, owner, name] = checkedRepo(tracker).split('/');
   if (!/^[1-9]\d*$/.test(key)) throw new Error(`"${key}" is not the number of an issue`);
   return `For ${tracker.toLowerCase() === repo.toLowerCase() ? '' : `${owner}/${name}`}#${key}`;
 }
 
 function rewrite(text: string, repo: string, limit: number): { written: string; shown: string } {
-  const parts = withLinks(partsOf(text.slice(0, READ_LIMIT)));
   const writer = new Writer(checkedRepo(repo));
-  let result = writer.write(firstOf(parts, limit + 1));
-  if (text.length <= READ_LIMIT && result.written.length <= limit && sizeOf(parts) <= limit + 1) return result;
-  // The most of it that fits. Whatever is open at that point is closed, because it is written from its parts.
-  const room = limit - CUT.length - 4;
+  const { result, cut } = fitting(text, limit, limit - CUT.length - 4, parts => writer.write(parts), ({ written }) => written.length);
+  return cut ? { written: `${result.written}\n\n*${CUT}*`.trimStart(), shown: result.shown } : result;
+}
+
+function rewriteForJira(text: string): { written: JiraDocument; shown: string } {
+  const writer = new JiraWriter();
+  const note: AdfNode = { type: 'paragraph', content: [{ type: 'text', text: CUT, marks: [{ type: 'em' }] }] };
+  const { result, cut } = fitting(text, JIRA_LIMIT, JIRA_LIMIT - JSON.stringify(note).length - 1, parts => writer.write(parts), ({ written }) => JSON.stringify(written).length);
+  if (cut) result.written.content.push(note);
+  return result;
+}
+
+/**
+ * The text as `write` gives it when it is within the limit. Otherwise the most of it that is within `room`. Whatever is open at
+ * that point is closed, because it is written from its parts.
+ */
+function fitting<Result>(text: string, limit: number, room: number, write: (parts: readonly Part[]) => Result, lengthOf: (result: Result) => number): { result: Result; cut: boolean } {
+  const parts = withLinks(partsOf(text.slice(0, READ_LIMIT)));
+  let result = write(firstOf(parts, limit + 1));
+  if (text.length <= READ_LIMIT && lengthOf(result) <= limit && sizeOf(parts) <= limit + 1) return { result, cut: false };
   let [fits, tooMuch] = [0, limit + 2];
   while (tooMuch - fits > 1) {
     const size = Math.floor((fits + tooMuch) / 2);
-    const tried = writer.write(firstOf(parts, size));
-    if (tried.written.length <= room) [fits, result] = [size, tried];
+    const tried = write(firstOf(parts, size));
+    if (lengthOf(tried) <= room) [fits, result] = [size, tried];
     else tooMuch = size;
   }
-  if (fits === 0) result = { written: '', shown: '' };
-  return { written: `${result.written}\n\n*${CUT}*`.trimStart(), shown: result.shown };
+  return { result: fits === 0 ? write([]) : result, cut: true };
 }
 
 const sizeOf = (parts: readonly Part[]): number => parts.reduce((sum, { kind, text, parts }) => sum + (kind === 'text' ? Math.max(text.length, 1) : 1 + sizeOf(parts)), 0);
@@ -166,9 +212,42 @@ const ADDRESSES: readonly RegExp[] = [
   /skip-checks(?=\s*:)/gi,
 ];
 
-/** The places in a text where a word that other programs act on has to be broken. */
-function placesIn(text: string): number[] {
+/**
+ * The key of an issue in Jira up to its first digit, also in small letters. It is looked for from the start of a word only, since a
+ * long word would take minutes otherwise.
+ */
+const KEY = /(?<!\w)[\d_]*[a-z]\w+-\d/i;
+
+/** Where a line begins, and where the first key in it ends. */
+interface Keyed {
+  begin: number;
+  key: number;
+}
+
+/** `more` are places behind a key that is not in the text, such as one in the address of a link, in their order. */
+function keyedLines(text: string, more: readonly number[] = []): Keyed[] {
+  let [begin, next] = [0, 0];
+  return text.split('\n').map(line => {
+    const found = KEY.exec(line);
+    const keyed = { begin, key: found === null ? Infinity : begin + found.index + found[0].length };
+    for (; next < more.length && more[next]! <= begin + line.length; next++) keyed.key = Math.min(keyed.key, more[next]!);
+    begin += line.length + 1;
+    return keyed;
+  });
+}
+
+/**
+ * The places in a text where a word that other programs act on has to be broken. `lines` has the same length, with the line
+ * breaks that the text will have once it is written.
+ */
+function placesIn(text: string, lines = text, keyed = keyedLines(lines)): number[] {
   const places = ADDRESSES.flatMap(pattern => [...text.matchAll(pattern)].map(match => match.index + match[0].length));
+  // Smart Commits: Jira takes `PLAT-9 #done` in a commit for a command. A squash merge makes a commit of titles and descriptions.
+  let line = 0;
+  for (const { index } of lines.matchAll(/#(?=\p{L})/gu)) {
+    while (line + 1 < keyed.length && keyed[line + 1]!.begin <= index) line++;
+    if (keyed[line]!.key <= index) places.push(index + 1);
+  }
   return [...new Set(places)].sort((a, b) => a - b);
 }
 
@@ -274,35 +353,58 @@ function languageOf(part: Part): string {
 
 // --- Writing ---
 
-class Writer {
-  private shown = '';
-  private places: number[] = [];
+/** These are written on one line, whatever line breaks are in them. */
+const ONE_LINE: readonly Part['kind'][] = ['heading', 'tr', 'link', 'image', 'codespan'];
 
-  constructor(private readonly repo: string) {}
+/** Cleans the parts of a text before they are written. */
+class Cleaner {
+  /** All text behind each other. What other programs act on can be spread over several parts. */
+  protected shown = '';
+  /** The same, with a space for a line break that is none in the text as it is written. */
+  private lines = '';
+  /** Behind each link whose address holds a key of Jira. */
+  private keys: number[] = [];
+  protected keyed: Keyed[] = [];
+  protected places: number[] = [];
 
-  write(parts: readonly Part[]): { written: string; shown: string } {
-    this.shown = '';
-    const ready = parts.map(part => this.prepare(part));
-    this.places = placesIn(this.shown);
-    const addresses = [...this.addressesIn(parts)].join('\n');
-    return { written: this.blocks(ready).join('\n'), shown: `${this.shown}\n${addresses}` };
+  protected clean(parts: readonly Part[]): Part[] {
+    [this.shown, this.lines, this.keys] = ['', '', []];
+    const ready = parts.map(part => this.prepare(part, false));
+    this.keyed = keyedLines(this.lines, this.keys.sort((a, b) => a - b));
+    this.places = placesIn(this.shown, this.lines, this.keyed);
+    return ready;
   }
 
-  /** Cleans the characters, and lays all text behind each other. What other programs act on can be spread over several parts. */
-  private prepare(part: Part): Part {
+  /** What a reader can see, with the addresses as they came. */
+  protected seen(parts: readonly Part[]): string {
+    return `${this.shown}\n${[...this.addressesIn(parts)].join('\n')}`;
+  }
+
+  private add(text: string, oneLine: boolean): void {
+    this.shown += text;
+    this.lines += oneLine ? text.replaceAll('\n', ' ') : text;
+  }
+
+  private prepare(part: Part, oneLine: boolean): Part {
     const text = part.kind === 'text' ? readable(part.text) : '';
     const language = languageOf(part);
-    if (language !== '') this.shown += `${language}\n`;
+    if (language !== '') this.add(`${language}\n`, false);
     const ready: Part = { ...part, text, language, begin: this.shown.length };
-    this.shown += text;
-    ready.parts = part.parts.map(inner => this.prepare(inner));
+    const inOne = oneLine || ONE_LINE.includes(part.kind);
+    this.add(text, inOne);
+    ready.parts = part.parts.map(inner => this.prepare(inner, inOne));
     if (part.address !== undefined) {
       // The parser leaves this one in an address as it is written.
       ready.address = linkAddress(part.address.replaceAll('&amp;', '&'));
       // One that cannot be a link is a part of the text.
-      if (ready.address === undefined) ready.parts.push(this.prepare(textPart(` (${part.address})`)));
+      if (ready.address === undefined) ready.parts.push(this.prepare(textPart(` (${part.address})`), inOne));
+      else if (KEY.test(ready.address)) this.keys.push(this.lines.length);
+      ready.end = this.shown.length;
+      // The images in a link are written behind it, so also behind a key in the rest of it.
+      const images = part.kind === 'link' ? [...imagesIn(ready.parts)] : [];
+      if (images.length > 0 && [this.lines.slice(ready.begin), ready.address, ...images.map(({ address }) => address)].some(text => text !== undefined && KEY.test(text))) this.keys.push(ready.begin!);
     }
-    if (!isInline(part)) this.shown += '\n';
+    if (!isInline(part)) this.add('\n', oneLine);
     return ready;
   }
 
@@ -311,6 +413,17 @@ class Writer {
       if (address !== undefined) yield address;
       yield* this.addressesIn(inner);
     }
+  }
+}
+
+class Writer extends Cleaner {
+  constructor(private readonly repo: string) {
+    super();
+  }
+
+  write(parts: readonly Part[]): { written: string; shown: string } {
+    const ready = this.clean(parts);
+    return { written: this.blocks(ready).join('\n'), shown: this.seen(parts) };
   }
 
   /** The text of a part or of all in it, broken where it has to be. */
@@ -446,8 +559,21 @@ class Writer {
     const begin = part.begin ?? 0;
     const closes = AFTER_CLOSING.test(this.shown.slice(Math.max(0, begin - 100), begin)) || AFTER_CLOSING.test(part.parts.map(inner => this.plain(inner)).join('').slice(-100));
     // The page opens as before, but it is not the address of an issue for a program that looks for one.
-    const harmless = closes ? address.replace(ISSUE_ADDRESS, '$1%3$2') : address;
+    const notIssue = closes ? address.replace(ISSUE_ADDRESS, '$1%3$2') : address;
+    // Nor is the place in a page a command for Jira.
+    const harmless = this.isBehindKey(part) ? notIssue.replace(/#([a-z])/gi, (_, letter: string) => `#%${letter.charCodeAt(0).toString(16)}`) : notIssue;
     return `[${text || escaped(harmless)}](<${harmless.replaceAll('&', '&amp;')}>)${images}`;
+  }
+
+  /** Whether the key of an issue in Jira is before the end of a link, on the same line or in its address. */
+  private isBehindKey({ end = 0 }: Part): boolean {
+    let [low, high] = [0, this.keyed.length];
+    while (high - low > 1) {
+      const middle = (low + high) >> 1;
+      if (this.keyed[middle]!.begin <= end) low = middle;
+      else high = middle;
+    }
+    return (this.keyed[low]?.key ?? Infinity) <= end;
   }
 
   private image(part: Part, where: { inTable?: boolean }): string {
@@ -513,4 +639,226 @@ function codeSpan(text: string, inTable: boolean): string {
   const fence = '`'.repeat(longestRun(line) + 1);
   const gap = /^[` ]|[` ]$/.test(line) ? ' ' : '';
   return `${fence}${gap}${inTable ? line.replaceAll('|', '\\|') : line}${gap}${fence}`;
+}
+
+// --- Writing for Jira ---
+
+/** Deeper lists are written as text. Jira's editor makes no deeper ones; whether Jira takes them is not known. */
+const DEEPEST_LIST = 6;
+
+/** A piece of a line. All of it becomes a text node, and `marks` and `href` its only marks. */
+interface Run {
+  text: string;
+  marks: readonly string[];
+  href?: string | undefined;
+}
+
+const MARKS = { strong: 'strong', emphasis: 'em', strikethrough: 'strike' } as const;
+
+/** Where a block is written. Jira takes only some kinds of blocks in a quote and in an item of a list. */
+type Place = 'top' | 'quote' | 'item';
+
+/**
+ * Builds a document for Jira. The nodes it can hold are the ones that are written out here: doc, paragraph, heading, bulletList,
+ * orderedList, listItem, blockquote, codeBlock, table, tableRow, tableHeader, tableCell, rule, hardBreak and text, with the marks
+ * strong, em, strike, code and link. A mention, a card, a picture or a file is a node of its own in Jira, and none is ever made,
+ * so what an agent wrote for one is the text of a text node. A link is a mark on text and no card, also alone on its line.
+ */
+class JiraWriter extends Cleaner {
+  write(parts: readonly Part[]): { written: JiraDocument; shown: string } {
+    const ready = this.clean(parts);
+    return { written: { version: 1, type: 'doc', content: this.blocks(ready, 'top', 0) }, shown: this.seen(parts) };
+  }
+
+  private blocks(parts: readonly Part[], place: Place, depth: number): AdfNode[] {
+    const blocks: AdfNode[] = [];
+    let loose: Part[] = [];
+    const flush = () => {
+      for (const block of this.paragraph(this.runs(loose))) blocks.push(block);
+      loose = [];
+    };
+    for (const part of parts) {
+      if (isInline(part)) {
+        loose.push(part);
+        continue;
+      }
+      flush();
+      for (const block of this.block(part, place, depth)) blocks.push(block);
+    }
+    flush();
+    return blocks;
+  }
+
+  private block(part: Part, place: Place, depth: number): AdfNode[] {
+    switch (part.kind) {
+      case 'heading': {
+        if (place !== 'top') return this.paragraph(this.runs(part.parts, ['strong']));
+        const content = nodesOf(this.runs(part.parts), true);
+        return content.length === 0 ? [] : [{ type: 'heading', attrs: { level: Math.min(6, Math.max(1, part.level ?? 1)) }, content }];
+      }
+      case 'blockquote': {
+        const content = this.blocks(part.parts, place === 'top' ? 'quote' : place, depth);
+        return place !== 'top' || content.length === 0 ? content : [{ type: 'blockquote', content }];
+      }
+      case 'code': {
+        const text = textIn(part).replace(/\n$/, '');
+        return text === '' ? [] : [{ type: 'codeBlock', ...(part.language && { attrs: { language: part.language } }), content: [{ type: 'text', text }] }];
+      }
+      case 'hr':
+        return place === 'top' ? [{ type: 'rule' }] : [];
+      case 'list':
+        return this.list(part, depth);
+      case 'listItem':
+        return this.list({ kind: 'list', text: '', parts: [part] }, depth);
+      case 'table':
+        return this.table(part, place);
+      default:
+        return this.paragraph(this.runs(part.parts));
+    }
+  }
+
+  private paragraph(runs: readonly Run[]): AdfNode[] {
+    const content = nodesOf(runs, false);
+    return content.length === 0 ? [] : [{ type: 'paragraph', content }];
+  }
+
+  private list(list: Part, depth: number): AdfNode[] {
+    const start = list.start ?? 1;
+    const flat = depth >= DEEPEST_LIST;
+    const items = list.parts.map((item, i) => {
+      const box = item.checked === undefined ? '' : `[${item.checked ? 'x' : ' '}] `;
+      const sign = flat ? (list.ordered ? `${start + i}. ` : '- ') : '';
+      return startingWith(sign + box, this.blocks(item.parts, 'item', depth + 1));
+    });
+    if (flat || items.length === 0) return items.flat();
+    const content = items.map(content => ({ type: 'listItem', content }));
+    return [list.ordered ? { type: 'orderedList', attrs: { order: start }, content } : { type: 'bulletList', content }];
+  }
+
+  private table(table: Part, place: Place): AdfNode[] {
+    const rows = [...rowsIn(table)];
+    if (place !== 'top') {
+      return rows.flatMap(({ parts }) => this.paragraph(parts.flatMap((cell, i) => [...(i > 0 ? [{ text: ' | ', marks: [] }] : []), ...oneLined(this.runs(cell.parts))])));
+    }
+    const width = rows.reduce((widest, { parts }) => Math.max(widest, parts.length), 0);
+    if (width === 0) return [];
+    const cell = (part: Part | undefined, first: boolean): AdfNode => ({
+      type: first ? 'tableHeader' : 'tableCell', content: [{ type: 'paragraph', content: part === undefined ? [] : nodesOf(this.runs(part.parts), true) }],
+    });
+    return [{ type: 'table', content: rows.map(({ parts }, row) => ({ type: 'tableRow', content: Array.from({ length: width }, (_, i) => cell(parts[i], row === 0)) })) }];
+  }
+
+  private runs(parts: readonly Part[], marks: readonly string[] = [], href?: string, runs: Run[] = []): Run[] {
+    for (const part of parts) {
+      switch (part.kind) {
+        case 'text':
+          runs.push({ text: part.text, marks, href });
+          break;
+        case 'strong':
+        case 'emphasis':
+        case 'strikethrough':
+          this.runs(part.parts, marks.includes(MARKS[part.kind]) ? marks : [...marks, MARKS[part.kind]], href, runs);
+          break;
+        case 'codespan':
+          // Jira takes no other mark beside this one, except a link.
+          runs.push({ text: inOneLine(textIn(part)), marks: ['code'], href });
+          break;
+        case 'link':
+        case 'image':
+          if (href === undefined && part.address !== undefined) this.link(part, part.address, marks, runs);
+          else this.runs(part.parts, marks, href, runs);
+          break;
+        default:
+          this.runs(part.parts, marks, href, runs);
+      }
+    }
+    return runs;
+  }
+
+  /** The text of a link, and its address when the text is another: Jira shows where a link leads only when somebody points at it. */
+  private link(part: Part, address: string, marks: readonly string[], runs: Run[]): void {
+    const inner = this.runs(part.kind === 'image' && part.parts.length === 0 ? [textPart('image')] : part.parts, marks, address);
+    const text = inner.map(({ text }) => text).join('').trim();
+    for (const run of inner) runs.push(run);
+    if (text === '') runs.push({ text: address, marks, href: address });
+    else if (!saysAddress(text, address)) runs.push({ text: ` (${address})`, marks, href: address });
+    // A picture in the link is a link of its own behind it.
+    for (const image of imagesIn(part.kind === 'image' ? [] : part.parts)) {
+      if (image.address === undefined) continue;
+      runs.push({ text: ' (', marks });
+      this.link(image, image.address, marks, runs);
+      runs.push({ text: ')', marks });
+    }
+  }
+}
+
+/** Whether a reader sees from the text where the link leads. A letter of another alphabet can look like one of an address. */
+const saysAddress = (text: string, address: string): boolean => /^[!-~]+$/.test(text) && linkAddress(text) === address;
+
+const oneLined = (runs: readonly Run[]): Run[] => runs.map(run => ({ ...run, text: inOneLine(run.text) }));
+
+/** The blocks of an item. Its first has to be a paragraph. */
+function startingWith(sign: string, blocks: AdfNode[]): AdfNode[] {
+  const [first, ...rest] = blocks;
+  if (first?.type !== 'paragraph') return [{ type: 'paragraph', content: sign === '' ? [] : [{ type: 'text', text: sign.trimEnd() }] }, ...blocks];
+  return sign === '' ? blocks : [{ type: 'paragraph', content: [{ type: 'text', text: sign }, ...(first.content ?? [])] }, ...rest];
+}
+
+/** Text nodes for the lines of a paragraph. Jira refuses an empty one. A line break is a node of its own, or a space in one line. */
+function nodesOf(runs: readonly Run[], oneLine: boolean): AdfNode[] {
+  const lines: Run[][] = [[]];
+  for (const run of runs) {
+    for (const [i, text] of run.text.split('\n').entries()) {
+      if (i > 0) lines.push([]);
+      if (text !== '') lines.at(-1)!.push({ ...run, text });
+    }
+  }
+  const nodes: AdfNode[] = [];
+  for (const line of lines) {
+    const joined = trimmed(line);
+    if (joined.length === 0) continue;
+    if (nodes.length > 0) nodes.push(oneLine ? { type: 'text', text: ' ' } : { type: 'hardBreak' });
+    for (const { text, marks, href } of joined) {
+      const all = [...marks.map(type => ({ type })), ...(href === undefined ? [] : [{ type: 'link', attrs: { href } }])];
+      nodes.push({ type: 'text', text, ...(all.length > 0 && { marks: all }) });
+    }
+  }
+  return nodes;
+}
+
+/** A line without white space around it, and with neighbours of the same kind as one. */
+function trimmed(line: readonly Run[]): Run[] {
+  let [from, to] = [0, line.length];
+  while (from < to && line[from]!.text.trim() === '') from++;
+  while (to > from && line[to - 1]!.text.trim() === '') to--;
+  const joined: Run[] = [];
+  for (const run of line.slice(from, to)) {
+    const last = joined.at(-1);
+    if (last !== undefined && last.href === run.href && last.marks.join() === run.marks.join()) last.text += run.text;
+    else joined.push({ ...run });
+  }
+  if (joined.length > 0) {
+    joined[0]!.text = joined[0]!.text.trimStart();
+    joined.at(-1)!.text = joined.at(-1)!.text.trimEnd();
+  }
+  return joined;
+}
+
+function frozen<Value>(value: Value): Value {
+  if (typeof value === 'object' && value !== null) Object.values(Object.freeze(value)).forEach(frozen);
+  return value;
+}
+
+/** Every text and address in a document, as Jira gets it. */
+function sentTo(nodes: readonly AdfNode[]): string {
+  let text = '';
+  const addresses: unknown[] = [];
+  const read = (node: AdfNode) => {
+    text += node.text ?? '';
+    for (const { attrs } of node.marks ?? []) if (attrs !== undefined) addresses.push(attrs['href']);
+    node.content?.forEach(read);
+    if (node.type !== 'text') text += '\n';
+  };
+  nodes.forEach(read);
+  return [text, ...addresses].join('\n');
 }

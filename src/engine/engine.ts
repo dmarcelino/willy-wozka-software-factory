@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { TicketWish, Triage } from '../sandbox/ticket-sandbox.ts';
+import type { TicketWish, Triage, TriageWish } from '../sandbox/ticket-sandbox.ts';
 import type { Paused } from '../state/breaker.ts';
 import type { RecordedEvent } from '../state/events.ts';
 import type { RunRecord } from '../state/runs.ts';
@@ -39,16 +39,18 @@ export interface WorkRequest extends Request {
   triage?: undefined;
 }
 
-/** Where a triage run is: its copy of the base branch, its input and answer folders, and the folder of its workflows. */
+/** Where a triage run is: its copy of the base branch, or the folder with a copy per repo, its input and answer folders, and the folder of its workflows. */
 export interface TriagePlace extends Triage {
   source: string;
 }
 
-/** A triage, in the ticket's triage sandbox: design of triage-and-routing, decision 4. */
+/**
+ * A triage, in the ticket's triage sandbox: design of triage-and-routing, decision 4. With several `repos`, it reads a
+ * copy of each, and its run has only the workflows of the factory and of the developer: none of a repo's `.archon/`,
+ * since it is not known yet which repo the work is for.
+ */
 export interface TriageRequest extends Request {
-  triage: {
-    repo: string;
-    base?: string | undefined;
+  triage: TriageWish & {
     /** Writes the input, while the triage sandbox is stopped. */
     prepare?: ((place: TriagePlace) => void | Promise<void>) | undefined;
     /**

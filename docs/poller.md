@@ -1,12 +1,12 @@
 # Poller
 
-`wozka watch` listens to GitHub and records what it finds as events in the [state store](state.md). It is the only source of events: nothing else in the factory reads GitHub for work. It only reads; the writes are the [host steps](github.md). After each pass it starts the runs that the new events call for: [Runs](#runs).
+`wozka watch` listens to GitHub, and to the Jira projects that the configuration names, and records what it finds as events in the [state store](state.md). It is the only source of events: nothing else in the factory reads GitHub or Jira for work. It only reads; the writes are the [host steps](github.md). After each pass it starts the runs that the new events call for: [Runs](#runs).
 
-The code is in `src/poller/`: `rules.ts` decides, `read.ts` reads one repo once, `thread.ts` keeps the vouched thread, `watch.ts` is the loop. The repos, the labels and the people come from the machine configuration: [configuration.md](configuration.md).
+The code is in `src/poller/`: `rules.ts` decides, `read.ts` reads one repo once, `thread.ts` keeps the vouched thread, `watch.ts` is the loop. The same three for a Jira project are in `src/poller/jira/`: [Jira](#jira). The repos, the labels and the people come from the machine configuration: [configuration.md](configuration.md).
 
 ## Running it
 
-`wozka watch` runs in the foreground, in a terminal, until Ctrl-C. It does not start itself again and installs no service. `--once` reads each repo once, starts no run, and ends, and `--json` (only with `--once`) prints that pass's events as one JSON document.
+`wozka watch` runs in the foreground, in a terminal, until Ctrl-C. It does not start itself again and installs no service. `--once` reads each repo and each Jira project once, starts no run, and ends, and `--json` (only with `--once`) prints that pass's events as one JSON document.
 
 At its start it:
 
@@ -14,15 +14,16 @@ At its start it:
 2. reads the machine configuration, and stops on an error in it;
 3. checks each repo's token as the host steps do, and asks GitHub whose it is. A repo whose token is missing or refused is not watched, and named with what to do. The factory works for one GitHub account: a repo whose token belongs to another account than the repos before it is not watched either;
 4. looks up each login on the projects' lists. A login GitHub does not know stops the start, before anything is read;
-5. runs the sweeper of the sandboxes once, and prints what it removed and what it could not.
+5. does the same for each Jira site and project: [The start with Jira](#the-start-with-jira);
+6. runs the sweeper of the sandboxes once, and prints what it removed and what it could not.
 
-Then it reads every repo, every 30 seconds unless the configuration names another interval of at least 10. The interval counts from the start of a pass. A list for which GitHub asks for a longer interval (`x-poll-interval`) is read no more often than that, and a repo for which GitHub says to wait (403 or 429 with a time) is skipped until then.
+Then it reads every repo, every 30 seconds unless the configuration names another interval of at least 10. After the repos it reads the Jira projects. The interval counts from the start of a pass. A list for which GitHub asks for a longer interval (`x-poll-interval`) is read no more often than that, and a repo for which GitHub says to wait (403 or 429 with a time) is skipped until then.
 
-A failed call ends that repo's pass: the error names the repo, what was recorded stays, and the next pass reads from where reading stopped. Only a damaged or newer state store, or another error that is not GitHub's, ends the watcher, with code 1. Ctrl-C stops the call in progress; what was recorded stays, and the code is 0.
+A failed call ends that repo's pass: the error names the repo, what was recorded stays, and the next pass reads from where reading stopped. Only a damaged or newer state store, or another error that is neither GitHub's nor Jira's, ends the watcher, with code 1. Ctrl-C stops the call in progress; what was recorded stays, and the code is 0.
 
 Standard output gets one line per recorded event, standard error one per ignored or held-back action and per problem. A line names the repo, the issue or pull request, what happened and the login of who did it, never the text of a comment or ticket.
 
-A ticket of a watched repo that the [circuit breaker](#the-circuit-breaker) paused is named on standard error after the pass that sees it: whether runs or comments went over a limit, and the command that ends the pause. Once per pause while `wozka watch` runs; a pause from before its start is named at its first pass (`test/watch.test.ts`, "a paused ticket is named").
+A ticket of a watched repo or Jira project that the [circuit breaker](#the-circuit-breaker) paused is named on standard error after the pass that sees it: whether runs or comments went over a limit, and the command that ends the pause. Once per pause while `wozka watch` runs; a pause from before its start is named at its first pass (`test/watch.test.ts`, "a paused ticket is named").
 
 ## Runs
 
@@ -47,6 +48,7 @@ After each pass, `src/dispatch/dispatch.ts` turns the new events into runs, thro
 | `spec-approval`, its latest run not a `spec-fix` and failed, reached its time limit, or was refused | comments | the workflow of that run, again, for the newest comment: a `story-build` that failed before it moved the ticket starts again, not a revision |
 | `spec-approval` | approvals, reviews and comments | the newest, by GitHub's time, decides: a valid approval starts the workflow named with the spec pull request (`story-build`); an approval for an earlier version of the spec is told on the spec pull request; a review or comment starts `spec-fix`. The others are done with it ([stories.md](stories.md#how-to-approve)) |
 | `spec-approval`, its latest run a `spec-fix` that failed, and its notice could not be posted | none needed | the notice on the spec pull request, tried again at each pass |
+| `spec-approval` or `review`, a ticket in Jira that started over in another repo | comments, reviews and approvals on its pull requests in the repo before | nothing; they are done, and `wozka watch` says so: what a run reads has only the pull requests of the repo the work is in now |
 | `review` | approvals | nothing; they are done |
 | `review` | reviews or comments | a run of `review-fix` for the newest; it answers the others too ([review.md](review.md)) |
 | `review`, its latest run a `review-fix` that failed, and its notice could not be posted | none needed | the notice on the pull request, tried again at each pass |
@@ -83,6 +85,10 @@ A developer's spec, from a spec pull request once its build started, or from the
 | `spec` or `build`, its latest build failed | a new `handed-over` event (terminal), or comments (spec pull request) | `story-build` again, in the same worktree |
 
 Its comments go on the spec pull request until the code pull request exists. A spec from the terminal has no thread on GitHub before that: a failed build is said in `wozka watch`, with the command that starts it again. The tests are in `test/developer-spec.test.ts`, in `test/dispatch-events.test.ts`, "a developer's spec" and "a spec from the terminal", and in `test/ticket-close.test.ts`, "a developer's spec ends without a start over".
+
+A ticket in Jira has the rows of an issue, with its comments and closes read in Jira, and its reviews, approvals and merges on GitHub. Its line names the site and the key: `acme.atlassian.net PLAT-7: bugfix started (run 2)`. When the project requires tickets ([jira.md](jira.md)), a developer's spec and a pull request that a run may change get an issue in Jira first. While that is not possible, nothing starts for them, `wozka watch` says why once, and the factory tries again at each pass.
+
+**No run starts on an old record.** An event can be known before the text around it is, as when Jira gives the comment and GitHub then gives no answer for the pull request. The ticket then waits, `wozka watch` says so once, its events stay new, and the first pass that reads all of it starts the run (`test/jira-dispatch.test.ts`, "a comment in Jira while GitHub gives no answer").
 
 Every run for work first gets the ticket in `.wozka/in/ticket.json` of its worktree ([workflows.md](workflows.md#what-the-agent-reads)).
 
@@ -210,6 +216,68 @@ The next action of someone who can start work vouches for the thread as it then 
 ### The gap of the first record
 
 GitHub's REST API does not say who changed an issue's text or when. The first record, at the trigger, takes the title and text as read just after it, and says so in `textNote`: a change between the trigger and that reading cannot be seen ("the first record takes the text as read"). Later records see that the issue changed after the action, though not by whom, and keep the text from before.
+
+## Jira
+
+A project with a `tracker` has its tickets in Jira ([jira.md](jira.md)), and its repos are still read on GitHub: a ticket's pull requests are there, and an issue on GitHub can be a ticket too. What is above holds for a Jira ticket, with the differences here. The rules are in `src/poller/jira/rules.ts`, tested on plain data in `test/jira-poller-rules.test.ts`, and a pass in `test/jira-poller.test.ts`. All tests are against a stand-in for Jira; nothing was tried against a real site.
+
+### The start with Jira
+
+For each site, `wozka watch` checks the token and asks whose it is. For each project it looks for the project, finds the account of each listed person, and says what Jira does not tell ([configuration.md](configuration.md#people-in-jira)). The tests are in `test/jira-watch.test.ts`.
+
+- A site whose token is missing or refused, or that does not answer, is named. Its projects are not read until the next start; their repos are.
+- So is a project that Jira does not show to your account, and one none of whose repos can be read.
+- A listed person whom Jira does not know stops the start. An address counts only when Jira shows it on exactly one active account ("escape: a display name that looks like the address stops the start").
+
+A failed call ends the pass over that project, and names the site and the project. When Jira says to wait, all projects of that site wait. GitHub is read as before.
+
+### What is read in Jira
+
+| What | How |
+|---|---|
+| New triggers | A search for the issues of the project with the trigger label that changed since reading stopped, plus 10 minutes, because Jira's search can be behind. The time is given in minutes back from now, so that no time zone matters. Up to 10 pages; when there are more, the next pass reads on |
+| The factory's open tickets | A search by the ids of their issues, 50 at a time, for which Jira is asked to be current |
+| An issue, its history and its comments | Each from its own list, to its end, by the id of the issue. Only for an issue that the search shows as changed |
+
+Where reading stopped is kept by Jira's clock, not by this machine's. It moves on only after everything that was found is handled: whoever stops the watcher in between loses nothing, and each event has a key of Jira's ids, so none is recorded twice ("nothing in Jira is missed"). The first pass over a project only sets where reading starts.
+
+A ticket keeps its name when its issue moves to another project, and goes on. An issue that Jira does not show any more is named once and ends nothing; it is looked for again about every 10 minutes ("a ticket follows its issue").
+
+When one issue cannot be read, the others are, and the error comes at the end of the pass. After three in a row for which Jira gives no answer, the pass ends. A refusal by Jira or a problem on GitHub does not count for that ("issues that cannot be read"). When GitHub asks to wait while the record of a ticket is taken, that repo waits, and Jira is read on (`test/jira-watch.test.ts`, "GitHub asks to wait only once the record").
+
+### The rules in Jira
+
+| Rule | Tests in `test/jira-poller.test.ts` |
+|---|---|
+| **Trigger**: as on GitHub, by who added the label and who assigned the issue last, as the issue's history says. For what the issue was created with, its creator counts. When the history does not fit the issue, nothing starts, and this is said. An app never starts work, so neither does a rule of Jira's automation that runs as an app | "a Jira issue is triggered as a GitHub issue is" |
+| **A linked issue**: the trigger on an issue that is [linked to other work](jira.md#required-tickets) starts nothing while that work is open, nor afterwards when it was set before the end. This is said once | "an issue that is linked to other work" |
+| **Comments** of people who can start work are events, those of apps are ignored, edits are none, others are held back | "comments on a Jira ticket" |
+| **Answers**: while the ticket is in `questions`, a comment of someone who can edit the issue, or who is in a role that `inform` names, is an event too. A customer of a service desk never counts. When Jira does not tell who can edit, the comment is held back; when it gives no answer, the comment is read again in the next pass | "answers of people who can inform" |
+| **No approval**: `approved` in Jira is a comment. A spec is approved on its pull request | "escape: nothing is approved in Jira" |
+| **Restricted comments**, for a role, a group or the agents of a service desk, are left out: not read, not recorded, only named by their id | "restricted comments are not read" |
+| **A close**: the issue is moved to a status of Jira's category "Done", whatever its name, by anyone. Moved there and back between two passes is a close too, as on GitHub | "a done issue is a closed ticket" |
+
+The history names a status by its id. For the status the issue is in now, the issue gives the category; for another one Jira is asked. So the category is the one the status has when the factory reads it. A status that was deleted meanwhile counts as no close, and is named.
+
+The factory's own comments are recognised as on GitHub, but only from the developer's account. While it is not known whether a comment is the factory's, the issue counts as not read to its end: once the announcement is confirmed or withdrawn, a comment that was not the factory's becomes an event ("the factory's own comments").
+
+### The record of a Jira ticket
+
+The same `thread.json`, of `version` 2, taken by the pass over Jira, which reads the ticket's pull requests on GitHub too. People and comments of Jira are in it by Jira's ids, as text, and people by their display name. It also has the issue's `type` and `components`. The tests are in `test/jira-thread.test.ts`.
+
+Jira tells who changed what and when, so the record is more exact than on GitHub:
+
+- **Summary, description, type and components** are as they were at the last action of someone who can start work. A change by such a person counts at once; one by someone else waits for the next action. For a description changed before the first record, the older text is that of Jira's history, in its plain form, and `textNote` says so.
+- **A comment that was changed** after the last action is judged by who changed it last, also when it is the developer's comment.
+- **An answer of someone who can inform** vouches for that person's own comments until then, and for the summary and description when every change since was by them or by someone who can start work. Everybody else's text stays held back, and labels, type and components stay as they were.
+
+When GitHub or Jira gives no answer while the record is taken, the events stay recorded and the next pass takes it.
+
+### Limits in Jira
+
+- **The time in between.** A change of the description and the developer's next comment can cross: what they saw when they wrote is not known. Their comment vouches for what was there before it.
+- **The search can be behind by more than 10 minutes.** A trigger that shows up later than that is missed when the watcher ran on meanwhile. Adding the label again triggers the issue.
+- **A category that Jira adds later** counts as "Done".
 
 ## The circuit breaker
 

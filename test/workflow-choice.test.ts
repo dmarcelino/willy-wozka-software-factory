@@ -1,6 +1,8 @@
 // The choice of a workflow (spec workflow-choice), on plain data. End to end, against the stand-in GitHub: triage.test.ts.
 import { describe, expect, test } from 'bun:test';
-import { type ChoiceInput, choose, decide } from '../src/triage/choice.ts';
+import type { TriageRule } from '../src/config/machine.ts';
+import { type ChoiceInput, choose, decide, repoOfRules } from '../src/triage/choice.ts';
+import { chosenComment } from '../src/triage/notices.ts';
 
 const LISTED = ['bugfix', 'story', 'trivial'];
 /** The developer, or a person on the project's `people`, added it. */
@@ -16,10 +18,10 @@ describe('the layers of the choice', () => {
 
   test('a rule, when no forcing label is there, wins over triage\'s pick', () => {
     const rules = [{ label: 'bug', workflow: 'bugfix' }];
-    expect(choose(input({ labels: by('bug'), rules, picked: 'trivial' }))).toEqual({ workflow: 'bugfix', by: 'rule', label: 'bug' });
+    expect(choose(input({ labels: by('bug'), rules, picked: 'trivial' }))).toEqual({ workflow: 'bugfix', by: 'rule', label: 'bug', property: 'label' });
     // The first rule whose label is there, and a label compared without regard to case, as GitHub does.
     const two = [{ label: 'docs', workflow: 'trivial' }, { label: 'Bug', workflow: 'bugfix' }];
-    expect(choose(input({ labels: by('bug', 'docs'), rules: two }))).toEqual({ workflow: 'trivial', by: 'rule', label: 'docs' });
+    expect(choose(input({ labels: by('bug', 'docs'), rules: two }))).toEqual({ workflow: 'trivial', by: 'rule', label: 'docs', property: 'label' });
   });
 
   test('a forcing label wins over a rule', () => {
@@ -85,5 +87,99 @@ describe('only labels added by someone who can start work count', () => {
 
   test('a forcing label by someone else beside one by the developer is no second label', () => {
     expect(choose(input({ labels: [...by('wozka:bugfix'), ...byOther('wozka:story')] }))).toMatchObject({ workflow: 'bugfix', by: 'label' });
+  });
+});
+
+describe('rules on issue types and components', () => {
+  const onType: TriageRule[] = [{ jiraType: 'Bug', workflow: 'bugfix' }];
+  const onComponent: TriageRule[] = [{ component: 'Docs', workflow: 'trivial' }];
+  /** What the comment on the ticket says about the choice. */
+  const told = (more: Partial<ChoiceInput>) => {
+    const choice = choose(input(more));
+    if ('failed' in choice) throw new Error('It failed');
+    return chosenComment(choice.workflow, choice.by, choice);
+  };
+
+  test('a rule on an issue type: chosen, and the comment says that the issue type chose it', () => {
+    expect(choose(input({ type: 'Bug', rules: onType, picked: 'story' }))).toEqual({ workflow: 'bugfix', by: 'rule', label: 'Bug', property: 'jira_type' });
+    expect(told({ type: 'Bug', rules: onType })).toBe("The factory starts on this ticket with the workflow `bugfix`, because the project's rule for the issue type `Bug` chooses it.");
+    expect(told({ components: ['Docs'], rules: onComponent })).toContain("because the project's rule for the component `Docs` chooses it.");
+    // A label's text is as before.
+    expect(told({ labels: by('bug'), rules: [{ label: 'bug', workflow: 'bugfix' }] })).toContain("because the project's rule for the label `bug` chooses it.");
+  });
+
+  test('names are compared without regard to case, and as a whole', () => {
+    expect(decide(input({ type: 'bug', rules: onType }))).toMatchObject({ workflow: 'bugfix' });
+    expect(decide(input({ components: ['Shop', 'DOCS'], rules: onComponent }))).toMatchObject({ workflow: 'trivial', property: 'component' });
+    expect(decide(input({ type: 'Bug report', components: ['Documents'], rules: [...onType, ...onComponent] }))).toBeUndefined();
+  });
+
+  test('a forcing label wins over a rule on a type, and the first rule wins', () => {
+    expect(choose(input({ labels: by('wozka:story'), type: 'Bug', rules: onType }))).toEqual({ workflow: 'story', by: 'label', label: 'wozka:story' });
+    expect(choose(input({ type: 'Bug', components: ['Docs'], rules: [...onComponent, ...onType] }))).toMatchObject({ workflow: 'trivial' });
+  });
+
+  test('a label is no issue type and no component', () => {
+    expect(decide(input({ labels: by('Bug', 'Docs'), rules: [...onType, ...onComponent] }))).toBeUndefined();
+    expect(decide(input({ type: 'bug', components: ['bug'], rules: [{ label: 'bug', workflow: 'bugfix' }] }))).toBeUndefined();
+  });
+
+  test('a rule on a type that names a workflow which cannot be chosen fails, with what chose it', () => {
+    expect(choose(input({ type: 'Bug', rules: [{ jiraType: 'Bug', workflow: 'gone' }] }))).toEqual({ failed: 'not-listed', workflow: 'gone', by: 'rule', label: 'Bug', property: 'jira_type', listed: LISTED });
+  });
+
+  test('escape: a type set by someone else after the trigger', () => {
+    // The issue is a "Task" in Jira now. The record holds the type as someone who can start work vouched for it.
+    const issue = { type: 'Task' };
+    const rules: TriageRule[] = [{ jiraType: 'Task', workflow: 'trivial' }];
+    const changedAfter = { type: 'Story' };
+    expect(choose(input({ ...changedAfter, rules, picked: 'story' }))).toEqual({ workflow: 'story', by: 'triage' });
+    // Control: the issue as it is now, without the record, would get the other workflow. So does one that was a "Task" at the trigger.
+    expect(choose(input({ ...issue, rules, picked: 'story' }))).toMatchObject({ workflow: 'trivial', by: 'rule' });
+  });
+
+  test('a GitHub issue of the same project: a rule on a component does not apply, and one on a label does', () => {
+    const rules: TriageRule[] = [...onType, ...onComponent, { label: 'bug', workflow: 'bugfix' }];
+    expect(choose(input({ labels: by('bug'), rules }))).toEqual({ workflow: 'bugfix', by: 'rule', label: 'bug', property: 'label' });
+    expect(choose(input({ labels: by('ui'), rules }))).toEqual({ workflow: 'story', by: 'default' });
+  });
+
+  test('escape: a forcing label in Jira by someone else', () => {
+    const ticket = { type: 'Story', components: ['Shop'], picked: 'story' };
+    expect(choose(input({ ...ticket, labels: [...by('wozka'), ...byOther('wozka:trivial')] }))).toEqual({ workflow: 'story', by: 'triage' });
+    // Control: the same label added by the developer forces it.
+    expect(choose(input({ ...ticket, labels: by('wozka', 'wozka:trivial') }))).toEqual({ workflow: 'trivial', by: 'label', label: 'wozka:trivial' });
+  });
+});
+
+describe('the repo a rule chooses', () => {
+  const API = 'github.com/acme/api';
+  const APP = 'github.com/acme/app';
+
+  test('one rule for both', () => {
+    const rules: TriageRule[] = [{ jiraType: 'Bug', repo: API, workflow: 'bugfix' }, { jiraType: 'Bug', repo: APP, workflow: 'story' }];
+    expect(repoOfRules({ labels: [], type: 'Bug', rules })).toBe(API);
+    expect(decide(input({ type: 'Bug', rules }))).toMatchObject({ workflow: 'bugfix' });
+  });
+
+  test('two rules: the repo from the first and the workflow from the second', () => {
+    const rules: TriageRule[] = [{ component: 'Shop app', repo: APP }, { jiraType: 'Bug', workflow: 'bugfix' }];
+    const ticket = { labels: [], type: 'Bug', components: ['Shop app'] };
+    expect(repoOfRules({ ...ticket, rules })).toBe(APP);
+    expect(decide(input({ ...ticket, rules }))).toMatchObject({ workflow: 'bugfix', label: 'Bug', property: 'jira_type' });
+    // And the other way round: a rule for the workflow only is skipped for the repo.
+    expect(repoOfRules({ ...ticket, rules: [...rules].reverse() })).toBe(APP);
+  });
+
+  test('no rule for a repo applies: none is chosen', () => {
+    expect(repoOfRules({ labels: by('ui'), type: 'Story', components: ['Shop'], rules: [{ component: 'Shop app', repo: APP }, { component: 'Shop', workflow: 'story' }] })).toBeUndefined();
+    expect(repoOfRules({ labels: [], rules: [] })).toBeUndefined();
+  });
+
+  test('escape: a label by someone else chooses no repo', () => {
+    const rules: TriageRule[] = [{ label: 'app', repo: APP }];
+    expect(repoOfRules({ labels: byOther('app'), rules })).toBeUndefined();
+    // Control: by someone who can start work, it does.
+    expect(repoOfRules({ labels: by('App'), rules })).toBe(APP);
   });
 });

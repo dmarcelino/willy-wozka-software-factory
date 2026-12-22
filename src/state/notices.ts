@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite';
+import { chooseRepoIn } from './jira.ts';
 import { now, type Store } from './store.ts';
 import { moveTicketIn, type Ref, type Stage, ticketId } from './tickets.ts';
 import { type RoutedBy, routeIn } from './runs.ts';
@@ -11,9 +12,10 @@ import { type RoutedBy, routeIn } from './runs.ts';
  * was told that a pull request was closed without a merge. `closing-pull-request`: a pull request was told that it is
  * closed because its issue was. `spec-closed`: a spec pull request was told that the build is in the code pull request.
  * `stale-approval`: a spec pull request was told that an approval was for another commit. `not-taken`: a spec pull
- * request was told that the commits a person pushed to its spec branch were not taken.
+ * request was told that the commits a person pushed to its spec branch were not taken. `no-transition`: the issue in Jira
+ * was told that its workflow offers no transition for a stage, once per stage.
  */
-export const NOTICE_KINDS = ['held-back', 'not-approved', 'work-failed', 'replies', 'pull-request-closed', 'closing-pull-request', 'spec-closed', 'stale-approval', 'ci-unreadable', 'fork', 'spec-check', 'spec-start', 'not-taken'] as const;
+export const NOTICE_KINDS = ['held-back', 'not-approved', 'work-failed', 'replies', 'pull-request-closed', 'closing-pull-request', 'spec-closed', 'stale-approval', 'ci-unreadable', 'fork', 'spec-check', 'spec-start', 'not-taken', 'no-transition'] as const;
 export type NoticeKind = (typeof NOTICE_KINDS)[number];
 
 const FINGERPRINT = /^(?:-|[0-9a-f]{64})$/;
@@ -41,10 +43,11 @@ export function isTicketNoticeSaid(store: Store, ticket: Ref, kind: NoticeKind, 
 
 /**
  * Within the transaction that ends a triage run: records the workflow it chose, and moves its ticket from `from` to
- * `spec`. Throws, and so undoes the end of the run, when the ticket is no longer in `from`.
+ * `spec`. With `repo`, it records the repo that the triage of a Jira ticket chose too. Throws, and so undoes the end of the run, when the ticket is no longer in `from`.
  */
-export function routeTicketIn(db: Database, ticket: Ref, run: number, route: { workflow: string; by: RoutedBy }, from: Stage): void {
+export function routeTicketIn(db: Database, ticket: Ref, run: number, route: { workflow: string; by: RoutedBy; repo?: string | undefined }, from: Stage): void {
   routeIn(db, run, route.workflow, route.by);
+  if (route.repo !== undefined) chooseRepoIn(db, ticket, route.repo);
   if (!moveTicketIn(db, ticket, from, 'spec')) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is no longer in ${from}, so it was not routed`);
 }
 

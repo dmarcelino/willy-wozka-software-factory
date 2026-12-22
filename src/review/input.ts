@@ -22,7 +22,8 @@ export interface ReviewInput {
   reviewComments: {
     id: number; thread: number; review: number; inReplyTo: number | null; path: string; line: number | null; author: string | null; mark: Mark; at: string; text: string; note?: string | undefined;
   }[];
-  comments: { id: number; thread: number; author: string | null; mark: Mark; at: string; text: string; note?: string | undefined }[];
+  /** Those on a Jira issue have ids as text, and the ticket's key as `thread`. */
+  comments: { id: number | string; thread: number | string; author: string | null; mark: Mark; at: string; text: string; note?: string | undefined }[];
   /** How many comments, reviews, review comments or edits are held back, because nobody who can start work vouched for them. */
   heldBack: number;
   /** What was cut or left out. */

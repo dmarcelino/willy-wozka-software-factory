@@ -37,7 +37,7 @@ A merge of the ticket's code pull request, or a close of its issue, ends the tic
 
 Closing the ticket's code pull request without a merge, with its issue still open, means the change is not the solution, not that the ticket is done. Closing a story's spec pull request without a merge while it waits for an approval rejects the spec, and is treated the same way. The ticket starts over:
 
-1. The issue gets one comment: the pull request, with its link, was closed without a merge, its branch, worktree and sandbox were removed (or, when GitHub kept the branch or the factory did not make it, that the branch stays), and a comment asks the factory for a change. For a ticket in Jira it is only said in `wozka watch`.
+1. The issue gets one comment: the pull request, with its link, was closed without a merge, its branch, worktree and sandbox were removed (or, when GitHub kept the branch or the factory did not make it, that the branch stays), and a comment asks the factory for a change. A ticket in Jira gets it on its issue there, and when its project has several repos, the repo is chosen again by the next triage (`test/jira-close.test.ts`, "a pull request closed without a merge").
 2. The branch, and a story's spec branch, are deleted on GitHub, if the factory made them, and the sandbox, the worktree and Archon's folders are removed, as at the end. The comment of a rejected spec links the spec pull request, and says what became of the spec branch. The spec record is kept, marked closed: the next spec push replaces it.
 3. The ticket is in `questions`. Your next comment is triaged again, with the whole conversation, and the work starts from the latest base branch, on a branch of the same name.
 

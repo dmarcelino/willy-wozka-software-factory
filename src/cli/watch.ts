@@ -3,6 +3,8 @@ import type { GitHubOptions } from '../github/api.ts';
 import { GitHub } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import { Dispatcher } from '../dispatch/dispatch.ts';
+import { Jira, type JiraOptions } from '../jira/api.ts';
+import { keychainJiraTokens } from '../jira/token.ts';
 import { ArchonEngine } from '../engine/archon-engine.ts';
 import { findGitLfs } from '../git.ts';
 import { archonProgram, claudeProgram, type Layout } from '../layout.ts';
@@ -16,20 +18,21 @@ import { type Command, command, UsageError } from './command.ts';
 
 const NAME = 'watch';
 
-/** Only tests take GitHub from elsewhere, another sweeper, another engine or none, and another way to end the process. */
+/** Only tests take GitHub and Jira from elsewhere, another sweeper, another engine or none, and another way to end the process. */
 export const watchCommand = (
-  elsewhere: Partial<Pick<GitHubOptions, 'tokens' | 'address'>> & Partial<Pick<WatchOptions, 'sweep' | 'sleep' | 'now' | 'dispatch'>> & { exit?: (code: number) => void } = {}
+  elsewhere: Partial<Pick<GitHubOptions, 'tokens' | 'address'>> & { jiraTokens?: JiraOptions['tokens']; jiraAddress?: string } & Partial<Pick<WatchOptions, 'sweep' | 'sleep' | 'now' | 'dispatch'>> & { exit?: (code: number) => void } = {}
 ): Command => command({
   name: NAME,
-  summary: 'Listen to GitHub for work, in this terminal, until Ctrl-C',
+  summary: 'Listen to GitHub and Jira for work, in this terminal, until Ctrl-C',
   details:
-    'Reads the repos of the machine configuration every 30 seconds, or at its interval, and records what counts as an event: ' +
+    'Reads the repos of the machine configuration, and the Jira projects it names as trackers, every 30 seconds, or at its interval, and records what counts as an event: ' +
     'a ticket labelled and assigned to you, comments, approvals, reviews, merges and closes, each only from people who can start work. ' +
+    'While triage waits for answers on a Jira ticket, a comment of someone who can edit the issue counts too, or of those the configuration names for it. ' +
     'Each event is a line on standard output; what was ignored or held back is a line on standard error, never with its text. ' +
     'It starts the runs the events call for, such as the triage of a ticket, and a line says when each starts and ends. ' +
     'Ctrl-C ends the runs, and the next start continues them; a second Ctrl-C ends wozka watch at once. Only one runs per factory folder. More: docs/poller.md.',
   options: {
-    once: { type: 'boolean', help: 'Read each repo once, start no run, then end' },
+    once: { type: 'boolean', help: 'Read each repo and Jira project once, start no run, then end' },
     json: { type: 'boolean', help: 'With --once: print the events as one JSON document' },
   },
   async run({ values, context: { env, out, err } }) {
@@ -50,8 +53,9 @@ export const watchCommand = (
         layout, out, err, signal: stopping.signal, once: values.once, json: values.json,
         openStore: () => openStore(layout),
         gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: elsewhere.tokens ?? keychainTokens(), address: elsewhere.address }),
+        jiraFor: (site, email, signal) => new Jira({ site, email, signal, tokens: elsewhere.jiraTokens ?? keychainJiraTokens(), address: elsewhere.jiraAddress }),
         sweep: elsewhere.sweep ?? (store => sweep({ layout, store, driver: new SbxDriver({ program: findSbx(env.PATH) }) })),
-        dispatch: elsewhere.dispatch ?? (store => dispatcherFor(layout, store, env, { out, err, tokens: elsewhere.tokens, address: elsewhere.address })),
+        dispatch: elsewhere.dispatch ?? (store => dispatcherFor(layout, store, env, { out, err, tokens: elsewhere.tokens, address: elsewhere.address, jiraTokens: elsewhere.jiraTokens, jiraAddress: elsewhere.jiraAddress })),
         ...(elsewhere.sleep !== undefined && { sleep: elsewhere.sleep }),
         ...(elsewhere.now !== undefined && { now: elsewhere.now }),
       });
@@ -68,10 +72,13 @@ function dispatcherFor(
   layout: Layout,
   store: Store,
   env: Readonly<Record<string, string | undefined>>,
-  { out, err, tokens, address }: { out: (line: string) => void; err: (line: string) => void; tokens: GitHubOptions['tokens'] | undefined; address: string | undefined }
+  { out, err, tokens, address, jiraTokens, jiraAddress }: {
+    out: (line: string) => void; err: (line: string) => void; tokens: GitHubOptions['tokens'] | undefined; address: string | undefined;
+    jiraTokens: JiraOptions['tokens'] | undefined; jiraAddress: string | undefined;
+  }
 ): Dispatcher {
   const sbx = findSbx(env.PATH);
-  const shared = { layout, store, driver: new SbxDriver({ program: sbx }), gitLfs: findGitLfs(env.PATH), tokens: tokens ?? keychainTokens(), address };
+  const shared = { layout, store, driver: new SbxDriver({ program: sbx }), gitLfs: findGitLfs(env.PATH), tokens: tokens ?? keychainTokens(), address, jiraTokens, jiraAddress };
   const engine = new ArchonEngine({
     ...shared, sbx, warn: err, raiseAgain: false,
     archon: { program: archonProgram(layout.current), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) },

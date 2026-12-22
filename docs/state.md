@@ -15,7 +15,9 @@ What the factory remembers between runs and restarts is in one SQLite file, `sta
 | `breaker.ts` | The circuit breaker: when each run and each comment of a ticket was counted, whether the ticket is paused and why, the claim on the notice of a pause, and when the last pause ended |
 | `admission.ts` | The check before a run: `admitRun` |
 | `runs.ts` | The runs of the [engine](engine.md): ticket, event, workflow, Archon's id, when each began and ended, how, and whether a cancel was asked. The run each one continues, and for a triage the workflow it chose and how ([triage.md](triage.md)) |
-| `notices.ts` | What the factory told a ticket once: that text is held back, that the repo's files wait for an approval, that a run for work did not finish or was refused for files that wait for approval (the SHA-256 of the run's id), that a pull request was closed without a merge (`pull-request-closed`), that the closing comment was posted on a pull request (`closing-pull-request`), and that a `reply` step was counted (`replies`, the SHA-256 of its file). A kind and a SHA-256, never text. And routing a ticket |
+| `notices.ts` | What the factory told a ticket once: that text is held back, that the repo's files wait for an approval, that a run for work did not finish or was refused for files that wait for approval (the SHA-256 of the run's id), that a pull request was closed without a merge (`pull-request-closed`), that the closing comment was posted on a pull request (`closing-pull-request`), that Jira offers no transition for a moment (`no-transition`, the SHA-256 of the moment), and that a `reply` step was counted (`replies`, the SHA-256 of its file). A kind and a SHA-256, never text. And routing a ticket |
+| `jira.ts` | Each Jira ticket: its site, Jira's id of the issue and the repo chosen for it (`jira_ticket`), and the issue in Jira of work that started elsewhere (`linked_issue`), where a row without an id is the claim from before it is created. See [Tickets in Jira](#tickets-in-jira) |
+| `repo.ts` | `repoOf`: the repo that holds a ticket's code |
 | `store.ts` | Opening the file, its form, and transactions |
 
 One more file is outside `src/state/`, beside the code that uses it: `src/spec/records.ts` holds the table `spec`, a story's spec pull request ([stories.md](stories.md)). One row per ticket:
@@ -31,6 +33,23 @@ One more file is outside `src/state/`, beside the code that uses it: `src/spec/r
 | `closed` | 1 once the factory closed the spec pull request, or the ticket started over |
 
 It does not hold text of tickets or comments, content of repos, or credentials. Keep it that way: record an id or a SHA-256. `assertSha256` refuses anything else.
+
+## Tickets in Jira
+
+A Jira ticket is `{ tracker: 'acme.atlassian.net', key: 'PLAT-7' }`, and its own thread has the same two. The rest differs from a ticket on GitHub in this:
+
+| What | On GitHub | In Jira |
+|---|---|---|
+| The repo of the code | The tracker | `jira_ticket.repo`, empty until triage or a rule chose one of several |
+| Who caused an event | `event.actor`, a number | `event.actor_account`, an account id. `actor` is then null |
+| Keys of events | `labeled-1234`, `comment-1234` | `trigger-<issue id>`, `comment-<id>`, `ticket-closed-<change id>` |
+| Lists that were read up to a point | The lists of the repo | `jira-<project key>` and `jira-issue-<issue id>`, by Jira's clock |
+
+- **Ask `repoOf(store, ticket)` for the repo, never the tracker.** It throws for a Jira ticket without one, so that no Jira site is ever cloned or pushed to. A test scans `src/` for code that takes the tracker instead (`test/jira-state.test.ts`, "no part of the factory takes the tracker of a ticket for its repo").
+- **The issue's id stays, its key can change.** An issue that moves to another project gets a new key there. The factory finds it by its id, and keeps the ticket under the key it had.
+- **An issue is claimed before it is created.** `claimIssue` gives the claim to one caller, and `linkIssue` writes what Jira answered in its place. `releaseIssueClaim` takes a claim back only when the issue was certainly not created ([jira.md](jira.md#required-tickets)).
+
+The tables came with one step, so an older release refuses a store that has had it (`test/jira-state.test.ts`).
 
 ## What to rely on
 

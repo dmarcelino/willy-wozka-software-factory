@@ -9,7 +9,7 @@ import { findThread, findThreadIn, openPullRequestsIn, recordThreadIn, setThread
 import { openTickets, type Ref, recordTicketIn } from '../state/tickets.ts';
 import { type CommentItem, commentOf, headOf, issueEventOf, type IssueItem, issueOf, pullAsIssueOf, type ReviewItem, reviewOf } from './items.ts';
 import { commentDecision, type Decision, type Labels, mayBeOwn, ownCommentId, ownReviewId, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from './rules.ts';
-import { holdBack, readRecord, takeRecord } from './thread.ts';
+import { holdBack, lastVouching, takeRecord, waitsForRecord } from './thread.ts';
 
 // One pass over one repo: docs/poller.md. It reads GitHub's lists, records what counts as events, and keeps where it
 // stopped in the same transaction. It never writes to GitHub.
@@ -75,14 +75,14 @@ export async function readRepo(reader: RepoReader): Promise<Recorded[]> {
 
 /**
  * Takes the record of each open ticket of the repo whose last trigger, comment or review is not the action its record names:
- * the thread as it stands. Also catches up after a kill between recording the event and writing the record.
+ * the thread as it stands. Also catches up after a kill between recording the event and writing the record. The record of a
+ * Jira ticket, also for an event on its pull request here, is taken by the pass over Jira, which reads both.
  */
 async function vouchFor(pass: Pass): Promise<void> {
   const { reader } = pass;
   for (const ticket of openTickets(reader.store).filter(({ tracker }) => tracker.toLowerCase() === reader.repo.toLowerCase())) {
-    // An event set aside, such as a comment of the factory's own taken for the developer's, vouches for nothing.
-    const last = eventsOf(reader.store, ticket).filter(({ kind, state }) => (kind === 'triggered' || kind === 'comment' || kind === 'review') && state !== 'set-aside').at(-1);
-    if (last === undefined || readRecord(reader, ticket)?.action.key === last.key) continue;
+    const last = lastVouching(reader.store, ticket);
+    if (last === undefined || !waitsForRecord(reader, ticket)) continue;
     const by = pass.vouch.get(last.key)?.by ?? (last.actor === null ? null : { id: last.actor, login: undefined });
     await takeRecord(reader, ticket, { key: last.key, kind: last.kind === 'triggered' ? 'triggered' : last.kind === 'review' ? 'review' : 'comment', by, at: last.happenedAt });
   }

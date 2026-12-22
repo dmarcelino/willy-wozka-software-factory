@@ -16,6 +16,7 @@
     "test:e2e": "bun --no-env-file test --preload ./test/cleanup.ts ./e2e",
     "test:sandbox": "bun --no-env-file test --preload ./test/cleanup.ts ./sandbox",
     "test:github": "bun --no-env-file test --preload ./test/cleanup.ts ./github",
+    "test:jira": "bun --no-env-file test --preload ./test/cleanup.ts ./jira",
     "typecheck": "tsc --noEmit",
     "build:archon": "bun --no-env-file scripts/build-archon.ts",
     "build:release": "bun --no-env-file scripts/build-release.ts"

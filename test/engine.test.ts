@@ -528,7 +528,7 @@ describe('a triage start', () => {
     at.workflow('triage', TRIAGE);
     at.step('triage', `cat ../input/triage.json > "${at.mark('input')}"; pwd > "${at.mark('cwd')}"; ls > "${at.mark('ls')}"; echo '${answer}' > ../answer/answer.json`);
   };
-  const startTriage = (at: At, id: number, more: Partial<TriageRequest['triage']> = {}) =>
+  const startTriage = (at: At, id: number, more: Pick<TriageRequest['triage'], 'prepare' | 'answered'> = {}) =>
     at.engine.start({ event: id, workflow: 'triage', triage: { repo: REPO, ...more } });
 
   test('runs in the copy of the base branch, with the input written before and the answer read after, and makes no worktree', async () => {

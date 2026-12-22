@@ -137,7 +137,7 @@ export async function deliver(options: HostStepOptions, ticket: Ref, author: Aut
 - **The notice.** When a ticket is paused, the step posts one comment on the ticket's issue for the other people on it: fixed text that says that the factory paused its work on the ticket, why, and the command that ends the pause. It names nothing of an agent or of GitHub, does not count, and is known as the factory's. It is posted once per pause, also when the step is repeated; when GitHub refuses it, the ticket stays paused and the step's error says so. A ticket that is no issue on GitHub gets the notice on the pull request the comment was for. `noticePause` posts it for a pause of runs.
 - `openPullRequest` records the pull request for its ticket with GitHub's time of the answer (its `Date` header), and the poller counts what happens there from then on: [poller.md](poller.md#the-rules).
 - Set the computer's clock to be set automatically. The factory compares its own time with GitHub's to tell whether a comment from your account may be its own, and to find the first comment of a repeated step.
-- The factory adds below each description that it opened the pull request, and `Closes #12`. GitHub then closes the issue when the pull request is merged into the default branch. A pull request into another branch, such as a base branch named in the [machine configuration](configuration.md), leaves the issue open. For a ticket in Jira it names the ticket.
+- The factory adds below each description that it opened the pull request, and `Closes #12`. GitHub then closes the issue when the pull request is merged into the default branch. A pull request into another branch, such as a base branch named in the [machine configuration](configuration.md), leaves the issue open. For a ticket in Jira it names the ticket and closes nothing, and the issue gets a link to the pull request: [jira.md](jira.md#what-the-factory-writes-on-an-issue).
 
 ## Replies to review comments
 
@@ -164,7 +164,8 @@ A workflow calls `wozka host-step status --to started` when it starts executing 
 - **Only the ticket's own issue.** The issue comes from the factory's records, and the names from your machine configuration. Nothing in the worktree, the repo or what an agent wrote chooses the issue, the Project or the status. An item in GitHub's answer that holds another issue is left alone and named (`other-issue`).
 - **Only the pull request's own items.** For a pull request handed to the factory, the step reads that pull request's `projectItems` and moves only the items whose content is that pull request. The issue it closes is never moved: it stays where it is ("escape: the issue a pull request closes is not changed").
 - **When a call fails**, the step fails and names the Project. What was moved before stays moved; repeat the step for the rest.
-- Only tickets on GitHub. For a ticket in Jira the step sends nothing and says `not-an-issue`; Jira comes later. A ticket whose number GitHub knows only as a pull request that is not one handed to the factory says the same. A developer's spec from the terminal has no issue: the step sends nothing and says `no-issue`, and the factory's own stage still moves (`test/ticket-status.test.ts`, "a developer's spec").
+- **A ticket in Jira** has its own rules, and nothing goes to GitHub for it: [jira.md](jira.md#statuses). So does work that is [linked to an issue in Jira](jira.md#required-tickets), beside its item on a Project (`test/jira-status.test.ts`).
+- **No issue.** A ticket whose number GitHub knows only as a pull request that is not one handed to the factory says `not-an-issue`, and nothing is sent. A developer's spec from the terminal that is linked to none in Jira has no issue: the step sends nothing and says `no-issue`, and the factory's own stage still moves (`test/ticket-status.test.ts`, "a developer's spec").
 - **The factory's own stage follows.** After `started`, also when nothing fits or the ticket is no issue, the ticket moves from `spec`, or for a story from `spec-approval`, to `build` in the factory's records; after a move that failed it does not. For a pull request handed to the factory, `review` moves it from `build` to `review`, also when nothing fits, since it opens no pull request ("after the verdict"). When `pull-request` has opened or found a pull request that is no draft on GitHub, it moves the ticket from `build` to `review`, in the same transaction that records the pull request. A draft leaves it in `build` until the step finds it marked ready. Neither ever moves a ticket back: [workflows.md](workflows.md#the-stage). Tests: `test/ticket-work.test.ts`, "the stage of a ticket at work".
 
 **The right "Projects: Read and write"** is the token's only right that reaches beyond the repo: GitHub grants it per organization, so the token can then change every Project of that organization that your account can change. Add it only if you want statuses moved. Without it, GitHub is expected not to show the token the issue's Projects, either by leaving them out or by refusing the whole list; the step then says that the issue is on no Project the token can see, with what GitHub said (`refused`), moves nothing, and succeeds.
@@ -219,6 +220,7 @@ An agent wrote it, so it could make GitHub or a bot do something in your name. E
 | A line that begins with `/` and a word | The same for a reader. No bot finds a command |
 | `Fixes #34`, `Duplicate of #34` and their like | The same for a reader. Nothing is closed |
 | `[skip ci]`, `skip-checks:` and their like | The same for a reader. CI runs |
+| `PLAT-9 #done`: the key of a Jira issue, and behind it on the same line a word with `#` | The same for a reader. Jira finds no command (a Smart Commit) |
 | Control characters, and those that cannot be seen or change the direction of the text | Left out, or shown as a code like `\u{202e}` |
 | In a commit message: lines such as `Co-authored-by:` and `Signed-off-by:` | Left out |
 | More than 60,000 characters. For a title, more than 200 | Cut. A text says so at its end |
@@ -227,11 +229,14 @@ What GitHub itself makes of such a text has not been tried yet. The tests so far
 
 **The invisible character.** In the rows with "the same for a reader", the factory puts a zero-width space (U+200B) into the word, also inside code, because many bots read the text as it was sent. So code that you copy from a comment or a description can hold one. Files in the branch are never changed.
 
+**Smart Commits.** A Jira that is connected to the repo reads commit messages, and `PLAT-9 #done` in one moves that issue. Titles and descriptions count too, because a squash merge makes a commit message of them. So each word with `#` behind a key is broken, however far behind it on the line, also when the key is written in small letters or is in the address of a link. In the address of such a link, the first letter behind the `#` is written as its code (`#%64one`). The page opens, but a site that does not read the code does not jump to the place in it. What the factory itself writes, `Ticket: PLAT-7`, stays as it is, so that Jira shows the commit on the ticket. The key is checked, and in a commit message it is always the last line. None of this was tried with a real Jira. `test/outgoing-jira.test.ts` tests the text that is sent.
+
 **The list of blocks that GitHub draws** is `DRAWN` in `src/outgoing/text.ts`. GitHub describes them in its documentation under "Creating diagrams" and "Writing mathematical expressions". When it starts to draw another kind, that is posted unchecked until it is on the list.
 
 **Not stopped:**
 
 - A link. Whoever clicks on it sends its address to that site.
+- A word with `#` behind a Jira key that somebody else writes, such as you when you change the message of a merge.
 - A bot that acts on a plain word such as `deploy`, or on a command that begins with another sign, such as `!deploy` or `.deploy`.
 
 ## Secrets in what is sent

@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ThreadRecord, VouchedComment } from '../poller/thread.ts';
+import { isJiraTicket } from '../state/jira.ts';
 import type { RoutedBy } from '../state/runs.ts';
 
 // What the factory gives a triage: docs/triage.md. Only the vouched part of the ticket's record; what is held back is
@@ -29,8 +30,29 @@ export interface InputComment {
   note?: string | undefined;
 }
 
+/** One of the repos a triage has to choose from. */
+export interface InputRepo {
+  /** As the answer names it, such as `github.com/acme/api`. */
+  name: string;
+  /** The folder with the copy of its base branch, in the folder the triage runs in. */
+  folder: string;
+}
+
 export interface TriageInput {
-  ticket: { repo: string; number: number; pullRequest: boolean };
+  ticket: {
+    /** The repo of the code, whose copy the triage runs in. Null while it is one of `repos`. */
+    repo: string | null;
+    /** `12`, or `PLAT-7` in Jira. */
+    key: string;
+    /** Null for a ticket in Jira. */
+    number: number | null;
+    pullRequest: boolean;
+    /** The issue type and the components of a ticket in Jira, as someone who can start work vouched for them. */
+    type?: string | undefined;
+    components?: string[] | undefined;
+  };
+  /** There when the project has several repos and none is chosen yet: the triage answers with one of them. */
+  repos?: InputRepo[] | undefined;
   title: string;
   text: string;
   comments: InputComment[];
@@ -43,11 +65,15 @@ export interface TriageInput {
   notes: string[];
 }
 
-/** The input for a triage of `record`, with its caps. */
-export function triageInput(record: ThreadRecord, repo: string, workflows: readonly ListedWorkflow[], decided?: TriageInput['decided']): TriageInput {
+/** The input for a triage of `record`, with its caps. `repo` is the one of its code, or those to choose from. */
+export function triageInput(record: ThreadRecord, repo: string | readonly InputRepo[], workflows: readonly ListedWorkflow[], decided?: TriageInput['decided']): TriageInput {
   const comments = record.comments.map(commentOf);
   const input: TriageInput = {
-    ticket: { repo, number: Number(record.ticket.key), pullRequest: record.pullRequest ?? false },
+    ticket: {
+      repo: typeof repo === 'string' ? repo : null, key: record.ticket.key, number: isJiraTicket(record.ticket) ? null : Number(record.ticket.key), pullRequest: record.pullRequest ?? false,
+      ...(record.type !== undefined && { type: record.type }), ...(record.components !== undefined && { components: [...record.components] }),
+    },
+    ...(typeof repo !== 'string' && { repos: repo.map(({ name, folder }) => ({ name, folder })) }),
     title: record.title,
     text: record.text,
     comments,

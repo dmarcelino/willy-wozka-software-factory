@@ -1,9 +1,14 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { type Moment, readApprovedLabel, readLimits, readStatusNames } from '../config/machine.ts';
+import { type Moment, placeOf, readApprovedLabel, readLimits, readStatusNames } from '../config/machine.ts';
 import { commentFingerprint, GitHub, GitHubError, type PullRequest, secondOf } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import type { Author } from '../git.ts';
+import { adfFingerprint, markdownOf } from '../jira/adf.ts';
+import { JiraError } from '../jira/api.ts';
+import { jiraFor, type JiraOptions } from '../jira/connect.ts';
+import { moveIssue } from '../jira/move.ts';
+import { SITE } from '../jira/types.ts';
 import { macKeychain } from '../keychain.ts';
 import { type AgentFile, MissingFile, OUT, readAgentFile, removeAgentFile } from '../outgoing/agent-file.ts';
 import { assertNoSecret, type KnownSecrets, secretsIn } from '../outgoing/secrets.ts';
@@ -13,7 +18,9 @@ import { commentOf, reviewCommentOf } from '../poller/items.ts';
 import { isApprovalText, ownCommentId, ownReviewCommentId, ownReviewId, UNSURE_AFTER_MS, UNSURE_BEFORE_MS } from '../poller/rules.ts';
 import { readRecord, type VouchedReviewComment } from '../poller/thread.ts';
 import { claimNotice, Paused, pauseOf } from '../state/breaker.ts';
+import { isJiraTicket, issueOf, type JiraIssueRef } from '../state/jira.ts';
 import { claimTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
+import { repoOf } from '../state/repo.ts';
 import { type Announcement, announceComment, confirmComment, countRepliesStep, isOwnIn, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../state/comments.ts';
 import { isDeveloperSpec, isTerminalTicket } from '../spec/developer.ts';
 import { closeSpecIn, findSpec, recordSpecPullIn, recordSpecPushedAtIn } from '../spec/records.ts';
@@ -35,12 +42,15 @@ import { decide, type ProjectResult, type StatusResult } from './status.ts';
 // The only ways in which the work of an agent leaves this machine: docs/github.md. Each step is for a ticket. Where it
 // goes comes from the factory's records, and text only from a file that the workflow names.
 
-export interface HostStepOptions extends SandboxOptions {
+export interface HostStepOptions extends SandboxOptions, Pick<JiraOptions, 'jiraTokens' | 'jiraAddress'> {
   /** Only tests take another server for GitHub's API. */
   address?: string | undefined;
   /** How long to wait for another step of the ticket. By default as long as a step can take. */
   patienceMs?: number | undefined;
 }
+
+/** The key of the ticket's issue in Jira, its own or the one linked to it, which each of its commits names at the end. */
+export const jiraKeyOf = ({ store }: Pick<HostStepOptions, 'store'>, ticket: Ref): string | undefined => issueOf(store, ticket)?.key;
 
 /**
  * Commits what changed in the worktree. The text holds the message, or the workflow gives it as `message`, and then no
@@ -50,7 +60,7 @@ export async function commitWork(options: HostStepOptions, ticket: Ref, { author
   if ((name === undefined) === (fixed === undefined)) throw new Error('A commit takes its message from a file of the agent or from the workflow, not from both or neither. Nothing was committed.');
   if (fixed !== undefined) {
     return await step(options, ticket, async (_, secrets) => {
-      const message = Outgoing.message(fixed);
+      const message = Outgoing.message(fixed, jiraKeyOf(options, ticket));
       assertNoSecret(secrets, message, 'The message of the workflow');
       return await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message, secrets });
     });
@@ -67,7 +77,7 @@ export async function commitWork(options: HostStepOptions, ticket: Ref, { author
       // A merge that waits has a message of the factory's when the agent wrote none.
       if (!mergeIsWaiting(options.store, ticket)) throw error;
     }
-    const message = Outgoing.message(file?.text ?? `Merge branch '${base}' into ${branch}`);
+    const message = Outgoing.message(file?.text ?? `Merge branch '${base}' into ${branch}`, jiraKeyOf(options, ticket));
     assertNoSecret(secrets, message, named);
     const result = await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message, secrets });
     file?.remove();
@@ -216,6 +226,24 @@ export async function pushWork(options: HostStepOptions, ticket: Ref, { spec = f
 export interface Opened extends PullRequest {
   /** False when there was one already. That one is as it was. */
   created: boolean;
+  /** Why the ticket's issue in Jira has no link to it: Jira did not take one. Absent when it has, or there is no issue. */
+  notLinked?: string | undefined;
+}
+
+/**
+ * Puts a link to a recorded pull request on the ticket's issue in Jira, once per pull request: Jira replaces a link of the same
+ * id. The pull request is open by then, so whatever Jira says, the step goes on, and its result says what is missing.
+ */
+async function linkOnIssue(options: HostStepOptions, ticket: Ref, repo: string, number: number): Promise<{ notLinked?: string }> {
+  const issue = issueOf(options.store, ticket);
+  if (issue === undefined) return {};
+  try {
+    await jiraFor(options, issue.site).link(issue.issueId, { url: `https://${repo}/pull/${number}`, title: `${repo.slice('github.com/'.length)} #${number}` });
+    return {};
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    return { notLinked: `${issue.key} of ${issue.site} got no link to the pull request. ${(error as Error).message}` };
+  }
 }
 
 /**
@@ -247,25 +275,29 @@ export async function openPullRequest(
       const { answeredAt, draft: _, ...found } = open;
       // From GitHub's time of this answer on: what happened in it before starts nothing.
       recordPullRequest(options, ticket, { repo, number: open.number, at: answeredAt, draft: open.draft === true });
+      const linked = await linkOnIssue(options, ticket, repo, open.number);
       removeAgentFile(folder, name);
-      return { ...found, created: false };
+      return { ...found, created: false, ...linked };
     }
     const file = readAgentFile(folder, name);
     const [first = '', ...rest] = file.text.trimStart().split('\n');
     const title = Outgoing.title(first);
     if (title.text === '') throw new Error(`The first line of ${name} has to be the title of the pull request. None was opened.`);
+    // Only of a linked issue: for a ticket in Jira its own line names it already.
+    const linkedKey = isJiraTicket(ticket) ? undefined : jiraKeyOf(options, ticket);
     // A story's code pull request links its spec pull request, which is still open then. A developer's spec closes no
     // issue: it links its spec pull request, when there is one, and the factory's mark is all from the terminal.
     const text = developer
-      ? Outgoing.developerPullRequest(rest.join('\n'), repo, specRecord?.thread)
-      : Outgoing.pullRequest(rest.join('\n'), repo, ticket, specRecord?.closed === false ? specRecord.thread : undefined);
+      ? Outgoing.developerPullRequest(rest.join('\n'), repo, specRecord?.thread, linkedKey)
+      : Outgoing.pullRequest(rest.join('\n'), repo, ticket, specRecord?.closed === false ? specRecord.thread : undefined, linkedKey);
     for (const part of [title, text]) assertNoSecret(secrets, part, name);
     const made = await gitHub.createPullRequest({ branch, base, title, text, draft });
     // So that the poller follows its comments, reviews, merge and close. Killed before this, the repeated step finds it.
     const { answeredAt, draft: _, ...opened } = made;
     recordPullRequest(options, ticket, { repo, number: made.number, at: answeredAt, draft });
+    const linked = await linkOnIssue(options, ticket, repo, made.number);
     file.remove();
-    return { ...opened, created: true };
+    return { ...opened, created: true, ...linked };
   });
 }
 
@@ -288,8 +320,9 @@ async function openSpecPullRequest(options: HostStepOptions, ticket: Ref, { text
       const { answeredAt, draft: _, ...found } = open;
       if (stage() !== 'spec' && record.thread !== String(open.number)) throw notInSpec(ticket, stage());
       recordSpecPull(options, ticket, { repo: record.repo, number: open.number, at: answeredAt, then });
+      const linked = await linkOnIssue(options, ticket, record.repo, open.number);
       removeAgentFile(folder, name);
-      return { ...found, created: false };
+      return { ...found, created: false, ...linked };
     }
     if (stage() !== 'spec') throw notInSpec(ticket, stage());
     const file = readAgentFile(folder, name);
@@ -301,8 +334,9 @@ async function openSpecPullRequest(options: HostStepOptions, ticket: Ref, { text
     const made = await gitHub.createPullRequest({ branch: record.branch, base, title, text, draft: true });
     const { answeredAt, draft: _, ...opened } = made;
     recordSpecPull(options, ticket, { repo: record.repo, number: made.number, at: answeredAt, then });
+    const linked = await linkOnIssue(options, ticket, record.repo, made.number);
     file.remove();
-    return { ...opened, created: true };
+    return { ...opened, created: true, ...linked };
   });
 }
 
@@ -370,7 +404,14 @@ export async function closeSpec(options: HostStepOptions, ticket: Ref): Promise<
 export async function postComment(options: HostStepOptions, ticket: Ref, { text: name, on }: { text: string; on: 'issue' | 'pull request' }): Promise<{ id: string }> {
   return await step(options, ticket, async ({ folder, repo, branch, base }, secrets) => {
     assertIssue(ticket, on);
-    const place = on === 'issue' ? ticket.tracker : repo;
+    if (on === 'issue' && isJiraTicket(ticket)) {
+      const desk = issueDesk(options, ticket);
+      const file = readAgentFile(folder, name);
+      const id = await postAt(options, ticket, desk, { text: file.text, what: name, secrets });
+      file.remove();
+      return { id };
+    }
+    const place = on === 'issue' ? repoOf(options.store, ticket) : repo;
     const gitHub = gitHubFor(options, place);
     await gitHub.checkToken();
     // A pull request handed to the factory is its own ticket: its comments go on it, whatever its branch.
@@ -441,9 +482,11 @@ function verdictOf(raw: string, name: string): VerdictFile {
  */
 export async function postOnIssue(options: HostStepOptions, ticket: Ref, text: string, what: string, { uncounted = false }: { uncounted?: boolean } = {}): Promise<{ id: string }> {
   assertIssue(ticket, 'issue');
-  const gitHub = gitHubFor(options, ticket.tracker);
+  if (isJiraTicket(ticket)) return { id: await postAt(options, ticket, issueDesk(options, ticket), { text, what, secrets: [], uncounted }) };
+  const repo = repoOf(options.store, ticket);
+  const gitHub = gitHubFor(options, repo);
   await gitHub.checkToken();
-  return { id: await postText(options, ticket, { gitHub, place: ticket.tracker, number: Number(ticket.key), text, what, secrets: [], uncounted }) };
+  return { id: await postText(options, ticket, { gitHub, place: repo, number: Number(ticket.key), text, what, secrets: [], uncounted }) };
 }
 
 /**
@@ -461,10 +504,13 @@ export async function postOnThread(options: HostStepOptions, ticket: Ref, thread
 }
 
 function assertIssue(ticket: Ref, on: 'issue' | 'pull request'): void {
-  if (on === 'issue' && !/^github\.com\/.+#[1-9]\d*$/.test(`${ticket.tracker}#${ticket.key}`)) {
-    throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is no issue on GitHub. There, a comment can only go to its pull request. Nothing was posted.`);
+  if (on === 'issue' && !hasOwnIssue(ticket)) {
+    throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is no issue on GitHub or in Jira. There, a comment can only go to its pull request. Nothing was posted.`);
   }
 }
+
+/** Whether the ticket is itself an issue, or a pull request, that takes a comment: not a spec from the terminal. */
+const hasOwnIssue = ({ tracker, key }: Ref): boolean => /^github\.com\/[^/]+\/[^/]+#[1-9]\d*$/.test(`${tracker}#${key}`) || SITE.test(tracker.toLowerCase());
 
 interface Posting {
   gitHub: GitHub;
@@ -484,17 +530,83 @@ interface Posting {
   reply?: number | undefined;
 }
 
-/** The part of a comment that every comment of the factory's goes through. Returns the comment's id. */
-export async function postText(options: HostStepOptions, ticket: Ref, { gitHub, place, number, text: raw, what, secrets, uncounted = false, reply }: Posting): Promise<string> {
-  const text = checkedText(raw, place, what, secrets);
-  const announced = { ticket, thread: { tracker: place, key: String(number) }, fingerprint: commentFingerprint(text.text) };
+/** Where a comment goes: a thread on GitHub, or an issue in Jira. The rest of posting one is the same for both. */
+interface Desk {
+  /** As the factory announces it and the poller looks for it. */
+  thread: Ref;
+  /** The text in the form of that place, and the fingerprint by which the poller knows the comment there. */
+  write(raw: string): { text: Outgoing<'text'> | Outgoing<'jira'>; plain: string; fingerprint: string };
+  /** The comment that an earlier try posted without recording its id. */
+  first(announced: Announcement): Promise<{ id: string; review?: string | undefined } | undefined>;
+  send(raw: string): Promise<{ id: string; review?: string | undefined }>;
+}
+
+function gitHubDesk(options: HostStepOptions, { gitHub, place, number, reply }: Pick<Posting, 'gitHub' | 'place' | 'number' | 'reply'>): Desk {
+  return {
+    thread: { tracker: place, key: String(number) },
+    write: raw => {
+      const text = Outgoing.comment(raw, place);
+      return { text, plain: text.text, fingerprint: commentFingerprint(text.text) };
+    },
+    first: async announced => {
+      if (reply !== undefined) return await firstReply(options, gitHub, announced, number, reply);
+      const id = await firstPosted(options, gitHub, announced, number);
+      return id === undefined ? undefined : { id };
+    },
+    send: async raw => {
+      const text = Outgoing.comment(raw, place);
+      return reply === undefined ? { id: await gitHub.comment(number, text) } : await gitHub.reply(number, reply, text);
+    },
+  };
+}
+
+/** The issue of the ticket in Jira: itself, or the one linked to it. From the factory's records, never from a text. */
+function issueDesk(options: HostStepOptions, ticket: Ref): Desk {
+  const issue = issueOf(options.store, ticket);
+  if (issue === undefined) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no issue in Jira recorded. Nothing was posted.`);
+  return jiraDesk(options, issue);
+}
+
+function jiraDesk(options: HostStepOptions, { site, issueId, key }: JiraIssueRef): Desk {
+  const jira = jiraFor(options, site);
+  return {
+    thread: { tracker: site, key },
+    write: raw => {
+      const text = Outgoing.jiraComment(raw);
+      return { text, plain: markdownOf(text.document), fingerprint: adfFingerprint(text.document) };
+    },
+    first: async ({ thread, fingerprint }) => {
+      const seen = seenUnconfirmed(options.store, thread, fingerprint);
+      if (seen !== undefined) return { id: seen };
+      const near = nearAnnounced(options, thread, fingerprint);
+      if (near === undefined) return undefined;
+      const owner = await jira.myself();
+      for (const comment of await jira.comments(issueId)) {
+        const id = `comment-${comment.id}`;
+        if (comment.author?.id !== owner.id || comment.restricted || !near(Date.parse(comment.createdAt)) || adfFingerprint(comment.body) !== fingerprint) continue;
+        if (!options.store.transaction(db => isOwnIn(db, thread.tracker, id))) return { id };
+      }
+      return undefined;
+    },
+    send: async raw => ({ id: await jira.comment(issueId, Outgoing.jiraComment(raw)) }),
+  };
+}
+
+/** The part of a comment on GitHub that every comment of the factory's goes through. Returns the comment's id. */
+export async function postText(options: HostStepOptions, ticket: Ref, { gitHub, place, number, reply, ...posting }: Posting): Promise<string> {
+  return await postAt(options, ticket, gitHubDesk(options, { gitHub, place, number, reply }), posting);
+}
+
+/** The same for either place. */
+async function postAt(options: HostStepOptions, ticket: Ref, desk: Desk, { text: raw, what, secrets, uncounted = false }: Pick<Posting, 'text' | 'what' | 'secrets' | 'uncounted'>): Promise<string> {
+  const { fingerprint } = checkedText(raw, desk, what, secrets);
+  const announced = { ticket, thread: desk.thread, fingerprint };
 
   // A repeated step: the first one may have been posted without its id being recorded.
-  const first = reply === undefined ? await firstPosted(options, gitHub, announced, number) : await firstReply(options, gitHub, announced, number, reply);
+  const first = await desk.first(announced);
   if (first !== undefined) {
-    const [id, review] = typeof first === 'string' ? [first, undefined] : [first.id, first.review];
-    confirmComment(options.store, announced, id, review);
-    return id;
+    confirmComment(options.store, announced, first.id, first.review);
+    return first.id;
   }
 
   // Read at each comment, so that a limit the developer changed counts at once.
@@ -507,36 +619,40 @@ export async function postText(options: HostStepOptions, ticket: Ref, { gitHub, 
     const failed = await noticePause(options, ticket, announced.thread);
     throw new Paused(error.ticket, error.reason, error.justNow, failed);
   }
-  return await posted(options, gitHub, announced, number, text, reply);
+  return await posted(options, desk, announced, raw);
 }
 
 /** A text as every comment of the factory's is posted: cleaned, and refused when empty, with a secret, or only `approved`. */
-function checkedText(raw: string, place: string, what: string, secrets: KnownSecrets): Outgoing<'text'> {
-  const text = Outgoing.comment(raw, place);
-  if (text.text === '') throw new Error(`${what} is empty. Nothing was posted.`);
-  assertNoSecret(secrets, text, what);
+function checkedText(raw: string, desk: Pick<Desk, 'write'>, what: string, secrets: KnownSecrets): ReturnType<Desk['write']> {
+  const written = desk.write(raw);
+  if (written.plain.trim() === '') throw new Error(`${what} is empty. Nothing was posted.`);
+  assertNoSecret(secrets, written.text, what);
   // The poller would take it for an approval by the developer, whose account the factory posts with.
-  if (isApprovalText(text.text)) throw new Error(`${what} says only "approved", which would read as an approval of the developer's. Nothing was posted.`);
-  return text;
+  if (isApprovalText(written.plain)) throw new Error(`${what} says only "approved", which would read as an approval of the developer's. Nothing was posted.`);
+  return written;
 }
 
 /**
  * Posts a comment that was announced, and records its id; a reply with the id of the review GitHub made of it. Withdraws
- * it when GitHub clearly refused it.
+ * it when GitHub or Jira clearly refused it.
  */
-async function posted(options: HostStepOptions, gitHub: GitHub, announced: Announcement, number: number, text: Outgoing<'text'>, reply?: number): Promise<string> {
-  let id: string;
-  let review: string | undefined;
+async function posted(options: HostStepOptions, desk: Desk, announced: Announcement, raw: string): Promise<string> {
+  let made: { id: string; review?: string | undefined };
   try {
-    if (reply === undefined) id = await gitHub.comment(number, text);
-    else ({ id, review } = await gitHub.reply(number, reply, text));
+    made = await desk.send(raw);
   } catch (error) {
     // Or it was never sent. After anything else it can be there, and would then have to be known as the factory's.
-    if (error instanceof GitHubError && error.refused) withdrawComment(options.store, announced);
+    if ((error instanceof GitHubError || error instanceof JiraError) && error.refused) withdrawComment(options.store, announced);
     throw error;
   }
-  confirmComment(options.store, announced, id, review);
-  return id;
+  confirmComment(options.store, announced, made.id, made.review);
+  return made.id;
+}
+
+/** Whether a time is a minute before to five minutes after an open announcement of this text. Undefined without one. */
+function nearAnnounced({ store }: HostStepOptions, thread: Ref, fingerprint: string): ((created: number) => boolean) | undefined {
+  const pending = pendingAnnouncements(store, thread, fingerprint).map(at => Date.parse(at));
+  return pending.length === 0 ? undefined : created => pending.some(at => created >= at - UNSURE_BEFORE_MS && created <= at + UNSURE_AFTER_MS);
 }
 
 /**
@@ -545,12 +661,11 @@ async function posted(options: HostStepOptions, gitHub: GitHub, announced: Annou
  * announcement of it, and not known as the factory's. Two calls, only for a repeated step.
  */
 async function firstReply(options: HostStepOptions, gitHub: GitHub, { thread, fingerprint }: Announcement, number: number, to: number): Promise<{ id: string; review?: string | undefined } | undefined> {
-  const pending = pendingAnnouncements(options.store, thread, fingerprint).map(at => Date.parse(at));
-  if (pending.length === 0) return undefined;
+  const near = nearAnnounced(options, thread, fingerprint);
+  if (near === undefined) return undefined;
   const owner = await gitHub.tokenOwner();
   const listed = await gitHub.reviewComments(number);
   if (!listed.modified) return undefined;
-  const near = (created: number) => pending.some(at => created >= at - UNSURE_BEFORE_MS && created <= at + UNSURE_AFTER_MS);
   for (const comment of listed.items.map(item => reviewCommentOf(item, number))) {
     const id = ownReviewCommentId(comment.id);
     if (comment.inReplyTo !== to || comment.author?.id !== owner.id || !near(Date.parse(comment.createdAt)) || commentFingerprint(comment.body) !== fingerprint) continue;
@@ -601,10 +716,11 @@ export async function postReplies(options: HostStepOptions, ticket: Ref, { text:
       throw new Error(`${name} names ${refused.length === 1 ? 'a review comment' : 'review comments'} that the factory may not reply to: ${[...new Set(refused)].join(', ')}. Only those of the vouched record on pull request #${number} that are not the factory's own are allowed. Nothing was posted.`);
     }
     // Every text before anything is posted: one refusal posts nothing.
-    for (const { to, text } of wanted.replies) checkedText(text, repo, `The reply to review comment ${to} in ${name}`, secrets);
+    const at = gitHubDesk(options, { gitHub, place: repo, number });
+    for (const { to, text } of wanted.replies) checkedText(text, at, `The reply to review comment ${to} in ${name}`, secrets);
     const texts = wanted.replies;
     const answer = wanted.answer === undefined || wanted.answer.trim() === '' ? undefined : wanted.answer;
-    if (answer !== undefined) checkedText(answer, repo, `The answer in ${name}`, secrets);
+    if (answer !== undefined) checkedText(answer, at, `The answer in ${name}`, secrets);
     const unanswered = (posted: Set<number>) => waiting(all).filter(root => !posted.has(root));
     if (texts.length === 0 && answer === undefined) {
       file.remove();
@@ -713,12 +829,11 @@ function repliesOf(raw: string, name: string): Replies {
 async function firstPosted(options: HostStepOptions, gitHub: GitHub, { thread, fingerprint }: Announcement, number: number): Promise<string | undefined> {
   const seen = seenUnconfirmed(options.store, thread, fingerprint);
   if (seen !== undefined) return seen;
-  const pending = pendingAnnouncements(options.store, thread, fingerprint).map(at => Date.parse(at));
-  if (pending.length === 0) return undefined;
+  const near = nearAnnounced(options, thread, fingerprint);
+  if (near === undefined) return undefined;
   const owner = await gitHub.tokenOwner();
   const listed = await gitHub.list(`/issues/${number}/comments?per_page=100`);
   if (!listed.modified) return undefined;
-  const near = (created: number) => pending.some(at => created >= at - UNSURE_BEFORE_MS && created <= at + UNSURE_AFTER_MS);
   for (const comment of listed.items.map(item => commentOf(item, number))) {
     const id = `comment-${comment.id}`;
     if (comment.author?.id !== owner.id || !near(Date.parse(comment.createdAt)) || commentFingerprint(comment.body) !== fingerprint) continue;
@@ -729,13 +844,14 @@ async function firstPosted(options: HostStepOptions, gitHub: GitHub, { thread, f
 }
 
 /**
- * Moves the Status of the ticket's issue on each GitHub Project it is on to the names of the moment, never backwards.
- * Which issue comes from the factory's records, and the names from the machine configuration: nothing of the worktree
- * or of an agent. Posts no comment. Throws when a call fails; what was moved before stays moved.
+ * Moves the ticket to the status names of the moment, never backwards: on each GitHub Project that its issue or pull
+ * request is on, and its issue in Jira, its own or the one linked to it. Which one comes from the factory's records, and
+ * the names from the machine configuration: nothing of the worktree or of an agent. Posts no comment but the one that an issue in
+ * Jira gets when its workflow offers no way. Throws when a call fails; what was moved before stays moved.
  */
 export async function moveStatus(options: HostStepOptions, ticket: Ref, moment: Moment): Promise<StatusResult> {
-  const result = await moveOnProjects(options, ticket, moment);
-  // Whatever the Projects had: the factory's own stage follows the moment. Only after the moves did not fail. A story
+  const result = await step(options, ticket, async () => await moveInJira(options, ticket, moment, isJiraTicket(ticket) ? undefined : await moveOnProjects(options, ticket, moment)));
+  // Whatever was found there: the factory's own stage follows the moment. Only after the moves did not fail. A story
   // starts its build after the approval of its spec. A pull request handed to the factory opens no pull request, so its
   // ticket reaches review here.
   if (moment === 'started') options.store.transaction(db => moveTicketIn(db, ticket, 'spec', 'build') || moveTicketIn(db, ticket, 'spec-approval', 'build'));
@@ -745,77 +861,96 @@ export async function moveStatus(options: HostStepOptions, ticket: Ref, moment: 
   return result;
 }
 
-async function moveOnProjects(options: HostStepOptions, ticket: Ref, moment: Moment): Promise<StatusResult> {
-  return await step(options, ticket, async () => {
-    // An issue or a pull request on GitHub. A pull request handed to the factory is a ticket with the same kind of key; the
-    // poller records which it is.
-    const onGitHub = /^github\.com\/[^/]+\/[^/]+$/.test(ticket.tracker) && /^[1-9]\d*$/.test(ticket.key);
-    const thread = findThread(options.store, ticket);
-    const ownPull = thread?.kind === 'pull-request' && thread.ticket.tracker === ticket.tracker && thread.ticket.key === ticket.key;
-    // A developer's spec on GitHub is its spec pull request: its own items move, never those of the code or of an issue.
-    const kind = findPull(options.store, ticket) !== undefined || ownPull || isDeveloperSpec(findSpec(options.store, ticket)) ? 'pull-request' : 'issue';
-    const result: StatusResult = { moment, ticket: `${ticket.tracker}#${ticket.key}`, looked: [], projects: [], unseen: 0, more: false };
-    // A developer's spec from the terminal has no issue and no Project item.
-    if (isTerminalTicket(ticket)) return { ...result, nothing: 'no-issue' };
-    if (!onGitHub) return { ...result, nothing: 'not-an-issue' };
-    // Read at each move, so that a change counts from the next one. A mistake in the file throws before anything is sent.
-    const looked = readStatusNames(options.layout.config, ticket.tracker)[moment];
-    if (looked.length === 0) return { ...result, nothing: 'off' };
-    const gitHub = gitHubFor(options, ticket.tracker);
-    await gitHub.checkToken();
-    const number = Number(ticket.key);
-    const own = ticket.tracker.slice('github.com/'.length).toLowerCase();
-    const found = kind === 'pull-request' ? await gitHub.pullRequestProjects(number) : await gitHub.issueProjects(number);
-    if (found === undefined) return { ...result, looked, nothing: 'not-an-issue' };
-    const { items, unseen, more, refused } = found;
-    const projects: ProjectResult[] = [];
-    for (const item of items) {
-      const shown = { title: visible(item.project.title), url: visible(item.project.url) };
-      // Only the ticket's own issue or pull request, whatever GitHub's answer holds.
-      if (item.content?.number !== number || item.content.repo.toLowerCase() !== own || item.content.kind !== kind) {
-        projects.push({ ...shown, result: 'other-issue' });
-        continue;
-      }
-      const decision = decide(item.field, item.current, looked);
-      if (decision.result !== 'move') {
-        projects.push({ ...shown, result: decision.result, ...('from' in decision && { from: visible(decision.from) }) });
-        continue;
-      }
-      try {
-        await gitHub.moveItem({ project: item.project.id, item: item.id, field: item.field!.id, option: decision.to.id });
-      } catch (error) {
-        // The same error, so that what it says of a refusal or a wait stays.
-        if (error instanceof Error) error.message = `On the Project ${shown.title} (${shown.url}): ${error.message}`;
-        throw error;
-      }
-      projects.push({ ...shown, result: 'moved', ...(decision.from !== undefined && { from: visible(decision.from) }), to: visible(decision.to.name) });
+/** The ticket's issue in Jira, when it has one, added to what was done on GitHub's Projects. */
+async function moveInJira(options: HostStepOptions, ticket: Ref, moment: Moment, onProjects: StatusResult | undefined): Promise<StatusResult> {
+  const result = onProjects ?? { moment, ticket: `${ticket.tracker}/${ticket.key}`, looked: [], projects: [], unseen: 0, more: false };
+  const issue = issueOf(options.store, ticket);
+  if (issue === undefined) return onProjects === undefined ? { ...result, nothing: 'no-issue' } : result;
+  // Those of the project the ticket is in, also for an issue that is linked to work on GitHub.
+  const names = readStatusNames(options.layout.config, placeOf(ticket));
+  if (names[moment].length === 0) return { ...result, nothing: 'off' };
+  const { move, tell } = await moveIssue(jiraFor(options, issue.site), issue, moment, names);
+  if (tell !== undefined) {
+    const fingerprint = new Bun.CryptoHasher('sha256').update(moment).digest('hex');
+    // Posted and then claimed: a repeated step finds the comment an earlier try posted without recording it.
+    if (!isTicketNoticeSaid(options.store, ticket, 'no-transition', fingerprint)) {
+      await postAt(options, ticket, jiraDesk(options, issue), { text: tell, what: 'the comment that the issue was not moved', secrets: [] });
+      claimTicketNotice(options.store, ticket, 'no-transition', fingerprint);
     }
-    return { ...result, looked, projects, unseen, more, ...(refused !== undefined && { refused }), ...(projects.length === 0 && { nothing: 'no-project' as const }) };
-  });
+  }
+  const { nothing: _, ...rest } = result;
+  return { ...rest, looked: names[moment], issue: move };
+}
+
+async function moveOnProjects(options: HostStepOptions, ticket: Ref, moment: Moment): Promise<StatusResult> {
+  // An issue or a pull request on GitHub. A pull request handed to the factory is a ticket with the same kind of key; the
+  // poller records which it is.
+  const onGitHub = hasOwnIssue(ticket);
+  const thread = findThread(options.store, ticket);
+  const ownPull = thread?.kind === 'pull-request' && thread.ticket.tracker === ticket.tracker && thread.ticket.key === ticket.key;
+  // A developer's spec on GitHub is its spec pull request: its own items move, never those of the code or of an issue.
+  const kind = findPull(options.store, ticket) !== undefined || ownPull || isDeveloperSpec(findSpec(options.store, ticket)) ? 'pull-request' : 'issue';
+  const result: StatusResult = { moment, ticket: `${ticket.tracker}#${ticket.key}`, looked: [], projects: [], unseen: 0, more: false };
+  // A developer's spec from the terminal has no issue and no Project item.
+  if (isTerminalTicket(ticket)) return { ...result, nothing: 'no-issue' };
+  if (!onGitHub) return { ...result, nothing: 'not-an-issue' };
+  // Read at each move, so that a change counts from the next one. A mistake in the file throws before anything is sent.
+  const repo = repoOf(options.store, ticket);
+  const looked = readStatusNames(options.layout.config, repo)[moment];
+  if (looked.length === 0) return { ...result, nothing: 'off' };
+  const gitHub = gitHubFor(options, repo);
+  await gitHub.checkToken();
+  const number = Number(ticket.key);
+  const own = repo.slice('github.com/'.length).toLowerCase();
+  const found = kind === 'pull-request' ? await gitHub.pullRequestProjects(number) : await gitHub.issueProjects(number);
+  if (found === undefined) return { ...result, looked, nothing: 'not-an-issue' };
+  const { items, unseen, more, refused } = found;
+  const projects: ProjectResult[] = [];
+  for (const item of items) {
+    const shown = { title: visible(item.project.title), url: visible(item.project.url) };
+    // Only the ticket's own issue or pull request, whatever GitHub's answer holds.
+    if (item.content?.number !== number || item.content.repo.toLowerCase() !== own || item.content.kind !== kind) {
+      projects.push({ ...shown, result: 'other-issue' });
+      continue;
+    }
+    const decision = decide(item.field, item.current, looked);
+    if (decision.result !== 'move') {
+      projects.push({ ...shown, result: decision.result, ...('from' in decision && { from: visible(decision.from) }) });
+      continue;
+    }
+    try {
+      await gitHub.moveItem({ project: item.project.id, item: item.id, field: item.field!.id, option: decision.to.id });
+    } catch (error) {
+      // The same error, so that what it says of a refusal or a wait stays.
+      if (error instanceof Error) error.message = `On the Project ${shown.title} (${shown.url}): ${error.message}`;
+      throw error;
+    }
+    projects.push({ ...shown, result: 'moved', ...(decision.from !== undefined && { from: visible(decision.from) }), to: visible(decision.to.name) });
+  }
+  return { ...result, looked, projects, unseen, more, ...(refused !== undefined && { refused }), ...(projects.length === 0 && { nothing: 'no-project' as const }) };
 }
 
 /**
  * Posts the notice of a ticket's pause, once per pause: fixed text of the factory, on the ticket's issue, or for a
- * ticket that is no issue on GitHub, on the thread it was going to post in. Says why when it was not posted, and
+ * ticket that is no issue on GitHub or in Jira, on the thread it was going to post in. Says why when it was not posted, and
  * returns undefined when it was, or when it was posted or claimed before. For piece 12 too, whose check before a run
  * can pause a ticket.
  */
 export async function noticePause(options: HostStepOptions, ticket: Ref, otherwise?: Ref): Promise<string | undefined> {
   const pause = pauseOf(options.store, ticket);
   if (pause === undefined || !claimNotice(options.store, ticket)) return undefined;
-  const isIssue = /^github\.com\/[^/]+\/[^/]+$/.test(ticket.tracker) && /^[1-9]\d*$/.test(ticket.key);
-  const thread = isIssue ? ticket : otherwise;
-  if (thread === undefined) return 'There was no issue or pull request on GitHub to post the notice of the pause on.';
+  const thread = hasOwnIssue(ticket) ? ticket : otherwise;
+  if (thread === undefined) return 'There was no issue or pull request to post the notice of the pause on.';
   const announced = { ticket, thread, fingerprint: '' };
   try {
-    const gitHub = gitHubFor(options, thread.tracker);
-    const text = Outgoing.comment(noticeText(ticket, pause.reason), thread.tracker);
-    announced.fingerprint = commentFingerprint(text.text);
+    const desk = isJiraTicket(thread) ? issueDesk(options, ticket) : gitHubDesk(options, { gitHub: gitHubFor(options, thread.tracker), place: thread.tracker, number: Number(thread.key) });
+    const text = noticeText(ticket, pause.reason);
+    announced.fingerprint = desk.write(text).fingerprint;
     announceComment(options.store, announced, UNCOUNTED);
-    await posted(options, gitHub, announced, Number(thread.key), text);
+    await posted(options, desk, announced, text);
     return undefined;
   } catch (error) {
-    return `The notice of the pause could not be posted on #${thread.key}: ${(error as Error).message}`;
+    return `The notice of the pause could not be posted on ${isJiraTicket(thread) ? '' : '#'}${thread.key}: ${(error as Error).message}`;
   }
 }
 

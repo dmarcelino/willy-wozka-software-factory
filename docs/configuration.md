@@ -14,7 +14,7 @@ projects:
     people: [rui-acme]   # optional: who else can start work there, by GitHub login
 ```
 
-With every key:
+With every key for projects on GitHub:
 
 ```yaml
 projects:
@@ -44,18 +44,21 @@ author:                   # whose name the factory's commits get; without it, no
   email: ana@acme.example
 ```
 
+The keys for tickets in Jira are [below](#keys-for-jira), and [jira.md](jira.md) has an example with them.
+
 ## Keys
 
 | Key | Default | Means |
 |---|---|---|
-| `projects` | | A list of at least one project. Each has a `repo` and optionally `people`, `status` and `triage` |
-| `projects[].repo` | | The repo on GitHub, such as `github.com/acme/webshop`. Each repo needs [a token](github.md#the-token) |
-| `projects[].people` | none | GitHub logins of the people who can start work on this project besides you: trigger a ticket, comment so that the factory acts, approve. Only on this project |
+| `projects` | | A list of at least one project. Each has a `repo` and optionally `people`, `status` and `triage`, and [the keys for Jira](#keys-for-jira) |
+| `projects[].repo` | | The repo on GitHub, such as `github.com/acme/webshop`. Each repo needs [a token](github.md#the-token). A project with a Jira `tracker` can have a list `repos` instead |
+| `projects[].people` | none | GitHub logins of the people who can start work on this project besides you: trigger a ticket, comment so that the factory acts, approve. Only on this project. With a Jira `tracker`, [a map](#people-in-jira) can say who the person is in Jira |
 | `projects[].status.started` | `In Progress` | The status a ticket gets when the factory starts executing its spec. A name, or a list of names of which the first that the Project has wins. An empty list switches this moment off. See [ticket statuses](#ticket-statuses) |
 | `projects[].status.review` | `In Review`, `Review`, `Code Review` | The same for when the factory has opened the code pull request |
-| `projects[].triage.rules` | none | A list of rules, each `when: { label: <label> }` and `workflow: <name>`. The first whose label the ticket carries, added by someone who can start work, chooses the workflow. See [triage](#triage) |
+| `projects[].triage.rules` | none | A list of rules, each `when: { label: <label> }` and `workflow: <name>`. The first whose label the ticket carries, added by someone who can start work, chooses the workflow. With a Jira `tracker` there are [more kinds of rules](#rules-for-jira-tickets). See [triage](#triage) |
 | `projects[].triage.default` | `story` | The workflow a ticket gets when no label, rule or triage chose one |
-| `trigger.label` | `wozka` | The trigger label |
+| `jira` | none | The account at each Jira site. See [keys for Jira](#keys-for-jira) |
+| `trigger.label` | `wozka` | The trigger label. Without a space when a project has a Jira `tracker`, since a label in Jira cannot hold one |
 | `trigger.mode` | `label+assignee` | `label+assignee`: the ticket carries the label and is assigned to you, and both were set by someone who can start work. `label`: the label alone, set by such a person |
 | `labels.approved` | `approved` | The approval label. It has to differ from the trigger label |
 | `interval` | `30` | Seconds between two passes. GitHub can ask for more |
@@ -66,7 +69,49 @@ author:                   # whose name the factory's commits get; without it, no
 
 **You** are the owner of the repos' tokens. All tokens have to belong to the same GitHub account.
 
-**People are GitHub logins.** An email address is refused, because GitHub does not show another user's email unless they made it public. When `wozka watch` starts, it looks each login up and keeps its numeric id. From then on only ids are compared, so a person who renames their account still counts until the next start. A login that GitHub does not know stops the start.
+**People are named by their GitHub login.** An email address in the place of a login is refused, because GitHub does not show another user's email unless they made it public. When `wozka watch` starts, it looks each login up and keeps its numeric id. From then on only ids are compared, so a person who renames their account still counts until the next start. A login that GitHub does not know stops the start.
+
+## Keys for Jira
+
+A project whose tickets are in Jira names its Jira project as `tracker`. Its repos' own issues and pull requests on GitHub are still read. A file without these keys means what it meant before, and nothing is read from Jira. How to add the token, and an example: [jira.md](jira.md).
+
+| Key | Default | Means |
+|---|---|---|
+| `jira.<site>.email` | | The email address of the account whose token the factory uses at that site, such as `acme.atlassian.net`. The token itself is in the keychain, never in this file |
+| `projects[].tracker.jira` | | The site of the project's tickets. It has to have an entry under `jira` |
+| `projects[].tracker.project` | | The key of the Jira project, such as `PLAT`. A Jira project belongs to one entry only |
+| `projects[].repos` | | In the place of `repo`: a list of the repos the tickets can be for. Each ticket gets one of them, by a rule or by triage. Only with a `tracker`, because an issue on GitHub belongs to its own repo |
+| `projects[].inform` | who can edit the issue | A list of names of Jira project roles. Their direct members can answer triage's questions, besides those who can start work. An empty list: only those who can start work |
+| `projects[].tickets.required` | | `true` or `false`: whether work that has no ticket gets an issue in Jira first. It has to be there when `tickets` is |
+| `projects[].tickets.type` | | The name of the issue type to create, such as `Task`. Needed when `required` is `true` |
+| `projects[].tickets.components` | none | A list of names of components for the created issue |
+| `projects[].tickets.fields` | none | Other fields the project requires: a map of Jira's field ids, such as `priority` or `customfield_10011`, to values as Jira takes them. The project, type, summary, description, labels and assignee are refused here: the factory sets them or leaves them empty |
+
+Only Jira Cloud sites of the form `<name>.atlassian.net` are accepted, without `https://` and without a path. Case makes no difference in the name of a site.
+
+### People in Jira
+
+With a login alone, a person can start work on GitHub only. To let them start work in Jira too, write a map in the place of the login, with one of the two ways to name their account:
+
+| Form | Means |
+|---|---|
+| `rui-acme` | On GitHub only |
+| `{ github: rui-acme, email: rui@acme.example }` | In Jira, the account with this address, when Jira shows the address to your account |
+| `{ github: rui-acme, jira: <account id> }` | In Jira, the account with this id |
+
+`email` and `jira` are refused in a project without a `tracker`.
+
+### Rules for Jira tickets
+
+In a project with a `tracker`, `when` of a rule holds exactly one of these, and names are compared without regard to case:
+
+| `when` | Applies when |
+|---|---|
+| `label` | The ticket carries the label, added by someone who can start work |
+| `jira_type` | The issue has this type |
+| `component` | The issue has this component |
+
+`jira_type` and `component` are read as they were when someone who can start work last acted on the ticket, and never apply to an issue on GitHub. A rule names a `workflow`, a `repo` of the project, or both. The workflow comes from the first rule that applies and names one, and the repo from the first that applies and names one, so the two can come from different rules.
 
 ## The limits
 
@@ -90,16 +135,18 @@ The factory moves the Status of a ticket's issue on the GitHub Projects it is on
 
 Per project you name the statuses to look for, as the columns of your board are called. Names are compared without regard to case or white space at their ends. A Project that has none of them is left as it is. `status: { started: [] }` switches the move to `started` off for that project.
 
-The factory reads them again at each move, so a change counts from the next one, without a restart. Without a `config.yaml`, and for a repo that is no project of the file, the defaults hold.
+The factory reads them again at each move, so a change counts from the next one, without a restart. Without a `config.yaml`, and for a repo or Jira project that is not in the file, the defaults hold.
 
 ## Triage
 
-When a ticket is triggered, triage decides whether it holds enough to start, and which workflow fits: a label `<trigger label>:<workflow>`, such as `wozka:bugfix`, forces one; otherwise the first of the project's `rules` whose label the ticket carries; otherwise the triage agent picks; otherwise `default`. Labels count only when someone who can start work added them. A rule or default can name only a workflow tagged `ticket`. The whole choice: [triage.md](triage.md).
+When a ticket is triggered, triage decides whether it holds enough to start, and which workflow fits: a label `<trigger label>:<workflow>`, such as `wozka:bugfix`, forces one; otherwise the first of the project's `rules` that names a workflow and applies; otherwise the triage agent picks; otherwise `default`. Labels count only when someone who can start work added them. A rule or default can name only a workflow tagged `ticket`. The whole choice: [triage.md](triage.md).
 
-The factory reads `triage` again at each triage, so a change counts from the next one, without a restart. Without a `config.yaml`, and for a repo that is no project of the file, there are no rules and the default is `story`. A name under `triage` that is no workflow which can be chosen makes the triage fail, and the ticket and `wozka watch` name it.
+The factory reads `triage` again at each triage, so a change counts from the next one, without a restart. Without a `config.yaml`, and for a repo or Jira project that is not in the file, there are no rules and the default is `story`. A name under `triage` that is no workflow which can be chosen makes the triage fail, and the ticket and `wozka watch` name it.
 
 ## What is refused
 
-Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, an `author` without both a name and an email address on one line, a moment under `status` other than `started` and `review`, a status name that is empty, longer than 100 characters or not on one line, a rule that is not exactly one `when` with a `label` and a `workflow`, a workflow name that is not a plain name (letters, digits, `.`, `_` and `-`), the mode `account` (a dedicated account is not available yet), and an email address in `people`.
+Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, an `author` without both a name and an email address on one line, a moment under `status` other than `started` and `review`, a status name that is empty, longer than 100 characters or not on one line, a rule without exactly one `when`, or without a `workflow` or a `repo`, a workflow name that is not a plain name (letters, digits, `.`, `_` and `-`), the mode `account` (a dedicated account is not available yet), and an email address in the place of a login in `people`.
+
+For Jira, these are refused too: a site that is not `<name>.atlassian.net`, a `token` under `jira` (it belongs in the keychain, and the message names the command), a `tracker` whose site has no entry under `jira`, a project key that Jira would not allow, a Jira project in two entries, a trigger label with a space, `repo` and `repos` together, and a rule whose `repo` is not one of the project's. Without a `tracker`, `repos`, `inform`, `tickets`, a rule with `jira_type`, `component` or `repo`, and a person's `email` or `jira` are refused.
 
 The file is also refused when another account owns it or can change it. Fix the rights with `chmod go-w ~/.wozka/config.yaml`.

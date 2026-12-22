@@ -19,6 +19,8 @@ export interface Part {
   address?: string | undefined;
   /** Where its text begins in the text of all parts. `text.ts` fills it in. */
   begin?: number;
+  /** Where the text of a link or an image ends there. */
+  end?: number;
 }
 
 const INLINE: readonly Kind[] = ['text', 'strong', 'emphasis', 'strikethrough', 'codespan', 'link', 'image'];

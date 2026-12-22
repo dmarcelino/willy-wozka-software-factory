@@ -6,6 +6,7 @@ import { carelessGit, findGitLfs, Git, initRepo } from '../src/git.ts';
 import { layoutOf } from '../src/layout.ts';
 import type { KnownSecrets } from '../src/outgoing/secrets.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
+import { linkIssue } from '../src/state/jira.ts';
 import { openStore } from '../src/state/store.ts';
 import { recordTicket } from '../src/state/tickets.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
@@ -201,6 +202,37 @@ describe('a commit', () => {
     expect(readFileSync(join(at.folder, '.wozka/out/pull-request.md'), 'utf8')).toBe('text');
     at.write({ 'open.txt': 'x' });
     expect(await messageOf(updateWorktree(at.options, TICKET, AUTHOR))).toContain('?? open.txt');
+  });
+});
+
+describe('the commits of a ticket with an issue in Jira', () => {
+  const lastLine = async (at: { git: (...args: string[]) => Promise<string> }) => (await at.git('log', '-1', '--format=%B')).trimEnd().split('\n').at(-1);
+
+  test('a message ends with the key, whatever its text says; control: without a key it is as written', async () => {
+    const at = await factory();
+    for (const [n, text] of ['Fix the total', 'Fix the total\n\nTicket: PLAT-9', 'Fix the total\n\nTicket: PLAT-7\n\nMore.'].entries()) {
+      at.write({ 'src/cart.ts': `${n}\n` });
+      await commitWorktree(at.options, TICKET, { author: AUTHOR, message: Outgoing.message(text, 'PLAT-7'), secrets: [] });
+      expect(await lastLine(at)).toBe('Ticket: PLAT-7');
+    }
+    at.write({ 'src/cart.ts': 'last\n' });
+    await at.commit('Fix the total');
+    expect(await lastLine(at)).toBe('Fix the total');
+  });
+
+  test("the factory's own merge of the base branch too; control: that of a ticket without an issue in Jira has git's message", async () => {
+    const at = await factory();
+    const moves = async (n: string) => {
+      await commitRaw(at.upstream.dir, { [`${n}.ts`]: `${n}\n` });
+      await at.publish();
+      expect(await updateWorktree(at.options, TICKET, AUTHOR)).toEqual({ result: 'updated' });
+      return await lastLine(at);
+    };
+    at.write({ 'src/cart.ts': 'two\n' });
+    await at.commit();
+    expect(await moves('one')).toBe(`Merge branch 'main' into ${BRANCH}`);
+    linkIssue(at.options.store, TICKET, { site: 'acme.atlassian.net', issueId: '10007', key: 'PLAT-7' });
+    expect(await moves('two')).toBe('Ticket: PLAT-7');
   });
 });
 

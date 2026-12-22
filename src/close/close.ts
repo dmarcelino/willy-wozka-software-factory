@@ -1,10 +1,13 @@
 import { join } from 'node:path';
 import type { Engine } from '../engine/engine.ts';
+import { placeOf, readProject } from '../config/machine.ts';
 import { GitHubError } from '../github/api.ts';
 import { gitHubFor, type HostStepOptions, postOnIssue, postOnThread } from '../host-steps/host-steps.ts';
 import { endTicket, endTriage, triageCopyOf } from '../sandbox/ticket-sandbox.ts';
+import { JiraError } from '../jira/api.ts';
 import { closeSpecIn, findSpec, isOfSpec, specBranchOf, type SpecRecord } from '../spec/records.ts';
 import { eventsOf, finishEventIn, type RecordedEvent } from '../state/events.ts';
+import { forgetRepoIn, isJiraTicket } from '../state/jira.ts';
 import { claimTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
 import { threadsOf } from '../state/threads.ts';
 import { findTicket, moveTicketIn, type Ref, type Stage } from '../state/tickets.ts';
@@ -130,7 +133,8 @@ async function endDeveloperSpec(options: CloseOptions, ticket: Ref, events: read
  * merge (`closed`, that event). The issue is told once, with the link to that pull request; the branches the factory made
  * are deleted on GitHub, and what the factory made on the machine is removed. The ticket moves to `questions`, with the
  * close and the events recorded before it done: a comment after it stays new, and is triaged. The spec record is kept,
- * marked closed: the next spec push replaces it.
+ * marked closed: the next spec push replaces it. A Jira ticket of a project with several repos forgets its repo with the
+ * move, so that the next triage can choose another.
  */
 export async function startOver(options: CloseOptions, ticket: Ref, closed: RecordedEvent): Promise<Closed> {
   const first = known(options, ticket);
@@ -142,9 +146,11 @@ export async function startOver(options: CloseOptions, ticket: Ref, closed: Reco
   const stays = ofSpec ? spec : branch;
   await tellClosed(options, ticket, closed, stays === 'stays' || stays === 'kept');
   await removeAll(options, ticket, first);
+  // Read before the transaction, so that a mistake in the file leaves the ticket for the next pass.
+  const choosesAgain = isJiraTicket(ticket) && (readProject(options.layout.config, placeOf(ticket))?.repos.length ?? 0) > 1;
   options.store.transaction(db => {
     const stage = findTicket(options.store, ticket)?.stage;
-    if (stage !== undefined && STARTING_OVER.includes(stage)) moveTicketIn(db, ticket, stage, 'questions');
+    if (stage !== undefined && STARTING_OVER.includes(stage) && moveTicketIn(db, ticket, stage, 'questions') && choosesAgain) forgetRepoIn(db, ticket);
     if (first.spec !== undefined && !first.spec.closed) closeSpecIn(db, ticket);
     for (const event of eventsOf(options.store, ticket)) if (event.state === 'new' && event.id <= closed.id) finishEventIn(db, event.id);
   });
@@ -177,13 +183,8 @@ async function tellClosed(options: CloseOptions, ticket: Ref, closed: RecordedEv
   const fingerprint = fingerprintOf(`${closed.tracker} ${closed.key}`);
   if (isTicketNoticeSaid(options.store, ticket, 'pull-request-closed', fingerprint)) return;
   const link = `https://${closed.tracker}/pull/${closed.thread}`;
-  if (!/^github\.com\/.+#[1-9]\d*$/.test(`${ticket.tracker}#${ticket.key}`)) {
-    // A ticket in Jira: its issue is not on GitHub. The pull request was what the factory had there.
-    options.say(`Ticket ${ticket.key} of ${ticket.tracker}: pull request ${link} was closed without a merge, so the ticket starts over. Its issue is not on GitHub, so it was not told.`);
-  } else {
-    // A repeated try finds the comment that an earlier one posted without recording it: postText.
-    await refusedIsSaid(options, ticket, () => postOnIssue(options, ticket, pullRequestClosedComment(link, branchStays), 'the notice that the pull request was closed', { uncounted: true }));
-  }
+  // On GitHub or in Jira, where the ticket is. A repeated try finds the comment that an earlier one posted without recording it.
+  await refusedIsSaid(options, ticket, () => postOnIssue(options, ticket, pullRequestClosedComment(link, branchStays), 'the notice that the pull request was closed', { uncounted: true }));
   claimTicketNotice(options.store, ticket, 'pull-request-closed', fingerprint);
 }
 
@@ -281,11 +282,13 @@ async function removeAll(options: CloseOptions, ticket: Ref, { folders }: Known)
   await endTriage(options, ticket);
 }
 
-/** What GitHub answers when it will not take this comment, such as on a locked or deleted issue, and not the token. */
+/** What GitHub or Jira answers when it will not take this comment, such as on a locked or deleted issue, and not the token. */
 const REFUSED_COMMENT = [403, 404, 410, 422];
+/** Jira answers 400 to a comment that it does not take, where GitHub answers 422. */
+const REFUSED_IN_JIRA = [400, ...REFUSED_COMMENT];
 
 /**
- * A comment of the close that GitHub refuses, such as on a locked issue, is said and not tried again: the close goes
+ * A comment of the close that GitHub or Jira refuses, such as on a locked issue, is said and not tried again: the close goes
  * on. No answer, an answer to wait, a token GitHub does not take (401), or one that could not be read, throws, and the
  * next pass repeats the close, with the notice not yet claimed.
  */
@@ -293,7 +296,8 @@ async function refusedIsSaid(options: CloseOptions, ticket: Ref, post: () => Pro
   try {
     await post();
   } catch (error) {
-    if (!(error instanceof GitHubError) || !error.sent || error.status === undefined || !REFUSED_COMMENT.includes(error.status) || error.waitUntil !== undefined) throw error;
+    if (!(error instanceof GitHubError || error instanceof JiraError) || !error.sent || error.status === undefined || error.waitUntil !== undefined) throw error;
+    if (!(error instanceof JiraError ? REFUSED_IN_JIRA : REFUSED_COMMENT).includes(error.status)) throw error;
     options.say(`Ticket ${ticket.key} of ${ticket.tracker}: ${error.message}`);
   }
 }

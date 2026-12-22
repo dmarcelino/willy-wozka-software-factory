@@ -190,7 +190,7 @@ export function reviewDecision(review: ReviewItem, since: string, who: Who, righ
 }
 
 /** The id by which the factory knows a comment of GitHub's issues and pull requests as its own, and as a cause. */
-export const ownCommentId = (id: number): string => `comment-${id}`;
+export const ownCommentId = (id: number | string): string => `comment-${id}`;
 
 /** The same for a review, which GitHub numbers on its own. */
 export const ownReviewId = (id: number): string => `review-${id}`;

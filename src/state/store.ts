@@ -208,6 +208,24 @@ export const STEPS: readonly string[] = [
   `ALTER TABLE spec ADD COLUMN by_developer INTEGER NOT NULL DEFAULT 0;
    ALTER TABLE spec ADD COLUMN source_ref TEXT;
    ALTER TABLE spec ADD COLUMN taken_at TEXT;`,
+  // Tickets in Jira: docs/state.md. Jira's id of a ticket's issue and the repo of its code, empty until it is chosen; the
+  // issue that other work is linked to, where a row without an id says that the factory is about to create it; and the
+  // Jira account of whoever caused an event, whose `actor` is then empty. Ids, keys, names of repos and times, never text.
+  `CREATE TABLE jira_ticket (
+     ticket_id INTEGER PRIMARY KEY REFERENCES ticket (id),
+     site TEXT NOT NULL COLLATE NOCASE,
+     issue_id TEXT NOT NULL,
+     repo TEXT COLLATE NOCASE,
+     UNIQUE (site, issue_id)
+   ) STRICT;
+   CREATE TABLE linked_issue (
+     ticket_id INTEGER PRIMARY KEY REFERENCES ticket (id),
+     site TEXT NOT NULL COLLATE NOCASE,
+     issue_id TEXT,
+     key TEXT,
+     claimed_at TEXT NOT NULL
+   ) STRICT;
+   ALTER TABLE event ADD COLUMN actor_account TEXT;`,
 ];
 
 export interface StoreOptions {

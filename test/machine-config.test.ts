@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import { checkConfig, ConfigError, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readLimits, readMachineConfig, readRunSettings, readStatusNames, readTriage } from '../src/config/machine.ts';
+import { checkConfig, ConfigError, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readLimits, readMachineConfig, readRunSettings, placeOf, projectAt, readProject, readStatusNames, readTriage } from '../src/config/machine.ts';
 import { tempDir } from './helpers.ts';
 
 const write = (text: string, mode = 0o600) => {
@@ -29,7 +29,7 @@ describe('one file, owned by the developer', () => {
   test('without a file, the smallest one that works is shown', () => {
     const path = join(tempDir(), 'config.yaml');
     expect(() => readMachineConfig(path)).toThrow(EXAMPLE);
-    expect(checkConfig(Bun.YAML.parse(EXAMPLE))).toMatchObject({ projects: [{ repo: 'github.com/acme/webshop', people: ['rui-acme'] }] });
+    expect(checkConfig(Bun.YAML.parse(EXAMPLE))).toMatchObject({ projects: [{ repos: ['github.com/acme/webshop'], people: [{ github: 'rui-acme' }] }] });
   });
 
   test('one that others can change is refused, with the command that fixes it', () => {
@@ -51,7 +51,7 @@ describe('one file, owned by the developer', () => {
 describe('what it holds so far', () => {
   test('only a repo gives the defaults, and nobody but the developer', () => {
     expect(readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n'))).toEqual({
-      projects: [{ repo: 'github.com/acme/webshop', people: [], status: STATUS, triage: TRIAGE }],
+      projects: [{ repos: ['github.com/acme/webshop'], people: [], status: STATUS, triage: TRIAGE }], jira: {},
       trigger: { label: 'wozka', mode: 'label+assignee' }, labels: { approved: 'approved' }, interval: 30,
       limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } }, parallel: 5, author: undefined,
     });
@@ -60,7 +60,7 @@ describe('what it holds so far', () => {
   test('every key', () => {
     const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\n    status: { started: Doing, review: [Code Review] }\n    triage: { rules: [{ when: { label: bug }, workflow: bugfix }], default: trivial }\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nauthor: { name: Ana Lima, email: ana@acme.example }\n';
     expect(readMachineConfig(write(text))).toEqual({
-      projects: [{ repo: 'github.com/acme/webshop', people: ['rui-acme', 'ana-acme'], status: { started: ['Doing'], review: ['Code Review'] }, triage: { rules: [{ label: 'bug', workflow: 'bugfix' }], default: 'trivial' } }],
+      projects: [{ repos: ['github.com/acme/webshop'], people: [{ github: 'rui-acme' }, { github: 'ana-acme' }], status: { started: ['Doing'], review: ['Code Review'] }, triage: { rules: [{ label: 'bug', workflow: 'bugfix' }], default: 'trivial' } }], jira: {},
       trigger: { label: 'factory', mode: 'label' }, labels: { approved: 'ok' }, interval: 60,
       limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' },
     });
@@ -117,7 +117,7 @@ describe('mistakes are refused, not guessed', () => {
   });
 });
 
-describe('people are GitHub logins', () => {
+describe('people are named by their GitHub login', () => {
   test('an email address is refused with a message that asks for the login', () => {
     const message = refusal('projects: [{ repo: github.com/acme/webshop, people: [ana@acme.example] }]\n');
     expect(message).toContain('ana@acme.example');
@@ -128,7 +128,7 @@ describe('people are GitHub logins', () => {
   test('what is no login is refused', () => {
     for (const person of ['-ana', 'ana--acme', 'a'.repeat(40), 'ana acme', '12']) {
       const text = `projects: [{ repo: github.com/acme/webshop, people: [${JSON.stringify(person)}] }]\n`;
-      if (person === '12') expect(readMachineConfig(write(text)).projects[0]!.people).toEqual(['12']);
+      if (person === '12') expect(readMachineConfig(write(text)).projects[0]!.people).toEqual([{ github: '12' }]);
       else expect(refusal(text)).toContain('no GitHub login');
     }
     expect(refusal('projects: [{ repo: github.com/acme/webshop, people: [42] }]\n')).toContain('no GitHub login');
@@ -136,7 +136,7 @@ describe('people are GitHub logins', () => {
 
   test('a list is per project', () => {
     const { projects } = readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme]\n  - repo: github.com/acme/api\n'));
-    expect(projects).toEqual([{ repo: 'github.com/acme/webshop', people: ['rui-acme'], status: STATUS, triage: TRIAGE }, { repo: 'github.com/acme/api', people: [], status: STATUS, triage: TRIAGE }]);
+    expect(projects).toEqual([{ repos: ['github.com/acme/webshop'], people: [{ github: 'rui-acme' }], status: STATUS, triage: TRIAGE }, { repos: ['github.com/acme/api'], people: [], status: STATUS, triage: TRIAGE }]);
   });
 });
 
@@ -327,9 +327,16 @@ describe('triage settings', () => {
     expect(triageOf('{ rules: [{ when: { label: bug }, workflow: bugfix }, { when: { label: ui }, workflow: story }] }').rules.map(rule => rule.label)).toEqual(['bug', 'ui']);
   });
 
-  test('a rule on a Jira issue type is refused with the key and the repo', () => {
+  test('a rule on a Jira issue type without a tracker is refused with the key, the repo and the missing tracker', () => {
     const message = refusal(project('{ rules: [{ when: { jira_type: Bug }, workflow: bugfix }] }'));
     expect(message).toContain('`triage.rules[0].when.jira_type`');
+    expect(message).toContain('github.com/acme/webshop');
+    expect(message).toContain('no `tracker`');
+  });
+
+  test('a property no rule knows is refused with the key and the repo', () => {
+    const message = refusal(project('{ rules: [{ when: { priority: High }, workflow: bugfix }] }'));
+    expect(message).toContain('`triage.rules[0].when.priority`');
     expect(message).toContain('github.com/acme/webshop');
   });
 
@@ -341,7 +348,7 @@ describe('triage settings', () => {
     }
   });
 
-  test('a rule without exactly one `when` of the kind `label` is refused', () => {
+  test('a rule without exactly one `when` is refused', () => {
     for (const [triage, key] of [['{ rules: [{ workflow: bugfix }] }', 'triage.rules[0].when'], ['{ rules: [{ when: {}, workflow: bugfix }] }', 'triage.rules[0].when'], ['{ rules: [{ when: { label: bug, component: ui }, workflow: bugfix }] }', 'triage.rules[0].when.component'], ['{ rules: [{ when: { label: "" }, workflow: bugfix }] }', 'triage.rules[0].when.label'], ['{ rules: bug }', 'triage.rules'], ['{ rule: [] }', 'rule'], ['{ rules: [{ when: { label: bug }, workflow: bugfix, why: x }] }', 'why']]) {
       const message = refusal(project(triage!));
       expect(message).toContain(key!);
@@ -359,5 +366,223 @@ describe('triage settings', () => {
   test('readTriage: the defaults without a file, and for a repo that is no project', () => {
     expect(readTriage(join(tempDir(), 'config.yaml'), 'github.com/acme/webshop')).toEqual(TRIAGE);
     expect(readTriage(write(project('{ default: trivial }')), 'github.com/acme/api')).toEqual(TRIAGE);
+  });
+});
+
+describe('a Jira project', () => {
+  const JIRA = 'jira: { acme.atlassian.net: { email: ana@acme.example } }\n';
+  const TRACKER = 'tracker: { jira: acme.atlassian.net, project: PLAT }';
+  /** A file with one project of one repo and a tracker, and these keys. */
+  const jira = (more = '') => `${JIRA}projects:\n  - repo: github.com/acme/platform\n    ${TRACKER}\n${more === '' ? '' : `    ${more}\n`}`;
+  /** The same with two repos. */
+  const several = (more = '') => jira(more).replace('repo: github.com/acme/platform', 'repos: [github.com/acme/api, github.com/acme/app]');
+  const first = (text: string) => readMachineConfig(write(text)).projects[0]!;
+  /** Refused, with each of these in the message. */
+  const refused = (text: string, ...holds: string[]) => {
+    const message = refusal(text);
+    for (const part of holds) expect(message).toContain(part);
+    return message;
+  };
+
+  test('a repo with a tracker: the defaults, and the account of the site', () => {
+    const config = readMachineConfig(write(jira()));
+    expect(config.jira).toEqual({ 'acme.atlassian.net': { email: 'ana@acme.example' } });
+    // Compared strictly: a key that is not in the file is not in the result either.
+    expect(config.projects).toStrictEqual([{ repos: ['github.com/acme/platform'], people: [], tracker: { site: 'acme.atlassian.net', project: 'PLAT' }, status: STATUS, triage: TRIAGE }]);
+  });
+
+  test('several repos with a tracker', () => {
+    expect(first(several()).repos).toEqual(['github.com/acme/api', 'github.com/acme/app']);
+    // One in the list is as good as `repo`.
+    expect(first(several().replace(', github.com/acme/app', '')).repos).toEqual(['github.com/acme/api']);
+  });
+
+  test('a file of an earlier version has none of the keys for Jira in its projects', () => {
+    const config = readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme]\n    triage: { rules: [{ when: { label: bug }, workflow: bugfix }] }\n'));
+    expect(config.jira).toStrictEqual({});
+    expect(config.projects).toStrictEqual([{ repos: ['github.com/acme/webshop'], people: [{ github: 'rui-acme' }], status: STATUS, triage: { rules: [{ label: 'bug', workflow: 'bugfix' }], default: 'story' } }]);
+    // A trigger label with a space was fine, and is.
+    expect(readMachineConfig(write('projects: [{ repo: github.com/acme/webshop }]\ntrigger: { label: start work }\n')).trigger.label).toBe('start work');
+  });
+
+  test('a site is kept and compared in lower case', () => {
+    const text = jira().replace('jira: { acme.atlassian.net', 'jira: { Acme.Atlassian.NET').replace('jira: acme', 'jira: ACME');
+    expect(readMachineConfig(write(text))).toMatchObject({ jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, projects: [{ tracker: { site: 'acme.atlassian.net' } }] });
+    refused(text.replace('ana@acme.example }', 'ana@acme.example }, acme.atlassian.net: { email: rui@acme.example }'), '`jira.acme.atlassian.net`', 'twice');
+  });
+
+  test('escape: a site with another address is refused, under `jira` and in a tracker', () => {
+    for (const site of ['acme.atlassian.net.attacker.example', 'attacker.example', 'attacker.example/acme.atlassian.net', 'acme.atlassian.net@attacker.example', 'https://acme.atlassian.net', 'acme.atlassian.net:8443', 'acme.atlassian.net/', 'a.b.atlassian.net', '.atlassian.net', 'atlassian.net', 'acme.atlassian.net.', 'acme-atlassian.net', ' acme.atlassian.net', 'acme.atlassian.net\n', 'acme.atlassian.net\nattacker.example', 'аcme.atlassian.net']) {
+      const quoted = JSON.stringify(site);
+      refused(jira().replace('jira: { acme.atlassian.net:', `jira: { ${quoted}:`), '`jira`', 'no site of Jira Cloud');
+      refused(jira().replace('{ jira: acme.atlassian.net,', `{ jira: ${quoted},`), '`tracker.jira`', 'github.com/acme/platform', 'no site of Jira Cloud');
+    }
+    // Control: the site itself is accepted, written the same way.
+    expect(first(jira().replaceAll('acme.atlassian.net', '"acme.atlassian.net"')).tracker).toEqual({ site: 'acme.atlassian.net', project: 'PLAT' });
+  });
+
+  test('a token in the file is refused with the command that adds it to the keychain, and is not repeated', () => {
+    const message = refused(jira().replace('ana@acme.example }', 'ana@acme.example, token: made-up-token }'), '`jira.acme.atlassian.net`', '`token`', 'security add-generic-password -s wozka-jira -a acme.atlassian.net -w');
+    expect(message).not.toContain('made-up-token');
+    // Nor one that stands where the address belongs.
+    expect(refused(jira().replace('email: ana@acme.example', 'email: made-up-token'), '`jira.acme.atlassian.net.email`')).not.toContain('made-up-token');
+  });
+
+  test('a site needs an email address, and nothing else', () => {
+    refused(jira().replace('{ email: ana@acme.example }', '{}'), '`jira.acme.atlassian.net`', '`email`');
+    refused(jira().replace('ana@acme.example }', 'ana@acme.example, cloud: x }'), '`jira.acme.atlassian.net`', '`cloud`');
+    refused(`jira: []\nprojects: [{ repo: github.com/acme/webshop }]\n`, '`jira`');
+  });
+
+  test('a site without an account is refused with the site and the key `jira`', () => {
+    refused(jira().replace(JIRA, ''), 'github.com/acme/platform', '`acme.atlassian.net`', '`jira`');
+    refused(jira().replace('jira: { acme.', 'jira: { shop.'), '`acme.atlassian.net`', '`jira`');
+  });
+
+  test('a project key that Jira would not allow is refused', () => {
+    for (const key of ['plat', 'P', '7PLAT', 'PLAT-7', '"PLAT OR 1=1"', '7', '"PLAT\\" OR"']) refused(jira().replace('project: PLAT', `project: ${key}`), '`tracker.project`', 'github.com/acme/platform');
+    refused(jira().replace(', project: PLAT', ''), '`tracker.project`');
+    refused(jira().replace('project: PLAT', 'project: PLAT, board: 1'), '`board`', 'github.com/acme/platform');
+    expect(first(jira().replace('project: PLAT', 'project: WEB_2')).tracker!.project).toBe('WEB_2');
+  });
+
+  test('a Jira project of two entries is refused, and the same key on another site is not', () => {
+    const second = `  - repo: github.com/acme/app\n    ${TRACKER}\n`;
+    refused(jira() + second, 'github.com/acme/app', '`tracker.project`', '`PLAT`');
+    const two = jira().replace(' } }\n', ' }, shop.atlassian.net: { email: ana@acme.example } }\n') + second.replace('acme.atlassian.net', 'shop.atlassian.net');
+    expect(readMachineConfig(write(two)).projects.map(({ tracker }) => tracker!.site)).toEqual(['acme.atlassian.net', 'shop.atlassian.net']);
+  });
+
+  test('a list without a tracker is refused: an issue on GitHub belongs to its own repo', () => {
+    refused('projects: [{ repos: [github.com/acme/api, github.com/acme/app] }]\n', '`repos`', '`tracker`', 'github.com/acme/api', 'its own repo');
+  });
+
+  test('`repo` and `repos` together, neither, an empty list, and a repo in two entries are refused', () => {
+    refused(jira('repos: [github.com/acme/app]'), '`repo`', '`repos`', 'github.com/acme/platform');
+    refused(jira().replace('repo: github.com/acme/platform', 'people: []'), '`repo`', 'PLAT');
+    refused(several().replace('[github.com/acme/api, github.com/acme/app]', '[]'), '`repos`', 'PLAT');
+    refused(several().replace('github.com/acme/app', 'gitlab.com/acme/app'), 'is not a repo', 'github.com/acme/api');
+    refused(several().replace('github.com/acme/app', '7'), '`repos`', 'github.com/acme/api');
+    refused(several().replace('github.com/acme/app', 'github.com/Acme/API'), 'github.com/Acme/API', 'twice');
+    refused(`${several()}  - repo: github.com/Acme/App\n`, 'github.com/Acme/App', 'twice');
+    refused(`${JIRA}projects:\n  - repo: github.com/acme/app\n${several().split('projects:\n')[1]}`, 'github.com/acme/api', 'github.com/acme/app', 'twice');
+  });
+
+  test('a trigger label with a space is refused when a project has a tracker', () => {
+    refused(`${jira()}trigger: { label: start work }\n`, '`trigger.label`', '`start work`', 'no spaces', 'github.com/acme/platform');
+    expect(readMachineConfig(write(`${jira()}trigger: { label: start-work }\n`)).trigger.label).toBe('start-work');
+  });
+
+  test('a person in both systems, by address or by account id', () => {
+    expect(first(jira('people: [{ github: rui-acme, email: rui@acme.example }, { github: bob-acme, jira: "712020:0a1b-2c3d" }, ana-acme, { github: eve-acme }]')).people).toStrictEqual([
+      { github: 'rui-acme', email: 'rui@acme.example' }, { github: 'bob-acme', jira: '712020:0a1b-2c3d' }, { github: 'ana-acme' }, { github: 'eve-acme' },
+    ]);
+  });
+
+  test('a person who is not clear is refused', () => {
+    refused(jira('people: [{ email: rui@acme.example }]'), '`people[0]`', '`github`', 'cannot look up an email address', 'github.com/acme/platform');
+    refused(jira('people: [rui@acme.example]'), 'cannot look up an email address', 'GitHub login');
+    refused(jira('people: [{ github: rui@acme.example }]'), 'cannot look up an email address');
+    refused(jira('people: [{ github: rui-acme, email: rui@acme.example, jira: 5b10a2844c20165700ede21g }]'), '`people[0]`', '`email`', '`jira`');
+    refused(jira('people: [{ github: rui-acme, email: rui }]'), '`people[0].email`');
+    refused(jira('people: [{ github: rui-acme, jira: "5b10 OR" }]'), '`people[0].jira`');
+    refused(jira('people: [{ github: rui-acme, jira: 7 }]'), '`people[0].jira`', 'quotes');
+    refused(jira('people: [{ github: rui-acme, name: Rui }]'), '`people[0]`', '`name`');
+    // Twice, with two answers to who it is in Jira. The same twice is one person, as before.
+    refused(jira('people: [rui-acme, { github: Rui-Acme, email: rui@acme.example }]'), '`Rui-Acme`', 'twice');
+    expect(first(jira('people: [{ github: rui-acme, email: rui@acme.example }, { github: rui-acme, email: rui@acme.example }]')).people).toHaveLength(1);
+  });
+
+  test('who a person is in Jira is refused in a project without a tracker', () => {
+    for (const [key, value] of [['email', 'rui@acme.example'], ['jira', '5b10a2844c20165700ede21g']]) {
+      refused(`projects: [{ repo: github.com/acme/webshop, people: [{ github: rui-acme, ${key}: "${value}" }] }]\n`, `\`people[0].${key}\``, '`tracker`', 'github.com/acme/webshop');
+    }
+    expect(first('projects: [{ repo: github.com/acme/webshop, people: [{ github: rui-acme }] }]\n').people).toEqual([{ github: 'rui-acme' }]);
+  });
+
+  test('who can inform: roles, nobody else, or not named', () => {
+    expect(first(jira('inform: [Analysts, Service Desk Team]')).inform).toEqual(['Analysts', 'Service Desk Team']);
+    expect(first(jira('inform: []')).inform).toEqual([]);
+    expect(first(jira())).not.toHaveProperty('inform');
+    for (const value of ['Analysts', '[""]', '[7]', '[" Analysts"]', '["Ana\\nlysts"]', '{}']) refused(jira(`inform: ${value}`), '`inform`', 'github.com/acme/platform');
+    refused('projects: [{ repo: github.com/acme/webshop, inform: [Analysts] }]\n', '`inform`', '`tracker`', 'github.com/acme/webshop');
+  });
+
+  test('required tickets', () => {
+    expect(first(jira('tickets: { required: true, type: Task, components: [Shop] }')).tickets).toStrictEqual({ required: true, type: 'Task', components: ['Shop'], fields: {} });
+    expect(first(jira('tickets: { required: false }')).tickets).toStrictEqual({ required: false, components: [], fields: {} });
+    // Values are kept as Jira takes them.
+    expect(first(jira('tickets: { required: true, type: Task, fields: { customfield_10011: { value: High }, priority: { id: "3" }, duedate: null, customfield_10012: [1, 2.5] } }')).tickets!.fields).toStrictEqual({ customfield_10011: { value: 'High' }, priority: { id: '3' }, duedate: null, customfield_10012: [1, 2.5] });
+  });
+
+  test('labels by the back door, and the other fields the factory sets itself, are refused', () => {
+    for (const id of ['labels', 'project', 'type', 'issuetype', 'summary', 'description', 'assignee', 'Labels', 'issueType']) {
+      refused(jira(`tickets: { required: true, type: Task, fields: { ${id}: [wozka] } }`), `\`tickets.fields.${id}\``, 'github.com/acme/platform');
+    }
+    refused(jira('tickets: { required: true, type: Task, fields: { " labels": [wozka] } }'), 'tickets.fields. labels');
+    refused(jira('tickets: { required: true, type: Task, fields: { Story Points: 3 } }'), '`tickets.fields.Story Points`', 'no id of a field');
+    refused(jira('tickets: { required: true, type: Task, components: [Shop], fields: { components: [{ name: App }] } }'), '`tickets.fields.components`', '`tickets.components`');
+  });
+
+  test('`tickets` with a mistake is refused', () => {
+    refused(jira('tickets: { required: true }'), '`tickets.type`', 'github.com/acme/platform');
+    refused(jira('tickets: { type: Task }'), '`tickets.required`');
+    refused(jira('tickets: { required: "yes", type: Task }'), '`tickets.required`');
+    refused(jira('tickets: { required: true, type: "" }'), '`tickets.type`');
+    refused(jira('tickets: { required: true, type: Task, components: Shop }'), '`tickets.components`');
+    refused(jira('tickets: { required: true, type: Task, components: [7] }'), '`tickets.components`');
+    refused(jira('tickets: { required: true, type: Task, fields: [labels] }'), '`tickets.fields`');
+    refused(jira('tickets: { required: true, type: Task, labels: [wozka] }'), '`labels`');
+    refused('projects: [{ repo: github.com/acme/webshop, tickets: { required: false } }]\n', '`tickets`', '`tracker`', 'github.com/acme/webshop');
+  });
+
+  test('rules on issue types, components and repos', () => {
+    expect(first(several('triage: { rules: [{ when: { jira_type: Bug }, workflow: bugfix }, { when: { component: Shop API }, repo: github.com/Acme/API }, { when: { label: ui }, repo: github.com/acme/app, workflow: trivial }] }')).triage.rules).toStrictEqual([
+      { jiraType: 'Bug', workflow: 'bugfix' }, { component: 'Shop API', repo: 'github.com/acme/api' }, { label: 'ui', workflow: 'trivial', repo: 'github.com/acme/app' },
+    ]);
+  });
+
+  test('a rule with two properties, or that chooses nothing, or a repo of another project, is refused', () => {
+    refused(several('triage: { rules: [{ when: { jira_type: Bug, component: Shop }, workflow: bugfix }] }'), '`triage.rules[0].when`', '`jira_type`', '`component`', 'github.com/acme/api');
+    refused(several('triage: { rules: [{ when: { label: bug, jira_type: Bug }, workflow: bugfix }] }'), '`triage.rules[0].when`');
+    refused(several('triage: { rules: [{ when: { jira_type: "" }, workflow: bugfix }] }'), '`triage.rules[0].when.jira_type`');
+    refused(several('triage: { rules: [{ when: { component: 7 }, workflow: bugfix }] }'), '`triage.rules[0].when.component`');
+    refused(several('triage: { rules: [{ when: { label: ~ }, workflow: bugfix }] }'), '`triage.rules[0].when.label`');
+    refused(several('triage: { rules: [{ when: { component: Shop } }] }'), '`triage.rules[0].workflow`', '`triage.rules[0].repo`');
+    refused(several('triage: { rules: [{ when: { component: Shop }, repo: github.com/acme/webshop }] }'), '`triage.rules[0].repo`', '`github.com/acme/webshop`', '`github.com/acme/app`');
+    refused(several('triage: { rules: [{ when: { component: Shop }, repo: 7 }] }'), '`triage.rules[0].repo`');
+  });
+
+  test('a rule on a component, or for a repo, is refused in a project without a tracker', () => {
+    const project = (rule: string) => `projects:\n  - repo: github.com/acme/webshop\n    triage: { rules: [${rule}] }\n`;
+    refused(project('{ when: { component: Shop }, workflow: bugfix }'), '`triage.rules[0].when.component`', 'no `tracker`', 'github.com/acme/webshop');
+    refused(project('{ when: { label: bug }, repo: github.com/acme/webshop }'), '`triage.rules[0].repo`', 'no `tracker`', 'github.com/acme/webshop');
+  });
+
+  test('the place of a ticket, and the project it belongs to', () => {
+    expect(placeOf({ tracker: 'github.com/acme/app', key: '12' })).toBe('github.com/acme/app');
+    expect(placeOf({ tracker: 'acme.atlassian.net', key: 'WEB_2-7' })).toEqual({ site: 'acme.atlassian.net', project: 'WEB_2' });
+    const config = readMachineConfig(write(`${several()}  - repo: github.com/acme/webshop\n`));
+    const [shop, webshop] = config.projects;
+    expect(projectAt(config, 'github.com/Acme/App')).toBe(shop!);
+    expect(projectAt(config, placeOf({ tracker: 'ACME.atlassian.net', key: 'PLAT-7' }))).toBe(shop!);
+    expect(projectAt(config, 'github.com/acme/webshop')).toBe(webshop!);
+    for (const ticket of [{ tracker: 'acme.atlassian.net', key: 'PLATFORM-7' }, { tracker: 'shop.atlassian.net', key: 'PLAT-7' }, { tracker: 'acme.atlassian.net', key: 'PLAT' }, { tracker: 'github.com/acme/other', key: '12' }]) {
+      expect(projectAt(config, placeOf(ticket))).toBeUndefined();
+    }
+  });
+
+  test('the settings of a project are found by its Jira project too, read again at each call', () => {
+    const path = write(several('status: { started: Doing }'));
+    const place = { site: 'acme.atlassian.net', project: 'PLAT' };
+    expect(readStatusNames(path, place).started).toEqual(['Doing']);
+    expect(readProject(path, place)!.repos).toEqual(['github.com/acme/api', 'github.com/acme/app']);
+    writeFileSync(path, several('triage: { default: trivial }'));
+    expect(readStatusNames(path, place)).toEqual(STATUS);
+    expect(readTriage(path, place).default).toBe('trivial');
+    expect(readTriage(path, 'github.com/acme/app').default).toBe('trivial');
+    expect(readTriage(path, { ...place, project: 'SHOP' })).toEqual(TRIAGE);
+    expect(readProject(path, { ...place, project: 'SHOP' })).toBeUndefined();
+    expect(readProject(join(tempDir(), 'config.yaml'), place)).toBeUndefined();
   });
 });

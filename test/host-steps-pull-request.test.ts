@@ -10,6 +10,7 @@ import { recordPath, type ThreadRecord, type VouchedReviewComment } from '../src
 import { readAgentFile } from '../src/outgoing/agent-file.ts';
 import { withWork } from '../src/sandbox/ticket-sandbox.ts';
 import { findThread, threadsOf } from '../src/state/threads.ts';
+import { recordJiraTicketIn } from '../src/state/jira.ts';
 import { findTicket, moveTicket, recordTicket } from '../src/state/tickets.ts';
 import { findSpec, recordDeveloperSpecIn } from '../src/spec/records.ts';
 import { openTicket } from '../src/sandbox/ticket-sandbox.ts';
@@ -369,10 +370,11 @@ describe('a pull request', () => {
     expect(made.gitHub.pulls).toEqual([]);
   });
 
-  test('for a ticket in Jira it names the ticket and closes nothing', async () => {
-    const jira = { tracker: 'acme.atlassian.example', key: 'PLAT-7' };
+  test('for a ticket in Jira it names the ticket and closes nothing, and only a comment for the pull request goes to GitHub', async () => {
+    const jira = { tracker: 'acme.atlassian.net', key: 'PLAT-7' };
     const made = await ticket();
     recordTicket(made.at.store, jira);
+    made.at.store.transaction(db => recordJiraTicketIn(db, jira, { issueId: '10007', repo: REPO }));
     const { openTicket } = await import('../src/sandbox/ticket-sandbox.ts');
     const { folder } = await openTicket(made.options, jira, { repo: REPO, title: 'Cart' });
     mkdirSync(join(folder, '.wozka/out'), { recursive: true });
@@ -383,7 +385,8 @@ describe('a pull request', () => {
     await openPullRequest(made.options, jira, { text: put('p.md', 'One') });
     expect(made.gitHub.pulls[0]!.body).toEndWith('\n\nTicket: PLAT-7');
     expect(made.gitHub.pulls[0]!.body).not.toMatch(/closes/i);
-    expect(await messageOf(postComment(made.options, jira, { text: put('k.md', 'Hello'), on: 'issue' }))).toContain('is no issue on GitHub');
+    // This factory's configuration has no account for the site. With one, test/jira-host-steps.test.ts posts it there.
+    expect(await messageOf(postComment(made.options, jira, { text: put('k.md', 'Hello'), on: 'issue' }))).toContain('names no account for acme.atlassian.net');
     expect(made.gitHub.comments).toEqual([]);
     expect(await postComment(made.options, jira, { text: '.wozka/out/k.md', on: 'pull request' })).toEqual({ id: 'comment-5001' });
     expect(made.gitHub.comments[0]!.number).toBe(101);

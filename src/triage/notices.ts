@@ -1,3 +1,4 @@
+import type { RuleKind } from '../config/machine.ts';
 import type { RoutedBy } from '../state/runs.ts';
 
 // The comments triage posts on a ticket: docs/triage.md. Fixed texts; an agent's text is only ever inside the
@@ -7,10 +8,19 @@ export function questionsComment(questions: string): string {
   return `Before the factory starts on this ticket, it needs answers to these questions:\n\n${questions.trim()}\n\nAnswer in a comment here. The factory reads the ticket again then.`;
 }
 
-export function chosenComment(workflow: string, by: RoutedBy, { label, why }: { label?: string | undefined; why?: string | undefined }): string {
-  const head = `The factory starts on this ticket with the workflow \`${workflow}\``;
+/** What a rule looks at, in the words of a comment. */
+const PROPERTIES: Record<RuleKind, string> = { label: 'label', jira_type: 'issue type', component: 'component' };
+
+/**
+ * `label` is the name of what chose it, and `property` which property of the ticket that is: a label when left out. `repo`
+ * is the repo the work is in, when the ticket's project has several.
+ */
+export function chosenComment(
+  workflow: string, by: RoutedBy, { label, property = 'label', why, repo }: { label?: string | undefined; property?: RuleKind | undefined; why?: string | undefined; repo?: string | undefined }
+): string {
+  const head = `The factory starts on this ticket with the workflow \`${workflow}\`${repo === undefined ? '' : ` in \`${repo}\``}`;
   if (by === 'label') return `${head}, because the label \`${label}\` asks for it.`;
-  if (by === 'rule') return `${head}, because the project's rule for the label \`${label}\` chooses it.`;
+  if (by === 'rule') return `${head}, because the project's rule for the ${PROPERTIES[property]} \`${label}\` chooses it.`;
   if (by === 'triage') return `${head}. Why it fits:\n\n${(why ?? '').trim()}`;
   return `${head}, the project's default, because no workflow fitted.${why?.trim() ? `\n\n${why.trim()}` : ''}`;
 }
@@ -34,6 +44,9 @@ export function failedComment(shown: FailureShown): string {
 
 export const NOT_APPROVED_COMMENT =
   "The factory waits for the developer to approve this repo's files on their machine. Once they are approved, a comment from someone who can start work on this ticket starts it again.";
+
+/** The same on an issue in Jira, which is in no repo: it names those that wait. */
+export const notApprovedComment = (repos: readonly string[]): string => NOT_APPROVED_COMMENT.replace("this repo's files", `the files of ${names(repos)}`);
 
 export const HELD_BACK_COMMENT = 'Text from people who cannot start work on this ticket is held back, and the factory does not read it, until someone who can start work comments.';
 

@@ -193,10 +193,27 @@ export async function endTicket(options: SandboxOptions, ticket: Ref): Promise<v
   });
 }
 
-export interface Triage {
-  /** A copy of the base branch that nobody in the sandbox can write to. */
-  folder: string;
+/** The repo that a triage reads, or those it has to choose one of. A list of one is that repo. */
+export type TriageWish = { repo: string; base?: string | undefined; repos?: undefined } | { repos: readonly string[]; repo?: undefined; base?: undefined };
+
+/** The copy of one of several repos. */
+export interface TriageCopy {
+  repo: string;
+  /** Its folder, in the folder of the triage. */
+  name: string;
   commit: string;
+}
+
+export interface Triage {
+  /**
+   * A copy of the base branch that nobody in the sandbox can write to. With several repos, the folder that holds a copy
+   * of each, and nothing else.
+   */
+  folder: string;
+  /** The commit of the copy. Missing with several repos. */
+  commit?: string | undefined;
+  /** The copies, when there are several. */
+  copies?: TriageCopy[] | undefined;
   /** The factory's input for the triage, beside the copy. Nobody in the sandbox can write to it. */
   input: string;
   /** Where the agent writes its answer, beside the copy. Empty when the triage begins. */
@@ -208,46 +225,74 @@ export const TRIAGE_INPUT = 'input';
 export const TRIAGE_ANSWER = 'answer';
 
 /**
- * Makes a light sandbox for a triage, with a copy of the latest base branch. It has no tools, no secrets, and
- * reaches only Claude. One that is there for the same commit stays. Throws a `NotApproved` as `openTicket` does, but
- * not for the `.wozka/sandbox.yaml` alone, which a triage does not use. With the sandbox stopped, it empties the folder
- * for the answer and lets `prepare` write the input.
+ * Makes a light sandbox for a triage, with a copy of the latest base branch, or of that of each repo when there are
+ * several. It has no tools, no secrets, and reaches only Claude. One that is there for the same repos at the same
+ * commits stays. Throws a `NotApproved` as `openTicket` does, for any of the repos, but not for a `.wozka/sandbox.yaml`
+ * alone, which a triage does not use. With the sandbox stopped, it empties the folder for the answer and lets `prepare`
+ * write the input.
  */
-export async function openTriage(
-  options: SandboxOptions, ticket: Ref, wanted: { repo: string; base?: string | undefined }, prepare?: (triage: Triage) => void | Promise<void>
-): Promise<Triage> {
+export async function openTriage(options: SandboxOptions, ticket: Ref, wanted: TriageWish, prepare?: (triage: Triage) => void | Promise<void>): Promise<Triage> {
   const { driver, store, layout, onStep } = options;
   if ('secrets' in wanted) throw new Error('A triage gets no secrets. Nothing was started.');
-  const repo = checkedRepo(wanted.repo);
+  const places = placesOf(wanted);
   return await exclusively(options, ticket, 'triage', async () => {
     await driver.assertReady();
     await settle(options, ticket, 'triage');
-    const { commit, base } = await fetchBase(layout, repo, options, wanted.base);
-    // Archon reads the copy too. Nobody in the sandbox can write to that, so this is the only check.
-    const missing = await missingOnBase({ layout, store, clone: Clone.reader(layout, repo, options) }, commit);
-    if (missing.some(({ kind }) => kind === 'archon')) refuse({ repo, base, named: wanted.base !== undefined }, missing, 'Nothing was started.');
+    const sources: (TriageCopy & { base: string })[] = [];
+    const refusals: NotApproved[] = [];
+    for (const { repo, name } of places) {
+      const { commit, base } = await fetchBase(layout, repo, options, wanted.base);
+      // Archon reads the copy too. Nobody in the sandbox can write to that, so this is the only check.
+      const missing = await missingOnBase({ layout, store, clone: Clone.reader(layout, repo, options) }, commit);
+      if (missing.some(({ kind }) => kind === 'archon')) refusals.push(new NotApproved({ repo, base, named: wanted.base !== undefined }, missing, 'Nothing was started.'));
+      sources.push({ repo, name, commit, base });
+    }
+    // Every repo is checked first, so that the developer can approve them all at once.
+    const [refusal, ...others] = refusals;
+    if (refusal !== undefined) throw Object.assign(refusal, others.length > 0 && { others });
     const known = findSandbox(store, ticket, 'triage');
+    // The repos too: a fork can have the same commit.
+    const commits = sources.map(({ repo, commit }) => `${repo.toLowerCase()}@${commit}`).join(' ');
     // A sandbox of a version before triage had no input and named its other folder `empty`: it is made again.
-    const whole = (name: string) => [copyFolder, inputFolder, answerFolder].every(folder => existsSync(folder(layout, name)));
-    if (known === undefined || known.commit !== commit || known.state !== 'ready' || !whole(known.name)) {
+    const whole = (name: string) => [copyFolder(layout, name), ...sources.map(source => join(copyFolder(layout, name), source.name)), inputFolder(layout, name), answerFolder(layout, name)].every(existsSync);
+    if (known === undefined || known.commit !== commits || known.state !== 'ready' || !whole(known.name)) {
       await removeSandbox(options, ticket, 'triage');
       const name = newName(layout);
       recordSandbox(store, ticket, { kind: 'triage', name, tools: '', secrets: [] });
       onStep?.('sandbox recorded');
-      await Clone.use(layout, repo, options, clone => copyCommit(clone, commit, copyFolder(layout, name)));
-      changeSandbox(store, ticket, 'triage', { commit });
+      if (sources.length > 1) mkdirSync(copyFolder(layout, name), { recursive: true, mode: 0o700 });
+      for (const source of sources) await Clone.use(layout, source.repo, options, clone => copyCommit(clone, source.commit, join(copyFolder(layout, name), source.name)));
+      changeSandbox(store, ticket, 'triage', { commit: commits });
       onStep?.('copy made');
     }
     const place = placeOfTriage(options, ticket)!;
     await inSandbox(options, place, async () => {}, { checked: true });
     // Stopped by now: nothing in the sandbox sees the folders change.
     const name = findSandbox(store, ticket, 'triage')!.name;
-    const triage = { folder: place.folder, commit, input: realpathSync(inputFolder(layout, name)), answer: realpathSync(answerFolder(layout, name)) };
+    const triage: Triage = {
+      folder: place.folder, ...(sources.length === 1 ? { commit: sources[0]!.commit } : { copies: sources.map(({ repo, name, commit }) => ({ repo, name, commit })) }),
+      input: realpathSync(inputFolder(layout, name)), answer: realpathSync(answerFolder(layout, name)),
+    };
     await emptyFolderAt(triage.answer);
     await emptyFolderAt(triage.input);
     await prepare?.(triage);
     return triage;
   });
+}
+
+/**
+ * The repos of a triage, each with the folder of its copy: the folder of the triage itself for the only one, and
+ * `<owner>--<name>` in it for each of several, in lower case, as macOS sees no difference.
+ */
+function placesOf(wanted: TriageWish): { repo: string; name: string }[] {
+  const repos = (wanted.repos ?? [wanted.repo]).map(checkedRepo);
+  if (repos.length === 0) throw new Error('A triage needs a repo to read. Nothing was started.');
+  if (repos.length === 1) return [{ repo: repos[0]!, name: '' }];
+  // In this order the copy of `acme/api` is complete before that of `acme/api.index`, whose name its index has meanwhile.
+  const places = repos.map(repo => ({ repo, name: repo.toLowerCase().split('/').slice(1).join('--') })).sort((one, other) => (one.name < other.name ? -1 : 1));
+  const twice = places.find(({ name }, index) => places[index + 1]?.name === name);
+  if (twice !== undefined) throw new Error(`Two repos of the triage would have the same folder ${twice.name}. Nothing was started.`);
+  return places;
 }
 
 /**
@@ -259,7 +304,7 @@ export async function openTriage(
 export async function duringTriage<T>(
   options: SandboxOptions,
   ticket: Ref,
-  wanted: { repo: string; base?: string | undefined },
+  wanted: TriageWish,
   prepare: ((triage: Triage) => void | Promise<void>) | undefined,
   work: (triage: Triage) => Promise<T>,
   hooks: RunHooks<T> & { stopped?: (triage: Triage) => Promise<void> } = {}
@@ -304,7 +349,7 @@ async function activeOnly({ layout }: Pick<SandboxOptions, 'layout'>, ticket: Re
   return end;
 }
 
-/** The copy of the ticket's triage, when it has one. */
+/** The copy of the ticket's triage, or the folder with its copies, when it has one. */
 export function triageCopyOf(options: Pick<SandboxOptions, 'layout' | 'store'>, ticket: Ref): string | undefined {
   return placeOfTriage(options, ticket)?.folder;
 }

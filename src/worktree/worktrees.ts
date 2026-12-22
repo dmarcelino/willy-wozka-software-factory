@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { exec, SYSTEM_PATH } from '../exec.ts';
 import type { Author, Git } from '../git.ts';
 import type { Layout } from '../layout.ts';
+import { Outgoing } from '../outgoing/text.ts';
+import { issueOf } from '../state/jira.ts';
 import type { Store } from '../state/store.ts';
 import type { Ref } from '../state/tickets.ts';
 import { assertBranchFree, findWorktree, forgetWorktree, recordWorktree, setWorktreeState, type WorktreeRecord } from '../state/worktrees.ts';
@@ -163,6 +165,7 @@ export async function updateWorktree(options: WorktreeOptions, ticket: Ref, auth
       return { result: interrupted ? 'updated' : 'current' };
     }
 
+    const message = mergeMessage(store, ticket, base, branch);
     // In the clone and not in the worktree. The rules for merging come from the commit, not from a file there.
     const merge = await clone.git.run(
       ['merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', ours, theirs],
@@ -173,10 +176,9 @@ export async function updateWorktree(options: WorktreeOptions, ticket: Ref, auth
       if (interrupted) await finishUpdate(options, clone, ticket, known);
       if (!leaveConflict) return { result: 'conflict', files, updated: interrupted };
       // `ours` is the branch's last commit by now, also after a finished update.
-      await leave(options, clone, ticket, known, { mine: ours, theirs, tree: tree!, author, message: `Merge branch '${base}' into ${branch}` });
+      await leave(options, clone, ticket, known, { mine: ours, theirs, tree: tree!, author, message });
       return { result: 'conflict', files, updated: interrupted, waiting: true };
     }
-    const message = `Merge branch '${base}' into ${branch}`;
     const commit = (await clone.git.text(['commit-tree', tree!, '-p', ours, '-p', theirs, '-m', message], { author })).trim();
     await clone.assertNamesFit(commit);
     await clone.fetchLfs(commit);
@@ -273,6 +275,13 @@ async function create(options: WorktreeOptions, clone: Clone, ticket: Ref, folde
     throw error;
   }
   return { folder: path, branch, base, baseCommit: await clone.fetched(base), updated: false };
+}
+
+/** Git's own message, with the ticket's issue in Jira on its last line as any commit of it has: docs/jira.md. */
+function mergeMessage(store: Store, ticket: Ref, base: string, branch: string): string {
+  const message = `Merge branch '${base}' into ${branch}`;
+  const key = issueOf(store, ticket)?.key;
+  return key === undefined ? message : Outgoing.message(message, key).text;
 }
 
 /**

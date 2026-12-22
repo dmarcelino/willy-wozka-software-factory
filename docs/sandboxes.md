@@ -36,11 +36,11 @@ A triage's sandbox reaches three folders of the factory, each at the same path a
 
 | Folder | In it | The sandbox |
 |---|---|---|
-| `code` | A copy of the base branch, without `.git` | Can only read it, also as root. The folder Archon runs in |
+| `code` | A copy of the base branch, without `.git`. With several repos to choose from, a folder `<owner>--<name>` with such a copy for each | Can only read it, also as root. The folder Archon runs in |
 | `input` | What the factory gives the triage, such as `triage.json` | Can only read it, also as root |
 | `answer` | What the agent answers | Can write to it. The factory empties it before each triage, with the sandbox stopped |
 
-An agent finds them as `../input/` and `../answer/` from the copy. A triage sandbox made by a version before these folders is made again at the next triage. Tests: `sandbox/ticket.test.ts`, "a triage cannot write to its copy" and "escape: a triage cannot write to its input"; `test/ticket-sandbox.test.ts`, "triage".
+An agent finds them as `../input/` and `../answer/` from the copy. A triage sandbox is used again only for the same repos at the same commits, and one made by a version before these folders is made again at the next triage. Tests: `sandbox/ticket.test.ts`, "a triage cannot write to its copy" and "escape: a triage cannot write to its input"; `test/ticket-sandbox.test.ts`, "triage".
 
 ## What a repo may do on your Mac
 
@@ -49,7 +49,7 @@ Archon reads the `.archon/` folder of a repo, and what is in it can start progra
 | When | Where the factory looks |
 |---|---|
 | Before a run | The base branch and the worktree, with files that are not committed or that git ignores. Also `.wozka/sandbox.yaml` on the base branch |
-| Before a triage | The base branch |
+| Before a triage | The base branch, of each repo when there are several |
 | After each agent step, after a merge of the base branch, and at the end of a run | The worktree |
 
 A repo without `.archon/` needs no approval. The same files need only one, wherever they are, and an approval stays when you give another. Every file counts with its name, its content and whether it can be run. The code is in `src/guard/`.

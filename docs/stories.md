@@ -165,6 +165,8 @@ A comment from someone who can start work checks it again. A push alone does not
 
 A build that fails is told on the spec pull request, once; a comment there starts it again, in the same worktree. The ends of a developer's spec start nothing over: [review.md](review.md#a-developers-spec).
 
+In a project that [requires tickets](jira.md#required-tickets), the factory creates an issue in Jira before the first build, and links it.
+
 The tests: `test/developer-spec.test.ts` (the check, the vouched commit, the start comment once, no approval), `test/pull-request-tickets.test.ts`, "a developer's spec", and `test/dispatch-events.test.ts`, "a developer's spec".
 
 ### From the terminal
@@ -178,10 +180,12 @@ wozka spec drop export-orders
 ```
 
 - **`wozka spec start <repo> <name>`** makes a worktree on `wozka/spec-export-orders`, from the latest base branch, with its sandbox, and prints its folder. The ticket is `spec-export-orders`. A name is plain, at most 40 characters, and is never used again in that repo, also not in other upper and lower case. Write the change there with your own tools, or in its sandbox with `wozka shell spec-export-orders` ([sandboxes.md](sandboxes.md)).
+
+  With `--ticket PLAT-7` the work is linked to that issue, in a project whose tickets are in Jira: its commits and pull request name it, and its status moves. A key that Jira does not show you, or of another Jira project, is refused before anything is made. Without `--ticket`, in a project that [requires tickets](jira.md#required-tickets), the factory creates an issue first and prints its key. When Jira gave no answer to that, run the same command again: it looks for the issue before it creates one.
 - **`wozka spec hand-off <name>`** commits what changed under `openspec/`, with the author of the machine configuration, checks the spec as above, and hands it over: `wozka watch` builds it at its next pass, and opens the code pull request. Only plain files under `openspec/` are taken: a file outside it, a link, or a changed `.git` file is named and refused, and nothing is committed or handed over. When the check fails, the commit stays and nothing is handed over: fix the spec and hand it over again. After a failed build, the same command starts the build again: it commits only what changed under `openspec/` and checks the spec again, except that every task may be done, and says which files the failed build left outside it, which stay in the worktree for the next build.
 - **`wozka spec drop <name>`** ends a spec whose code pull request does not exist yet: it removes the worktree, the sandbox and the local branch, and deletes the branch on GitHub if a run pushed it.
 
-`hand-off` and `drop` refuse while a run, a step or a shell holds the spec's sandbox, and once the code pull request is open; from then on, ask for changes with a comment there. Nothing reads a ticket for such a spec: the spec is the whole request. It has no thread on GitHub before its code pull request, so a failed build is said only in `wozka watch`, with the command that starts it again. A spec from the terminal cannot be linked to an issue yet.
+`hand-off` and `drop` refuse while a run, a step or a shell holds the spec's sandbox, and once the code pull request is open; from then on, ask for changes with a comment there. Nothing reads a ticket for such a spec: the spec is the whole request. It has no thread on GitHub before its code pull request, so a failed build is said only in `wozka watch`, with the command that starts it again. A comment on an issue in Jira that it is linked to starts nothing.
 
 The tests: `test/spec-cli.test.ts`, `test/cli.test.ts`, "wozka spec", `test/dispatch-events.test.ts`, "a spec from the terminal", and `test/review-loop.test.ts`, "The code pull request is the record of a terminal spec". In the real sbx: `sandbox/spec.test.ts`. A test checks that every `wozka spec` command shown here exists with that usage (`test/spec-cli.test.ts`, "the commands in docs/stories.md").
 

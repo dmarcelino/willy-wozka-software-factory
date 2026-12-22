@@ -10,7 +10,7 @@ import { approvedOnBase, NotApproved } from '../guard/guard.ts';
 import { type HostStepOptions, noticePause } from '../host-steps/host-steps.ts';
 import { removeProjects } from './projects.ts';
 import { SandboxLocks } from '../sandbox/locks.ts';
-import { duringRun, duringTriage, TicketBusy, triageCopyOf, type Triage } from '../sandbox/ticket-sandbox.ts';
+import { duringRun, duringTriage, TicketBusy, triageCopyOf, type Triage, type TriageWish } from '../sandbox/ticket-sandbox.ts';
 import { admitRun } from '../state/admission.ts';
 import { eventIn } from '../state/events.ts';
 import { askCancel, endRun, latestRun, type Outcome, type Reason, type RunRecord, runningRuns, runOf, setEngineId } from '../state/runs.ts';
@@ -87,7 +87,8 @@ export class ArchonEngine implements Engine {
   async start(request: StartRequest): Promise<StartResult> {
     const { event: eventId, workflow } = request;
     const { store, layout } = this.options;
-    const repo = request.triage?.repo ?? request.wish!.repo;
+    const wanted = request.triage ?? request.wish!;
+    const repos = wanted.repo === undefined ? wanted.repos : [wanted.repo];
     const event = store.transaction(db => eventIn(db, eventId));
     if (event === undefined) throw new EngineRefused('event', `There is no event ${eventId}, so no run was started.`);
     const ticket = event.ticket;
@@ -103,13 +104,16 @@ export class ArchonEngine implements Engine {
     await this.assertNoUpdate();
     if (await isActive(layout, ticket)) throw new EngineRefused('active', new TicketBusy(ticket).message);
     try {
-      await new GitHub({ repo, tokens: this.options.tokens ?? keychainTokens(), signal: this.options.signal, address: this.options.address }).checkToken();
+      for (const repo of repos) await new GitHub({ repo, tokens: this.options.tokens ?? keychainTokens(), signal: this.options.signal, address: this.options.address }).checkToken();
     } catch (error) {
       throw new EngineRefused('token', (error as Error).message);
     }
     // A triage reads the base branch it names, or the default one: it has no worktree.
     const base = request.triage !== undefined ? request.triage.base : (findWorktree(store, ticket)?.base ?? request.wish.base);
-    const source = this.writeSource(workflow, await this.repoFiles(ticket, repo, base));
+    const files: RepoFile[][] = [];
+    for (const repo of repos) files.push(await this.repoFiles(ticket, repo, base));
+    // Of several repos, none's workflows: what one repo's `.archon/` holds is approved for that repo only.
+    const source = this.writeSource(workflow, files.length === 1 ? files[0] : []);
 
     let run: number | undefined;
     let ended: Ended | undefined;
@@ -148,10 +152,11 @@ export class ArchonEngine implements Engine {
         }, hooks);
       } else {
         const { prepare, answered } = request.triage;
+        const read: TriageWish = request.triage.repo === undefined ? { repos } : { repo: request.triage.repo, base };
         const placeOf = (triage: Triage): TriagePlace => ({ ...triage, source: this.folderOf(run!) });
         // A copy for an older base commit is replaced by one in another folder: Archon's project of the old one goes.
         const earlier = triageCopyOf(this.options, ticket);
-        await duringTriage(this.options, ticket, { repo, base }, prepare && (triage => prepare(placeOf(triage))), async triage => {
+        await duringTriage(this.options, ticket, read, prepare && (triage => prepare(placeOf(triage))), async triage => {
           // A folder left there takes room and does nothing: it is said, and the triage goes on.
           if (earlier !== undefined && earlier !== triage.folder) {
             await this.forget([earlier]).catch((error: Error) => this.options.warn?.(`Archon's folder of an earlier triage copy of ticket ${ticket.key} of ${ticket.tracker} could not be removed: ${error.message.split('\n')[0]}`));
