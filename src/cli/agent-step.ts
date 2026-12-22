@@ -8,6 +8,7 @@ import { runAgentStep } from '../sandbox/agent-step.ts';
 import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { openStore } from '../state/store.ts';
 import { type Command, UsageError } from './command.ts';
+import { self } from './self.ts';
 
 const NAME = 'agent-step';
 
@@ -34,13 +35,11 @@ export const agentStep: Command = {
   },
 };
 
-/** From source, the program is Bun, and the factory is its first argument. */
-const self = () => (Bun.main.startsWith('/$bunfs/') ? [] : [...process.execArgv, Bun.main]);
-
 /** Starts the keeper, tells it when to stop, and waits for it. The keeper also notices when this program is killed. */
 function startKeeper(argv: readonly string[]): Promise<number> {
   const parent = process.ppid;
-  const keeper = spawn(process.execPath, [...self(), NAME, '--keeper', ...argv], { stdio: ['inherit', 'inherit', 'inherit', 'pipe'], detached: true });
+  const [program, ...first] = self();
+  const keeper = spawn(program!, [...first, NAME, '--keeper', ...argv], { stdio: ['inherit', 'inherit', 'inherit', 'pipe'], detached: true });
   const line = keeper.stdio[3] as Writable;
   line.on('error', () => {});
   const stop = () => void line.write('stop\n');

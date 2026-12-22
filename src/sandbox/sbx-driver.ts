@@ -13,6 +13,7 @@ import { type BoxSpec, type FlowHandlers, NoImage, type RunOptions, type Sandbox
 import { REGISTRY_HOSTS } from './presets.ts';
 import { CLAUDE_SITES, EVERYTHING, needsAddress, ruleKey, rulesFor, type Site, type SiteRule, type SiteRules } from './sites.ts';
 import { INSTALL_HOSTS } from './toolchain.ts';
+import { Told } from '../told.ts';
 
 /** The kit with Claude Code, by digest. A setting of sbx can point the name `claude` elsewhere. */
 export const CLAUDE_IMAGE = pins.claude.image;
@@ -41,10 +42,10 @@ export class SbxDriver implements SandboxDriver {
 
   async assertReady(): Promise<void> {
     const problem = await sbxProblem(this.options.program);
-    if (problem !== undefined) throw new Error(`No sandbox can be used. ${problem}`);
+    if (problem !== undefined) throw new Told(`No sandbox can be used. ${problem}`);
     await this.assertDefaults();
     if (!(await this.stored()).some(({ name, sites }) => name === CLAUDE && sites === undefined)) {
-      throw new Error('Nobody is signed in to Claude in sbx, so no agent can work. Sign in once, in a sandbox of your own: sbx run claude');
+      throw new Told('Nobody is signed in to Claude in sbx, so no agent can work. Sign in once, in a sandbox of your own: sbx run claude');
     }
   }
 
@@ -52,7 +53,7 @@ export class SbxDriver implements SandboxDriver {
     const { problems } = await readMachineDefaults(this.program);
     if (problems.length === 0) return;
     const list = problems.map(({ reason, commands }) => [reason, ...commands.map(command => `    ${command}`)].join('\n'));
-    throw new Error(`Sandboxes for tickets do not start on this machine:\n${list.join('\n')}`);
+    throw new Told(`Sandboxes for tickets do not start on this machine:\n${list.join('\n')}`);
   }
 
   async list(): Promise<{ name: string; running: boolean }[]> {

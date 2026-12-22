@@ -16,10 +16,14 @@ export type EventKind = (typeof EVENT_KINDS)[number];
 
 /**
  * How an event came. `kind` says what it means, `via` where it came from, and `comment` which comment caused it. Code
- * that acts on events reads these, never the key.
+ * that acts on events reads these, never the key. `terminal` and `mcp` are the developer's own machine: a command, or a
+ * session through the MCP server.
  */
-export const VIAS = ['label', 'assignment', 'comment', 'review', 'merge', 'close', 'ready', 'terminal'] as const;
+export const VIAS = ['label', 'assignment', 'comment', 'review', 'merge', 'close', 'ready', 'terminal', 'mcp'] as const;
 export type Via = (typeof VIAS)[number];
+/** What comes from this machine and not from GitHub or Jira, and the only kinds that can. */
+const HERE: readonly Via[] = ['terminal', 'mcp'];
+const FROM_HERE: readonly EventKind[] = ['handed-over', 'triggered'];
 
 /** `new` until it is done, or set aside: then it starts nothing. */
 export type EventState = 'new' | 'done' | 'set-aside';
@@ -94,6 +98,11 @@ export function recordEventIn(db: Database, event: NewEvent): boolean {
 
 export function recordEvent(store: Store, event: NewEvent): boolean {
   return store.transaction(db => recordEventIn(db, event));
+}
+
+/** How many events came by `via` since a time of this machine, within the transaction that adds another. */
+export function countViaIn(db: Database, via: Via, since: string): number {
+  return db.query<{ n: number }, [string, string]>('SELECT count(*) AS n FROM event WHERE via = ? AND recorded_at > ?').get(via, since)!.n;
 }
 
 /** Whether an event with this key is recorded. */
@@ -210,12 +219,11 @@ export function keepFeedIn(db: Database, tracker: string, list: string, { positi
 /** Refuses anything that could be text of a ticket. Does not repeat what it got. */
 function assertEvent({ tracker, key, thread, kind, actor, account, happenedAt, commit, via, comment }: NewEvent): void {
   if (!KEY.test(key)) throw new Error('This is not the key of an event, so nothing was recorded');
-  // Only a handoff from the terminal is of no thread on GitHub, and it comes from nothing else.
-  const terminal = kind === 'handed-over' || via === 'terminal';
+  // Only a handoff is of no thread on GitHub, and it comes from this machine only.
+  const [handOff, here] = [kind === 'handed-over', HERE.includes(via)];
   const jira = SITE.test(tracker.toLowerCase());
-  if (jira ? terminal || !ISSUE_KEY.test(thread) : terminal ? kind !== 'handed-over' || via !== 'terminal' || !TERMINAL_KEY.test(thread) || thread.includes('..') : !THREAD.test(thread)) {
-    throw new Error('This is not the number of an issue or a pull request, so nothing was recorded');
-  }
+  const known = handOff ? !jira && here && TERMINAL_KEY.test(thread) && !thread.includes('..') : (jira ? ISSUE_KEY : THREAD).test(thread);
+  if (!known || (here && !FROM_HERE.includes(kind))) throw new Error('This is not the number of an issue or a pull request, so nothing was recorded');
   if (!EVENT_KINDS.includes(kind)) throw new Error('This is not a kind of event, so nothing was recorded');
   if (actor !== null && (!Number.isSafeInteger(actor) || actor < 1)) throw new Error('This is not the id of a person, so nothing was recorded');
   if (jira ? actor !== null || (account !== undefined && !ACCOUNT_ID.test(account)) : account !== undefined) throw new Error('This is not the id of a person there, so nothing was recorded');

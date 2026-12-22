@@ -3,6 +3,7 @@ import { findSandbox } from '../state/sandboxes.ts';
 import { openTickets, type Ref } from '../state/tickets.ts';
 import { type Ahead, SandboxLocks } from './locks.ts';
 import { type SandboxOptions, useForShell } from './ticket-sandbox.ts';
+import { Told } from '../told.ts';
 
 /** The form that names one ticket, such as `github.com/acme/webshop/12`. */
 export const nameOf = ({ tracker, key }: Ref) => `${tracker}/${key}`;
@@ -12,8 +13,8 @@ export function ticketNamed(store: Store, name: string): Ref {
   const wanted = name.toLowerCase();
   const found = openTickets(store).filter(ticket => [ticket.key, nameOf(ticket)].some(its => its.toLowerCase() === wanted));
   const [ticket, ...more] = found;
-  if (ticket === undefined) throw new Error(`The factory has no open ticket ${name}`);
-  if (more.length > 0) throw new Error(`There is more than one ticket ${name}. Name one of them:\n${found.map(nameOf).join('\n')}`);
+  if (ticket === undefined) throw new Told(`The factory has no open ticket ${name}`);
+  if (more.length > 0) throw new Told(`There is more than one ticket ${name}. Name one of them:\n${found.map(nameOf).join('\n')}`);
   return ticket;
 }
 
@@ -43,7 +44,7 @@ export async function openShell(options: ShellOptions, ticket: Ref): Promise<num
   await driver.assertReady();
   const known = findSandbox(store, ticket, 'work')?.name;
   if (known === undefined || !(await driver.list()).some(box => box.name === known)) {
-    throw new Error(`Ticket ${name} has no sandbox. It gets one when the factory works on it`);
+    throw new Told(`Ticket ${name} has no sandbox. It gets one when the factory works on it`);
   }
   const started = `A run of ticket ${name} has started, so the shell was closed. Files saved in the worktree are still there`;
   const ended = await useForShell(options, ticket, async (box, locks) => {

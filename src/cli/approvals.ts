@@ -6,6 +6,7 @@ import { type ApprovalKind, approvalsOf } from '../state/approvals.ts';
 import { openStore } from '../state/store.ts';
 import { checkedRepo } from '../worktree/names.ts';
 import { command, UsageError } from './command.ts';
+import { Told } from '../told.ts';
 
 const NAME = 'approvals';
 
@@ -33,7 +34,7 @@ export const approvals = command({
 /** The folder of an installed factory. Throws when there is none. */
 export function factoryIn(env: Record<string, string | undefined>): Layout {
   const layout = layoutOf(resolveHome(env));
-  if (!existsSync(layout.state) && !existsSync(layout.releases)) throw new Error(`There is no factory in ${layout.home}`);
+  if (!existsSync(layout.state) && !existsSync(layout.releases)) throw new Told(`There is no factory in ${layout.home}`);
   return layout;
 }
 

@@ -110,7 +110,7 @@ export async function decidePull(options: DecideOptions, ticket: Ref, memory?: S
  * The ticket another of the factory's tickets has for this pull request: it is that ticket's thread, or its branch is that
  * ticket's worktree branch or spec branch. Only for a branch of the repo itself: a fork's branch is never the factory's.
  */
-function ownedBy({ store }: DecideOptions, ticket: Ref, pull: PullRecord): Ref | undefined {
+export function ownedBy({ store }: Pick<DecideOptions, 'store'>, ticket: Ref, pull: PullRecord): Ref | undefined {
   const thread = findThread(store, ticket);
   if (thread !== undefined && (thread.ticket.tracker !== ticket.tracker || thread.ticket.key !== ticket.key)) return thread.ticket;
   if (pull.fork) return undefined;

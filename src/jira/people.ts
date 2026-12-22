@@ -25,31 +25,37 @@ export interface ResolvedPeople {
 export async function resolvePeople(jira: Jira, listed: readonly ListedPerson[]): Promise<ResolvedPeople> {
   const found: ResolvedPeople = { people: new Set(), without: [] };
   for (const { github, email, jira: id } of listed) {
-    if (id !== undefined) found.people.add(await byId(jira, github, id));
-    else if (email !== undefined) found.people.add(await byAddress(jira, github, email));
-    else found.without.push(github);
+    const account = await findPerson(jira, { github, email, jira: id });
+    if (account === undefined) found.without.push(github);
+    else found.people.add(account.id);
   }
   return found;
+}
+
+/** The account that the list names for one person. Undefined when it names none. Throws as `resolvePeople` does. */
+export async function findPerson(jira: Jira, { github, email, jira: id }: { github: string; email?: string | undefined; jira?: string | undefined }): Promise<JiraAccount | undefined> {
+  if (id !== undefined) return await byId(jira, github, id);
+  return email === undefined ? undefined : await byAddress(jira, github, email);
 }
 
 const askForId = (github: string): string =>
   `Put the account id in the place of it, as \`{ github: ${visibleName(github)}, jira: <account id> }\`: the address of a person's profile page in Jira ends with it.`;
 
-async function byId(jira: Jira, github: string, id: string): Promise<string> {
+async function byId(jira: Jira, github: string, id: string): Promise<JiraAccount> {
   const account = await jira.user(id);
   if (account === undefined) throw new UnknownPerson(`${jira.site} knows no account with the id that is listed for ${visibleName(github)}. Correct it: the address of a person's profile page in Jira ends with the account id.`);
   if (account.type !== 'atlassian') throw new UnknownPerson(`The Jira account that is listed for ${visibleName(github)} on ${jira.site} is not that of a person: Jira calls it an app, a customer of a service desk, or something else. Such an account cannot start work, so take it off the list.`);
-  return account.id;
+  return account;
 }
 
 /**
  * The search also finds people by their display name, and does not say that it did. So only an address that Jira shows on
  * the account counts, and only when one active person has it.
  */
-async function byAddress(jira: Jira, github: string, email: string): Promise<string> {
+async function byAddress(jira: Jira, github: string, email: string): Promise<JiraAccount> {
   const having = (await jira.users(email)).filter(account => account.active && account.type === 'atlassian' && account.email?.toLowerCase() === email.toLowerCase());
   const [only] = having;
-  if (only !== undefined && having.length === 1) return only.id;
+  if (only !== undefined && having.length === 1) return only;
   const why = having.length > 1 ? `shows more than one person with the address ${visibleName(email)}` : `shows no person with the address ${visibleName(email)}. It hides the address of whoever wants that`;
   throw new UnknownPerson(`${jira.site} ${why}, so ${visibleName(github)} is not known there. ${askForId(github)}`);
 }

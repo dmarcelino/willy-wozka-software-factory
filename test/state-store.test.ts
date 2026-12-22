@@ -15,7 +15,7 @@ import { findTicket, moveTicket, openTickets, recordTicket } from '../src/state/
 import { recordUsage, usageOf } from '../src/state/usage.ts';
 import { askCancel, endRun, latestRun, recordRunIn, runOf, runningRuns, setEngineId } from '../src/state/runs.ts';
 import { claimTicketNotice, forgetTicketNotice, isTicketNoticeSaid, routeTicketIn } from '../src/state/notices.ts';
-import { eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn, setAsideIn } from '../src/state/events.ts';
+import { countViaIn, eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn, setAsideIn } from '../src/state/events.ts';
 import { findThread, openPullRequestsIn, recordThread, setThreadOpen, threadsOf } from '../src/state/threads.ts';
 import { beginSpecIn, closeSpecIn, findSpec, recordDeveloperSpecIn, recordSpecPullIn, recordSpecPushedAtIn, recordSpecPushIn, recordSpecTakenIn } from '../src/spec/records.ts';
 import { findPull, recordPullIn } from '../src/pull/records.ts';
@@ -1394,6 +1394,45 @@ describe('a developer\'s spec', () => {
     expect(() => recordEvent(store, { ...base, via: 'comment' })).toThrow(refused);
     expect(() => recordEvent(store, { ...base, thread: '12', kind: 'comment', via: 'terminal' })).toThrow(refused);
     expect(eventsOf(store, TERMINAL)).toEqual([]);
+  });
+
+  test('a handoff and a trigger come from the terminal or the MCP server, and nothing else does', () => {
+    const store = openStore(place());
+    recordTicket(store, TERMINAL);
+    recordTicket(store, TICKET);
+    const jira = { tracker: 'acme.atlassian.net', key: 'PLAT-7' };
+    recordTicket(store, jira);
+    const refused = 'This is not the number of an issue or a pull request, so nothing was recorded';
+    for (const [at, via] of (['terminal', 'mcp'] as const).entries()) {
+      const handOff: NewEvent = { tracker: REPO, key: `handed-over-${at + 1}`, ticket: TERMINAL, thread: TERMINAL.key, kind: 'handed-over', actor: null, happenedAt: AT, via };
+      const trigger: NewEvent = { tracker: REPO, key: `trigger-${at + 1}`, ticket: TICKET, thread: '12', kind: 'triggered', actor: 7, happenedAt: AT, via };
+      expect(recordEvent(store, handOff)).toBe(true);
+      expect(recordEvent(store, trigger)).toBe(true);
+      expect(recordEvent(store, { ...trigger, tracker: jira.tracker, ticket: jira, thread: jira.key, actor: null, account: '5b10a2844c20165700ede21g' })).toBe(true);
+      // A trigger keeps its rules for the thread and the person, and a handoff has no other thread.
+      expect(() => recordEvent(store, { ...trigger, thread: TERMINAL.key })).toThrow(refused);
+      expect(() => recordEvent(store, { ...trigger, actor: 0 })).toThrow('This is not the id of a person');
+      expect(() => recordEvent(store, { ...handOff, thread: '12' })).toThrow(refused);
+      expect(() => recordEvent(store, { ...handOff, tracker: jira.tracker, ticket: jira, thread: jira.key })).toThrow(refused);
+      for (const kind of ['comment', 'approval', 'review', 'merged', 'closed', 'ticket-closed', 'ready'] as const) expect(() => recordEvent(store, { ...trigger, kind })).toThrow(refused);
+    }
+    expect(eventsOf(store, TICKET).map(({ via }) => via)).toEqual(['terminal', 'mcp']);
+    expect(store.transaction(db => [countViaIn(db, 'mcp', '2020-01-01T00:00:00.000Z'), countViaIn(db, 'mcp', new Date(Date.now() + 1000).toISOString())])).toEqual([3, 0]);
+  });
+
+  test('a store of the version before work could be started here keeps its events, takes one from the MCP server, and an older release refuses it', () => {
+    const layout = place();
+    const steps = STEPS.slice(0, STEPS.findIndex(step => step.includes('event_by_via')));
+    const before = openStore(layout, { steps });
+    recordTicket(before, TICKET);
+    const trigger: NewEvent = { tracker: REPO, key: 'trigger-1', ticket: TICKET, thread: '12', kind: 'triggered', actor: 7, happenedAt: AT, via: 'label' };
+    recordEvent(before, trigger);
+    before.close();
+    const store = openStore(layout);
+    expect(recordEvent(store, { ...trigger, key: 'trigger-2', via: 'mcp' })).toBe(true);
+    expect(eventsOf(store, TICKET).map(({ via }) => via)).toEqual(['label', 'mcp']);
+    store.close();
+    expect(() => openStore(layout, { steps })).toThrow('was changed by a newer version of the factory');
   });
 
   test('an open record is not replaced; a handoff again moves the commit of a developer\'s spec only', () => {

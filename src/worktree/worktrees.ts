@@ -540,10 +540,13 @@ function respelledIn(folder: string, tracked: readonly string[]): [before: strin
 }
 
 /** A hard reset moves the branch the worktree is on, whichever that is. */
+/** The worktree is on another branch than its ticket's, or on none. */
+export class WrongBranch extends Error {}
+
 export async function assertOnBranch(worktree: Git, folder: string, branch: string): Promise<void> {
   const ref = (await worktree.run(['symbolic-ref', '--quiet', 'HEAD'], { accept: [0, 1] })).stdout.trim();
   if (ref === `refs/heads/${branch}`) return;
-  throw new Error(`${folder} is on ${ref || 'no branch'} and not on the branch of its ticket, ${branch}, so nothing was changed`);
+  throw new WrongBranch(`${folder} is on ${ref || 'no branch'} and not on the branch of its ticket, ${branch}, so nothing was changed`);
 }
 
 /** While a call waited for the clone, another can have replaced the worktree with one of another repo. */

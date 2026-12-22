@@ -23,7 +23,7 @@ export interface SbxStandIn {
    */
   leaks?: 'files' | 'network' | 'address' | 'direct' | 'host' | 'connectors' | 'agent' | 'empty agent';
   /** What does not work. `rm of one` is for the sandboxes that `busy` was called for. */
-  break?: 'create' | 'create claude' | 'slow create' | 'exec' | 'first exec' | 'stop' | 'rm' | 'rm of one' | 'block' | 'port' | 'log' | 'curl' | 'ssh-add';
+  break?: 'create' | 'create claude' | 'slow create' | 'delayed create' | 'exec' | 'first exec' | 'stop' | 'rm' | 'rm of one' | 'block' | 'port' | 'log' | 'curl' | 'ssh-add';
   /** The rules of the machine. By default none that allows a site. */
   rules?: Record<string, unknown>[];
   /** Settings that differ from a machine on which every default holds. */

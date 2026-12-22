@@ -1,5 +1,6 @@
 import { addCommand, readKeychain } from '../keychain.ts';
 import { checkedRepo } from '../worktree/names.ts';
+import { Told } from '../told.ts';
 
 /**
  * Under this service the tokens are in the keychain, by the name of their repo. Not under the one for secrets of
@@ -31,8 +32,8 @@ export const tokenCommand = (repo: string): string => addCommand(SERVICE, accoun
 /** The same for one that is there already. `-w` has to stay at the end: it takes what follows for the token. */
 export const replaceCommand = (repo: string): string => tokenCommand(repo).replace(/ -w$/, ' -U -w');
 
-export function noToken(repo: string): Error {
-  return new Error(`There is no GitHub token for ${repo}, so nothing was sent. Make a fine-grained token with ${RIGHTS}. Then add it, and paste it when asked: ${tokenCommand(repo)}`);
+export function noToken(repo: string): Told {
+  return new Told(`There is no GitHub token for ${repo}, so nothing was sent. Make a fine-grained token with ${RIGHTS}. Then add it, and paste it when asked: ${tokenCommand(repo)}`);
 }
 
 export const notValid = (repo: string): string => `The GitHub token for ${repo} is not valid, or has expired. Put another in its place: ${replaceCommand(repo)}`;

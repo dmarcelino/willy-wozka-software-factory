@@ -3,6 +3,10 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { dropTicket } from '../close/close.ts';
 import { type Project, projectAt, readMachineConfig } from '../config/machine.ts';
+import { safeMessage } from '../control/errors.ts';
+import { type Source, sourceIn } from '../control/source.ts';
+import { assertSpecAllowedIn, assertStartAllowedIn } from '../control/limits.ts';
+import { watchRuns } from '../control/watching.ts';
 import { ArchonEngine } from '../engine/archon-engine.ts';
 import type { Engine } from '../engine/engine.ts';
 import { findGitLfs } from '../git.ts';
@@ -12,7 +16,6 @@ import { ensureIssue } from '../jira/required.ts';
 import { ISSUE_KEY } from '../jira/types.ts';
 import { macKeychain } from '../keychain.ts';
 import { archonProgram, claudeProgram, type Layout } from '../layout.ts';
-import { tryLock } from '../lock.ts';
 import { secretsIn } from '../outgoing/secrets.ts';
 import { Outgoing } from '../outgoing/text.ts';
 import type { SandboxDriver } from '../sandbox/driver.ts';
@@ -22,20 +25,21 @@ import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { inTheWay, nameOf } from '../sandbox/shell.ts';
 import { endTicket, openTicket } from '../sandbox/ticket-sandbox.ts';
 import { findSbx } from '../sbx.ts';
-import { beginDeveloperSpecIn, CHANGES, checkSpec, isTerminalTicket, terminalKey } from '../spec/developer.ts';
-import { findSpec, isChangeName } from '../spec/records.ts';
+import { beginDeveloperSpecIn, CHANGES, checkSpec, terminalKey } from '../spec/developer.ts';
+import { assertNoPullRequest, openSpecNamed, specNamed, specNameOf } from '../spec/open.ts';
+import { findSpec } from '../spec/records.ts';
 import { recordEventIn } from '../state/events.ts';
 import { claimOf, type JiraIssueRef, linkedIssueOf, linkIssueIn, openWorkOfIssueIn, projectKeyOf } from '../state/jira.ts';
 import { latestRun } from '../state/runs.ts';
 import { findSandbox } from '../state/sandboxes.ts';
 import { openStore, type Store } from '../state/store.ts';
-import { threadsOf } from '../state/threads.ts';
-import { findTicket, forgetTicketIn, moveTicketIn, openTickets, recordTicketIn, type Ref } from '../state/tickets.ts';
+import { findTicket, forgetTicketIn, moveTicketIn, recordTicketIn, type Ref } from '../state/tickets.ts';
 import { findWorktree, type WorktreeRecord } from '../state/worktrees.ts';
+import { Told } from '../told.ts';
 import { visibleName } from '../visible.ts';
 import { Clone } from '../worktree/clone.ts';
 import { commitWorktree } from '../worktree/commit.ts';
-import { assertOnBranch, changesIn } from '../worktree/worktrees.ts';
+import { assertOnBranch, changesIn, WrongBranch } from '../worktree/worktrees.ts';
 import { factoryIn, repoNamed } from './approvals.ts';
 import { type CliContext, type Command, type Description, UsageError } from './command.ts';
 
@@ -44,8 +48,6 @@ import { type CliContext, type Command, type Description, UsageError } from './c
 // in it is followed, and what is handed over is decided from the factory's own git and records.
 
 const NAME = 'spec';
-/** The longest name of a spec, so that its key `spec-<name>` stays a plain name of a ticket. */
-export const SPEC_NAME_LIMIT = 40;
 /** The message of the commit that `hand-off` makes. */
 export const HAND_OFF_MESSAGE = "Hand over the developer's spec";
 
@@ -98,54 +100,45 @@ export const specCommand = (elsewhere: SpecElsewhere = {}): Command => ({
     if (missing !== undefined) throw new UsageError(`Missing argument <${missing}> of ${action}`, NAME);
     if (args.length > expected.length) throw new UsageError(`Unexpected argument '${args[expected.length]}'`, NAME);
 
-    const run = { context, elsewhere, json: parsed.values.json === true };
+    const run: Run = { context, elsewhere, json: parsed.values.json === true, source: sourceIn(context.env) };
     const key = parsed.values.ticket;
     if (key !== undefined && action !== 'start') throw new UsageError(`--ticket is for start only: ${action} keeps the issue that the spec has`, NAME);
     if (key !== undefined && !ISSUE_KEY.test(key.toUpperCase())) throw new UsageError(`'${visibleName(key)}' is no key of an issue in Jira, such as PLAT-7`, NAME);
-    if (action === 'start') return await start(run, repoNamed(args[0]!, NAME), plainName(args[1]!), key?.toUpperCase());
-    return await withStore(run, async (store, layout) => {
-      const ticket = terminalNamed(store, args[0]!);
-      return action === 'hand-off' ? await handOff(run, layout, store, ticket) : await drop(run, layout, store, ticket);
-    });
+    const act = async () => {
+      if (action === 'start') return await start(run, repoNamed(args[0]!, NAME), specNamed(args[1]!), key?.toUpperCase());
+      return await withStore(run, async (store, layout) => {
+        const ticket = openSpecNamed(store, args[0]!);
+        return action === 'hand-off' ? await handOff(run, layout, store, ticket) : await drop(run, layout, store, ticket);
+      });
+    };
+    if (run.source.via === 'terminal') return await act();
+    try {
+      return await act();
+    } catch (error) {
+      // The MCP server reads nothing but this.
+      context.out(JSON.stringify({ error: safeMessage(error) }));
+      return 1;
+    }
   },
 });
 
 export const spec = specCommand();
 
-interface Run {
+export interface Run {
   context: CliContext;
   elsewhere: SpecElsewhere;
   json: boolean;
+  /** The MCP server runs `start` and `hand-off` as processes of their own, and says so: docs/mcp.md. */
+  source: Source;
 }
 
-/** A name that `spec-<name>` can be the key and the branch of, and the folder of a change. */
-function plainName(name: string): string {
-  if (!isChangeName(name) || name.length > SPEC_NAME_LIMIT) {
-    throw new UsageError(`'${visibleName(name)}' is no name of a spec. A name has letters, digits, -, _ and ., starts with a letter or a digit, and has at most ${SPEC_NAME_LIMIT} characters, such as export-orders`, NAME);
-  }
-  return name;
-}
-
-/** The spec's name, from the key `spec-<name>`. */
-const nameIn = ({ key }: Ref): string => key.slice('spec-'.length);
-
-/** The open spec from the terminal that the developer means: by its name, or as `<repo>/<name>`. Case does not matter. */
-function terminalNamed(store: Store, text: string): Ref {
-  const cut = text.lastIndexOf('/');
-  const repo = cut < 0 ? undefined : repoNamed(text.slice(0, cut), NAME);
-  const name = plainName(text.slice(cut + 1));
-  const key = terminalKey(name).toLowerCase();
-  const found = openTickets(store).filter(ticket => isTerminalTicket(ticket) && ticket.key.toLowerCase() === key && (repo === undefined || ticket.tracker.toLowerCase() === repo.toLowerCase()));
-  const [ticket, ...more] = found;
-  if (ticket === undefined) throw new Error(`The factory has no open spec ${name}${repo === undefined ? '' : ` in ${repo}`}. Start one with: wozka spec start <repo> ${name}`);
-  if (more.length > 0) throw new Error(`There is more than one open spec ${name}. Name one of them:\n${found.map(one => `${one.tracker}/${nameIn(one)}`).join('\n')}`);
-  return ticket;
-}
+/** What went wrong in a call, in words that whoever asked may read. */
+const said = ({ source }: Run, error: unknown): string => (source.via === 'mcp' ? safeMessage(error) : (error as Error).message);
 
 async function withStore(run: Run, work: (store: Store, layout: Layout) => Promise<number>): Promise<number> {
   const layout = factoryIn(run.context.env);
   // Opening the store would make one.
-  if (!existsSync(layout.state)) throw new Error(`There is no factory with a spec in ${layout.home}`);
+  if (!existsSync(layout.state)) throw new Told(`There is no factory with a spec in ${layout.home}`);
   const store = openStore(layout);
   try {
     return await work(store, layout);
@@ -180,11 +173,11 @@ async function stoppable<T>(work: (signal: AbortSignal) => Promise<T>): Promise<
 /** The issue that `--ticket` names, as Jira shows it to the developer, or an error before anything is made. */
 async function existingIssue(options: HostStepOptions, project: Project, repo: string, key: string): Promise<JiraIssueRef> {
   const { tracker } = project;
-  if (tracker === undefined) throw new Error(`The project of ${repo} has no Jira tracker in ${options.layout.config}, so --ticket cannot name an issue of it: docs/jira.md. Nothing was made.`);
-  const other = (found: string) => new Error(`${found} is not of the Jira project ${tracker.project} of ${tracker.site}, which is the one of ${repo}. Nothing was made.`);
+  if (tracker === undefined) throw new Told(`The project of ${repo} has no Jira tracker in ${options.layout.config}, so --ticket cannot name an issue of it: docs/jira.md. Nothing was made.`);
+  const other = (found: string) => new Told(`${found} is not of the Jira project ${tracker.project} of ${tracker.site}, which is the one of ${repo}. Nothing was made.`);
   if (projectKeyOf({ key }) !== tracker.project) throw other(key);
   const found = await jiraFor(options, tracker.site).issue(key);
-  if (found === undefined) throw new Error(`${tracker.site} shows no issue ${key} to your account. Nothing was made.`);
+  if (found === undefined) throw new Told(`${tracker.site} shows no issue ${key} to your account. Nothing was made.`);
   // It can have moved to another project since: Jira then answers with its new key.
   if (projectKeyOf(found) !== tracker.project) throw other(`${key} is now ${found.key}, which`);
   return { site: tracker.site, issueId: found.id, key: found.key };
@@ -196,16 +189,16 @@ function isWaitingForIssue(store: Store, ticket: Ref): boolean {
 }
 
 /** The issue that the project requires, before anything else is made. Refused, the spec's name is free again. */
-async function requiredIssue(options: HostStepOptions, ticket: Ref, name: string): Promise<JiraIssueRef | undefined> {
+async function requiredIssue(run: Run, options: HostStepOptions, ticket: Ref, name: string): Promise<JiraIssueRef | undefined> {
   const { store } = options;
   try {
     return (await ensureIssue(options, ticket, { change: name })).issue;
   } catch (error) {
-    const { message } = error as Error;
+    const message = said(run, error);
     // Unknown whether Jira created it: the ticket and its claim stay, so that the same command finds the issue.
-    if (claimOf(store, ticket) !== undefined) throw new Error(`The spec ${name} was not started, as this project requires a ticket in Jira. ${message}\nRun the same command again later: it looks for the issue first.`);
+    if (claimOf(store, ticket) !== undefined) throw new Told(`The spec ${name} was not started, as this project requires a ticket in Jira. ${message}\nRun the same command again later: it looks for the issue first.`);
     store.transaction(db => forgetTicketIn(db, ticket));
-    throw new Error(`The spec ${name} was not started, as this project requires a ticket in Jira. ${message}\nNothing was made.`);
+    throw new Told(`The spec ${name} was not started, as this project requires a ticket in Jira. ${message}\nNothing was made.`);
   }
 }
 
@@ -214,22 +207,28 @@ async function start(run: Run, repoText: string, name: string, key?: string): Pr
   const layout = factoryIn(env);
   const project = projectAt(readMachineConfig(layout.config), repoText);
   const repo = project?.repos.find(other => other.toLowerCase() === repoText.toLowerCase());
-  if (project === undefined || repo === undefined) throw new Error(`${repoText} is not a project of the machine configuration, ${layout.config}. Add it there first: docs/configuration.md. Nothing was made.`);
+  if (project === undefined || repo === undefined) throw new Told(`${repoText} is not a project of the machine configuration, ${layout.config}. Add it there first: docs/configuration.md. Nothing was made.`);
   const ticket: Ref = { tracker: repo, key: terminalKey(name) };
   const store = openStore(layout);
   try {
     const given = key === undefined ? undefined : await stoppable(signal => existingIssue(optionsFor(run, layout, store, signal), project, repo, key));
+    // Before an issue is created for it: a start that cannot succeed would leave one behind each time.
+    if (given === undefined && project.tickets?.required === true) await stoppable(async signal => {
+      await optionsFor(run, layout, store, signal).driver.assertReady();
+      if (signal.aborted) throw new Told(`The start of the spec ${name} was stopped. Nothing was made.`);
+    });
     // A ticket is recorded once: the name of one that ended is taken too. Its folder and branch see no case.
     if (given !== undefined || !isWaitingForIssue(store, ticket)) store.transaction(db => {
       const used = db.query<{ key: string }, [string, string]>('SELECT key FROM ticket WHERE lower(tracker) = lower(?) AND lower(key) = lower(?)').get(ticket.tracker, ticket.key);
-      if (used !== null) throw new Error(`${repo} has a ticket ${used.key} already, and a name is used once. Pick another name. Nothing was made.`);
+      assertSpecAllowedIn(db, run.source);
+      if (used !== null) throw new Told(`${repo} has a ticket ${used.key} already, and a name is used once. Pick another name. Nothing was made.`);
       const work = given === undefined ? undefined : openWorkOfIssueIn(db, given.site, given.issueId);
-      if (work !== undefined) throw new Error(`${given!.key} is worked on already, by ticket ${work.key} of ${work.tracker}, which is in ${work.stage}. It can be linked once that has ended. Nothing was made.`);
+      if (work !== undefined) throw new Told(`${given!.key} is worked on already, by ticket ${work.key} of ${work.tracker}, which is in ${work.stage}. It can be linked once that has ended. Nothing was made.`);
       recordTicketIn(db, ticket);
       moveTicketIn(db, ticket, 'triage', 'spec');
       if (given !== undefined) linkIssueIn(db, ticket, given);
     });
-    const issue = given ?? (await stoppable(signal => requiredIssue(optionsFor(run, layout, store, signal), ticket, name)));
+    const issue = given ?? (await stoppable(signal => requiredIssue(run, optionsFor(run, layout, store, signal), ticket, name)));
     const worktree = await stoppable(async signal => {
       const options = optionsFor(run, layout, store, signal);
       try {
@@ -240,10 +239,10 @@ async function start(run: Run, repoText: string, name: string, key?: string): Pr
         try {
           await endTicket({ ...options, signal: undefined }, ticket);
         } catch (problem) {
-          after = `Removing its worktree and sandbox failed too, and ticket ${ticket.key} of ${ticket.tracker} ended: ${(problem as Error).message}`;
+          after = `Removing its worktree and sandbox failed too, and ticket ${ticket.key} of ${ticket.tracker} ended: ${said(run, problem)}`;
         }
         store.transaction(db => moveTicketIn(db, ticket, 'spec', 'ended'));
-        throw new Error(`The spec ${name} was not started: ${(error as Error).message}\n${after}`);
+        throw new Told(`The spec ${name} was not started: ${said(run, error)}\n${after}`);
       }
     });
     if (json) out(JSON.stringify({ repo: ticket.tracker, ticket: ticket.key, branch: worktree.branch, folder: worktree.folder, ...(issue !== undefined && { issue: issue.key }) }, null, 2));
@@ -261,16 +260,9 @@ async function start(run: Run, repoText: string, name: string, key?: string): Pr
 
 // hand-off and drop refuse the same things first
 
-/** The code pull request is the record from its start: changes are asked for there. */
-function assertNoPullRequest(store: Store, ticket: Ref, then: string): void {
-  const pull = threadsOf(store, ticket).find(({ kind }) => kind === 'pull-request');
-  if (pull === undefined) return;
-  throw new Error(`Spec ${nameIn(ticket)} has its code pull request already: https://${pull.tracker}/pull/${pull.key}. ${then}`);
-}
-
 async function assertNoRun(layout: Layout, store: Store, ticket: Ref, nothing: string): Promise<void> {
   if (latestRun(store, ticket)?.state !== 'running' && !(await new SandboxLocks(layout, ticket, 'work').isActive())) return;
-  throw new Error(`${inTheWay(nameOf(ticket), 'run')}. ${nothing}`);
+  throw new Told(`${inTheWay(nameOf(ticket), 'run')}. ${nothing}`);
 }
 
 // hand-off
@@ -278,17 +270,19 @@ async function assertNoRun(layout: Layout, store: Store, ticket: Ref, nothing: s
 
 async function handOff(run: Run, layout: Layout, store: Store, ticket: Ref): Promise<number> {
   const { context: { out }, json } = run;
-  const name = nameIn(ticket);
+  const name = specNameOf(ticket);
   assertNoPullRequest(store, ticket, 'Comment on it to ask for a change. Nothing was committed.');
   await assertNoRun(layout, store, ticket, 'Nothing was committed.');
   const known = findWorktree(store, ticket);
-  if (known === undefined) throw new Error(`Spec ${name} has no worktree. Nothing was committed.`);
+  if (known === undefined) throw new Told(`Spec ${name} has no worktree. Nothing was committed.`);
+  // Asked before anything is committed, and again with the record.
+  store.transaction(db => assertStartAllowedIn(db, run.source));
 
   return await stoppable(async signal => {
     const options = optionsFor(run, layout, store, signal);
     // Nobody may use the sandbox meanwhile, and a run that begins waits for these.
     const unlock = await new SandboxLocks(layout, ticket, 'work').tryIdle();
-    if (typeof unlock === 'string') throw new Error(`${inTheWay(nameOf(ticket), unlock)}. Nothing was committed.`);
+    if (typeof unlock === 'string') throw new Told(`${inTheWay(nameOf(ticket), unlock)}. Nothing was committed.`);
     let committed: string | undefined;
     let left: string[] = [];
     let handed: { commit: string; change: string; again: boolean };
@@ -304,7 +298,7 @@ async function handOff(run: Run, layout: Layout, store: Store, ticket: Ref): Pro
       left = names.filter(file => !taken.includes(file));
       assertOnlySpec(folder, taken);
       if (taken.length > 0) committed = await commitSpec(layout, options, ticket, name, again ? SPEC_FOLDER : undefined);
-      handed = await record(options, ticket, known, committed);
+      handed = await record(run, options, ticket, known, committed);
     } finally {
       unlock();
     }
@@ -321,10 +315,15 @@ async function handOff(run: Run, layout: Layout, store: Store, ticket: Ref): Pro
 }
 
 /** Refuses when the `.git` file is not as the factory made it, and never restores it: the shell does that. */
-function assertGitFile(layout: Layout, known: WorktreeRecord, folder: string, name: string): void {
+/** Whether the folder is there with the `.git` file that the factory made, so that git may run in it. */
+function isAsMade(layout: Layout, known: WorktreeRecord, folder: string): boolean {
   const data = existsSync(folder) ? Clone.reader(layout, known.repo).worktreeData(folder) : undefined;
-  if (data !== undefined && hasGitFile(folder, gitFileFor(data))) return;
-  throw new Error(
+  return data !== undefined && hasGitFile(folder, gitFileFor(data));
+}
+
+function assertGitFile(layout: Layout, known: WorktreeRecord, folder: string, name: string): void {
+  if (isAsMade(layout, known, folder)) return;
+  throw new Told(
     `The file ${join(folder, '.git')} is not as the factory made it, so a program in the worktree or its sandbox changed it. Nothing was committed, and the file was left as it is. ` +
       `Find out what changed it. wozka shell spec-${name} puts it back, and removes the sandbox.`
   );
@@ -368,7 +367,7 @@ function assertOnlySpec(folder: string, names: readonly string[]): void {
   const list = (found: readonly string[]) => found.map(name => `  ${visibleName(name)}`).join('\n');
   if (outside.length > 0) parts.push(`Only files under openspec/ are handed over, and these are outside it:\n${list(outside)}`);
   if (odd.length > 0) parts.push(`Only plain files are handed over, and these are links or no plain files:\n${list(odd)}`);
-  if (parts.length > 0) throw new Error(`${parts.join('\n')}\nNothing was committed. Undo them in the worktree, or move them away, and hand the spec over again.`);
+  if (parts.length > 0) throw new Told(`${parts.join('\n')}\nNothing was committed. Undo them in the worktree, or move them away, and hand the spec over again.`);
 }
 
 function isPlainOrGone(folder: string, name: string): boolean {
@@ -389,7 +388,7 @@ function isPlainOrGone(folder: string, name: string): boolean {
 async function commitSpec(layout: Layout, options: HostStepOptions, ticket: Ref, name: string, under: string | undefined): Promise<string | undefined> {
   const author = readMachineConfig(layout.config).author;
   if (author === undefined) {
-    throw new Error(`The factory has no author for its commits, so spec ${name} was not committed. Name one with \`author\` (a name and an email address) in ${layout.config}: docs/configuration.md. Nothing was committed.`);
+    throw new Told(`The factory has no author for its commits, so spec ${name} was not committed. Name one with \`author\` (a name and an email address) in ${layout.config}: docs/configuration.md. Nothing was committed.`);
   }
   const secrets = await secretsIn(findSandbox(options.store, ticket, 'work')?.secrets ?? [], options.keychain ?? macKeychain());
   const result = await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message: Outgoing.message(HAND_OFF_MESSAGE, jiraKeyOf(options, ticket)), secrets, under });
@@ -402,9 +401,9 @@ async function commitSpec(layout: Layout, options: HostStepOptions, ticket: Ref,
  * task and of the same change, then the event, and the record's commit moved to a new commit. A failed check keeps the
  * commit and records nothing.
  */
-async function record(options: HostStepOptions, ticket: Ref, known: WorktreeRecord, committed: string | undefined): Promise<{ commit: string; change: string; again: boolean }> {
+async function record({ source }: Run, options: HostStepOptions, ticket: Ref, known: WorktreeRecord, committed: string | undefined): Promise<{ commit: string; change: string; again: boolean }> {
   const { layout, store } = options;
-  const name = nameIn(ticket);
+  const name = specNameOf(ticket);
   const spec = openDeveloperSpec(store, ticket);
   const again = spec !== undefined;
   const { commit, problems, change } = await Clone.use(layout, known.repo, options, async clone => {
@@ -425,43 +424,57 @@ async function record(options: HostStepOptions, ticket: Ref, known: WorktreeReco
   });
   if (problems.length > 0 || change === undefined) {
     const kept = committed === undefined ? '' : ' What was committed stays on the branch.';
-    throw new Error(`Spec ${name} cannot be built yet:\n${problems.map(problem => `  - ${problem}`).join('\n')}\nNothing was handed over.${kept} Fix it in the worktree, and hand it over again.`);
+    throw new Told(`Spec ${name} cannot be built yet:\n${problems.map(problem => `  - ${problem}`).join('\n')}\nNothing was handed over.${kept} Fix it in the worktree, and hand it over again.`);
   }
   store.transaction(db => {
+    assertStartAllowedIn(db, source);
     if (!again) beginDeveloperSpecIn(db, ticket, { repo: known.repo, branch: known.branch, commit, change });
     else if (committed !== undefined) beginDeveloperSpecIn(db, ticket, { repo: spec.repo, branch: spec.branch, commit, change }, { again: true });
-    recordHandedOver(db, ticket, commit);
+    recordHandedOver(db, ticket, commit, source);
   });
   return { commit, change, again };
 }
 
 /** The event from which `wozka watch` starts the build: its thread is the ticket's own key. */
-function recordHandedOver(db: Parameters<Parameters<Store['transaction']>[0]>[0], ticket: Ref, commit: string): void {
+function recordHandedOver(db: Parameters<Parameters<Store['transaction']>[0]>[0], ticket: Ref, commit: string, { via }: Source): void {
   for (let at = Date.now(); ; at++) {
-    const event = { tracker: ticket.tracker, key: `handed-over-${at}`, ticket, thread: ticket.key, kind: 'handed-over', actor: null, happenedAt: new Date(at).toISOString(), commit, via: 'terminal' } as const;
+    const event = { tracker: ticket.tracker, key: `handed-over-${at}`, ticket, thread: ticket.key, kind: 'handed-over', actor: null, happenedAt: new Date(at).toISOString(), commit, via } as const;
     if (recordEventIn(db, event)) return;
   }
 }
 
-/** Whether `wozka watch` holds the factory's watch lock now. */
-function watchRuns(layout: Layout): boolean {
-  if (!existsSync(layout.watchLock)) return false;
-  const unlock = tryLock(layout.watchLock);
-  if (unlock === undefined) return true;
-  unlock();
-  return false;
-}
-
 // drop
 
-async function drop(run: Run, layout: Layout, store: Store, ticket: Ref): Promise<number> {
+/**
+ * What a drop throws away: the folder, the names that changed in it and were not committed, the branch's last commit, and
+ * whether a build pushed the branch. `changed` is undefined when the folder is gone or is not as the factory made it, so
+ * that git cannot be asked: that is no reason not to drop it.
+ */
+export async function removedByDrop(run: Run, layout: Layout, store: Store, ticket: Ref): Promise<{ folder: string; branch: string; commit: string; pushed: boolean; changed: string[] | undefined } | undefined> {
+  assertNoPullRequest(store, ticket, 'Close the pull request to end the spec. Nothing was removed.');
+  const known = findWorktree(store, ticket);
+  if (known === undefined) return undefined;
+  return await stoppable(async signal => {
+    const options = optionsFor(run, layout, store, signal);
+    const folder = join(layout.worktrees, known.folder);
+    const changed = !isAsMade(layout, known, folder) ? undefined : await changedNames(layout, options, known, folder).catch(error => {
+      signal.throwIfAborted();
+      if (error instanceof WrongBranch) return undefined;
+      throw error;
+    });
+    return { folder, branch: known.branch, commit: await Clone.reader(layout, known.repo).commitOf(`refs/heads/${known.branch}`), pushed: await wasPushed(layout, known), changed };
+  });
+}
+
+/** Ends the spec. `wozka requests confirm` does the same for a session that asked for it. */
+export async function drop(run: Run, layout: Layout, store: Store, ticket: Ref): Promise<number> {
   const { context: { env, out, err }, elsewhere, json } = run;
-  const name = nameIn(ticket);
+  const name = specNameOf(ticket);
   assertNoPullRequest(store, ticket, 'Close the pull request to end the spec. Nothing was removed.');
   await assertNoRun(layout, store, ticket, 'Nothing was removed.');
   // A shell is not closed for this: the developer may still be in it.
   const unlock = await new SandboxLocks(layout, ticket, 'work').tryIdle();
-  if (typeof unlock === 'string') throw new Error(`${inTheWay(nameOf(ticket), unlock)}. Nothing was removed.`);
+  if (typeof unlock === 'string') throw new Told(`${inTheWay(nameOf(ticket), unlock)}. Nothing was removed.`);
   unlock();
 
   return await stoppable(async signal => {

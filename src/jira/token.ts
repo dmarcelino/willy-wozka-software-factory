@@ -1,3 +1,4 @@
+import { Told } from '../told.ts';
 import { addCommand, readKeychain } from '../keychain.ts';
 import { visible } from '../visible.ts';
 import { SITE } from './types.ts';
@@ -33,8 +34,8 @@ export const jiraTokenCommand = (site: string): string => addCommand(SERVICE, ch
 /** The same for one that is there already. `-w` has to stay at the end: it takes what follows for the token. */
 export const replaceJiraCommand = (site: string): string => jiraTokenCommand(site).replace(/ -w$/, ' -U -w');
 
-export function noJiraToken(site: string): Error {
-  return new Error(`There is no Jira token for ${site}, so nothing was sent. Make an API token with scopes in the settings of your Atlassian account, for Jira, with ${scopes}. Then add it, and paste it when asked: ${jiraTokenCommand(site)}`);
+export function noJiraToken(site: string): Told {
+  return new Told(`There is no Jira token for ${site}, so nothing was sent. Make an API token with scopes in the settings of your Atlassian account, for Jira, with ${scopes}. Then add it, and paste it when asked: ${jiraTokenCommand(site)}`);
 }
 
 /** Jira gives the same answer, 401, for a token it does not know, an old one, and one without the scope of the call. */

@@ -51,11 +51,7 @@ export function countIn(db: Database, ticket: Ref, what: Counted, limits: Limits
   const row = rowOf(db, id);
   if (row?.reason) return new Paused(ticket, row.reason as PauseReason, false);
   const { hour, day } = what === 'run' ? limits.runs : limits.comments;
-  // Within the window, and from the end of the last pause on, that moment itself included: the safe side.
-  const count = (window: number) =>
-    db
-      .query<{ n: number }, [number, string, string, string]>('SELECT count(*) AS n FROM activity WHERE ticket_id = ? AND kind = ? AND at > ? AND at >= ?')
-      .get(id, what, new Date(at - window).toISOString(), row?.resumed_at ?? '')!.n;
+  const count = (window: number) => numberIn(db, id, what, window, at, row?.resumed_at);
   if (count(HOUR_MS) + 1 > hour || count(DAY_MS) + 1 > day) {
     const reason = REASON[what];
     db.run(
@@ -68,6 +64,22 @@ export function countIn(db: Database, ticket: Ref, what: Counted, limits: Limits
   db.run('INSERT INTO activity (ticket_id, kind, at) VALUES (?, ?, ?)', [id, what, new Date(at).toISOString()]);
   return undefined;
 }
+
+/** How many runs and comments of a ticket count now, in the last hour and the last day, as the limits count them. */
+export function countsOf(store: Store, ticket: Ref, at = Date.now()): Record<Counted, { hour: number; day: number }> {
+  return store.transaction(db => {
+    const id = ticketId(db, ticket);
+    const since = rowOf(db, id)?.resumed_at;
+    const both = (what: Counted) => ({ hour: numberIn(db, id, what, HOUR_MS, at, since), day: numberIn(db, id, what, DAY_MS, at, since) });
+    return { run: both('run'), comment: both('comment') };
+  });
+}
+
+/** Within the window, and from the end of the last pause on, that moment itself included: the safe side. */
+const numberIn = (db: Database, id: number, what: Counted, window: number, at: number, resumedAt: string | null | undefined): number =>
+  db
+    .query<{ n: number }, [number, string, string, string]>('SELECT count(*) AS n FROM activity WHERE ticket_id = ? AND kind = ? AND at > ? AND at >= ?')
+    .get(id, what, new Date(at - window).toISOString(), resumedAt ?? '')!.n;
 
 /** Counts one run or comment in a transaction of its own, or throws `Paused`. A pause it causes is kept. */
 export function count(store: Store, ticket: Ref, what: Counted, limits: Limits, at = Date.now()): void {

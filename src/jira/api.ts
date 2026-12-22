@@ -27,7 +27,9 @@ export class JiraError extends Error {
     readonly status?: number | undefined,
     readonly sent = true,
     /** When Jira asked to wait, until when, in milliseconds since 1970. No call goes to the site before it. */
-    readonly waitUntil?: number | undefined
+    readonly waitUntil?: number | undefined,
+    /** What was tried, in the factory's own words. The message can hold Jira's. */
+    readonly operation?: string | undefined
   ) {
     super(message);
   }
@@ -143,9 +145,14 @@ export class Jira {
 
   /** An issue as it is now, by its id or by any key it has had. Undefined when Jira does not show it to the account. */
   async issue(idOrKey: string): Promise<JiraIssue | undefined> {
+    return (await this.issueNow(idOrKey))?.issue;
+  }
+
+  /** The same with Jira's time of the answer, to the second and rounded down, when Jira said it. */
+  async issueNow(idOrKey: string): Promise<{ issue: JiraIssue; date?: number } | undefined> {
     const what = `Reading ${issueName(idOrKey)} of ${this.site}`;
-    const { status, answer } = await this.call('GET', `/issue/${idOrKey}?${new URLSearchParams({ fields: ISSUE_FIELDS.join(',') })}`, { what, accept: [404] });
-    return status === 404 ? undefined : (foundOf(answer, ISSUE_FIELDS, what) as JiraIssue);
+    const { status, answer, headers } = await this.call('GET', `/issue/${idOrKey}?${new URLSearchParams({ fields: ISSUE_FIELDS.join(',') })}`, { what, accept: [404] });
+    return status === 404 ? undefined : { issue: foundOf(answer, ISSUE_FIELDS, what) as JiraIssue, ...dated(headers) };
   }
 
   /** Every change of an issue, oldest first. */
@@ -380,7 +387,7 @@ export class Jira {
     const wait = waitUntil(status, headers, this.now());
     if (wait === undefined) return;
     waits.set(this.waitsFor, Math.max(wait, waits.get(this.waitsFor) ?? 0));
-    throw new JiraError(`${what} failed: Jira got too many requests (${status}). Try again after ${new Date(wait).toISOString()}.`, status, sent, wait);
+    throw new JiraError(`${what} failed: Jira got too many requests (${status}). Try again after ${new Date(wait).toISOString()}.`, status, sent, wait, what);
   }
 
   /** Never repeats a call by itself: one that writes could be carried out twice. */
@@ -412,7 +419,7 @@ export class Jira {
       });
       text = await response.text();
     } catch (error) {
-      throw new JiraError(withoutJiraToken(`${what} failed: no answer from Jira (${(error as Error).message})`, email, token));
+      throw new JiraError(withoutJiraToken(`${what} failed: no answer from Jira (${(error as Error).message})`, email, token), undefined, true, undefined, what);
     }
     const { status, headers } = response;
     this.heedWait(response, what);
@@ -425,7 +432,7 @@ export class Jira {
     if (accept.includes(status)) return { status, answer, headers };
     // The token goes first: a text that was cut could end inside it. A page in the place of an answer is left out.
     const said = visible(shorten(withoutJiraToken(messageOf(answer) ?? '', email, token), 500));
-    throw new JiraError(`${what} failed: Jira answered ${status}${said === '' ? '' : `, "${said}"`}.${this.hint(status, needs)}`, status);
+    throw new JiraError(`${what} failed: Jira answered ${status}${said === '' ? '' : `, "${said}"`}.${this.hint(status, needs)}`, status, true, undefined, what);
   }
 
   /** What to do about a refusal. */
@@ -516,7 +523,7 @@ function issueName(idOrKey: string): string {
 
 // --- What Jira answers. A form that is not the documented one is an error, never a guess ---
 
-const unreadable = (what: string, status?: number): JiraError => new JiraError(`${what}: Jira gave an answer that cannot be read`, status);
+const unreadable = (what: string, status?: number): JiraError => new JiraError(`${what}: Jira gave an answer that cannot be read`, status, true, undefined, what);
 
 function objectOf(answer: unknown, what: string): Record<string, unknown> {
   if (typeof answer !== 'object' || answer === null || Array.isArray(answer)) throw unreadable(what);

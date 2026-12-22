@@ -7,6 +7,9 @@ import { command } from './command.ts';
 
 // Ends the pause of a ticket: docs/poller.md, "The circuit breaker". Only the developer can, on this machine.
 
+/** How many events were held for the pause. */
+export const waitingLine = (waiting: number): string => (waiting === 0 ? 'None of its events wait.' : `${waiting} of its event${waiting === 1 ? '' : 's'} wait${waiting === 1 ? 's' : ''}.`);
+
 export const resume = command({
   name: 'resume',
   summary: 'Let the factory go on with a ticket that it paused',
@@ -24,7 +27,7 @@ export const resume = command({
       const { wasPaused, waiting } = endPause(store, ticket);
       const named = `ticket ${ticket.key} of ${ticket.tracker}`;
       if (!wasPaused) out(`The factory has not paused ${named}. Nothing was changed.`);
-      else out(`The pause of ${named} has ended. ${waiting === 0 ? 'None of its events wait.' : `${waiting} of its event${waiting === 1 ? '' : 's'} wait${waiting === 1 ? 's' : ''}.`}`);
+      else out(`The pause of ${named} has ended. ${waitingLine(waiting)}`);
       return 0;
     } finally {
       store.close();

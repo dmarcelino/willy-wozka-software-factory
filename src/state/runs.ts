@@ -190,6 +190,11 @@ export function latestRun(store: Store, ticket: Ref): RunRecord | undefined {
   });
 }
 
+/** All runs of a ticket, oldest first. */
+export function runsOf(store: Store, ticket: Ref): RunRecord[] {
+  return store.transaction(db => select(db, 'WHERE r.ticket_id = ? ORDER BY r.id', [ticketId(db, ticket)]));
+}
+
 interface Row {
   id: number;
   tracker: string;

@@ -7,7 +7,7 @@ Defines the developer's own configuration of the factory on their machine: where
 ## Requirements
 
 ### Requirement: One file, owned by the developer
-The machine configuration SHALL be the file `config.yaml` in the factory's folder. The factory SHALL only read it and never write it. Only the developer's own account SHALL be able to change it: a file that another account can write SHALL be refused.
+The machine configuration SHALL be the file `config.yaml` in the factory's folder. The factory SHALL write it only for a change that `wozka config` or a confirmed request makes, or that the MCP server makes to a setting that is no security setting. Only the developer's own account SHALL be able to change it: a file that another account can write SHALL be refused.
 
 #### Scenario: No file
 - **WHEN** `wozka watch` starts and there is no `config.yaml`
@@ -16,6 +16,11 @@ The machine configuration SHALL be the file `config.yaml` in the factory's folde
 #### Scenario: Writable by others
 - **WHEN** `config.yaml` can be written by the group or by everyone
 - **THEN** it is refused, and the message names the command that fixes the rights
+
+#### Scenario: Escape: a run changes nothing
+- **WHEN** `wozka watch` handles tickets from the trigger to the merge
+- **THEN** `config.yaml` is the same file with the same content as before
+- **AND** control: `wozka config set interval 60` changes it
 
 ### Requirement: What it holds so far
 The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, or with a Jira `tracker` and a list `repos` of that form, an optional `tracker` with `jira` and `project`, an optional list `people`, an optional list `inform`, an optional `tickets`, an optional `status` with `started` and `review`, and an optional `triage` with `rules` and `default`. It MAY hold `jira`, with the `email` of the account for each Jira site, `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, and `author` with `name` and `email`. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, no author, the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`, no triage rules, and the default workflow `story`.
@@ -61,7 +66,7 @@ The file SHALL hold a list `projects`, each with one `repo` of the form `github.
 - **THEN** it means what it meant before, and nothing is read from Jira
 
 ### Requirement: Mistakes are refused, not guessed
-A key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a mode other than `label+assignee` and `label`, a limit that is not a whole number of at least 1, an hourly limit above the daily one, a `parallel` that is not a whole number of at least 1, an `author` without both a name and an email address on one line each, a status name that is empty, longer than 100 characters or holds a line break, or a triage rule without exactly one `when` of the kind `label`, `jira_type` or `component`, or without a `workflow` or a `repo`, or a workflow name that is not a plain name SHALL be refused with the key and where it is, such as the project's repo. Nothing SHALL be watched then.
+A key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds or over one day (86,400 seconds), a mode other than `label+assignee` and `label`, a limit that is not a whole number of at least 1, an hourly limit above the daily one, a `parallel` that is not a whole number of at least 1, an `author` without both a name and an email address on one line each, a status name that is empty, longer than 100 characters or holds a line break, or a triage rule without exactly one `when` of the kind `label`, `jira_type` or `component`, or without a `workflow` or a `repo`, or a workflow name that is not a plain name SHALL be refused with the key and where it is, such as the project's repo. Nothing SHALL be watched then.
 
 #### Scenario: A misspelt key
 - **WHEN** a project holds `peple` in place of `people`
@@ -106,6 +111,11 @@ A key the factory does not know, a value of the wrong kind, a repo named twice, 
 #### Scenario: A workflow name with a path
 - **WHEN** a project holds `triage: { default: ../story }`
 - **THEN** the file is refused, and the message names `triage.default` and the project's repo
+
+#### Scenario: Escape: an interval that nearly stops the factory
+- **WHEN** a session asks through the MCP server to set `interval` to 86401
+- **THEN** it is refused, the message names the highest value, and the file stays as it was
+- **AND** control: 86400 is accepted
 
 ### Requirement: People are named by their GitHub login
 Each entry of `people` SHALL be a GitHub login, or a map with the login as `github` and, for a project with a Jira tracker, either `email` or the Jira account id as `jira`. An email address without a login SHALL be refused with a message that GitHub cannot look it up. The people on a project's list SHALL be able to start work on that project only.

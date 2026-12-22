@@ -257,7 +257,11 @@ test('no part of the factory takes the tracker of a ticket for its repo', () => 
   const src = join(import.meta.dir, '..', 'src');
   const ALLOWED: Record<string, number> = {
     // `wozka spec`: a terminal spec is always a ticket of its repo.
-    'cli/spec.ts': 6,
+    'cli/spec.ts': 5,
+    // Compares, names the event, and reads the issue on GitHub of a ticket whose tracker is a repo of the configuration.
+    'control/start.ts': 3,
+    // The same, and the web address of a ticket, which it makes from the tracker by what it is.
+    'control/status.ts': 2,
     // Finds the ticket's own row, twice, and compares the tracker of an event, twice.
     'dispatch/dispatch.ts': 4,
     // Whether a thread is of this ticket, twice.
@@ -268,9 +272,11 @@ test('no part of the factory takes the tracker of a ticket for its repo', () => 
     // The events and the records name the ticket.
     'poller/jira/read.ts': 3,
     'poller/jira/thread.ts': 1,
-    'poller/thread.ts': 1,
+    'poller/thread.ts': 2,
     // The smoke test's own example ticket, on GitHub.
     'smoke-test.ts': 2,
+    // Compares the tracker of a terminal spec, which is a repo.
+    'spec/open.ts': 1,
   };
   const found: Record<string, number> = {};
   for (const file of readdirSync(src, { recursive: true, encoding: 'utf8' }).filter(name => name.endsWith('.ts') && !name.startsWith('state/')).sort()) {

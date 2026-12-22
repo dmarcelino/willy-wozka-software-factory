@@ -110,6 +110,8 @@ describe('mistakes are refused, not guessed', () => {
     expect(refusal(`projects: [{ repo: github.com/acme/webshop }]\nlabels: { approved: ${'x'.repeat(51)} }\n`)).toContain('at most 50');
     expect(refusal('projects: [{ repo: github.com/acme/webshop }]\ntrigger: { label: Ship }\nlabels: { approved: ship }\n')).toContain('have to differ');
     expect(refusal('projects: [{ repo: github.com/acme/webshop }]\ninterval: 9\n')).toContain('at least 10');
+    expect(refusal('projects: [{ repo: github.com/acme/webshop }]\ninterval: 86401\n')).toContain('at most 86400');
+    expect(checkConfig({ projects: [{ repo: 'github.com/acme/webshop' }], interval: 86_400 }).interval).toBe(86_400);
     expect(refusal('projects: [{ repo: github.com/acme/webshop }]\ninterval: 12.5\n')).toContain('whole number');
     expect(refusal('projects: [{ repo: github.com/acme/webshop }]\ninterval: "30"\n')).toContain('`interval`');
     expect(refusal('- one\n- two\n')).toContain('map of keys');

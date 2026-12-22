@@ -25,6 +25,7 @@ It runs the unit tests as `bun run test` does, writes `test/timings.json`, drops
 A suite that cannot run fails and says what is missing. Some tests can be skipped, and are then reported:
 
 - The tests of Git LFS, when there is no `git-lfs` on your `PATH`: those in `test/git.test.ts`, `test/clone.test.ts`, `test/worktree.test.ts`, `test/github-token.test.ts`, `test/commit-push.test.ts` and `test/smoke-test.test.ts` under a name with "LFS". In CI they fail instead.
+- The tests with Claude Code and Codex in `e2e/mcp-clients.test.ts`, unless you ask for them: [below](#the-tests-with-claude-code-and-codex).
 - Whether a sandbox gets the SSH agent of the developer can only be shown on a machine where sbx forwards it (`ssh.agentForwardingEnabled`, on by default).
 
 ## The sandbox suite
@@ -62,6 +63,22 @@ WOZKA_TEST_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./sandbox/
 
 Two short conversations with the smallest model, of at most four turns each. They show that an agent can run a command without the mode that skips permission checks, gets no connectors of your account, and continues a conversation.
 
+## The tests with Claude Code and Codex
+
+`e2e/mcp.test.ts` tries `wozka mcp` with a client of its own. Whether the real clients take it, only they can show. `e2e/mcp-clients.test.ts` starts those of your machine, so it runs only when you ask for it, and is reported as skipped otherwise. It needs `claude` and `codex` on your `PATH`, and no Archon package:
+
+```bash
+WOZKA_TEST_MCP_CLIENTS=1 bun --no-env-file test --preload ./test/cleanup.ts ./e2e/mcp-clients.test.ts
+```
+
+Each adds the compiled server with its own command (`claude mcp add`, `codex mcp add`), connects, and has to get the names of all tools. They use no model and no sign-in: each gets a configuration folder in a temporary folder, and yours is not changed. For Codex the test speaks to `codex app-server`, whose messages can change with a release of Codex. Passed on 22 December 2026 with Claude Code 2.1.355 and Codex 0.179.0. Run it again when one of them speaks a new version of the protocol.
+
+One more test is a short conversation in which Claude Code asks for the status, with the smallest model and at most four turns. It uses your Claude plan and your sign-in, but not your settings or your other servers. **Nobody has run it yet:**
+
+```bash
+WOZKA_TEST_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./e2e/mcp-clients.test.ts
+```
+
 ## The tests with GitHub
 
 They write to GitHub, so they only run when you name a repo, and are reported as skipped otherwise. Make a repo for this alone, with at least one commit, and [a token](github.md#the-token) for it.
@@ -71,6 +88,8 @@ WOZKA_TEST_GITHUB=github.com/acme/factory-tests bun run test:github
 ```
 
 They push branches named `wozka/contract-...`, open pull requests and comment on them. Afterwards they delete the branches, which closes the pull requests. When that fails, the error names what is left. For the facts the poller relies on, they also open issues titled `Contract: ...`, label them `wozka-contract`, assign them to you and comment on them. A token cannot delete an issue, so they are closed afterwards.
+
+`github/start.test.ts` runs `wozka start` from source on that repo. It makes two issues, starts one, checks that GitHub was not changed by it, and closes both.
 
 `github/poller.test.ts` runs `wozka watch --once` from source on that repo, in a factory folder of its own. It labels, assigns, comments on and merges a pull request of its own as you, and needs a second GitHub account that is not you, with access to the repo, for the escape tests: a label, an assignment, a comment, an approval label and a review by that account. Put a token of that account in the keychain for these tests alone. GitHub lists, among the limits of fine-grained tokens, that they cannot contribute to a repo where their owner is only a collaborator. So unless the repo belongs to an organization the second account is a member of, it has to be a classic token with the `repo` scope; give it a short expiry:
 

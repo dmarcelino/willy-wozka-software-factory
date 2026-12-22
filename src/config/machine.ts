@@ -6,8 +6,8 @@ import type { Ref } from '../state/tickets.ts';
 import { visible } from '../visible.ts';
 import { checkedRepo } from '../worktree/names.ts';
 
-// The developer's own settings on this machine: docs/configuration.md. The factory only reads the file. A repo has no
-// say in it. What the poller needs, the limits of the circuit breaker, and what runs get. Another key is refused, so that a later
+// The developer's own settings on this machine: docs/configuration.md. Only `wozka config`, a confirmed request and the
+// MCP server write the file: src/control/config-change.ts. A repo has no say in it. What the poller needs, the limits of the circuit breaker, and what runs get. Another key is refused, so that a later
 // version can add one without an old file meaning something else.
 
 export type TriggerMode = 'label+assignee' | 'label';
@@ -141,6 +141,8 @@ export const DEFAULTS = { label: 'wozka', mode: 'label+assignee' as TriggerMode,
 export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({ runs: Object.freeze({ hour: 5, day: 20 }), comments: Object.freeze({ hour: 10, day: 40 }) });
 export const DEFAULT_PARALLEL = 5;
 const MIN_INTERVAL = 10;
+/** A day. A session can change the interval without the developer's answer, and a longer one would nearly stop the factory. */
+const MAX_INTERVAL = 86_400;
 /** GitHub allows no longer name for a label. */
 const MAX_LABEL = 50;
 
@@ -162,16 +164,23 @@ export function readMachineConfig(path: string): MachineConfig {
   if (!existsSync(path)) {
     throw new ConfigError(`There is no machine configuration. Write ${path}, for example:\n\n${EXAMPLE}\nSee docs/configuration.md.`);
   }
-  const { mode, uid } = statSync(path);
-  if (typeof process.getuid === 'function' && uid !== process.getuid()) throw new ConfigError(`${path} belongs to another account, so it was not read`);
-  if ((mode & 0o022) !== 0) throw new ConfigError(`${path} can be changed by other accounts, so it was not read. Fix it with: chmod go-w ${path}`);
+  assertOwnFile(path);
   let content: unknown;
   try {
     content = Bun.YAML.parse(readFileSync(path, 'utf8'));
   } catch (error) {
-    throw new ConfigError(`${path} is no YAML that can be read: ${visible((error as Error).message)}`);
+    throw noYaml(path, error);
   }
   return checkConfig(content, path);
+}
+
+export const noYaml = (path: string, error: unknown): ConfigError => new ConfigError(`${path} is no YAML that can be read: ${visible((error as Error).message)}`);
+
+/** Refuses a file that another account owns or can change. */
+export function assertOwnFile(path: string): void {
+  const { mode, uid } = statSync(path);
+  if (typeof process.getuid === 'function' && uid !== process.getuid()) throw new ConfigError(`${path} belongs to another account, so it was not read`);
+  if ((mode & 0o022) !== 0) throw new ConfigError(`${path} can be changed by other accounts, so it was not read. Fix it with: chmod go-w ${path}`);
 }
 
 /**
@@ -247,8 +256,8 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
   if (approved.toLowerCase() === label.toLowerCase()) throw wrong('`labels.approved`', 'is the trigger label. The two have to differ');
 
   const interval = top.interval ?? DEFAULTS.interval;
-  if (typeof interval !== 'number' || !Number.isInteger(interval) || interval < MIN_INTERVAL) {
-    throw wrong('`interval`', `is ${shown(interval)}. It has to be a whole number of seconds, at least ${MIN_INTERVAL}`);
+  if (typeof interval !== 'number' || !Number.isInteger(interval) || interval < MIN_INTERVAL || interval > MAX_INTERVAL) {
+    throw wrong('`interval`', `is ${shown(interval)}. It has to be a whole number of seconds, at least ${MIN_INTERVAL} and at most ${MAX_INTERVAL}, which is a day`);
   }
 
   const limits = limitsAt(top.limits, wrong);

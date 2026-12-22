@@ -1,5 +1,5 @@
 import { isTerminalTicket } from '../spec/developer.ts';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { commentFingerprint, type GitHub } from '../github/api.ts';
 import type { Layout } from '../layout.ts';
@@ -15,6 +15,10 @@ import { canStart, mayBeOwn, ownCommentId, ownReviewCommentId, ownReviewId, type
 // factory's folder, outside every worktree and sandbox. Agents are to read this, and not GitHub (piece 14).
 
 export const RECORD_FILE = 'thread.json';
+
+const AS_READ = 'The title and text are as read after the action. A change made between the action and the reading cannot be seen.';
+/** In the place of the key of an event, which this never is. */
+const START = 'start';
 
 export interface Person {
   /** GitHub's numeric id, or the Jira account id as text. */
@@ -199,11 +203,13 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
   if (issue === undefined) {
     textNote = 'A spec from the terminal has no issue: there is no title or text, and the spec is the whole request.';
   } else if (previous === undefined) {
-    textNote = 'The title and text are as read after the action. A change made between the action and the reading cannot be seen.';
+    textNote = AS_READ;
   } else if ((previous.title !== title || previous.text !== text) && issue.updatedAt > vouchedAt) {
     heldBack.push({ what: 'text', thread: issue.number, at: issue.updatedAt });
     ({ title, text } = previous);
   }
+  // What the start itself could not rule out stays said.
+  if (previous?.action.key === START) textNote = previous.textNote;
   const record: ThreadRecord = {
     version: 1, ticket: { tracker: ticket.tracker, key: ticket.key }, takenAt: new Date().toISOString(),
     action: { key: action.key, kind: action.kind, by: person(action.by), at: action.at }, vouchedAt,
@@ -367,6 +373,28 @@ export function writeRecord(path: string, record: ThreadRecord): void {
   try {
     writeFileSync(part, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
     renameSync(part, path);
+  } finally {
+    rmSync(part, { force: true });
+  }
+}
+
+/**
+ * Keeps the title and text of an issue as somebody started it from this machine, until the first pass takes the record: a
+ * change by others in between is then held back. It is a record of no event, so no run starts on it. When the poller was
+ * faster, its record stays. `changedSince`: the issue changed after `at` and before it was read, by a comment or by an edit.
+ */
+export function keepAsStarted(options: { store: Store; layout: Pick<Layout, 'tickets'> }, ticket: Ref, { title, text, by, at, changedSince }: { title: string; text: string; by: Person; at: string; changedSince: boolean }): void {
+  const path = recordPath(options, ticket);
+  const part = `${path}.${process.pid}.start`;
+  const record: ThreadRecord = {
+    version: 1, ticket: { tracker: ticket.tracker, key: ticket.key }, takenAt: new Date().toISOString(), action: { key: START, kind: 'triggered', by, at }, vouchedAt: at, title, text, ...(changedSince && { textNote: AS_READ }), comments: [], heldBack: [],
+  };
+  mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 });
+  try {
+    writeFileSync(part, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    if (!existsSync(path)) linkSync(part, path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   } finally {
     rmSync(part, { force: true });
   }

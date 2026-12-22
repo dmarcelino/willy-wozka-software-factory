@@ -2,10 +2,13 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runCli } from '../src/cli.ts';
 import { watchCommand } from '../src/cli/watch.ts';
+import { changesIn } from '../src/control/config-log.ts';
+import { askConfig } from '../src/control/requests.ts';
+import { mcpSource } from '../src/control/source.ts';
 import { Dispatcher } from '../src/dispatch/dispatch.ts';
 import { ArchonEngine } from '../src/engine/archon-engine.ts';
 import { GitHub } from '../src/github/api.ts';
@@ -18,7 +21,7 @@ import { count, resume } from '../src/state/breaker.ts';
 import { eventsOf } from '../src/state/events.ts';
 import { recordSandbox } from '../src/state/sandboxes.ts';
 import { openStore } from '../src/state/store.ts';
-import { moveTicket, recordTicket } from '../src/state/tickets.ts';
+import { findTicket, moveTicket, recordTicket } from '../src/state/tickets.ts';
 import { tempDir } from './helpers.ts';
 import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 import { triageAt, until } from './triage-at.ts';
@@ -86,6 +89,74 @@ describe('one watcher per factory folder', () => {
     // The control: free again, it runs.
     expect((await at.wozka('--once')).code).toBe(0);
   });
+
+  test('somebody looks at that moment whether a watcher runs: it starts', async () => {
+    const at = await factory();
+    const unlock = tryLock(at.layout.watchLock)!;
+    setTimeout(unlock, 50);
+    expect((await at.wozka('--once')).code).toBe(0);
+  });
+});
+
+describe('what else it looks at', () => {
+  test('a configuration changed by hand is in the log, once; and it writes nothing in the file', async () => {
+    const at = await factory();
+    const file = () => ({ content: readFileSync(at.layout.config, 'utf8'), ...pick(statSync(at.layout.config)) });
+    const pick = ({ ino, mtimeMs, mode }: { ino: number; mtimeMs: number; mode: number }) => ({ ino, mtimeMs, mode });
+    const before = file();
+    await at.wozka('--once');
+    writeFileSync(at.layout.config, `${before.content}interval: 60\n`);
+    const changed = file();
+    await at.wozka('--once');
+    await at.wozka('--once');
+    expect(changesIn(at.layout).map(({ source }) => source)).toEqual(['first seen', 'outside']);
+    expect(file()).toEqual(changed);
+    // Control: the command that changes it.
+    const command = { manifest: undefined, env: { WOZKA_HOME: at.layout.home }, out: () => {}, err: () => {} };
+    expect(await runCli(['config', 'set', 'interval', '70'], command)).toBe(0);
+    expect(file()).not.toEqual(changed);
+  });
+
+  test('a log that cannot be written is said, and stops nothing', async () => {
+    const at = await factory();
+    mkdirSync(at.layout.configLog);
+    const { code, err } = await at.wozka('--once');
+    expect(code).toBe(0);
+    expect(err).toContain('could not be logged');
+  });
+
+  test('an open request is named, once while it runs, also one from before; and nothing is said when none is open', async () => {
+    const at = await factory();
+    expect((await at.wozka('--once')).err).not.toContain('request');
+    const ask = (value: string) => askConfig(at.layout, { action: 'set', key: 'parallel', value }, mcpSource('claude-code'));
+    const first = (await ask('2'))!;
+    const [stop, clock] = [new AbortController(), { passes: 0 }];
+    let second: string | undefined;
+    const sleep = async () => {
+      clock.passes++;
+      if (clock.passes === 1) second = (await ask('3'))!.id;
+      if (clock.passes === 4) stop.abort();
+    };
+    const { err } = await at.run({ once: false, signal: stop.signal, sleep });
+    for (const id of [first.id, second!]) expect(err.split(`wozka requests confirm ${id}`)).toHaveLength(2);
+    expect(err).toContain('waits for you. See and confirm it with: wozka requests confirm');
+  });
+});
+
+test('requests that cannot be read: said once, and the work goes on', async () => {
+  const at = await factory();
+  writeFileSync(at.layout.requests, 'no folder');
+  const { number } = await triggered(at);
+  const [stop, clock] = [new AbortController(), { passes: 0 }];
+  const sleep = async () => {
+    if (++clock.passes === 3) stop.abort();
+  };
+  const { code, err } = await at.run({ once: false, signal: stop.signal, sleep });
+  expect(code).toBe(0);
+  expect(err.split('The requests that wait for you cannot be read')).toHaveLength(2);
+  const store = at.store();
+  expect(findTicket(store, { tracker: REPO, key: String(number) })?.stage).toBe('triage');
+  store.close();
 });
 
 describe('--once and --json', () => {

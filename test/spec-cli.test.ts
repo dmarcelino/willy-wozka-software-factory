@@ -557,6 +557,28 @@ describe('a spec from the terminal and Jira', () => {
     expect((await git.text(['log', '-1', '--format=%B'])).trimEnd().split('\n')).toEqual([HAND_OFF_MESSAGE, '', 'Ticket: PLAT-7']);
   });
 
+  test('escape: no sandbox can start: no issue is left behind in Jira, however often it is tried; control: one that can creates one', async () => {
+    const at = await withJira(REQUIRED);
+    at.sbx.change({ claudeSignIn: false });
+    for (const name of ['one', 'two']) expect((await at.wozka('start', REPO, name)).err).toContain('Nobody is signed in to Claude');
+    expect(at.jira.issues).toHaveLength(1);
+    await nothingMade(at);
+    at.sbx.change({ claudeSignIn: true });
+    expect((await at.wozka('start', REPO, 'export-orders')).code).toBe(0);
+    expect(at.jira.issues).toHaveLength(2);
+  });
+
+  test('stopped while sbx is checked: nothing is recorded, and no issue is created', async () => {
+    const at = await withJira(REQUIRED);
+    const before = process.listenerCount('SIGINT');
+    const starting = at.wozka('start', REPO, 'export-orders');
+    while (process.listenerCount('SIGINT') === before) await Bun.sleep(1);
+    process.emit('SIGINT');
+    expect(await starting).toMatchObject({ code: 1, err: expect.stringContaining('was stopped. Nothing was made') });
+    expect(at.jira.issues).toHaveLength(1);
+    await nothingMade(at);
+  });
+
   test('--ticket works in a project that does not require tickets, and --json names the issue', async () => {
     const at = await withJira();
     const { code, out } = await at.wozka('start', REPO, 'export-orders', '--ticket', 'PLAT-7', '--json');

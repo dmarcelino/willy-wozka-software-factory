@@ -7,11 +7,15 @@ Defines what the factory reads from GitHub, which events it makes of it, and who
 ## Requirements
 
 ### Requirement: The poller is the only source of events
-Every event that can make the factory work SHALL come from the factory's poller. Archon's own triggers and waits SHALL NOT be used. The poller SHALL only read from GitHub and Jira and SHALL NOT post, label or change anything there.
+Every event that can make the factory work SHALL come from the factory's poller, or from the developer's own machine: a start of work or a spec handed over, from the terminal or through the MCP server. Archon's own triggers and waits SHALL NOT be used. The poller SHALL only read from GitHub and Jira and SHALL NOT post, label or change anything there.
 
 #### Scenario: A pass with news
 - **WHEN** the poller reads a repo in which a ticket was labelled and commented on
 - **THEN** it records events in the state store and makes no call that writes to GitHub
+
+#### Scenario: A start from the developer's machine
+- **WHEN** the developer runs `wozka start` for an issue that has no label
+- **THEN** a trigger is recorded without the poller having read one, and nothing is written to GitHub
 
 ### Requirement: An event is recorded once
 Each event SHALL carry a key made of GitHub's own ids. An event with a key that is already recorded SHALL NOT be recorded again, also after a restart, when a page is read twice, or when two passes overlap.
@@ -55,7 +59,7 @@ In the mode label only, a ticket or pull request SHALL be triggered when someone
 - **THEN** one trigger event is recorded
 
 ### Requirement: A ticket is triggered once
-A ticket or pull request that is already recorded SHALL NOT be triggered again, also when it has ended. Removing the trigger label SHALL NOT be an event.
+A ticket or pull request that is already recorded SHALL NOT be triggered again, also when it has ended, and also when its first trigger came from the developer's machine. Removing the trigger label SHALL NOT be an event.
 
 #### Scenario: Label removed and added again
 - **WHEN** the developer removes the trigger label from a ticket in the stage `build` and adds it again
@@ -64,6 +68,10 @@ A ticket or pull request that is already recorded SHALL NOT be triggered again, 
 #### Scenario: An ended ticket
 - **WHEN** the developer adds the trigger label again to an issue whose ticket has ended
 - **THEN** no event is recorded, and the poller logs that the ticket has ended
+
+#### Scenario: Labelled after a start from the machine
+- **WHEN** the developer started an issue with `wozka start`, and then labels it and assigns it to themself
+- **THEN** no event is recorded
 
 ### Requirement: Comments of people who can start work
 A comment on a thread of a recorded ticket SHALL be recorded as an event only when its author can start work. A thread of a ticket is its issue and every pull request recorded for it. An edit of a comment SHALL NOT be an event.
@@ -197,7 +205,7 @@ Of what GitHub sends, only ids, numbers, times, label names, review states and t
 - **THEN** one comment event is recorded, with its id and author only
 
 ### Requirement: An event says what caused it
-Each event SHALL record how it came: a label, an assignment, a comment, a review, a merge, a close or a pull request marked ready. An event that a comment caused SHALL record that comment's id, and a review event that review's id, in the form the factory knows its own comments and reviews by. Code that acts on events SHALL be able to tell an approval by label from one by comment without reading the event's key.
+Each event SHALL record how it came: a label, an assignment, a comment, a review, a merge, a close, a pull request marked ready, the developer's terminal or the MCP server. An event that a comment caused SHALL record that comment's id, and a review event that review's id, in the form the factory knows its own comments and reviews by. Code that acts on events SHALL be able to tell an approval by label from one by comment without reading the event's key.
 
 #### Scenario: Two approvals
 - **WHEN** the developer adds the approval label to a ticket's pull request and later comments `approved` there
@@ -210,6 +218,10 @@ Each event SHALL record how it came: a label, an assignment, a comment, a review
 #### Scenario: A review
 - **WHEN** a colleague with write access submits a review
 - **THEN** the review event records that it came by a review, and names that review
+
+#### Scenario: Through the MCP server
+- **WHEN** a session starts work or hands over a spec through the MCP server
+- **THEN** the event records that it came through the MCP server, and not from the terminal
 
 ### Requirement: When unsure whose a comment is, it is ignored
 A comment from the developer's account that is not known as the factory's own SHALL be ignored when it was created from 1 minute before to 5 minutes after the factory recorded a comment for the same thread whose posting has neither been confirmed nor withdrawn. The same SHALL hold for a review from the developer's account, by the time it was submitted. It SHALL NOT be an event and SHALL NOT be held back, and the poller SHALL say on standard error, without its text, that it ignored it.

@@ -24,10 +24,19 @@ export interface Layout {
   sandboxes: string;
   /** The developer's own settings: docs/configuration.md. */
   config: string;
+  /** Held while the file is written, what it held before the last change, and what was changed when. */
+  configLock: string;
+  configPrevious: string;
+  configLog: string;
+  /** What a session asked for and waits for the developer, a file each: docs/mcp.md. */
+  requests: string;
+  requestsLock: string;
   /** A folder per ticket, with the thread as it was vouched for: docs/poller.md. */
   tickets: string;
   /** Held while `wozka watch` runs. */
   watchLock: string;
+  /** Held for the moment in which somebody looks whether `watchLock` is held. */
+  watchLookLock: string;
   /** The developer's own workflows and commands: docs/engine.md. */
   workflows: string;
   commands: string;
@@ -52,8 +61,14 @@ export function layoutOf(home: string): Layout {
     worktrees: join(home, 'worktrees'),
     sandboxes: join(home, 'sandboxes'),
     config: join(home, 'config.yaml'),
+    configLock: join(home, 'config.lock'),
+    configPrevious: join(home, 'config.yaml.previous'),
+    configLog: join(home, 'config-changes.jsonl'),
+    requests: join(home, 'requests'),
+    requestsLock: join(home, 'requests.lock'),
     tickets: join(home, 'tickets'),
     watchLock: join(home, 'watch.lock'),
+    watchLookLock: join(home, 'watch-look.lock'),
     workflows: join(home, 'workflows'),
     commands: join(home, 'commands'),
     runs: join(home, 'runs'),

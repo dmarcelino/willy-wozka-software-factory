@@ -79,6 +79,18 @@ export interface CallOptions {
   attributesFrom?: string;
 }
 
+/** Git or git-lfs failed. The message holds what it said, which can be a server's words. The operation is the factory's: `git fetch`. */
+export class GitError extends Error {
+  constructor(message: string, readonly operation: string, readonly code?: number | undefined) {
+    super(message);
+  }
+
+  /** For a call whose failure the caller describes: `said` is what git said. */
+  static of(command: string, said: string, code: number | null): GitError {
+    return new GitError(`git ${command} failed: ${said}`, `git ${command}`, code ?? undefined);
+  }
+}
+
 /** Git on one repo, named by its git folder. The folder must not be one an agent can write to. */
 export class Git {
   constructor(
@@ -130,8 +142,8 @@ export class Git {
     try {
       void git.write(input).then(() => git.end());
       const code = await git.ended;
-      if (end.aborted) throw new Error(`${name} was stopped in ${this.dir}`);
-      if (code !== 0) throw new Error(`${name} failed in ${this.dir}: ${said.trim() || `exit code ${code}`}`);
+      if (end.aborted) throw new GitError(`${name} was stopped in ${this.dir}`, name);
+      if (code !== 0) throw new GitError(`${name} failed in ${this.dir}: ${said.trim() || `exit code ${code}`}`, name, code ?? undefined);
     } catch (error) {
       stop();
       throw error;
@@ -182,12 +194,12 @@ export class Git {
     });
     if (result.timedOut) {
       const why = signal?.aborted ? 'was stopped' : `did not end within ${timeoutMs / 60_000} minutes`;
-      throw new Error(`${name} ${why} in ${this.dir}`);
+      throw new GitError(`${name} ${why} in ${this.dir}`, name);
     }
     if (result.code === null || !accept.includes(result.code)) {
       // After a refusal, git asks for a name, and only says that it cannot.
       const refused = token !== undefined && signIn?.refused !== undefined && /could not read Username|Authentication (?:failed|required)/i.test(result.stderr);
-      throw new Error(withoutToken(`${name} failed in ${this.dir}: ${result.stderr.trim() || `exit code ${result.code}`}${refused ? `\n${signIn.refused}` : ''}`, token));
+      throw new GitError(withoutToken(`${name} failed in ${this.dir}: ${result.stderr.trim() || `exit code ${result.code}`}${refused ? `\n${signIn.refused}` : ''}`, token), name, result.code ?? undefined);
     }
     return { ...result, stdout: withoutToken(result.stdout, token), stderr: withoutToken(result.stderr, token) };
   }
@@ -223,7 +235,7 @@ export async function initRepo(dir: string, { bare = false } = {}): Promise<void
   const args = ['init', '--quiet', '--template=', '--initial-branch=main', ...(bare ? ['--bare'] : []), dir];
   const env = { PATH: SYSTEM_PATH, HOME: dirname(dir), ...gitEnvironment() };
   const result = await exec(PROGRAM, args, { cwd: dirname(dir), env, timeoutMs: LOCAL_LIMIT_MS });
-  if (result.code !== 0) throw new Error(`git init failed in ${dir}: ${result.stderr.trim()}`);
+  if (result.code !== 0) throw new GitError(`git init failed in ${dir}: ${result.stderr.trim()}`, 'git init', result.code ?? undefined);
 }
 
 /**

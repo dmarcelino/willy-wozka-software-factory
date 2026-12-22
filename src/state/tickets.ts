@@ -47,6 +47,11 @@ export function openTickets(store: Store): Ticket[] {
   return store.transaction(db => select(db, "WHERE stage <> 'ended' ORDER BY id", []));
 }
 
+/** Every ticket, also those that have ended, oldest first. */
+export function allTickets(store: Store): Ticket[] {
+  return store.transaction(db => select(db, 'ORDER BY id', []));
+}
+
 /** Moves a ticket when it is still in the stage `from`. Returns whether it was. */
 export function moveTicket(store: Store, ticket: Ref, from: Stage, to: Stage): boolean {
   return store.transaction(db => moveTicketIn(db, ticket, from, to));

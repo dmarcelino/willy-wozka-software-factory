@@ -1,6 +1,6 @@
 # Machine configuration
 
-Your own settings for the factory on this machine are in `config.yaml` in the factory's folder (`~/.wozka` by default). You write it; the factory only reads it, and nothing in a repo can change it or add to it. The code is in `src/config/machine.ts`.
+Your own settings for the factory on this machine are in `config.yaml` in the factory's folder (`~/.wozka` by default). You write it, in an editor or with [`wozka config`](#changing-it-with-wozka-config). `wozka watch` and the runs only read it, and nothing in a repo can change it or add to it. The code that reads it is in `src/config/machine.ts`.
 
 For now it holds what `wozka watch` needs: which repos to watch, the labels, and who besides you can start work; the limits of the circuit breaker; what runs get; and how triage chooses a workflow. Later versions add keys. A key the factory does not know is refused, so a misspelt key never goes unnoticed.
 
@@ -34,7 +34,7 @@ trigger:
   mode: label+assignee    # or: label
 labels:
   approved: approved      # the label that approves a spec
-interval: 30              # seconds between two passes, at least 10
+interval: 30              # seconds between two passes, from 10 to 86400
 limits:                   # per ticket, before the factory pauses it
   runs: { hour: 5, day: 20 }
   comments: { hour: 10, day: 40 }
@@ -61,7 +61,7 @@ The keys for tickets in Jira are [below](#keys-for-jira), and [jira.md](jira.md)
 | `trigger.label` | `wozka` | The trigger label. Without a space when a project has a Jira `tracker`, since a label in Jira cannot hold one |
 | `trigger.mode` | `label+assignee` | `label+assignee`: the ticket carries the label and is assigned to you, and both were set by someone who can start work. `label`: the label alone, set by such a person |
 | `labels.approved` | `approved` | The approval label. It has to differ from the trigger label |
-| `interval` | `30` | Seconds between two passes. GitHub can ask for more |
+| `interval` | `30` | Seconds between two passes, from 10 to 86400 (a day). GitHub can ask for more |
 | `limits.runs.hour`, `limits.runs.day` | `5`, `20` | How many runs the factory starts on one ticket within any hour, and within any 24 hours, before it pauses the ticket |
 | `limits.comments.hour`, `limits.comments.day` | `10`, `40` | The same for the comments it posts on one ticket. The notice of a pause does not count |
 | `parallel` | `5` | How many runs may be active at a time on this machine, for all tickets together. A ticket that waits, for example for a review, does not count |
@@ -143,9 +143,46 @@ When a ticket is triggered, triage decides whether it holds enough to start, and
 
 The factory reads `triage` again at each triage, so a change counts from the next one, without a restart. Without a `config.yaml`, and for a repo or Jira project that is not in the file, there are no rules and the default is `story`. A name under `triage` that is no workflow which can be chosen makes the triage fail, and the ticket and `wozka watch` name it.
 
+## Changing it with `wozka config`
+
+`wozka config show` lists every setting with its value and says which are defaults, also as JSON with `--json`. When the file has a mistake, it gives the message that `wozka watch` gives.
+
+Three actions change one setting, named by its key as in the tables above:
+
+```bash
+wozka config set interval 60
+wozka config set limits.runs.hour 8
+wozka config set status.review "[Code Review, QA]" --project github.com/acme/webshop
+wozka config add people ana-acme --project github.com/acme/webshop
+wozka config add people "{ github: rui-acme, email: rui@acme.example }" --project PLAT
+wozka config add triage.rules "{ when: { label: bug }, workflow: bugfix }"
+wozka config add projects "{ repo: github.com/acme/api }"
+wozka config set jira.acme.atlassian.net ana@acme.example
+wozka config remove people ana-acme
+wozka config remove triage.rules 1
+wozka config remove interval
+```
+
+- **The project** is one of its repos or the key of its Jira project. With only one project, `--project` can be left out. The keys of a project are written without `projects[]`.
+- **A list or a map** is written in YAML. `author`, `tracker` and `tickets` can also be set as a whole, because their parts are needed together. Anchors and aliases are refused.
+- **`remove`** takes one value of a list: a person by login, a rule by its position from 1, a project by its name. Without a value it removes the setting, and its default holds again.
+- **The first project** can be added when there is no file yet.
+
+Before anything is written, the command checks the whole file as `wozka watch` does, and shows the difference. It looks up each person that the change adds: on GitHub, and in Jira when the entry names an account there. A person who is not found is not added.
+
+**Only `interval` and `status` are changed at once.** Every other setting protects the factory, such as who can start work and how much it may do. For those the command asks, and only the answer `yes` in a terminal changes the file. A key that a later version adds needs the answer too, until somebody decides otherwise. The question is a hurdle for programs and no proof of a person: a program that runs with your rights can edit the file itself.
+
+The rest of the file stays as you wrote it. Only the part that changes is written anew, so a comment inside that part is lost; the difference shows it. When only a rewrite of the whole file works, the difference shows that as well. A file with a key twice, or that is a link, is not changed by the command: edit it by hand.
+
+The file is replaced as a whole, so it is never half written. When it changed between the difference and your answer, nothing is written. The content from before is in `config.yaml.previous`.
+
+The command says from when a change counts. `parallel`, `author`, `limits`, `status`, `triage` and `tickets` count from their next use. For the others, start `wozka watch` again.
+
+**The log.** Each change is a line in `config-changes.jsonl` in the factory's folder: when, through which way, the change itself, and the fingerprints of the file before and after. A change made in an editor or by another program is noted at the next `wozka config` or start of `wozka watch`, as made outside the factory's commands. The log holds what you set, so also email addresses. It is a record and no protection: who can change the file can change the log.
+
 ## What is refused
 
-Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, an `author` without both a name and an email address on one line, a moment under `status` other than `started` and `review`, a status name that is empty, longer than 100 characters or not on one line, a rule without exactly one `when`, or without a `workflow` or a `repo`, a workflow name that is not a plain name (letters, digits, `.`, `_` and `-`), the mode `account` (a dedicated account is not available yet), and an email address in the place of a login in `people`.
+Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds or over a day, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, an `author` without both a name and an email address on one line, a moment under `status` other than `started` and `review`, a status name that is empty, longer than 100 characters or not on one line, a rule without exactly one `when`, or without a `workflow` or a `repo`, a workflow name that is not a plain name (letters, digits, `.`, `_` and `-`), the mode `account` (a dedicated account is not available yet), and an email address in the place of a login in `people`.
 
 For Jira, these are refused too: a site that is not `<name>.atlassian.net`, a `token` under `jira` (it belongs in the keychain, and the message names the command), a `tracker` whose site has no entry under `jira`, a project key that Jira would not allow, a Jira project in two entries, a trigger label with a space, `repo` and `repos` together, and a rule whose `repo` is not one of the project's. Without a `tracker`, `repos`, `inform`, `tickets`, a rule with `jira_type`, `component` or `repo`, and a person's `email` or `jira` are refused.
 

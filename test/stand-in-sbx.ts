@@ -474,6 +474,8 @@ switch (command) {
     const name = values['--name'];
     if (name === undefined || !existsSync(folder) || workspaces.slice(1).some(mount => !existsSync(mount.split(':')[0]!))) unknown('create without a name or an existing folder');
     if (broken === 'slow create') await Bun.sleep(20_000);
+    // Long enough for something to happen meanwhile, and then it works.
+    if (broken === 'delayed create') await Bun.sleep(3_000);
     if (broken === 'create' || (broken === 'create claude' && image !== 'shell')) fail(1, 'the image could not be downloaded');
     if (names().includes(name!)) fail(1, `sandbox '${name}' already exists`);
     mkdirSync(file(name!, 'home'), { recursive: true });

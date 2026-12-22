@@ -165,7 +165,7 @@ describe('the real commands', () => {
     const { code, out } = await wozka([form]);
     expect(code).toBe(0);
     const listed = [...out.matchAll(/^  (\S+) {3,}\S/gm)].map(match => match[1]);
-    expect(listed).toEqual(['version', 'install', 'update', 'shell', 'spec', 'approve', 'approvals', 'revoke', 'watch', 'resume', 'help']);
+    expect(listed).toEqual(['version', 'install', 'update', 'shell', 'start', 'spec', 'approve', 'approvals', 'revoke', 'config', 'watch', 'status', 'requests', 'mcp', 'resume', 'help']);
   });
 
   test.each([...COMMANDS.map(({ name }) => name), 'help'])('%s explains itself in the same way in both forms', async name => {

@@ -17,7 +17,9 @@ export class GitHubError extends Error {
     readonly status?: number | undefined,
     readonly sent = true,
     /** When GitHub asked to wait, until when, in milliseconds since 1970. */
-    readonly waitUntil?: number | undefined
+    readonly waitUntil?: number | undefined,
+    /** What was tried, in the factory's own words. The message can hold GitHub's. */
+    readonly operation?: string | undefined
   ) {
     super(message);
   }
@@ -352,7 +354,7 @@ export class GitHub {
     if (limited !== undefined) {
       const reset = Number(headers.get('x-ratelimit-reset') ?? NaN);
       const wait = headers.get('x-ratelimit-remaining') === '0' && Number.isFinite(reset) ? reset * 1000 : Date.now() + 60_000;
-      throw new GitHubError(`${what} failed: GitHub got too many requests. Try again after ${new Date(wait).toISOString()}.`, undefined, true, wait);
+      throw new GitHubError(`${what} failed: GitHub got too many requests. Try again after ${new Date(wait).toISOString()}.`, undefined, true, wait, what);
     }
     if (data === undefined || data === null) {
       if (listed.length > 0) throw graphQLError(what, listed[0]!, 'Projects: read');
@@ -559,7 +561,7 @@ export class GitHub {
       });
       text = await response.text();
     } catch (error) {
-      throw new GitHubError(withoutToken(`${what} failed: no answer from GitHub (${(error as Error).message})`, token));
+      throw new GitHubError(withoutToken(`${what} failed: no answer from GitHub (${(error as Error).message})`, token), undefined, true, undefined, what);
     }
     const { status, headers } = response;
     let answer: unknown;
@@ -569,7 +571,7 @@ export class GitHub {
       answer = undefined;
     }
     const wait = waitUntil(status, headers, messageOf(answer));
-    if (wait !== undefined) throw new GitHubError(`${what} failed: GitHub got too many requests (${status}). Try again after ${new Date(wait).toISOString()}.`, status, true, wait);
+    if (wait !== undefined) throw new GitHubError(`${what} failed: GitHub got too many requests (${status}). Try again after ${new Date(wait).toISOString()}.`, status, true, wait, what);
     if (status >= 200 && status < 300) {
       // 204 has no content, as for a deleted branch.
       if (answer === undefined && status !== 204) throw unreadable(what);
@@ -577,7 +579,7 @@ export class GitHub {
     }
     if (accept.includes(status)) return { status, answer, headers };
     const said = withoutToken(visible(shorten(messageOf(answer) ?? text, 500)), token);
-    throw new GitHubError(`${what} failed: GitHub answered ${status}${said === '' ? '' : `, "${said}"`}.${hint(status, repo, right)}`, status);
+    throw new GitHubError(`${what} failed: GitHub answered ${status}${said === '' ? '' : `, "${said}"`}.${hint(status, repo, right)}`, status, true, undefined, what);
   }
 }
 
@@ -691,10 +693,10 @@ function graphQLError(what: string, error: GraphQLError, right: string): GitHubE
   const said = visible(shorten(error.message ?? error.type ?? '', 500));
   const kind = error.type === undefined ? '' : ` (${visible(error.type)})`;
   const hinted = error.type === 'FORBIDDEN' || error.type === 'NOT_FOUND' || error.type === 'INSUFFICIENT_SCOPES' ? ` The token may lack the right "${right}".` : '';
-  return new GraphQLRefused(`${what} failed: GitHub refused it${kind}${said === '' ? '' : `, "${said}"`}.${hinted}`);
+  return new GraphQLRefused(`${what} failed: GitHub refused it${kind}${said === '' ? '' : `, "${said}"`}.${hinted}`, undefined, true, undefined, what);
 }
 
-const unreadable = (what: string): GitHubError => new GitHubError(`${what}: GitHub gave an answer that cannot be read`);
+const unreadable = (what: string): GitHubError => new GitHubError(`${what}: GitHub gave an answer that cannot be read`, undefined, true, undefined, what);
 
 /** By this the factory knows a comment of its own again. The text comes back with other line breaks, and without white space at the end. */
 export const commentFingerprint = (text: string): string => createHash('sha256').update(text.replace(/\r\n?/g, '\n').trimEnd()).digest('hex');

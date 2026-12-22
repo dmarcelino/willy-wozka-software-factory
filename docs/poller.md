@@ -1,6 +1,6 @@
 # Poller
 
-`wozka watch` listens to GitHub, and to the Jira projects that the configuration names, and records what it finds as events in the [state store](state.md). It is the only source of events: nothing else in the factory reads GitHub or Jira for work. It only reads; the writes are the [host steps](github.md). After each pass it starts the runs that the new events call for: [Runs](#runs).
+`wozka watch` listens to GitHub, and to the Jira projects that the configuration names, and records what it finds as events in the [state store](state.md). It is the only source of events besides your own machine, where you can [start work](#started-from-your-machine) or hand over a spec: nothing else in the factory reads GitHub or Jira for work. It only reads; the writes are the [host steps](github.md). After each pass it starts the runs that the new events call for: [Runs](#runs).
 
 The code is in `src/poller/`: `rules.ts` decides, `read.ts` reads one repo once, `thread.ts` keeps the vouched thread, `watch.ts` is the loop. The same three for a Jira project are in `src/poller/jira/`: [Jira](#jira). The repos, the labels and the people come from the machine configuration: [configuration.md](configuration.md).
 
@@ -10,20 +10,22 @@ The code is in `src/poller/`: `rules.ts` decides, `read.ts` reads one repo once,
 
 At its start it:
 
-1. takes `watch.lock` in the factory's folder, so only one runs per folder (`test/watch.test.ts`, "started twice");
+1. takes `watch.lock` in the factory's folder, so only one runs per folder (`test/watch.test.ts`, "started twice"). `wozka status` and others that look whether it runs try the same lock for a moment, one at a time (`watch-look.lock`), so it tries for half a second. Then it notes in the log of the configuration when `config.yaml` was changed outside the factory's commands ([configuration.md](configuration.md#changing-it-with-wozka-config));
 2. reads the machine configuration, and stops on an error in it;
 3. checks each repo's token as the host steps do, and asks GitHub whose it is. A repo whose token is missing or refused is not watched, and named with what to do. The factory works for one GitHub account: a repo whose token belongs to another account than the repos before it is not watched either;
 4. looks up each login on the projects' lists. A login GitHub does not know stops the start, before anything is read;
 5. does the same for each Jira site and project: [The start with Jira](#the-start-with-jira);
 6. runs the sweeper of the sandboxes once, and prints what it removed and what it could not.
 
-Then it reads every repo, every 30 seconds unless the configuration names another interval of at least 10. After the repos it reads the Jira projects. The interval counts from the start of a pass. A list for which GitHub asks for a longer interval (`x-poll-interval`) is read no more often than that, and a repo for which GitHub says to wait (403 or 429 with a time) is skipped until then.
+Then it reads every repo, every 30 seconds unless the configuration names another interval, from 10 seconds to a day. After the repos it reads the Jira projects. The interval counts from the start of a pass. A list for which GitHub asks for a longer interval (`x-poll-interval`) is read no more often than that, and a repo for which GitHub says to wait (403 or 429 with a time) is skipped until then.
 
 A failed call ends that repo's pass: the error names the repo, what was recorded stays, and the next pass reads from where reading stopped. Only a damaged or newer state store, or another error that is neither GitHub's nor Jira's, ends the watcher, with code 1. Ctrl-C stops the call in progress; what was recorded stays, and the code is 0.
 
 Standard output gets one line per recorded event, standard error one per ignored or held-back action and per problem. A line names the repo, the issue or pull request, what happened and the login of who did it, never the text of a comment or ticket.
 
 A ticket of a watched repo or Jira project that the [circuit breaker](#the-circuit-breaker) paused is named on standard error after the pass that sees it: whether runs or comments went over a limit, and the command that ends the pause. Once per pause while `wozka watch` runs; a pause from before its start is named at its first pass (`test/watch.test.ts`, "a paused ticket is named").
+
+A request that an AI tool made, and that waits for you, is named on standard error too, once while `wozka watch` runs: what it asks for, and `wozka requests confirm` with its id. One from before its start is named before the first pass (`test/watch.test.ts`, "an open request is named").
 
 ## Runs
 
@@ -181,6 +183,15 @@ Each rule is in `src/poller/rules.ts`, tested on plain data in `test/poller-rule
 
 Each event says what caused it: `via` is `label`, `assignment`, `comment`, `review`, `merge`, `close` or `ready`, an event a comment caused names it as `comment-<id>`, and a review event its review as `review-<id>`. Code that acts on an event reads these, never its key ("an event says what caused it", "an event says what caused it: a review").
 
+## Started from your machine
+
+`wozka start <what>` records the trigger that the label would give, for an open issue or pull request of a configured repo, or an open issue of a configured Jira project. The code is in `src/control/start.ts`, the tests in `test/start-work.test.ts` and `test/start-jira.test.ts`.
+
+- **It only reads.** Nothing is labelled, assigned or posted. A repo or Jira project that is not in the configuration gets no call ("escape: a repo that is not configured gets no call").
+- **It is the same trigger.** The key, the thread and the person of the event are those the poller records, and a pull request gets its head commit. So a label added afterwards starts nothing, and a start and the poller at the same moment give one ticket ("started once"). The event says that it came by `terminal`, or by `mcp` for a session through the MCP server.
+- **It vouches for the ticket as it stood.** The event has GitHub's or Jira's time from the moment of the start. The next pass of `wozka watch` takes [the record](#the-vouched-thread), and only then the triage starts. What people who cannot start work write in between is held back ("escape: a comment in the very second of the start is held back too"). On GitHub that time is one second early, because GitHub's times have no fractions: a comment in the very second of the start is held back too, whether it came just before or just after. GitHub does not say later what a title or text was before a change, so the start keeps both as it read them, in the place of the record. A change of either after the start is then held back, however late the first pass is ("escape: a title and text changed after the start are held back"). When the issue changed in the moment of the start itself, `textNote` says that a change cannot be seen, and later ones are still held back ("changed while the start reads it"). When the start is killed right after it recorded the event, they are not kept, and [the gap of the first record](#the-gap-of-the-first-record) stays open as after a label. In Jira the history shows such a change, and it is held back ("escape: a comment and a changed description after the start are held back").
+- **What is refused.** What is closed or done, a ticket that has ended, a pull request that the factory opened, and a Jira issue that is linked to open work. For a ticket that is open already, the command says its stage and changes nothing.
+
 ## The factory's own comments
 
 The factory posts as the developer, so their account alone does not tell whose a comment is. Before posting, a host step records the comment's fingerprint, and after it the id ([github.md](github.md)). The poller takes a comment for the factory's when its id is known, or when its fingerprint matches an announcement in its thread: then it is no event (`test/poller.test.ts`, "the factory's own comment starts nothing").
@@ -214,6 +225,8 @@ What someone who cannot start work wrote or changed after the last action of som
 The next action of someone who can start work vouches for the thread as it then stands, and the held-back list starts again.
 
 ### The gap of the first record
+
+This is about a trigger on GitHub. Work [started from your machine](#started-from-your-machine) has it only for the moment of the start itself.
 
 GitHub's REST API does not say who changed an issue's text or when. The first record, at the trigger, takes the title and text as read just after it, and says so in `textNote`: a change between the trigger and that reading cannot be seen ("the first record takes the text as read"). Later records see that the issue changed after the action, though not by whom, and keep the text from before.
 

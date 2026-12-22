@@ -1,3 +1,4 @@
+import { margin } from '../cli/ask.ts';
 import { describeExtras, EXTRAS_FILE, readExtras } from '../sandbox/extras.ts';
 import { type ApprovalKind, approvalsOf, approve, isApproved } from '../state/approvals.ts';
 import { visible, visibleName } from '../visible.ts';
@@ -154,23 +155,3 @@ const rank = (name: string): number => {
   return place === -1 ? ORDER.length : place;
 };
 const byRisk = (a: { name: string }, b: { name: string }): number => rank(a.name) - rank(b.name);
-
-/**
- * Puts something in front of a line, and again wherever the terminal would break it. Otherwise text from a repo
- * could be as long as it takes to look like a line of the factory.
- */
-function margin(front: string, line: string, columns: number): string[] {
-  const room = Math.max(20, columns - Bun.stringWidth(front) - 1);
-  const parts: string[] = [];
-  let [part, width] = ['', 0];
-  for (const character of line.replaceAll('\t', '    ')) {
-    const its = Bun.stringWidth(character);
-    if (width + its > room) {
-      parts.push(part);
-      [part, width] = ['', 0];
-    }
-    part += character;
-    width += its;
-  }
-  return [...parts, part].map(part => `${front}${part}`);
-}

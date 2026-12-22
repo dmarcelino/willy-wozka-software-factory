@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { closeSync, existsSync, openSync } from 'node:fs';
 import type { Layout } from '../layout.ts';
+import { Told } from '../told.ts';
 
 /**
  * The form of the store, as steps that build on each other. The store keeps how many it has had.
@@ -226,6 +227,9 @@ export const STEPS: readonly string[] = [
      claimed_at TEXT NOT NULL
    ) STRICT;
    ALTER TABLE event ADD COLUMN actor_account TEXT;`,
+  // Work started from the developer's machine: docs/state.md, "Started from this machine". For the count of what came by
+  // the MCP server in the last hour. An older release refuses the store as a whole, and does not fail at one event.
+  `CREATE INDEX event_by_via ON event (via, recorded_at);`,
 ];
 
 export interface StoreOptions {
@@ -268,7 +272,7 @@ export function openStore({ state, journal }: Pick<Layout, 'state' | 'journal'>,
   const { steps = STEPS, waitMs } = options;
   const assertNoUpdate = () => {
     if (existsSync(journal)) {
-      throw new Error(`An installation or update has not ended, so ${state} was not changed. Run \`wozka update\` to finish or undo it.`);
+      throw new Told(`An installation or update has not ended, so ${state} was not changed. Run \`wozka update\` to finish or undo it.`);
     }
   };
   if (!existsSync(state)) {
@@ -344,7 +348,7 @@ function explained<T>(path: string, work: () => T): T {
   } catch (error) {
     const code = String((error as { code?: unknown }).code);
     if (code.startsWith('SQLITE_BUSY')) {
-      throw new Error(`Another process of the factory is using ${path}. Nothing was changed.`);
+      throw new Told(`Another process of the factory is using ${path}. Nothing was changed.`);
     }
     if (code.startsWith('SQLITE_NOTADB') || code.startsWith('SQLITE_CORRUPT')) {
       throw new StoreUnusable(

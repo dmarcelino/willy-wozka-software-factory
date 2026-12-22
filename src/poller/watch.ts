@@ -1,11 +1,13 @@
 import { ConfigError, type MachineConfig, placeOf, type Project, readMachineConfig } from '../config/machine.ts';
+import { lookForOutsideChange } from '../control/config-log.ts';
+import { newRequestLines } from '../control/requests.ts';
 import { type Account, type GitHub, GitHubError } from '../github/api.ts';
 import { Jira, JiraError } from '../jira/api.ts';
 import { type InformPlace, jiraStart, resolvePeople, UnknownPerson } from '../jira/people.ts';
 import { keychainJiraTokens } from '../jira/token.ts';
 import type { JiraWho } from '../jira/types.ts';
 import type { Layout } from '../layout.ts';
-import { tryLock } from '../lock.ts';
+import { BusyError, waitForLock } from '../lock.ts';
 import type { Swept } from '../sandbox/ticket-sandbox.ts';
 import type { Store } from '../state/store.ts';
 import { pausedTickets } from '../state/breaker.ts';
@@ -82,13 +84,23 @@ class Stopped extends Error {}
 /** Runs the watcher. Returns the exit code: 0 when stopped, 1 when it could not start or had to end. */
 export async function watch(options: WatchOptions): Promise<number> {
   const { layout, err, signal } = options;
-  const unlock = tryLock(layout.watchLock);
+  // Not at the first refusal: `wozka status` holds it for a moment to see whether a watcher runs.
+  const unlock = await waitForLock(layout.watchLock, 'another wozka watch', 500).catch(error => {
+    if (error instanceof BusyError) return undefined;
+    throw error;
+  });
   if (unlock === undefined) {
     err(`wozka watch already runs for the factory in ${layout.home}. Only one can run; this one changed nothing.`);
     return 1;
   }
   let store: Store | undefined;
   try {
+    try {
+      await lookForOutsideChange(layout, signal);
+    } catch (error) {
+      if (signal.aborted) return 0;
+      err(`Whether ${layout.config} was changed outside the factory's commands could not be logged: ${(error as Error).message}`);
+    }
     let config: MachineConfig;
     try {
       config = readMachineConfig(layout.config);
@@ -252,6 +264,7 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
   const waits = new Map<string, number>();
   /** The pauses that were said, by ticket and moment: a new pause of the same ticket is said again. */
   const paused = new Set<string>();
+  const requested = new Set<string>();
   const printed: AnyRecorded[] = [];
   const print = (events: AnyRecorded[]) => {
     if (json) printed.push(...events);
@@ -283,9 +296,20 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
     if (error.waitUntil !== undefined) failed(error, name, name);
     else if (error.status === undefined || error.status >= 500) silent.set(repo.toLowerCase(), error);
   };
+  let requestsProblem: string | undefined;
   try {
     while (!signal.aborted) {
       const started = now();
+      // First, so that those that wait at the start are said before anything is read.
+      try {
+        for (const line of newRequestLines(options.layout, requested, process.stderr.columns || 80)) err(line);
+        requestsProblem = undefined;
+      } catch (error) {
+        // Only a notice, so the work goes on. Said once.
+        const { message } = error as Error;
+        if (message !== requestsProblem) err(`The requests that wait for you cannot be read: ${message}`);
+        requestsProblem = message;
+      }
       silent.clear();
       for (const { repo, gitHub, who, memory } of repos) {
         if (signal.aborted) break;

@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { Git, initRepo, type Lfs, NETWORK_LIMIT_MS } from '../git.ts';
+import { Git, GitError, initRepo, type Lfs, NETWORK_LIMIT_MS } from '../git.ts';
 import { keychainTokens, notValid, type Tokens } from '../github/token.ts';
 import type { Layout } from '../layout.ts';
 import { waitForLock } from '../lock.ts';
 import { visibleName } from '../visible.ts';
 import { checkedRepo, cloneFolder, ticketBranch } from './names.ts';
+import { Told } from '../told.ts';
 
 /** Where a repo and its LFS files come from. */
 export interface Remote {
@@ -245,7 +246,7 @@ export class Clone {
     const refusal = stdout.split('\n').find(line => line.startsWith('!'));
     if (refusal !== undefined && /\t\[rejected\] \((?:fetch first|non-fast-forward)\)$/.test(refusal)) return 'moved';
     const right = /\b403\b/.test(stderr) ? ' The GitHub token may lack the right "Contents: write".' : '';
-    throw new Error(`git push failed: ${[refusal?.split('\t').slice(2).join(' '), stderr.trim()].filter(Boolean).join('\n')}${right}`);
+    throw GitError.of('push', `${[refusal?.split('\t').slice(2).join(' '), stderr.trim()].filter(Boolean).join('\n')}${right}`, code);
   }
 
   /** Sends LFS files to GitHub, by their SHA-256. Each has to be in the clone. */
@@ -315,7 +316,7 @@ export class Clone {
     );
     if (found.code === 1) return false;
     if (!this.git.hasLfs) {
-      throw new Error(`${this.repo} keeps files in Git LFS, and git-lfs was not found on your PATH. Install it and try again: ${INSTALL_LFS}`);
+      throw new Told(`${this.repo} keeps files in Git LFS, and git-lfs was not found on your PATH. Install it and try again: ${INSTALL_LFS}`);
     }
     return true;
   }

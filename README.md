@@ -36,6 +36,36 @@ A repo can have files that start programs on your Mac, or ask for more than a sa
 
 Read before you type `yes`: what is in `.archon/` can run with your rights, outside the sandbox. More in [docs/sandboxes.md](docs/sandboxes.md#what-a-repo-may-do-on-your-mac).
 
+### `wozka config`
+
+`wozka config show` shows every setting of your machine configuration, also the defaults that are not in the file. `set`, `add` and `remove` change one: `wozka config add people ana-acme` lets `ana-acme` start work, after you have seen the change and typed `yes`. More: [docs/configuration.md](docs/configuration.md#changing-it-with-wozka-config).
+
+```
+Show the machine configuration, or change one setting of it
+
+Actions:
+  show                  Show every setting with its value, and which are defaults
+  set <key> <value>     Give a setting a value
+  add <key> <value>     Add one value to a setting that holds a list, such as people
+  remove <key> [value]  Remove one value of a list: a person by login, a project by its repo, a rule by its position. Without a value, the whole setting, which then has its default
+
+Settings: interval, trigger.label, trigger.mode, labels.approved, limits.runs.hour, limits.runs.day, limits.comments.hour, limits.comments.day, parallel, author, author.name, author.email, jira.<site>, projects.
+Settings of a project, with --project when there is more than one: repo, repos, tracker, tracker.jira, tracker.project, people, inform, tickets, tickets.required, tickets.type, tickets.components, tickets.fields.<id>, status.started, status.review, triage.rules, triage.default.
+
+A list or a map is written in YAML, such as "{ repo: github.com/acme/webshop }". Every change is checked first and shown as the difference it makes to config.yaml. Every setting but interval and status protects the factory: a change of it needs a terminal and your answer, and no option skips the question. More: docs/configuration.md.
+
+Usage: wozka config <action> [arguments] [options]
+
+Arguments:
+  action      show, set, add or remove
+  arguments   Those of the action, as above
+
+Options:
+  --project <name>   The project of the setting: one of its repos, such as github.com/acme/webshop, or the key of its Jira project
+  --json             For show: answer in JSON
+  -h, --help         Show this help
+```
+
 ### `wozka watch`
 
 `wozka watch` listens to GitHub for the repos of your machine configuration, `~/.wozka/config.yaml` ([docs/configuration.md](docs/configuration.md)), and to Jira for the projects whose tickets are there ([docs/jira.md](docs/jira.md)). It records what it sees as events, and starts the runs they call for: a triggered ticket is triaged, and then gets the workflow that triage chose ([docs/triage.md](docs/triage.md)). Who counts, and what is held back: [docs/poller.md](docs/poller.md).
@@ -50,6 +80,87 @@ Usage: wozka watch [options]
 Options:
   --once       Read each repo and Jira project once, start no run, then end
   --json       With --once: print the events as one JSON document
+  -h, --help   Show this help
+```
+
+### `wozka status`
+
+`wozka status` shows what the factory does without opening GitHub or Jira: whether `wozka watch` runs, each open ticket with what it waits for, such as answers, your approval or a review, and what waits for your confirmation. `wozka status 12` shows one ticket with its runs and the tokens it used, also after it has ended. It cannot see what only GitHub or Jira knows, such as whether the CI of a pull request has finished.
+
+```
+See what the factory does, and what it waits for
+
+Without a ticket: whether wozka watch runs, each ticket that has not ended with its latest run and what it waits for, and the requests that wait for you. With one: its runs, its pause, the events that nothing was done for yet, the tokens it used, and its web addresses. It reads this machine only, asks GitHub and Jira nothing, and changes nothing. The title and text of a ticket are not shown.
+
+Usage: wozka status [ticket] [options]
+
+Arguments:
+  ticket   Its key, such as 12 or PLAT-7. When two repos have that one: github.com/acme/webshop/12
+
+Options:
+  --json       Answer in JSON
+  -h, --help   Show this help
+```
+
+### `wozka start`
+
+`wozka start github.com/acme/webshop/12` starts work on an issue or a pull request without the trigger label. `wozka start PLAT-7` does the same for an issue in Jira. The command shows the title and the author of what it started. How it compares with the label: "Started from your machine" in [docs/poller.md](docs/poller.md).
+
+```
+Start work on an issue or a pull request, without the trigger label
+
+Takes an open issue or pull request on GitHub, or an open issue in Jira, that belongs to a project of the machine configuration, and records it as triggered by you. From then on it is a ticket like one that you labelled and assigned to yourself. Nothing is changed on GitHub or in Jira.
+You vouch for its title, text and comments as they are at that moment, so read it first. What people who cannot start work write afterwards is held back. wozka watch does the work: when it does not run, the work begins once it does. More: docs/poller.md.
+
+Usage: wozka start <what> [options]
+
+Arguments:
+  what   github.com/acme/webshop/12, the web address of an issue or a pull request, the key of a Jira issue such as PLAT-7, or a number alone when one repo is configured
+
+Options:
+  --json       Answer in JSON, without the title and the author
+  -h, --help   Show this help
+```
+
+### `wozka mcp`
+
+`wozka mcp` lets an AI tool on your Mac, such as Claude Code or Codex, use the factory. You do not run it yourself: add it to the AI tool once. How, what its tools do, and what it does not protect from: [docs/mcp.md](docs/mcp.md).
+
+```
+Let an AI tool on this machine, such as Claude Code, use the factory
+
+An MCP server over standard input and output, which the AI tool starts itself. It opens no port. With it a session can see what the factory does, start work, and start a spec and hand it over. What protects the factory it can only ask for: you see and confirm that with wozka requests. It never shows the title, text or comments of a ticket.
+Add it to Claude Code with: claude mcp add --scope user wozka -- wozka mcp
+Add it to Codex with: codex mcp add wozka -- wozka mcp
+More: docs/mcp.md.
+
+Usage: wozka mcp [options]
+
+Options:
+  -h, --help   Show this help
+```
+
+### `wozka requests`
+
+An AI tool that uses the factory cannot change what protects it, approve what a repo may do on your Mac, end a pause, or drop a spec. It can only ask. `wozka requests` lists what was asked for, and `wozka watch` names it too. You confirm or reject each request in your terminal. More: [docs/mcp.md](docs/mcp.md#requests).
+
+```
+See what an AI tool asked for through the MCP server, and confirm or reject it
+
+Without an action, it lists the requests that wait for you: a change of the configuration, the approval of what a repo may do on this machine, the end of a pause, or the end of a spec. Actions:
+  confirm <id>   Show exactly what will change, ask, and do it
+  reject <id>    Remove the request, and change nothing else
+
+Confirming needs a terminal, and no option skips the question. A request ends after 7 days. More: docs/mcp.md.
+
+Usage: wozka requests [action] [id] [options]
+
+Arguments:
+  action   confirm or reject
+  id       The id of the request, from the list
+
+Options:
+  --json       For the list: answer in JSON
   -h, --help   Show this help
 ```
 
