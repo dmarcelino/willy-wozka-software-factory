@@ -3,7 +3,7 @@
 // spec from the terminal. People: ana is the developer, bob can not start work.
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { DEFAULT_LIMITS } from '../src/config/machine.ts';
+import { DEFAULT_BUDGET, DEFAULT_LIMITS } from '../src/config/machine.ts';
 import { ArchonEngine } from '../src/engine/archon-engine.ts';
 import { count, resume } from '../src/state/breaker.ts';
 import { eventsOf, recordEvent } from '../src/state/events.ts';
@@ -259,7 +259,7 @@ describe('what a killed process and old events leave', () => {
     at.gitHub.act.label(first.number, 'wozka', 'ana');
     await at.poll();
     // Its triage was admitted, and then the watcher was killed: recorded as running, and no process holds it.
-    const left = admitRun(at.store, eventsOf(at.store, first.ref)[0]!.id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 1 });
+    const left = admitRun(at.store, eventsOf(at.store, first.ref)[0]!.id, DEFAULT_LIMITS, { workflow: 'triage', parallel: 1, budget: DEFAULT_BUDGET });
     if (!left.admitted) throw new Error('not admitted');
     const second = at.issue();
     at.gitHub.act.label(second.number, 'wozka', 'ana');

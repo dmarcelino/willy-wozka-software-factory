@@ -305,7 +305,7 @@ describe('wozka resume', () => {
 
   test('wrong usage ends with code 2, and changes nothing', async () => {
     const at = factory();
-    for (const args of [['resume'], ['resume', '12', '13'], ['resume', '--all']]) {
+    for (const args of [['resume'], ['resume', '12', '13'], ['resume', '--all'], ['resume', '12', '--usage']]) {
       expect((await wozka(args, { env: at.env })).code).toBe(2);
     }
     expect(at.pause()?.reason).toBe('comments');
@@ -319,7 +319,7 @@ describe('wozka resume', () => {
 
   test('its help names the ticket and what happens to the events', async () => {
     const { out } = await wozka(['help', 'resume']);
-    expect(out).toContain('Usage: wozka resume <ticket>');
+    expect(out).toContain('Usage: wozka resume [ticket]');
     expect(out).toContain('github.com/acme/webshop/12');
     expect(out).toContain('wait, and are handled afterwards');
   });

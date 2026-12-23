@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { readMachineConfig } from '../config/machine.ts';
+import { type Budget, DEFAULT_BUDGET, readMachineConfig, readRunSettings } from '../config/machine.ts';
 import type { Layout } from '../layout.ts';
 import { nameOf } from '../sandbox/shell.ts';
 import { isTerminalTicket } from '../spec/developer.ts';
@@ -7,11 +7,12 @@ import { findSpec } from '../spec/records.ts';
 import { pauseOf } from '../state/breaker.ts';
 import { type EventKind, eventsOf, type RecordedEvent, type Via } from '../state/events.ts';
 import { isJiraTicket, issueOf, jiraTicketOf } from '../state/jira.ts';
+import { type Hold, HOLD_WORDS, holdIn, holdOf, knownOf, type PlanLimit, runsToday, waitIsFor, wasEverRead } from '../state/plan.ts';
 import { latestRun, mayContinue, type RoutedBy, type RunRecord, runsOf, type RunState } from '../state/runs.ts';
 import { openStore, type Store } from '../state/store.ts';
 import { threadsOf } from '../state/threads.ts';
 import { allTickets, openTickets, type Ref, type Stage, type Ticket } from '../state/tickets.ts';
-import { type Usage, usageOf } from '../state/usage.ts';
+import { type Usage, usageByRun, usageOf } from '../state/usage.ts';
 import { findWorktree } from '../state/worktrees.ts';
 import { Told } from '../told.ts';
 import { visibleName } from '../visible.ts';
@@ -45,8 +46,10 @@ export interface PauseStatus {
 
 /** Who or what has to act next, in fixed words with the factory's own names, and the command for it when there is one. */
 export interface Waits {
-  for: 'nothing' | 'run' | 'watch' | 'developer' | 'answers' | 'comment' | 'approval' | 'review';
+  for: 'nothing' | 'run' | 'watch' | 'developer' | 'answers' | 'comment' | 'approval' | 'review' | 'limit';
   text: string;
+  /** Until when a limit holds its next run. */
+  until?: string | undefined;
   command?: string | undefined;
 }
 
@@ -65,12 +68,32 @@ export interface TicketLine {
 
 export type RequestStatus = Pick<ListedRequest, 'id' | 'asks' | 'createdAt' | 'problem'> & { confirm?: string | undefined; reject: string };
 
+/** A limit of the Claude plan. Without `used` when it is not known now: it was never read, or has reset since. */
+export interface LimitStatus {
+  /** The share, in percent, from which no new run starts. */
+  budget: number;
+  /** Percent. */
+  used?: number | undefined;
+  resetsAt?: string | undefined;
+  readAt?: string | undefined;
+}
+
+export interface PlanStatus extends Record<PlanLimit, LimitStatus> {
+  /** Whether a figure was ever read, also one that has reset since. */
+  everRead: boolean;
+  runs: { last24Hours: number; budget: number };
+  /** What holds every new run. */
+  held?: Hold | undefined;
+}
+
 export interface FactoryStatus {
   /** Whether `wozka watch` runs. */
   watching: boolean;
   /** Whether `config.yaml` could be read. With a mistake in it, `wozka config show` says which. */
   configuration: 'read' | 'missing' | 'unusable';
   projects: { repos: string[]; jira?: string | undefined }[];
+  /** How much of the developer's Claude plan is used, as last read, and what the budget makes of it. */
+  plan: PlanStatus;
   /** Those that have not ended, oldest first. */
   tickets: TicketLine[];
   requests: RequestStatus[];
@@ -83,20 +106,22 @@ export interface TicketStatus extends TicketLine {
   /** The issue in Jira that its work is linked to, when it is none itself. */
   issue?: { key: string; address: string } | undefined;
   pullRequests: { address: string; open: boolean }[];
-  /** All of them, oldest first. */
-  runs: RunStatus[];
+  /** All of them, oldest first, each with the tokens it used, per model. */
+  runs: (RunStatus & { usage: Usage[] })[];
   /** The events that nothing was done for yet, oldest first. */
   waitingEvents: { kind: EventKind; via?: Via | undefined; happenedAt: string }[];
-  /** Tokens, per model. */
+  /** Tokens in total, per model, also those of no run. */
   usage: Usage[];
 }
 
 export function factoryStatus(layout: Layout): FactoryStatus {
-  const watching = watchRuns(layout);
+  const now: Now = { watching: watchRuns(layout), budget: budgetOf(layout) };
+  const found = withStore(layout, store => ({ plan: planStatus(store, now.budget), tickets: openTickets(store).map(ticket => lineOf(store, ticket, now)) }));
   return {
-    watching,
+    watching: now.watching,
     ...projectsIn(layout),
-    tickets: withStore(layout, store => openTickets(store).map(ticket => lineOf(store, ticket, watching))) ?? [],
+    plan: found?.plan ?? planStatus(undefined, now.budget),
+    tickets: found?.tickets ?? [],
     requests: listRequests(layout).map(({ id, asks, createdAt, problem }) => ({
       // Whoever asks for the status may be a session that did not ask for this one. `wozka requests` shows the address.
       id, asks: withoutAddresses(asks), ...(createdAt !== undefined && { createdAt }), ...(problem === undefined ? { confirm: confirmCommand(id) } : { problem }), reject: rejectCommand(id),
@@ -106,20 +131,20 @@ export function factoryStatus(layout: Layout): FactoryStatus {
 
 /** One ticket, by its key or its full name, also one that has ended. Throws when the factory has none of that name. */
 export function ticketStatus(layout: Layout, name: string): TicketStatus {
-  const watching = watchRuns(layout);
+  const now: Now = { watching: watchRuns(layout), budget: budgetOf(layout) };
   const found = withStore(layout, store => {
     const ticket = named(allTickets(store), name);
     const issue = isJiraTicket(ticket) ? undefined : issueOf(store, ticket);
     const repo = jiraTicketOf(store, ticket)?.repo;
+    const byRun = usageByRun(store, ticket);
     return {
-      ...lineOf(store, ticket, watching), watching,
+      ...lineOf(store, ticket, now), watching: now.watching,
       ...(repo !== undefined && { repo }),
       ...(issue !== undefined && { issue: { key: issue.key, address: addressOf({ tracker: issue.site, key: issue.key }, false) } }),
       pullRequests: threadsOf(store, ticket).filter(({ kind }) => kind === 'pull-request').map(thread => ({ address: addressOf(thread, true), open: thread.open })),
-      runs: runsOf(store, ticket).map(runStatus),
+      runs: runsOf(store, ticket).map(run => ({ ...runStatus(run), usage: shownUsage(byRun.get(run.id) ?? []) })),
       waitingEvents: newOf(store, ticket).map(({ kind, via, happenedAt }) => ({ kind, ...(via !== null && { via }), happenedAt })),
-      // The name of a model comes from a program in the sandbox, where an agent can write.
-      usage: usageOf(store, ticket).map(used => ({ ...used, model: MODEL.test(used.model) ? used.model : 'unknown' })),
+      usage: shownUsage(usageOf(store, ticket)),
     };
   });
   if (found === undefined) throw unknown(name);
@@ -127,6 +152,38 @@ export function ticketStatus(layout: Layout, name: string): TicketStatus {
 }
 
 const MODEL = /^[A-Za-z0-9][\w.:[\]-]{0,59}$/;
+
+/** The name of a model comes from a program in the sandbox, where an agent can write. */
+const shownUsage = (usage: readonly Usage[]): Usage[] => usage.map(used => ({ ...used, model: MODEL.test(used.model) ? used.model : 'unknown' }));
+
+/** What the status of every ticket goes by. */
+interface Now {
+  watching: boolean;
+  budget: Budget;
+}
+
+/** The budget as it is configured now. With a mistake in the file nothing starts, and the defaults are shown. */
+export function budgetOf({ config }: Pick<Layout, 'config'>): Budget {
+  try {
+    return readRunSettings(config).budget;
+  } catch {
+    return { ...DEFAULT_BUDGET };
+  }
+}
+
+function planStatus(store: Store | undefined, budget: Budget): PlanStatus {
+  const known = store === undefined ? [] : knownOf(store);
+  const limit = (name: PlanLimit, share: number): LimitStatus => {
+    const now = known.find(its => its.name === name);
+    return { budget: share, ...(now !== undefined && { used: now.used, resetsAt: now.resetsAt, readAt: now.readAt }) };
+  };
+  const held = store === undefined ? undefined : holdOf(store, budget);
+  return {
+    five_hour: limit('five_hour', budget.fiveHour), weekly: limit('weekly', budget.weekly), everRead: store !== undefined && wasEverRead(store),
+    runs: { last24Hours: store === undefined ? 0 : runsToday(store), budget: budget.runs },
+    ...(held !== undefined && { held }),
+  };
+}
 
 /** Reads the store when there is one. Opening it would make it. */
 function withStore<T>(layout: Layout, read: (store: Store) => T): T | undefined {
@@ -171,7 +228,7 @@ function addressOf({ tracker, key }: Ref, pull: boolean): string {
 
 const newOf = (store: Store, ticket: Ref): RecordedEvent[] => eventsOf(store, ticket).filter(({ state }) => state === 'new');
 
-function lineOf(store: Store, ticket: Ticket, watching: boolean): TicketLine {
+function lineOf(store: Store, ticket: Ticket, now: Now): TicketLine {
   const own = threadsOf(store, ticket).find(({ tracker, key }) => tracker === ticket.tracker && key === ticket.key);
   const run = latestRun(store, ticket);
   const pause = pauseOf(store, ticket);
@@ -180,14 +237,14 @@ function lineOf(store: Store, ticket: Ticket, watching: boolean): TicketLine {
     ...(own !== undefined && { address: addressOf(own, own.kind === 'pull-request') }),
     ...(run !== undefined && { run: runStatus(run) }),
     ...(pause !== undefined && { pause: { reason: pause.reason, since: pause.pausedAt, command: `wozka resume ${shownName(ticket)}` } }),
-    waitsFor: waitsFor(store, ticket, { run, paused: pause !== undefined, watching, isPull: own?.kind === 'pull-request' }),
+    waitsFor: waitsFor(store, ticket, { ...now, run, paused: pause !== undefined, isPull: own?.kind === 'pull-request' }),
   };
 }
 
 const RESULT: Readonly<Record<RunState, string>> = { running: 'is running', succeeded: 'succeeded', failed: 'failed', cancelled: 'was cancelled', refused: 'was refused', interrupted: 'was interrupted' };
 const WHY: Readonly<Record<NonNullable<RunRecord['reason']>, string>> = {
   'not-approved': 'files wait for your approval', busy: 'another run was active', update: 'an update was running', stopped: 'wozka watch was stopped',
-  'left-behind': 'wozka watch ended before it', 'time-limit': 'it reached the time limit', 'unknown-status': 'how it ended is not known',
+  'left-behind': 'wozka watch ended before it', 'time-limit': 'it reached the time limit', 'unknown-status': 'how it ended is not known', 'usage-limit': 'it met a limit of the Claude plan or its budget',
 };
 
 function runStatus({ id, workflow, state, reason, cancelAsked, startedAt, endedAt, routedTo, routedBy }: RunRecord): RunStatus {
@@ -202,17 +259,38 @@ function runStatus({ id, workflow, state, reason, cancelAsked, startedAt, endedA
  * What has to happen next, from the ticket's stage, latest run, pause and new events, as the dispatcher would act on them:
  * docs/poller.md, "Runs". What only GitHub or Jira can tell, such as whether CI has finished, is not known here.
  */
-function waitsFor(store: Store, ticket: Ticket, { run, paused, watching, isPull }: { run: RunRecord | undefined; paused: boolean; watching: boolean; isPull: boolean }): Waits {
+function waitsFor(store: Store, ticket: Ticket, at: Now & { run: RunRecord | undefined; paused: boolean; isPull: boolean }): Waits {
+  const next = nextOf(store, ticket, at);
+  if (!at.paused || next.for === 'nothing' || at.run?.state === 'running') return next;
+  // Only the developer ends a pause. A limit ends by itself, but it can last longer.
+  const limit = next.for === 'limit' ? next : undefined;
+  return { for: 'developer', text: `you, to end its pause${limit === undefined ? '' : `, and then for ${limit.text}`}`, ...(limit !== undefined && { until: limit.until }), command: `wozka resume ${shownName(ticket)}` };
+}
+
+/** The new events that start a run in a stage, as far as it can be told here. Others, such as a merge, need none. */
+const STARTS: Readonly<Record<Stage, readonly EventKind[]>> = {
+  triage: ['triggered', 'comment'], questions: ['comment'], spec: ['comment', 'handed-over'], 'spec-approval': ['approval', 'review', 'comment'], build: ['comment', 'handed-over'], review: ['review', 'comment'], ended: [],
+};
+
+/** The same without its pause. */
+function nextOf(store: Store, ticket: Ticket, { run, watching, budget, isPull }: Now & { run: RunRecord | undefined; isPull: boolean }): Waits {
   const { stage } = ticket;
   const watch = (text: string): Waits => ({ for: 'watch', text: `wozka watch, ${watching ? '' : 'which is not running, '}to ${text}` });
   if (stage === 'ended') return { for: 'nothing', text: 'nothing: it has ended' };
   if (run?.state === 'running') return watching ? { for: 'run', text: `its run of ${run.workflow}` } : watch(`go on with its run of ${run.workflow}, which was left behind`);
-  if (paused) return { for: 'developer', text: 'you, to end its pause', command: `wozka resume ${shownName(ticket)}` };
 
+  /** For a step that is a run: what holds it, or else wozka watch. `continued` is the run that it continues, which can have a wait of its own. */
+  const start = (text: string, continued?: RunRecord): Waits => {
+    const hold = store.transaction(db => holdIn(db, budget, continued));
+    return hold === undefined ? watch(text) : { for: 'limit', text: HOLD_WORDS[hold.for === 'run' ? waitIsFor(store, hold.until) : hold.for], until: hold.until };
+  };
   const fresh = newOf(store, ticket);
+  const startsRun = fresh.some(({ kind }) => STARTS[stage].includes(kind));
   const act = watch('act on what is new on it');
   if (fresh.some(({ kind }) => kind === 'merged' || kind === 'closed' || kind === 'ticket-closed' || kind === 'ready')) return act;
-  if (run !== undefined && run.state !== 'succeeded' && mayContinue(run, run.workflow)) return watch(`go on with its run of ${run.workflow}`);
+  const actOrStart = startsRun ? start('act on what is new on it') : act;
+  // While it waits for a limit, a new comment starts nothing either.
+  if (run !== undefined && run.state !== 'succeeded' && mayContinue(run, run.workflow)) return start(`go on with its run of ${run.workflow}`, run);
 
   // Work that failed is started again by a comment after it, or for a spec from the terminal by a handoff.
   const refused = run?.state === 'refused' && run.reason === 'not-approved';
@@ -222,7 +300,7 @@ function waitsFor(store: Store, ticket: Ticket, { run, paused, watching, isPull 
   if (run !== undefined && stopped) {
     const waits = stage === 'spec' || stage === 'build';
     const again = waits ? fresh.some(({ kind, recordedAt }) => (kind === 'comment' || kind === 'handed-over') && recordedAt > run.endedAt!) : fresh.length > 0;
-    if (again) return act;
+    if (again) return actOrStart;
     const next = terminal && waits ? 'a new handoff' : 'a comment on the ticket';
     const approvable = refused ? approvableOf(store, ticket) : undefined;
     if (refused) return { for: 'approval', text: `your approval of files, and then ${next}`, ...(approvable !== undefined && { command: `wozka approve ${approvable}` }) };
@@ -232,19 +310,19 @@ function waitsFor(store: Store, ticket: Ticket, { run, paused, watching, isPull 
   switch (stage) {
     case 'triage':
       if (fresh.length === 0) return { for: 'comment', text: 'a comment on the ticket' };
-      return isPull ? watch('start its work once its CI has finished') : watch('start its triage');
+      return start(isPull ? 'start its work once its CI has finished' : 'start its triage');
     case 'questions':
-      return fresh.length > 0 ? act : { for: 'answers', text: 'answers on the ticket' };
+      return fresh.length > 0 ? actOrStart : { for: 'answers', text: 'answers on the ticket' };
     case 'spec':
-      if (run?.routedTo) return watch(`start ${run.routedTo}`);
+      if (run?.routedTo) return start(`start ${run.routedTo}`, run);
       if (terminal && findSpec(store, ticket) === undefined) return { for: 'developer', text: 'you, to write the spec and hand it over', command: handOff };
-      return watch('start its work');
+      return start('start its work');
     case 'spec-approval':
-      return fresh.length > 0 ? act : { for: 'approval', text: 'an approval of its spec pull request' };
+      return fresh.length > 0 ? actOrStart : { for: 'approval', text: 'an approval of its spec pull request' };
     case 'build':
-      return run?.state === 'succeeded' && run.workflow !== 'triage' ? { for: 'review', text: 'its pull request to be marked ready for review' } : watch('start its work');
+      return run?.state === 'succeeded' && run.workflow !== 'triage' ? { for: 'review', text: 'its pull request to be marked ready for review' } : start('start its work');
     case 'review':
-      return fresh.length > 0 ? act : { for: 'review', text: 'a review or the merge of its pull request' };
+      return fresh.length > 0 ? actOrStart : { for: 'review', text: 'a review or the merge of its pull request' };
   }
 }
 

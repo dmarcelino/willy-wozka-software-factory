@@ -8,6 +8,8 @@ import type { Site } from './sites.ts';
 
 /** The home folder of the user that agents have in a sandbox. */
 export const BOX_HOME = '/home/agent';
+/** Claude Code in a sandbox. By its full path: an agent can put another `claude` in front of it in the `PATH`. */
+export const CLAUDE = `${BOX_HOME}/.local/bin/claude`;
 
 /** Part of the fingerprint of a sandbox. Raise the number when sandboxes have to be made again for a change in this file. */
 export const RECIPE = { number: 2, image: pins.claude.image, mise: pins.mise.version };

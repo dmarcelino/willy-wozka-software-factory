@@ -21,12 +21,15 @@ import type { SandboxDriver } from '../src/sandbox/driver.ts';
 import { sweep } from '../src/sandbox/ticket-sandbox.ts';
 import { count, resume } from '../src/state/breaker.ts';
 import { eventsOf } from '../src/state/events.ts';
+import { limitReached, recordPlan } from '../src/state/plan.ts';
+import { latestRun, setWait } from '../src/state/runs.ts';
 import { recordSandbox } from '../src/state/sandboxes.ts';
 import { openStore } from '../src/state/store.ts';
 import { recordThread } from '../src/state/threads.ts';
 import { findTicket, moveTicket, recordTicket } from '../src/state/tickets.ts';
 import { newUpstream } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
+import { inHours } from './plan-at.ts';
 import { appKeysOf, type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 import { triageAt, until } from './triage-at.ts';
 
@@ -714,6 +717,44 @@ describe('runs in wozka watch', () => {
     // Corrected: the same event starts its run, and its questions are posted.
     expect(out).toContain(`${REPO} #${number}: triage ended: questions posted`);
     expect(at.comments(number)).toHaveLength(1);
+  });
+
+  test('held during a pass: one line says that no run starts, for what and until when, later passes do not repeat it, and one says that runs start again', async () => {
+    const at = await watching();
+    const resetsAt = inHours(30);
+    const seen: number[] = [];
+    const { code, out, err } = await at.run((pass, stop) => {
+      if (pass === 1) recordPlan(at.store, { weekly: { used: 83, resetsAt } });
+      if (pass === 4) {
+        seen.push(at.lines.err.length, at.lines.out.length);
+        at.store.transaction(db => db.run('UPDATE plan_limit SET resets_at = ?', [inHours(-0.01)]));
+      }
+      if (pass === 6) stop();
+    });
+    expect([code, seen]).toEqual([0, [1, 0]]);
+    expect(err).toEqual([`No run starts until ${resetsAt.slice(0, 10)} ${resetsAt.slice(11, 16)} UTC, because of the weekly limit of the Claude plan (budget.weekly). Runs that are at work go on, and the events wait.`]);
+    expect(out).toEqual(['Runs start again.']);
+  });
+
+  test('a run at a limit: its line names the ticket, the workflow, the limit and from when it goes on, and not that it failed', async () => {
+    const at = await watching();
+    at.answerWith('bugfix');
+    at.step('bugfix', `touch "${at.mark('busy')}"; sleep 60`);
+    const { number, ref } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    let wait = '';
+    const { code, out, err } = await at.run(async (pass, stop) => {
+      if (pass === 1) await until(() => at.lines.out.some(line => line.includes('triage ended')));
+      if (pass !== 2) return;
+      await until(() => existsSync(at.mark('busy')));
+      wait = limitReached(at.store, 'five_hour', inHours(2))!;
+      setWait(at.store, latestRun(at.store, ref)!.id, wait);
+      await until(() => at.lines.out.some(line => line.includes('bugfix ended')));
+      stop();
+    });
+    expect(code).toBe(0);
+    expect(out.at(-1)).toBe(`${REPO} #${number}: bugfix ended: it waits for the five-hour limit of the Claude plan, and goes on by itself after ${wait.slice(0, 10)} ${wait.slice(11, 16)} UTC`);
+    expect([...out, ...err].join('\n')).not.toContain('fail');
   });
 
   test('reading goes on during a run, and events of other tickets start runs', async () => {

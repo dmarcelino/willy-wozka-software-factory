@@ -71,7 +71,7 @@ const remove = (key: string, value?: string, project?: string): ConfigChange => 
 /** A file that has every map that `checkConfig` reads, for asking it which keys it knows. */
 const FULL = () => ({
   projects: [{ repo: SHOP, submodules: ['github.com/acme/webshop-api'], tracker: { jira: 'acme.atlassian.net', project: 'PLAT' }, people: [{ github: 'rui-acme' }], inform: ['Developers'], tickets: { required: true, type: 'Task', components: ['Shop'], fields: { priority: 1 } }, status: { started: 'A', review: 'B' }, triage: { rules: [{ when: { label: 'bug' }, workflow: 'bugfix' }], default: 'story' } }],
-  jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, trigger: { label: 'wozka', mode: 'label' }, labels: { approved: 'ok' }, interval: 30, limits: { runs: { hour: 1, day: 2 }, comments: { hour: 1, day: 2 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, spec_pull_requests: true } },
+  jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, trigger: { label: 'wozka', mode: 'label' }, labels: { approved: 'ok' }, interval: 30, limits: { runs: { hour: 1, day: 2 }, comments: { hour: 1, day: 2 } }, parallel: 2, budget: { five_hour: 60, weekly: 50, runs: 30 }, author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, spec_pull_requests: true } },
 }) as Record<string, any>;
 
 /** The keys that `checkConfig` names as known, for the map at `path`. */
@@ -94,12 +94,13 @@ describe('the table of settings', () => {
     const walk = (path: (string | number)[], front: string, inner: readonly string[]) => {
       for (const key of knownAt(path)) if (!inner.includes(key)) expected.push(`${front}${key}`);
     };
-    walk([], '', ['jira', 'trigger', 'labels', 'limits', 'author', 'apps']);
+    walk([], '', ['jira', 'trigger', 'labels', 'limits', 'budget', 'author', 'apps']);
     walk(['trigger'], 'trigger.', []);
     walk(['labels'], 'labels.', []);
     walk(['limits'], 'limits.', ['runs', 'comments']);
     walk(['limits', 'runs'], 'limits.runs.', []);
     walk(['limits', 'comments'], 'limits.comments.', []);
+    walk(['budget'], 'budget.', []);
     walk(['author'], 'author.', []);
     // Its one key is the address that `jira.<site>` takes.
     expect(knownAt(['jira', 'acme.atlassian.net'])).toEqual(['email']);
@@ -227,6 +228,29 @@ describe('settings are changed by their key', () => {
     expect(refused('{ id: 123456, key: made-up-key }')).not.toContain('made-up-key');
     expect(refused('123456')).toContain('`apps.acme`');
     expect(JSON.stringify(changesIn(at.layout))).not.toContain('made-up-key');
+  });
+
+  test('a share of the budget: set, set again, and removed with the map that held it', async () => {
+    const at = factory();
+    const budget = () => readMachineConfig(at.layout.config).budget;
+    expect(await at.change(set('budget.weekly', '50'))).toMatchObject({ security: true });
+    expect(budget()).toEqual({ fiveHour: 80, weekly: 50, runs: 100 });
+    expect(at.content()).toContain('# keep these low');
+    expect(shownConfig(at.layout.config).settings.filter(({ key }) => key.startsWith('budget.'))).toEqual([
+      { key: 'budget.five_hour', value: 80, default: true }, { key: 'budget.weekly', value: 50, default: false }, { key: 'budget.runs', value: 100, default: true },
+    ]);
+    await at.change(set('budget.runs', '30'));
+    await at.change(set('budget.five_hour', '60'));
+    await at.change(set('budget.weekly', '40'));
+    expect(budget()).toEqual({ fiveHour: 60, weekly: 40, runs: 30 });
+    // Lower or higher, each change waits for the developer.
+    for (const key of ['budget.five_hour', 'budget.weekly', 'budget.runs']) for (const value of ['1', '90']) expect(planChange(at.layout.config, set(key, value))?.security).toBe(true);
+    const before = at.content();
+    for (const value of ['0', '0.8', '101']) expect(() => planChange(at.layout.config, set('budget.weekly', value))).toThrow('a percentage from 1 to 100');
+    expect(at.content()).toBe(before);
+    for (const key of ['budget.five_hour', 'budget.runs', 'budget.weekly']) expect(await at.change(remove(key))).toMatchObject({ security: true });
+    expect(budget()).toEqual({ fiveHour: 80, weekly: 80, runs: 100 });
+    expect(at.content()).not.toContain('budget');
   });
 
   test('one of the default status names is removed: the others are written out', async () => {

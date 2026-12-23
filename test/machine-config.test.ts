@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import { checkConfig, ConfigError, appAt, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readApp, parseConfig, readLimits, readMachineConfig, readRunSettings, placeOf, projectAt, readProject, readStatusNames, readTriage } from '../src/config/machine.ts';
+import { checkConfig, ConfigError, appAt, DEFAULT_BUDGET, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readApp, parseConfig, readLimits, readMachineConfig, readRunSettings, placeOf, projectAt, readProject, readStatusNames, readTriage } from '../src/config/machine.ts';
 import { tempDir } from './helpers.ts';
 
 const write = (text: string, mode = 0o600) => {
@@ -53,16 +53,16 @@ describe('what it holds so far', () => {
     expect(readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n'))).toEqual({
       projects: [{ repos: ['github.com/acme/webshop'], people: [], status: STATUS, triage: TRIAGE }], jira: {},
       trigger: { label: 'wozka', mode: 'label+assignee' }, labels: { approved: 'approved' }, interval: 30,
-      limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } }, parallel: 5, author: undefined, apps: {},
+      limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } }, parallel: 5, budget: { fiveHour: 80, weekly: 80, runs: 100 }, author: undefined, apps: {},
     });
   });
 
   test('every key', () => {
-    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\n    status: { started: Doing, review: [Code Review] }\n    triage: { rules: [{ when: { label: bug }, workflow: bugfix }], default: trivial }\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nauthor: { name: Ana Lima, email: ana@acme.example }\napps: { acme: { id: 123456, spec_pull_requests: true } }\n';
+    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\n    status: { started: Doing, review: [Code Review] }\n    triage: { rules: [{ when: { label: bug }, workflow: bugfix }], default: trivial }\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nbudget: { five_hour: 60, weekly: 50, runs: 30 }\nauthor: { name: Ana Lima, email: ana@acme.example }\napps: { acme: { id: 123456, spec_pull_requests: true } }\n';
     expect(readMachineConfig(write(text))).toEqual({
       projects: [{ repos: ['github.com/acme/webshop'], people: [{ github: 'rui-acme' }, { github: 'ana-acme' }], status: { started: ['Doing'], review: ['Code Review'] }, triage: { rules: [{ label: 'bug', workflow: 'bugfix' }], default: 'trivial' } }], jira: {},
       trigger: { label: 'factory', mode: 'label' }, labels: { approved: 'ok' }, interval: 60,
-      limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, specPullRequests: true } },
+      limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }, parallel: 2, budget: { fiveHour: 60, weekly: 50, runs: 30 }, author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, specPullRequests: true } },
     });
   });
 
@@ -77,6 +77,9 @@ describe('what it holds so far', () => {
     expect(checkConfig(Bun.YAML.parse(examples[1]!)).limits).toEqual(DEFAULT_LIMITS);
     // And `parallel` with its default, and an author.
     expect(checkConfig(Bun.YAML.parse(examples[1]!))).toMatchObject({ parallel: 5, author: { name: 'Ana Lima', email: 'ana@acme.example' } });
+    // And the budget, with its defaults.
+    expect(Bun.YAML.parse(examples[1]!)).toHaveProperty('budget', { five_hour: 80, weekly: 80, runs: 100 });
+    expect(checkConfig(Bun.YAML.parse(examples[1]!)).budget).toEqual(DEFAULT_BUDGET);
     // And a project's statuses, which are the defaults.
     expect((Bun.YAML.parse(examples[1]!) as { projects: unknown[] }).projects[0]).toHaveProperty('status');
     expect(checkConfig(Bun.YAML.parse(examples[1]!)).projects[0]!.status).toEqual(STATUS);
@@ -394,7 +397,10 @@ describe('parallel and author', () => {
 
   test('readRunSettings: the defaults without a file, and no author', () => {
     const path = join(tempDir(), 'config.yaml');
-    expect(readRunSettings(path)).toEqual({ limits: DEFAULT_LIMITS, parallel: 5, author: undefined });
+    expect(readRunSettings(path)).toEqual({ limits: DEFAULT_LIMITS, parallel: 5, budget: DEFAULT_BUDGET, author: undefined });
+    // A copy: changing it changes no default.
+    readRunSettings(path).budget.weekly = 99;
+    expect(DEFAULT_BUDGET.weekly).toBe(80);
   });
 
   test('readRunSettings reads the file again at each call', () => {
@@ -414,6 +420,51 @@ describe('parallel and author', () => {
     }
     expect(watchSays).toContain('`parallel`');
     expect(() => readRunSettings(path)).toThrow(watchSays);
+  });
+});
+
+// Spec machine-configuration, "Mistakes about the budget are refused" and the scenario "A budget".
+describe('the budget', () => {
+  const repo = 'projects: [{ repo: github.com/acme/webshop }]\n';
+
+  test('one share: the other two are the defaults', () => {
+    expect(readMachineConfig(write(`${repo}budget: { weekly: 50 }\n`)).budget).toEqual({ fiveHour: 80, weekly: 50, runs: 100 });
+    // A copy: what one file says changes no default.
+    expect(readMachineConfig(write(repo)).budget).toEqual({ fiveHour: 80, weekly: 80, runs: 100 });
+  });
+
+  test('a share that is no whole number from 1 to 100 is refused, with its key and what it can be', () => {
+    for (const key of ['five_hour', 'weekly']) {
+      for (const value of ['0', '-1', '0.8', '80.5', '101', '"80"', '80%', '[80]', 'null', '.nan', '.inf']) {
+        const message = refusal(`${repo}budget: { ${key}: ${value} }\n`);
+        expect(message).toContain(`\`budget.${key}\``);
+        expect(message).toContain('a percentage from 1 to 100');
+      }
+    }
+    // Control: the ends.
+    expect(readMachineConfig(write(`${repo}budget: { five_hour: 1, weekly: 100 }\n`)).budget).toEqual({ fiveHour: 1, weekly: 100, runs: 100 });
+  });
+
+  test('runs that are no whole number from 1 are refused with the key', () => {
+    for (const value of ['0', '-1', '1.5', '"3"', '[2]', 'null', '1e300']) expect(refusal(`${repo}budget: { runs: ${value} }\n`)).toContain('`budget.runs`');
+    expect(readMachineConfig(write(`${repo}budget: { runs: 1 }\n`)).budget.runs).toBe(1);
+    // It is a number and no share, so it can be above 100.
+    expect(readMachineConfig(write(`${repo}budget: { runs: 250 }\n`)).budget.runs).toBe(250);
+  });
+
+  test('a key under budget the factory does not know, and a budget that is no map, are refused', () => {
+    expect(refusal(`${repo}budget: { daily: 50 }\n`)).toContain('`daily`');
+    expect(refusal(`${repo}budget: { fiveHour: 50 }\n`)).toContain('`fiveHour`');
+    expect(refusal(`${repo}budget: 80\n`)).toContain('`budget`');
+  });
+
+  test('readRunSettings reads it again at each call, and refuses a mistake in it', () => {
+    const path = write(`${repo}budget: { weekly: 50 }\n`);
+    expect(readRunSettings(path).budget).toEqual({ fiveHour: 80, weekly: 50, runs: 100 });
+    writeFileSync(path, `${repo}budget: { weekly: 60, runs: 10 }\n`);
+    expect(readRunSettings(path).budget).toEqual({ fiveHour: 80, weekly: 60, runs: 10 });
+    writeFileSync(path, `${repo}budget: { weekly: 0 }\n`);
+    expect(() => readRunSettings(path)).toThrow('`budget.weekly`');
   });
 });
 

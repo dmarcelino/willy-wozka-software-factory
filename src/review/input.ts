@@ -121,11 +121,11 @@ function cutToFit(input: ReviewInput, isStarted: (id: string, repo: string | und
 }
 
 /**
- * Writes the input of a fix run: `ticket.json` as for any run for work, and `review.json`. Throws when the ticket has no
- * vouched record. Nothing may run in the ticket's sandbox meanwhile.
+ * Writes the input of a fix run: `ticket.json` and `continued.json` as for any run for work, and `review.json`. Throws
+ * when the ticket has no vouched record. Nothing may run in the ticket's sandbox meanwhile.
  */
-export function prepareReviewFix(options: { store: Store; layout: Pick<Layout, 'tickets'> }, ticket: Ref, folder: string, workflow: string, started: readonly Started[]): void {
-  prepareWork(options, ticket, folder, workflow);
+export function prepareReviewFix(options: { store: Store; layout: Pick<Layout, 'tickets'> }, ticket: Ref, folder: string, workflow: string, started: readonly Started[], { continuing = false } = {}): void {
+  prepareWork(options, ticket, folder, workflow, { continuing });
   const record = readRecord(options, ticket)!;
   const spec = findSpec(options.store, ticket);
   const write = (input: ReviewInput) => writeInputFile(folder, REVIEW_FILE, `${JSON.stringify(input, null, 2)}\n`);

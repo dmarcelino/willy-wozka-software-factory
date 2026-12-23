@@ -38,6 +38,17 @@ The host steps are those of [sandboxes.md](sandboxes.md#steps-for-github). Tests
 
 `commit` is the commit the factory last pushed to the spec branch. The workflow named with `--then` gets it too, so a build of your own reads the same. A run of one of them for a ticket without an open spec record, or before its spec pull request was opened, fails before Archon starts. `spec-fix` also reads `review.json`, as `review-fix` does, with the reviews and comments of the spec pull request ([workflows.md](workflows.md#the-fix-run)). The file is written without following a link: a link that an agent put in its place is removed, and what it pointed at stays as it was (`test/ticket-work.test.ts`, "the agent reads which spec it works on").
 
+## A story that is continued
+
+A run that was cut off is continued from its first step, and its agents find `.wozka/in/continued.json` ([workflows.md](workflows.md#a-run-that-is-continued)). The commands of a story then ask for this:
+
+- **`story-propose`** finishes the change that the earlier run made, under the name it has, and makes no second one. `push --spec` takes exactly one.
+- **`story-apply`**, when the change is no longer in its folder but under `openspec/changes/archive/` with a date before its name: an earlier run built and archived it. It does not validate the change, builds nothing, and only writes the message for what has no commit yet.
+- **`story-review`** then reviews the build against the archived change, does not archive it again, and writes the pull request.
+- When the change is in both places, the archive did not finish, or a merge that waited was undone after it. `story-apply` then removes the new copy in the archive and what the archive changed in `openspec/specs/`, and builds on.
+
+No host step stops such a build. `e2e/story.test.ts`, "a build that was cut off after the archive", stops one twice, before and after the archive has its commit, and continues it up to its pull request. A script that does what the commands ask for takes the place of the model there. A real model did it in one trial by hand, on 23 December 2026, with the real Archon and the real sbx: a small build, stopped once, before the archive had its commit. It built nothing again and did not archive again, and its pull request was opened. A change in both places was not tried.
+
 ## The spec branch
 
 The spec goes to its own branch, the ticket's branch with `-spec` after it, such as `wozka/12-export-orders-spec`. The ticket's own branch is not pushed until the build. Every `push --spec`:

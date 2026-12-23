@@ -47,7 +47,7 @@ bun --no-env-file test --preload ./test/cleanup.ts ./sandbox/ticket.test.ts
 | `sbx.test.ts` | What the factory takes for granted about sbx |
 | `ticket.test.ts` | What a program in the sandbox of a ticket can and cannot do |
 | `tools.test.ts` | Each package manager, with only its registries open. Takes a few minutes |
-| `agent-step.test.ts` | Claude Code in a sandbox, started as Archon does it |
+| `agent-step.test.ts` | Claude Code in a sandbox, started as Archon does it, and how much of the plan is used |
 | `shell.test.ts` | `wozka shell` with an application |
 | `jira.test.ts` | A triage with copies of two repos, and that the token of Jira is not in its sandbox |
 | `instructions.test.ts` | Files the factory writes while a sandbox is stopped: the instructions from `WOZKA.md`, and the instruction files of a pull request |
@@ -207,6 +207,8 @@ For the poller it also keeps made-up people (`ana` holds the token and is the de
 For a ticket in Jira, take `test/ticket-at-jira.ts` (one ticket with its worktree), `test/jira-at.ts` (the poller alone), `test/jira-triage-at.ts` (with triage and two repos) or `test/jira-dispatch-at.ts` (all of it, with the dispatcher). `e2e/jira.test.ts` takes a ticket from its trigger to the merge with the real Archon.
 
 For a [superproject](superprojects.md), take `test/superproject-at.ts` (three repos and a ticket's worktrees), `test/superproject-at-github.ts` (with a stand-in for GitHub per repo, the steps and the engine), `test/superproject-readers.ts` (the pollers) or `test/superproject-close-at.ts` (all of it, with the dispatcher and pull requests in review). `e2e/superproject.test.ts` takes a ticket from its trigger to the last of three merges with the real Archon, and `e2e/superproject-archon.test.ts` tries what the factory relies on in Archon when a worktree has others in it.
+
+For the [usage budget](usage.md), take `test/plan-at.ts`: a ticket with a run, whose agent steps are started from source, and a Claude plan of made-up figures. The stand-in for Claude Code answers `get_usage` with the `usage.json` in the home of its sandbox, and a prompt with `SAY{...}SAY` or `ERROR{rate_limit}ERROR` makes it say what Claude Code says at a limit. That follows the types of Claude Code: nobody has seen it at a real limit. `sandbox/agent-step.test.ts` asks the real one for the figures of the account that sbx is signed in with, without a model, and prints none of them. Never write such a figure, a plan or a reset time of a real account into a test, a document or a message.
 
 For [`WOZKA.md`](wozka-md.md), `test/wozka-md.test.ts` reads repos and needs no sandbox, `test/instructions-file.test.ts` looks at what an agent step finds, and `e2e/wozka-md.test.ts` has the real Archon and a script in the place of the model. They show what an agent is given. No test shows that a model follows it.
 

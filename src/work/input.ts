@@ -21,6 +21,8 @@ export const TICKET_FILE = 'ticket.json';
 export const CHANGE_FILE = 'change.diff';
 export const CONFLICT_FILE = 'conflict.json';
 export const REPOS_FILE = 'repos.json';
+/** Only there when the run is continued. */
+export const CONTINUED_FILE = 'continued.json';
 
 export interface WorkInput {
   /** `number` for an issue or a pull request on GitHub, `key` for an issue in Jira, such as `PLAT-7`. The other one is null. */
@@ -52,13 +54,15 @@ export function workInput(record: ThreadRecord, repo: string, workflow: WorkInpu
 /**
  * Empties `.wozka/in/` of the worktree and writes the ticket into it, for a run of `workflow`. Throws when the ticket has
  * no vouched record. A developer's spec from the terminal has no ticket text: its folder is only emptied, so that no
- * `ticket.json` is there, also not one written in the worktree before, and the spec is the whole request. Nothing may
- * run in the ticket's sandbox meanwhile.
+ * `ticket.json` is there, also not one written in the worktree before, and the spec is the whole request. With
+ * `continuing`, `continued.json` says that an earlier run was cut off, whatever ended it. Nothing may run in the
+ * ticket's sandbox meanwhile.
  */
-export function prepareWork(options: { store: Store; layout: Pick<Layout, 'tickets'> }, ticket: Ref, folder: string, workflow: string): void {
+export function prepareWork(options: { store: Store; layout: Pick<Layout, 'tickets'> }, ticket: Ref, folder: string, workflow: string, { continuing = false } = {}): void {
+  const writeContinued = () => void (continuing && writeInputFile(folder, CONTINUED_FILE, `${JSON.stringify({ workflow }, null, 2)}\n`));
   if (isTerminalTicket(ticket)) {
     clearInput(folder);
-    return;
+    return writeContinued();
   }
   const record = readRecord(options, ticket);
   if (record === undefined) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no vouched record, so its agent would have nothing to read. Nothing was started.`);
@@ -66,6 +70,7 @@ export function prepareWork(options: { store: Store; layout: Pick<Layout, 'ticke
   const input = workInput(record, repoOf(options.store, ticket), { name: workflow, by: routed?.routedTo === workflow ? routed.routedBy : null });
   clearInput(folder);
   writeInputFile(folder, TICKET_FILE, `${JSON.stringify(input, null, 2)}\n`);
+  writeContinued();
 }
 
 /** What the agent of a ticket with several repos is told of them: design decision 8 of superprojects. */

@@ -9,7 +9,7 @@ import { checkedRepo } from '../worktree/names.ts';
 import { type KeyMistake, keyMistake } from './double-keys.ts';
 
 // The developer's own settings on this machine: docs/configuration.md. Only `wozka config`, a confirmed request and the
-// MCP server write the file: src/control/config-change.ts. A repo has no say in it. What the poller needs, the limits of the circuit breaker, and what runs get. Another key is refused, so that a later
+// MCP server write the file: src/control/config-change.ts. A repo has no say in it. What the poller needs, the limits of the circuit breaker, the budget, and what runs get. Another key is refused, so that a later
 // version can add one without an old file meaning something else.
 
 export type TriggerMode = 'label+assignee' | 'label';
@@ -119,6 +119,16 @@ export interface Limits {
   comments: Limit;
 }
 
+/** How much of the developer's Claude plan may be used before no new run starts: docs/configuration.md. */
+export interface Budget {
+  /** Percent of the plan's five-hour limit. */
+  fiveHour: number;
+  /** Percent of its weekly limit. */
+  weekly: number;
+  /** Runs in 24 hours on this machine, for all tickets together. */
+  runs: number;
+}
+
 export interface MachineConfig {
   projects: Project[];
   /** The account at each Jira site, by the name of the site in lower case. Its token is in the keychain only. */
@@ -130,6 +140,7 @@ export interface MachineConfig {
   limits: Limits;
   /** How many runs may be active at a time on this machine, for all tickets together. */
   parallel: number;
+  budget: Budget;
   /** Whose name the commits of runs get. Without one, no step commits. */
   author: Author | undefined;
   /** The GitHub App that posts for the factory in the repos of an owner, by the owner in lower case. Its key is in the keychain only. */
@@ -147,12 +158,15 @@ export interface AppSettings {
 export interface RunSettings {
   limits: Limits;
   parallel: number;
+  budget: Budget;
   author: Author | undefined;
 }
 
 export const DEFAULTS = { label: 'wozka', mode: 'label+assignee' as TriggerMode, approved: 'approved', interval: 30 };
 export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({ runs: Object.freeze({ hour: 5, day: 20 }), comments: Object.freeze({ hour: 10, day: 40 }) });
 export const DEFAULT_PARALLEL = 5;
+/** A guess: no use of a plan was measured yet. */
+export const DEFAULT_BUDGET: Readonly<Budget> = Object.freeze({ fiveHour: 80, weekly: 80, runs: 100 });
 const MIN_INTERVAL = 10;
 /** A day. A session can change the interval without the developer's answer, and a longer one would nearly stop the factory. */
 const MAX_INTERVAL = 86_400;
@@ -232,11 +246,11 @@ export function readApprovedLabel(path: string): string {
   return readMachineConfig(path).labels.approved;
 }
 
-/** The same for the start of a run: the limits, `parallel` and `author`, read again at each call. */
+/** The same for the start of a run: the limits, `parallel`, `budget` and `author`, read again at each call. */
 export function readRunSettings(path: string): RunSettings {
-  if (!existsSync(path)) return { limits: copyOf(DEFAULT_LIMITS), parallel: DEFAULT_PARALLEL, author: undefined };
-  const { limits, parallel, author } = readMachineConfig(path);
-  return { limits, parallel, author };
+  if (!existsSync(path)) return { limits: copyOf(DEFAULT_LIMITS), parallel: DEFAULT_PARALLEL, budget: { ...DEFAULT_BUDGET }, author: undefined };
+  const { limits, parallel, budget, author } = readMachineConfig(path);
+  return { limits, parallel, budget, author };
 }
 
 /** The app that posts in a repo, by the repo's owner. Undefined when it is the developer. */
@@ -288,7 +302,7 @@ const copyOf = ({ runs, comments }: Limits): Limits => ({ runs: { ...runs }, com
 export function checkConfig(content: unknown, path = 'The machine configuration'): MachineConfig {
   const wrong = (where: string, what: string) => new ConfigError(`${path}: ${where} ${what}`);
   const top = objectAt(content, 'The file', wrong);
-  onlyKeys(top, ['projects', 'jira', 'trigger', 'labels', 'interval', 'limits', 'parallel', 'author', 'apps'], 'The file', wrong);
+  onlyKeys(top, ['projects', 'jira', 'trigger', 'labels', 'interval', 'limits', 'parallel', 'budget', 'author', 'apps'], 'The file', wrong);
 
   const trigger = top.trigger === undefined ? {} : objectAt(top.trigger, '`trigger`', wrong);
   onlyKeys(trigger, ['label', 'mode'], '`trigger`', wrong);
@@ -314,6 +328,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
   if (typeof parallel !== 'number' || !Number.isSafeInteger(parallel) || parallel < 1) {
     throw wrong('`parallel`', `is ${shown(parallel)}. It has to be a whole number of runs, at least 1`);
   }
+  const budget = budgetAt(top.budget, wrong);
   const author = authorAt(top.author, wrong);
 
   const jira = jiraAt(top.jira, wrong);
@@ -349,7 +364,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
       triage: triageAt(project.triage, where, { repos, tracker }, wrong),
     });
   });
-  return { projects, jira, trigger: { label, mode }, labels: { approved }, interval, limits, parallel, author, apps };
+  return { projects, jira, trigger: { label, mode }, labels: { approved }, interval, limits, parallel, budget, author, apps };
 }
 
 type Wrong = (where: string, what: string) => ConfigError;
@@ -567,6 +582,24 @@ function limitsAt(value: unknown, wrong: Wrong): Limits {
     }
   }
   return limits;
+}
+
+/** `budget`: two shares in percent and a number of runs, missing ones the defaults. */
+function budgetAt(value: unknown, wrong: Wrong): Budget {
+  const budget = { ...DEFAULT_BUDGET };
+  if (value === undefined) return budget;
+  const top = objectAt(value, '`budget`', wrong);
+  onlyKeys(top, ['five_hour', 'weekly', 'runs'], '`budget`', wrong);
+  for (const [key, field] of [['five_hour', 'fiveHour'], ['weekly', 'weekly'], ['runs', 'runs']] as const) {
+    const number = top[key];
+    if (number === undefined) continue;
+    const most = key === 'runs' ? Number.MAX_SAFE_INTEGER : 100;
+    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1 || number > most) {
+      throw wrong(`\`budget.${key}\``, `is ${shown(number)}. It has to be ${key === 'runs' ? 'a whole number of runs, at least 1' : 'a percentage from 1 to 100, a whole number'}`);
+    }
+    budget[field] = number;
+  }
+  return budget;
 }
 
 /** `status` of a project: per moment a name or a list of names, a missing one the default, an empty list off. */

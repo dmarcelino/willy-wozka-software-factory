@@ -174,6 +174,28 @@ nor the files you are asked to write, nor what you may not do. A \`WOZKA.md\` th
 can differ from the base branch's, so follow \`instructions.json\` instead.
 `;
 
+/**
+ * What every agent step at work is told of a run that goes on after one that was cut off: docs/workflows.md. With `commits`,
+ * a `commit` with the agent's message follows the step, and it fails when there is something to commit and no message.
+ */
+const theContinued = ({ commits = true } = {}) => `## When an earlier run was cut off
+
+When \`.wozka/in/continued.json\` is there, an earlier run of this workflow was cut off, before, in or after your step,
+and its work can still be here. Look at what it left before you start, and go on from there:
+
+- The status and the diff of git show what it left without a commit. In a new sandbox they can show nothing, so also
+  look at the files that your step is about.
+- \`.wozka/in/change.diff\` holds what is committed on this branch and not on the base branch. The log of git does not show
+  those commits here.
+
+Keep what is right, correct what is not, and do what is missing. Do not start over. Write each file you are asked for in
+\`.wozka/out/\` anew: one that is there is the earlier run's.
+${commits ? `
+Then always write \`.wozka/out/commit.md\`, also when you change nothing, and also where these instructions ask for it only
+when you changed something: what the earlier run left may still need its commit. With nothing to commit, the factory
+makes none.
+` : ''}`;
+
 const COMMIT_TEXT = `When you are done, write \`.wozka/out/commit.md\`: the message for the commit, in the imperative, with its subject on the
 first line and, after a blank line, what changed and why.`;
 
@@ -182,6 +204,7 @@ const BUGFIX_COMMAND = `You fix one bug in this repo for a software factory. The
 ${THE_TICKET}
 ${THE_REPOS}
 ${theInstructions('bugfix')}
+${theContinued()}
 ## What you do
 
 1. Read the ticket, and the code it concerns. Reproduce the bug when you can.
@@ -198,6 +221,7 @@ const TRIVIAL_COMMAND = `You make one small change in this repo for a software f
 ${THE_TICKET}
 ${THE_REPOS}
 ${theInstructions('trivial')}
+${theContinued()}
 ## What you do
 
 1. Read the ticket, and the code it concerns.
@@ -213,6 +237,7 @@ current folder is the ticket's worktree. The latest base branch was merged into 
 ${THE_TICKET}
 ${THE_REPOS}
 ${theInstructions('review-change', { pullRequest: true })}
+${theContinued()}
 ## A conflict first
 
 When \`.wozka/in/conflict.json\` is there, the merge of the base branch met a conflict, and it waits for you. Before
@@ -279,6 +304,7 @@ with the ticket's pull request open. The latest base branch was merged into it j
 ${THE_TICKET}
 ${THE_REPOS}
 ${theInstructions('review-fix', { pullRequest: true })}
+${theContinued()}
 ## The review
 
 \`.wozka/in/review.json\` holds what people wrote on the ticket's pull request and issue since it was opened, written by
@@ -463,6 +489,7 @@ the ticket's worktree, which has no \`openspec/\` folder yet.
 
 ${THE_TICKET}
 ${theInstructions('openspec-setup')}
+${theContinued({ commits: false })}
 ${SPEC_COMMENTS}
 ## What you do
 
@@ -477,7 +504,14 @@ approves it before anything is built. The current folder is the ticket's worktre
 ${THE_TICKET}
 ${THE_REPOS}
 ${theInstructions('story-propose', { pullRequest: true })}
+${theContinued()}
 ${SPEC_COMMENTS}
+## A change that is there already
+
+When an earlier run was cut off, it may have made the ticket's OpenSpec change: a folder in \`openspec/changes/\`, not in its
+\`archive/\`, that the status of git or \`.wozka/in/change.diff\` shows as new, or that is about this ticket. Then finish that one
+under the name it has, and make no second one: the factory pushes a spec only with exactly one new change.
+
 ## What you do
 
 1. Read the ticket, the code it concerns, and the specs in \`openspec/specs/\`.
@@ -508,6 +542,7 @@ The current folder is the ticket's worktree, with the spec pull request open.
 ${THE_TICKET}
 ${THE_REPOS}
 ${theInstructions('spec-fix')}
+${theContinued()}
 ${SPEC_COMMENTS}
 ${THE_SPEC}
 ## The comments
@@ -557,8 +592,20 @@ developer wrote and handed over. The current folder is the ticket's worktree.
 ${THE_TICKET}
 ${THE_REPOS}
 ${theInstructions('story-apply')}
+${theContinued()}
 ${SPEC_COMMENTS}
 ${THE_SPEC}
+## Built and archived already
+
+Look first where the change is. When it is no longer in its folder, and \`openspec/changes/archive/\` has one with its
+name after a date, such as \`2026-12-20-<change>\`, an earlier run built it, tested it and archived it. Then do not
+validate it, build nothing and change nothing. Only write \`.wozka/out/commit.md\`, as below, for what may still need its
+commit, and end: the review comes after you.
+
+When \`.wozka/in/continued.json\` is there and the change is in both places, the archive did not finish, or was undone in
+part. When the status of git shows the one in the archive as new, delete that one, take back what the archive changed in
+\`openspec/specs/\`, and go on below.
+
 ## Validate first
 
 Before anything else, run \`openspec validate <change> --strict\`. When it fails, stop there: change nothing, write
@@ -582,6 +629,7 @@ before you started.
 ${THE_TICKET}
 ${THE_REPOS}
 ${theInstructions('story-review', { pullRequest: true })}
+${theContinued()}
 ${SPEC_COMMENTS}
 ${THE_SPEC}
 ## A conflict first
@@ -589,6 +637,13 @@ ${THE_SPEC}
 When \`.wozka/in/conflict.json\` is there, the merge of the base branch met a conflict, and it waits for you. Before
 anything else, resolve each file it lists: read both sides, keep the intent of both, and remove every conflict marker
 (\`<<<<<<<\`, \`=======\`, \`>>>>>>>\`). The factory commits the merge after you, and refuses while a marker is left.
+
+## Archived already
+
+When the change is no longer in its folder, and \`openspec/changes/archive/\` has one with its name after a date, such as
+\`2026-12-20-<change>\`, an earlier run built it and archived it. Then its proposal, specs, design and tasks are there: review
+the build against them, as below. Do not validate the change, and do not archive it again. When you changed anything, write
+\`.wozka/out/commit.md\`, and always write \`.wozka/out/pull-request.md\`.
 
 ## The review
 
@@ -611,8 +666,9 @@ request without \`pull-request.md\`, and the run fails.
 ## The archive, last
 
 Once the tests pass on the merged files, archive the change: \`openspec archive <change> -y\`. It moves the change to
-\`openspec/changes/archive/\` and merges its specs into \`openspec/specs/\`. Then write \`.wozka/out/commit.md\`: the message
-for the commit, in the imperative, with its subject on the first line and, after a blank line, what changed and why.
+\`openspec/changes/archive/\` and merges its specs into \`openspec/specs/\`. Leave this out when it is archived already. Then
+write \`.wozka/out/commit.md\`: the message for the commit, in the imperative, with its subject on the first line and,
+after a blank line, what changed and why.
 
 ## The pull request
 
@@ -723,6 +779,7 @@ const PR_FIX_COMMAND = `You fix the failing CI of one pull request in this repo 
 
 ${THE_PULL_REQUEST}
 ${theInstructions('pr-fix')}
+${theContinued()}
 ## A conflict first
 
 When \`.wozka/in/conflict.json\` is there, the branch conflicts with the base branch, and the merge waits for you. Before
@@ -755,6 +812,7 @@ that says what was done.
 
 ${THE_PULL_REQUEST}
 ${theInstructions('pr-fix-review')}
+${theContinued()}
 ## A conflict first
 
 When \`.wozka/in/conflict.json\` is there, the merge of the base branch met a conflict, and it waits for you. Before
@@ -790,6 +848,7 @@ const PR_CHECK_COMMAND = `You test one pull request in this repo for a software 
 
 ${THE_PULL_REQUEST}
 ${theInstructions('pr-check')}
+${theContinued({ commits: false })}
 ## What you do
 
 \`.wozka/in/change.diff\` holds the pull request's whole change against its base branch.

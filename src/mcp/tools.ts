@@ -45,7 +45,7 @@ export function toolsFor(options: ToolOptions): Tool[] {
   return [
     {
       name: 'status', title: 'Factory status', annotations: READS, acts: false,
-      description: `Shows what the factory does: whether wozka watch runs, each open ticket with its stage, its latest run and what it waits for, and the requests that wait for the developer. With a ticket: its runs, pause, waiting events, token use and web addresses. ${NOT_TEXT}`,
+      description: `Shows what the factory does: whether wozka watch runs, how much of the Claude plan was used when last read and what the budget holds, each open ticket with its stage, its latest run and what it waits for, and the requests that wait for the developer. With a ticket: its runs, pause, waiting events, token use and web addresses. ${NOT_TEXT}`,
       input: { ticket: text(`Only this ticket. ${TICKET}`) },
       run: async ({ ticket }) => ({ ...(ticket === undefined ? factoryStatus(layout()) : ticketStatus(layout(), ticket as string)) }),
     },
@@ -161,7 +161,7 @@ const waits = ({ id, asks, again }: Asked) => ({
 
 /** The settings by name. What is not here is not given, so a new setting is left out until somebody adds it. */
 const GIVEN: ReadonlySet<string> = new Set([
-  'interval', 'trigger.label', 'trigger.mode', 'labels.approved', 'limits.runs.hour', 'limits.runs.day', 'limits.comments.hour', 'limits.comments.day', 'parallel', 'author.name',
+  'interval', 'trigger.label', 'trigger.mode', 'labels.approved', 'limits.runs.hour', 'limits.runs.day', 'limits.comments.hour', 'limits.comments.day', 'parallel', 'budget.five_hour', 'budget.weekly', 'budget.runs', 'author.name',
   'repo', 'repos', 'submodules', 'tracker.jira', 'tracker.project', 'people', 'inform', 'tickets.required', 'tickets.type', 'tickets.components', 'status.started', 'status.review', 'triage.rules', 'triage.default',
 ]);
 

@@ -1,4 +1,4 @@
-import { readRunSettings } from '../config/machine.ts';
+import { readRunSettings, type RunSettings } from '../config/machine.ts';
 import { EngineRefused, type StartResult, TRIAGE_WORKFLOW } from '../engine/engine.ts';
 import { NotApproved } from '../guard/guard.ts';
 import { readRecord, waitsForRecord } from '../poller/thread.ts';
@@ -6,6 +6,8 @@ import { closedWithoutMerge, closeTicket, type Closed, type CloseOptions, dropCl
 import { codePulls, currentPulls, hasSeveralRepos, isOn, openCodePulls, outcomeOf, type PullOutcome } from '../close/pulls.ts';
 import { canStart, type Who } from '../poller/rules.ts';
 import { decidePull, type PullDecision, type SpecMemory } from '../pull/decide.ts';
+import type { Author } from '../git.ts';
+import { commitWork, writeChange } from '../host-steps/host-steps.ts';
 import { askedForFork, type ForRun, isPullTicket, preparePull, pullWish, readForRun, tellCiUnreadable, tellFork } from '../pull/tickets.ts';
 import type { CiRead } from '../github/ci.ts';
 import type { TicketWish } from '../sandbox/ticket-sandbox.ts';
@@ -13,12 +15,14 @@ import { recordPullIn, type PullRecord } from '../pull/records.ts';
 import { eventIn, eventsOf, finishEventIn, newEvents, newCommentsAfterFailedWork, newEventsOfReview, newHandOvers, type RecordedEvent } from '../state/events.ts';
 import { isJiraTicket } from '../state/jira.ts';
 import { isTicketNoticeSaid } from '../state/notices.ts';
+import { hasOwnWait, type Hold, HOLD_KEYS, HOLD_WORDS, holdOf, runsToday, waitIsFor } from '../state/plan.ts';
 import { repoIfChosen, repoOf } from '../state/repo.ts';
 import { failedWorkRuns, latestRun, type RunRecord, runningRuns, waitingRuns } from '../state/runs.ts';
 import type { Store } from '../state/store.ts';
 import { findTicket, lineName, moveTicket, moveTicketIn, type Ref, type Stage, ticketId } from '../state/tickets.ts';
 import { ensureIssue, needsTicket, type WorkToTicket } from '../jira/required.ts';
 import { coveredBy, prepareReviewFix } from '../review/input.ts';
+import { PR_FIX_WORKFLOW } from '../pull/notices.ts';
 import { REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
 import { endClosed, tellHeldBack, triage, type Triaged, type TriageOptions } from '../triage/triage.ts';
 import { judgeApproval, tellStaleApproval } from '../spec/approval.ts';
@@ -34,7 +38,8 @@ import { prepareWork } from '../work/input.ts';
 import { isWorkFailedTold, tellWorkFailed, workFailed, workRefused, workStopped } from '../work/notices.ts';
 
 // Which event of which ticket starts which run: docs/poller.md, "Runs". Called after each pass of `wozka watch`. It
-// starts runs without waiting for them, at most one per ticket, and as many as `parallel` allows.
+// starts runs without waiting for them, at most one per ticket, and as many as `parallel` allows. While the budget holds
+// runs (docs/usage.md) it starts none, and does all else.
 
 export interface DispatchOptions extends TriageOptions {
   /** A line on standard output: a run started or ended. */
@@ -100,6 +105,8 @@ export class Dispatcher {
   private readonly said = new Set<string>();
   /** The tickets whose active run was asked to end because the ticket closed. */
   private readonly cancelled = new Set<string>();
+  /** The hold that was said last, by what it is for and until when. Undefined while runs start. */
+  private held: string | undefined;
   private stopping = false;
   private who: ReadonlyMap<string, Who> | undefined;
   /** Whether a pull request ticket's head commit changes only a spec, so that the clone fetches it once: decidePull. */
@@ -118,10 +125,10 @@ export class Dispatcher {
   async pass(who?: ReadonlyMap<string, Who>): Promise<void> {
     if (who !== undefined) this.who = who;
     if (this.stopping) return;
-    const { layout } = this.options;
-    let parallel: number;
+    const { layout, store } = this.options;
+    let settings: RunSettings;
     try {
-      parallel = readRunSettings(layout.config).parallel;
+      settings = readRunSettings(layout.config);
     } catch (error) {
       this.sayOnce('config', `No run starts: ${(error as Error).message}`);
       return;
@@ -135,6 +142,13 @@ export class Dispatcher {
       }
       if (this.stopping) return;
     }
+    const { parallel, budget } = settings;
+    this.sayHold(holdOf(store, budget));
+    // The admission decides, some time after the launch. Asked here so that nothing is read for a run it would refuse: again
+    // for each ticket, as a run at work can reach a share meanwhile, and with the runs of this pass under the cap.
+    const left = budget.runs - runsToday(store);
+    let launched = 0;
+    const held = () => launched >= left || holdOf(store, budget) !== undefined;
     const others = this.others();
     const runs = () => [...this.running.values()].filter(({ run }) => run).length;
     let tickets: [Ref, RecordedEvent[]][];
@@ -156,11 +170,13 @@ export class Dispatcher {
       let step: Step | undefined;
       try {
         // A triggered pull request ticket: what GitHub says of it and of its CI, read for this pass only. With no run slot
-        // free it waits unread: a decision that a run would use is not read, nor the logs of its CI, only to be dropped.
+        // free, or while the budget holds runs, it waits unread: a decision that a run would use is not read, nor the logs of
+        // its CI, only to be dropped.
         const wants = this.wantsDecision(ticket, events);
-        if (wants && runs() + others >= parallel) continue;
+        if (wants && (runs() + others >= parallel || held())) continue;
         const decided = wants ? await decidePull(this.options, ticket, this.specs, { build: buildCommitOf(events) }) : undefined;
-        // A person's commits on the factory's spec branch, taken or told first: design decision 9 of developer-spec.
+        // A person's commits on the factory's spec branch, taken or told first: design decision 9 of developer-spec. No run,
+        // so also while runs are held: an approval that came before them is told as stale now, and not after the reset.
         const kept = await this.takeSpec(ticket, events);
         if (kept === undefined) continue;
         step = this.stepFor(ticket, kept, decided, await this.unopened(ticket, kept));
@@ -172,15 +188,25 @@ export class Dispatcher {
       }
       if (step === undefined) continue;
       const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again' || step.kind === 'fix' || step.kind === 'build' || step.kind === 'pull' || step.kind === 'developer-spec';
-      if (run && runs() + others >= parallel) continue;
+      if (run && (runs() + others >= parallel || held() || waitsForLimit(store, ticket))) continue;
       // GitHub or Jira gave the event and then no answer for the record: the run would not see what it is started for, and
       // its event would count as answered. A run that is continued has its event from before.
       if (run && step.kind !== 'continue' && events.length > 0 && waitsForRecord(this.options, ticket)) {
         this.sayOnce(`${keyOf(ticket)} record ${events.at(-1)!.id}`, `${lineName(ticket)}: waits. What was written there could not be read to its end yet. Nothing starts for it until a pass has read it.`);
         continue;
       }
+      if (run) launched++;
       this.launch(ticket, step, run);
     }
+  }
+
+  /** Says once for each hold that no run starts, and once that runs start again. */
+  private sayHold(hold: Hold | undefined): void {
+    const held = hold && `${hold.for} ${hold.until}`;
+    if (held === this.held) return;
+    this.held = held;
+    if (hold === undefined) this.options.out('Runs start again.');
+    else this.options.err(`No run starts until ${timeOf(hold.until)}, because of ${HOLD_WORDS[hold.for]} (${HOLD_KEYS[hold.for]}). Runs that are at work go on, and the events wait.`);
   }
 
   /** How many runs are recorded as running for tickets that this dispatcher runs nothing for. */
@@ -571,7 +597,7 @@ export class Dispatcher {
     };
     if (step.kind === 'triage') {
       const triaged = await triage(this.options, step.event, { covers: step.covers, continues: step.continues, admitted });
-      const line = triagedLine(triaged);
+      const line = triagedLine(this.options.store, triaged);
       if (line !== undefined) out(`${at}: ${line}`);
       if (triaged.result === 'failed') err(`${at}: triage failed. ${triaged.reason}`);
       return;
@@ -602,12 +628,21 @@ export class Dispatcher {
     // In a project that requires tickets, before anything of the run is admitted: without an issue the event stays new.
     if (!(await this.ensureTicket(ticket, workflow, step, forRun, at))) return;
     const wish = forRun !== undefined ? pullWish(repoOf(store, ticket), title, forRun.pull, { continuing: step.kind === 'continue' }) : this.developerWish(ticket, title, step) ?? { repo: repoOf(store, ticket), title };
+    // Cut off before, whatever ended it: not the first run after a triage, which is of the triage's event too.
+    const cutOff = step.kind === 'continue' && step.run.workflow !== TRIAGE_WORKFLOW;
+    // Read before the run is admitted: a mistake that comes into the file later does not fail it.
+    const author = cutOff && (workflow === REVIEW_FIX_WORKFLOW || workflow === PR_FIX_WORKFLOW) ? authorIn(layout.config) : undefined;
     const start = await this.options.engine.start({
       ...which, workflow, admitted, wish,
       // What the run's agents read: the ticket as last vouched. A throw fails the run before Archon starts.
       prepare: async worktree => {
-        if (fixing) prepareReviewFix({ store, layout }, ticket, worktree.folder, workflow, started);
-        else prepareWork({ store, layout }, ticket, worktree.folder, workflow);
+        // Fix runs begin with `update`, which refuses changes that have no commit: the run would fail before an agent can go
+        // on with them. Checked as every commit is. Without an author, `update` says so.
+        if (author !== undefined) await commitWork(this.options, ticket, { author, message: CUT_OFF_MESSAGE });
+        if (fixing) prepareReviewFix({ store, layout }, ticket, worktree.folder, workflow, started, { continuing: cutOff });
+        else prepareWork({ store, layout }, ticket, worktree.folder, workflow, { continuing: cutOff });
+        // What the earlier run committed: the git in the sandbox does not have it. A step `update` writes it again.
+        if (cutOff && forRun === undefined) await writeChange(this.options, { ...worktree, repo: repoOf(store, ticket) });
         // A pull request ticket: its CI, and for a check its change: docs/pull-requests.md. Commits that following its
         // branch dropped were of an earlier run that never pushed them.
         if (forRun !== undefined) {
@@ -622,7 +657,7 @@ export class Dispatcher {
         if (workflow === STORY_BUILD_WORKFLOW && eventId !== null) await this.tellStart(ticket, eventId);
       },
     });
-    const line = endedLine(workflow, start);
+    const line = endedLine(store, workflow, start);
     if (line !== undefined) out(`${at}: ${line}`);
     if (!start.started) return;
     const { run } = start;
@@ -845,6 +880,12 @@ function waitingOf(store: Store, ticket: Ref): { run: RunRecord; workflow: strin
   return waiting !== undefined && droppedDuring(store, ticket, waiting.run) ? undefined : waiting;
 }
 
+/** Whether the ticket's run waits for a limit of its own that is still ahead. Then no other run of the ticket starts either: it would meet the same limit. */
+function waitsForLimit(store: Store, ticket: Ref): boolean {
+  const until = waitingOf(store, ticket)?.run.waitsUntil;
+  return typeof until === 'string' && hasOwnWait(store, until);
+}
+
 /** The commits that following a pull request's branch dropped, in words: by their short ids, newest first. */
 function droppedLine(commits: readonly string[]): string {
   const ids = commits.slice(0, 10).map(commit => commit.slice(0, 12)).join(', ');
@@ -1007,16 +1048,32 @@ function closedLine(step: { kind: 'end'; events: RecordedEvent[]; pull?: boolean
 }
 
 /** The end of a triage, in words. Never a text of the ticket or of an agent. */
-function triagedLine(triaged: Triaged): string | undefined {
+function triagedLine(store: Store, triaged: Triaged): string | undefined {
   if (triaged.result === 'routed') return `triage ended: ${triaged.workflow} chosen, by ${triaged.by}`;
   if (triaged.result === 'questions') return 'triage ended: questions posted';
   if (triaged.result === 'failed') return 'triage failed';
   if (triaged.result === 'not-approved') return 'triage refused: the repo has files you have not approved';
-  return endedLine(TRIAGE_WORKFLOW, triaged.start);
+  return endedLine(store, TRIAGE_WORKFLOW, triaged.start);
 }
 
-function endedLine(workflow: string, start: StartResult): string | undefined {
+function endedLine(store: Store, workflow: string, start: StartResult): string | undefined {
   if (!start.started) return undefined;
-  const { state, reason } = start.run;
+  const { state, reason, waitsUntil } = start.run;
+  if (reason === 'usage-limit' && waitsUntil !== null) return `${workflow} ended: it waits for ${HOLD_WORDS[waitIsFor(store, waitsUntil)]}, and goes on by itself after ${timeOf(waitsUntil)}`;
   return `${workflow} ended: ${state}${reason === null ? '' : ` (${reason})`}`;
 }
+
+/** Whom commits name. Undefined for a file with a mistake too, for which the engine then refuses the start. */
+function authorIn(config: string): Author | undefined {
+  try {
+    return readRunSettings(config).author;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The commit of what an agent had changed when its run was cut off. */
+const CUT_OFF_MESSAGE = 'Keep what a run changed before it was cut off';
+
+/** A time as `wozka status` prints it. */
+const timeOf = (at: string): string => `${at.slice(0, 10)} ${at.slice(11, 16)} UTC`;

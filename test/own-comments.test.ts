@@ -10,7 +10,7 @@ import { newMemory, readRepo, type RepoReader } from '../src/poller/read.ts';
 import { admitRun } from '../src/state/admission.ts';
 import { announceComment, confirmComment, isOwnComment } from '../src/state/comments.ts';
 import { eventsOf, recordEvent } from '../src/state/events.ts';
-import { DEFAULT_LIMITS } from '../src/config/machine.ts';
+import { DEFAULT_BUDGET, DEFAULT_LIMITS } from '../src/config/machine.ts';
 import { recordThread } from '../src/state/threads.ts';
 import { TOKEN } from './stand-in-github.ts';
 import { ticketAtGitHub, type TicketAtGitHub } from './ticket-at-github.ts';
@@ -18,7 +18,7 @@ import { AUTHOR } from './git-repos.ts';
 import { REPO, TICKET } from './ticket-factory.ts';
 
 /** What a run admitted here would be. */
-const RUN = { workflow: 'bugfix', parallel: 5 };
+const RUN = { workflow: 'bugfix', parallel: 5, budget: DEFAULT_BUDGET };
 
 setDefaultTimeout(90_000);
 

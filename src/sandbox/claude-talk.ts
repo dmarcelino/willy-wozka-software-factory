@@ -76,8 +76,19 @@ export function continued(args: readonly string[]): string | undefined {
 
 type Message = Record<string, unknown>;
 
+/** The limit at which Claude Code ended a step, or began to use paid extra usage. Both are as it said them: a program in a sandbox can say anything. */
+export interface MetLimit {
+  /** Such as `five_hour`, `seven_day` or `seven_day_opus`. Undefined when none of the plan was named, as when requests are throttled. */
+  type: string | undefined;
+  /** An ISO time. */
+  resetsAt: string | undefined;
+}
+
 /** Looks at every message between Archon and a Claude Code in a sandbox. */
 export class Talk {
+  /** `stopsAtLimit`: whether the step ends at a limit of the plan. Otherwise Archon gets what is said about one, as anything else. */
+  constructor(private readonly stopsAtLimit = false) {}
+
   private readonly asked = new Set<string>();
   /** Claude Code is in the middle of its work. */
   busy = false;
@@ -90,6 +101,12 @@ export class Talk {
   idle: string | undefined;
   /** Archon would end the step here. */
   finished = false;
+  /** Set once the step met a limit. From then on, nothing more is passed on. */
+  limit: MetLimit | undefined;
+  /** What Claude Code last said of a limit that refused a request. */
+  private refused: MetLimit | undefined;
+  /** What it said about a limit, kept until it is known whether the step ends at it. */
+  private kept: string[] = [];
   /** What Archon knows of the work in the background. It ends no step before that is done. */
   private readonly tasks = { live: new Set<unknown>(), seen: new Set<unknown>(), hidden: new Set<unknown>() };
 
@@ -111,10 +128,10 @@ export class Talk {
     return { on: JSON.stringify({ ...message, request: { ...request, mode: MODE } }) };
   }
 
-  /** What Archon gets for a line from the sandbox. Undefined when it gets nothing. */
+  /** What Archon gets for a line from the sandbox, which can be several lines. Undefined when it gets nothing. */
   fromSandbox(line: string): string | undefined {
     const message = parsed(line);
-    if (message === undefined) return undefined;
+    if (message === undefined || this.limit !== undefined) return undefined;
     if (message.type === 'control_response') {
       // Only an answer to what was asked there, and only one.
       const { request_id } = (message.response ?? {}) as Message;
@@ -128,6 +145,7 @@ export class Talk {
     }
     // Written again, so that Archon cannot read another message in it than was looked at here: it also ends lines at these two.
     const written = JSON.stringify(message).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029');
+    if (message.type === 'rate_limit_event' || message.type === 'assistant' || message.type === 'result') return this.unlessAtLimit(message, written);
     if (message.type !== 'system') return written;
     this.follow(message);
     if (message.subtype !== 'session_state_changed') return written;
@@ -139,6 +157,49 @@ export class Talk {
     this.idle = written;
     this.finished ||= this.reported && this.tasks.live.size === 0 && this.tasks.seen.size === 0;
     return undefined;
+  }
+
+  /**
+   * Keeps from Archon what says that a limit was reached, which it would answer with waiting or trying again. When the work
+   * goes on after all, Archon gets it with the next message.
+   */
+  private unlessAtLimit(message: Message, written: string): string | undefined {
+    if (!this.stopsAtLimit) return written;
+    if (message.type === 'rate_limit_event') {
+      const info = (typeof message.rate_limit_info === 'object' && message.rate_limit_info !== null ? message.rate_limit_info : {}) as Message;
+      const met = { type: typeof info.rateLimitType === 'string' ? info.rateLimitType : undefined, resetsAt: secondsToIso(info.resetsAt) };
+      if (info.isUsingOverage === true || info.overageInUse === true) {
+        this.limit = met;
+        return undefined;
+      }
+      if (info.status !== 'rejected') return written;
+      this.refused = met;
+      this.kept.push(written);
+      return undefined;
+    }
+    // A subagent's: it says nothing of whether the agent itself goes on, and can come between the agent's error and the result.
+    const isMain = typeof message.parent_tool_use_id !== 'string';
+    if (message.type === 'assistant' && message.error === 'rate_limit') {
+      this.kept.push(written);
+      if (isMain) this.throttled = true;
+      return undefined;
+    }
+    if (!isMain) return written;
+    if (message.type === 'result' && message.is_error === true && this.throttled) {
+      this.limit = this.refused ?? { type: undefined, resetsAt: undefined };
+      return undefined;
+    }
+    this.throttled = false;
+    this.refused = undefined;
+    return [...this.kept.splice(0), written].join('\n');
+  }
+
+  /** The last message of the agent says that a request was refused for a limit. */
+  private throttled = false;
+
+  /** What was kept, for a step that ended without a result. */
+  rest(): string[] {
+    return this.limit === undefined ? this.kept.splice(0) : [];
   }
 
   /** There was a result since Claude Code last began to work. */
@@ -160,6 +221,12 @@ export class Talk {
     if (subtype === 'task_progress' && !hidden.has(id)) seen.add(id);
     if (subtype === 'task_notification') seen.delete(id);
   }
+}
+
+/** Unix seconds as an ISO time, or undefined for anything else. */
+function secondsToIso(value: unknown): string | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 8.64e12) return undefined;
+  return new Date(value * 1000).toISOString();
 }
 
 function parsed(line: string): Message | undefined {

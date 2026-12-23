@@ -4,24 +4,29 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ArchonEngine } from '../src/engine/archon-engine.ts';
 import { GitHub } from '../src/github/api.ts';
 import { layoutOf } from '../src/layout.ts';
 import { newMemory, readRepo, type RepoReader } from '../src/poller/read.ts';
 import { readRecord } from '../src/poller/thread.ts';
-import { endRun, type Outcome, type Reason, recordRunIn, routeIn, runOf } from '../src/state/runs.ts';
+import { prepareReviewFix, REVIEW_FILE } from '../src/review/input.ts';
+import { endRun, latestRun, type Outcome, type Reason, recordRunIn, routeIn, runOf } from '../src/state/runs.ts';
 import { count, pauseOf } from '../src/state/breaker.ts';
 import { DEFAULT_LIMITS } from '../src/config/machine.ts';
 import { isWorkFailedTold, tellWorkFailed, WORK_FAILED_COMMENT } from '../src/work/notices.ts';
 import { NOT_APPROVED_COMMENT } from '../src/triage/notices.ts';
 import { openStore } from '../src/state/store.ts';
 import { findTicket, moveTicket, recordTicket, type Ref } from '../src/state/tickets.ts';
+import { findWorktree } from '../src/state/worktrees.ts';
 import { commitWork, moveStatus, openPullRequest, postVerdict, pushWork } from '../src/host-steps/host-steps.ts';
 import { recordPullIn } from '../src/pull/records.ts';
+import { dispatchAt } from './dispatch-at.ts';
 import { AUTHOR, newUpstream } from './git-repos.ts';
 import { Git } from '../src/git.ts';
 import { ticketAtGitHub } from './ticket-at-github.ts';
-import { TICKET } from './ticket-factory.ts';
-import { CHANGE_FILE, clearInput, prepareWork, TICKET_FILE, type WorkInput, workInput, writeInputFile } from '../src/work/input.ts';
+import { TICKET, writeFiles } from './ticket-factory.ts';
+import { until } from './triage-at.ts';
+import { CHANGE_FILE, clearInput, CONTINUED_FILE, prepareWork, TICKET_FILE, type WorkInput, workInput, writeInputFile } from '../src/work/input.ts';
 import { beginSpecIn, closeSpecIn, recordDeveloperSpecIn, recordSpecPullIn, recordSpecPushIn } from '../src/spec/records.ts';
 import { prepareSpec, readsSpec, SPEC_FILE, type SpecInput } from '../src/spec/input.ts';
 import { tempDir } from './helpers.ts';
@@ -131,6 +136,72 @@ describe('the agent reads the vouched ticket', () => {
     const at = await place();
     recordTicket(at.store, at.ticket);
     expect(() => at.prepare()).toThrow('has no vouched record');
+  });
+});
+
+describe('the agent of a continued run is told so', () => {
+  const inputs = (folder: string) => readdirSync(join(folder, '.wozka/in')).sort();
+
+  test('only then, with the workflow, and gone at the next run', async () => {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    at.prepare('story-build');
+    expect(inputs(at.folder)).toEqual([TICKET_FILE]);
+    prepareWork(at, at.ticket, at.folder, 'story-build', { continuing: true });
+    expect(inputs(at.folder)).toEqual([CONTINUED_FILE, TICKET_FILE]);
+    expect(JSON.parse(readFileSync(join(at.folder, '.wozka/in', CONTINUED_FILE), 'utf8'))).toEqual({ workflow: 'story-build' });
+    at.prepare('story-build');
+    expect(inputs(at.folder)).toEqual([TICKET_FILE]);
+  });
+
+  test('a fix run and a spec from the terminal too', async () => {
+    const at = await place();
+    at.gitHub.act.label(at.issue.number, 'wozka', 'ana');
+    await at.pass();
+    prepareReviewFix(at, at.ticket, at.folder, 'review-fix', [], { continuing: true });
+    expect(inputs(at.folder)).toEqual([CONTINUED_FILE, REVIEW_FILE, TICKET_FILE]);
+    prepareReviewFix(at, at.ticket, at.folder, 'review-fix', []);
+    expect(inputs(at.folder)).toEqual([REVIEW_FILE, TICKET_FILE]);
+    const terminal: Ref = { tracker: REPO, key: 'spec-export-orders' };
+    recordTicket(at.store, terminal);
+    prepareWork(at, terminal, at.folder, 'story-build', { continuing: true });
+    expect(inputs(at.folder)).toEqual([CONTINUED_FILE]);
+    prepareWork(at, terminal, at.folder, 'story-build');
+    expect(inputs(at.folder)).toEqual([]);
+  });
+
+  test('from wozka watch: not in the first run after a triage; in the one that goes on after a stop, with what was committed; not in the next', async () => {
+    const at = await dispatchAt();
+    at.answerWith('bugfix');
+    const { number, ref } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.pass();
+    // Each run keeps its input among the marks. The first waits there until it is stopped.
+    at.step('bugfix', `n=$(ls "${at.mark('')}" | grep -c '^in-'); cp -R .wozka/in "${at.mark('in')}-$n"; [ $n -gt 0 ] || { touch "${at.mark('waiting')}"; while :; do sleep 0.1; done; }`);
+    await at.start();
+    await until(() => existsSync(at.mark('waiting')));
+    const { folder: name } = findWorktree(at.store, ref)!;
+    const folder = join(at.layout.worktrees, name);
+    await at.dispatcher.stop();
+    expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'bugfix', state: 'cancelled', reason: 'stopped' });
+    // What it had committed.
+    writeFiles(folder, { 'src/cart.ts': 'fixed\n', '.wozka/out/commit.md': 'Fix the total' });
+    await commitWork(at.options, ref, { author: AUTHOR, text: '.wozka/out/commit.md' });
+    const engine = new ArchonEngine({ ...at.engineOptions, raiseAgain: false });
+    const next = at.dispatcherOf({ ...at.options, engine }, () => engine.stop(), () => engine.cleanUp());
+    await at.pass(next);
+    expect(at.workflows(ref).map(({ workflow, state }) => `${workflow} ${state}`)).toEqual(['triage succeeded', 'bugfix cancelled', 'bugfix succeeded']);
+    expect(readdirSync(`${at.mark('in')}-0`)).toEqual([TICKET_FILE]);
+    expect(readdirSync(`${at.mark('in')}-1`).sort()).toEqual([CHANGE_FILE, CONTINUED_FILE, TICKET_FILE]);
+    expect(JSON.parse(readFileSync(`${at.mark('in')}-1/${CONTINUED_FILE}`, 'utf8'))).toEqual({ workflow: 'bugfix' });
+    expect(readFileSync(`${at.mark('in')}-1/${CHANGE_FILE}`, 'utf8')).toContain('+fixed');
+    // A run that a comment starts again after a failure is not continued.
+    endRun(at.store, at.store.transaction(db => recordRunIn(db, ref, null, 'bugfix')), 'failed');
+    at.gitHub.act.comment(number, 'Try again', 'ana');
+    await at.pass(next);
+    expect(at.workflows(ref).at(-1)).toEqual({ workflow: 'bugfix', state: 'succeeded' });
+    expect(readdirSync(`${at.mark('in')}-2`)).toEqual([TICKET_FILE]);
   });
 });
 

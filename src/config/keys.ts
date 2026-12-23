@@ -39,6 +39,10 @@ export const SETTINGS: readonly Setting[] = [
   top('limits.comments.hour', 'number', 'use'),
   top('limits.comments.day', 'number', 'use'),
   top('parallel', 'number', 'use'),
+  // They leave room in the plan for the developer's own work.
+  top('budget.five_hour', 'number', 'use'),
+  top('budget.weekly', 'number', 'use'),
+  top('budget.runs', 'number', 'use'),
   // Both are needed at once.
   top('author', 'yaml', 'use'),
   top('author.name', 'text', 'use'),

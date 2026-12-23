@@ -4,6 +4,9 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from '
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { claudeProgram } from '../src/layout.ts';
+import { askPlanUse } from '../src/sandbox/plan-usage.ts';
+import { SbxDriver } from '../src/sandbox/sbx-driver.ts';
+import { runSbx } from '../src/sbx.ts';
 import { openStore } from '../src/state/store.ts';
 import { usageOf } from '../src/state/usage.ts';
 import { findTicket } from '../src/state/tickets.ts';
@@ -52,6 +55,27 @@ describe('without a model', () => {
     expect(code).toBe(0);
     expect(stdout).not.toContain('ran-on-the-host');
     expect(existsSync(mark)).toBe(false);
+  });
+
+  // Says what is missing, and never a figure: they are those of the account that sbx is signed in with.
+  test('the figures of the plan come back with their resets, and Claude Code keeps none for the next time', async () => {
+    const driver = new SbxDriver({ program: sbx });
+    const name = at.name()!;
+    const { stdout: secrets } = await runSbx(sbx, ['secret', 'ls']);
+    const isSubscription = /\banthropic\b.*oauth/.test(secrets);
+    const isRead = (limit?: { used: unknown; resetsAt: unknown }) =>
+      typeof limit?.used === 'number' && limit.used >= 0 && limit.used <= 100 && typeof limit.resetsAt === 'string' && Date.parse(limit.resetsAt) > Date.now();
+    try {
+      for (const time of ['first', 'second']) {
+        const claimed = await askPlanUse({ driver, env: {} }, name);
+        // An API key has no plan.
+        expect({ time, five_hour: isRead(claimed?.five_hour), weekly: isRead(claimed?.weekly) }).toEqual({ time, five_hour: isSubscription, weekly: isSubscription });
+        const { stdout: kept } = await driver.exec(name, ['/usr/bin/python3', '-I', '-c', "import json, os; print('cachedUsageUtilization' in json.load(open(os.path.expanduser('~/.claude.json'))))"], { timeoutMs: 30_000 });
+        expect(kept.trim()).toBe('False');
+      }
+    } finally {
+      await driver.stop(name);
+    }
   });
 });
 

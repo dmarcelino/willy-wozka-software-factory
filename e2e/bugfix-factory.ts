@@ -40,7 +40,7 @@ export async function bugfixFactory(stops: (() => Promise<void>)[], files: Recor
   const { at, gitHub } = made;
   const { layout, store } = at;
   const app = id === undefined ? undefined : gitHub.app({ id });
-  await installAgents(layout, at.sbx.program);
+  const agents = await installAgents(layout, at.sbx.program);
   writeFiles(layout.commands, { 'triage.md': TRIAGE, 'bugfix.md': FIX(), 'review-change.md': REVIEW });
   writeFileSync(layout.config, `projects:\n  - repo: ${REPO}\ntrigger: { mode: label }\nauthor: { name: Ana Lima, email: ana@acme.example }\n${id === undefined ? '' : `apps: { acme: { id: ${id}, spec_pull_requests: true } }\n`}`, { mode: 0o600 });
   // The release has no way to be pointed at another server than GitHub: its host steps get a `wozka` that knows the stand-in.
@@ -78,6 +78,8 @@ export async function bugfixFactory(stops: (() => Promise<void>)[], files: Recor
   return {
     ...made, layout, store, out, err, dispatcher, start, routed, worktreeOf,
     marks: tempDir(),
+    /** Archon as the engine starts it, to read its runs. */
+    archon: agents.archon,
     /** The app, and its private key as the factory reads it. */
     app: app && { ...app, key: key! },
     /** A pass of the poller, then of the dispatcher, and waits until what it started has ended. */

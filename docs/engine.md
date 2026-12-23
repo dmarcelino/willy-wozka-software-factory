@@ -38,6 +38,7 @@ What a caller does with each answer:
 | `own` | Set aside now: a comment of the factory's own caused it | Nothing |
 | `paused` | Still new | The ticket waits for the developer. `notice` says why its notice was not posted, when it was not |
 | `full` | Still new | Try again later: as many runs as `parallel` are active on the machine |
+| `held` | Still new | Try again after `hold.until`: the [budget](usage.md) holds all runs, or the run to continue waits for a limit. `hold.for` says which |
 | `EngineRefused` | Still new, nothing counted | Show the message. `check` says which check refused: `event`, `stopping`, `config`, `update`, `active`, `token` (also for the GitHub App that posts) or `workflow` |
 
 Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paused ticket is told", "checks before the admission", "the parallel limit".
@@ -45,14 +46,14 @@ Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paus
 ## The order of a start
 
 1. Read the event. A start is always for a recorded event, which gives the ticket. Refuse when the process is stopping after a signal.
-2. Read `parallel` and `author` from `~/.wozka/config.yaml`, at each start: a change counts from the next run ([configuration.md](configuration.md)).
+2. Read `parallel`, `budget` and `author` from `~/.wozka/config.yaml`, at each start: a change counts from the next run ([configuration.md](configuration.md)).
 3. End the runs left behind by a process that was killed (see [After a crash](#after-a-crash)).
 4. Refuse during an update: its journal, or Archon's hold.
 5. Refuse when a run of the ticket is active, for work or a triage.
 6. Check the GitHub token of each repo of the ticket. Where the configuration names [a GitHub App](github-app.md) for the owner of a repo that the run may change, look the app up there too: its key, whether it is installed on that repo and not suspended, and its rights. When it cannot be used, the start is refused as `token`, with what to do (`test/engine.test.ts`, "the app of the owner"; for a submodule `test/superproject-start.test.ts`, "the app of the owner").
 7. Write the folder of the run and check the workflow (see [The workflows of a run](#the-workflows-of-a-run)).
-8. Take the ticket's lock, refuse when an update began or a signal came meanwhile, and admit the run. The admission checks the event, the pause and `parallel`, and records the run, all in one transaction of the [state](state.md).
-9. Open the ticket's sandbox and worktree, call the request's `prepare` when it has one ([below](#what-a-run-for-work-is-given)), and run Archon in the foreground: `workflow run <name> --cwd <worktree> --no-worktree --workflow-source <folder of the run>`. A triage opens its triage sandbox in their place, and adds `--folder`: its copy has no `.git`, and Archon runs in a folder that is no git repository only as a project of the kind `folder`. [A triage start](#a-triage-start).
+8. Take the ticket's lock, refuse when an update began or a signal came meanwhile, and admit the run. The admission checks the event, the pause, the budget and `parallel`, and records the run, all in one transaction of the [state](state.md).
+9. Open the ticket's sandbox and worktree, call the request's `prepare` when it has one ([below](#what-a-run-for-work-is-given)), and run Archon in the foreground: `workflow run <name> --cwd <worktree> --no-worktree --workflow-source <folder of the run> --config <a file there>`. A triage opens its triage sandbox in their place, and adds `--folder`: its copy has no `.git`, and Archon runs in a folder that is no git repository only as a project of the kind `folder`. [A triage start](#a-triage-start).
 10. Check the worktree after the run, record the outcome while the lock is still held, and remove the folder of the run.
 
 Steps 1 to 7 refuse with an `EngineRefused`, and nothing is counted. From step 8 on, every start has a record.
@@ -98,6 +99,7 @@ Tests: `test/engine.test.ts`, "a triage start".
 | `refused` | `not-approved` | The repo holds content that can start programs on your Mac and that you did not approve ([sandboxes.md](sandboxes.md#what-a-repo-may-do-on-your-mac)) |
 | `refused` | `update` | An update began between the admission and Archon |
 | `interrupted` | `time-limit` | The run took longer than its time limit, 4 hours |
+| `interrupted` | `usage-limit` | A step met a limit of the Claude plan or the budget ([usage.md](usage.md)). The record says until when the run waits, as `waitsUntil`, and `wozka watch` continues it after that |
 | `interrupted` | `left-behind` | The process that held the run was killed, and a later start or cancel ended it |
 
 A run ends once: a second end does not change it. Archon keeps its own record of each run, which `archon workflow get <id>` shows. Archon's id of a run is in its record as `engineId`. Tests: "the status of a ticket's runs", "a time limit per run".
@@ -109,6 +111,9 @@ A run belongs to the process that started it: Archon runs in the foreground, as 
 - **`cancel`** asks the holder, through the state, to end the run. The holder sends SIGINT to Archon's group, and SIGKILL when it has not ended a minute later. Archon then ends its steps and records the run as `failed` with the signal as its reason to stop: Archon has no other way to end a run in the foreground. No further step runs, the sandbox is stopped and the `.git` file is checked, as after every run.
 - **SIGINT, SIGTERM or SIGHUP** to the holder, for example Ctrl-C: it ends its runs the same way, records them as `cancelled` with `stopped`, and then ends with the same signal. An owner that ends on the signal itself, such as `wozka watch`, passes `raiseAgain: false`: the engine then leaves the process running once its last run is recorded ("with raiseAgain false, the owner ends on the signal").
 - **The time limit** ends a run the same way, and records it as `interrupted` with `time-limit`.
+- **A limit of the Claude plan** ends a run the same way. The agent step records until when the run waits, and the holder sees that at its next look, within about 2 seconds. A cancel, a stop or the time limit that came first keeps its own outcome. No run of Archon's is left waiting: a waiting run is a row in the [state](state.md), and holds no process, sandbox or place. `test/engine-limit.test.ts`, "a run that met a limit of the plan".
+
+By default Archon itself sleeps within a run until a limit of the plan resets. Each run is given a file, `run-config.yaml` in its folder, that switches this off (`--config`). So when Claude Code says a limit in a way that the agent step does not know, the run fails in place of sleeping ("every run is given the file that switches off Archon's own waiting for a limit", and with the real Archon `e2e/usage-limit.test.ts`).
 
 Tests: "cancelling a run", "a run ends with the factory", and in `e2e/engine.test.ts` "one run, end to end".
 

@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DEFAULT_LIMITS, readLimits } from '../src/config/machine.ts';
+import { DEFAULT_BUDGET, DEFAULT_LIMITS, readLimits } from '../src/config/machine.ts';
 import { commentFingerprint, GitHub } from '../src/github/api.ts';
 import { commitWork, noticePause, noticeText, openPullRequest, postComment, postReplies, pushWork } from '../src/host-steps/host-steps.ts';
 import { AUTHOR } from './git-repos.ts';
@@ -21,7 +21,7 @@ import { ticketAtGitHub } from './ticket-at-github.ts';
 import { OTHER, REPO, TICKET, writeFiles } from './ticket-factory.ts';
 
 /** What a run admitted here would be. */
-const RUN = { workflow: 'bugfix', parallel: 5 };
+const RUN = { workflow: 'bugfix', parallel: 5, budget: DEFAULT_BUDGET };
 
 setDefaultTimeout(120_000);
 

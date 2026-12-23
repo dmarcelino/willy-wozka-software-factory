@@ -169,6 +169,61 @@ describe('the instructions of WOZKA.md', () => {
   });
 });
 
+describe('a run that goes on after one that was cut off', () => {
+  const flat = (name: string) => command(name).replace(/\s+/g, ' ');
+  const WORKERS = Object.keys(BUILT_IN.commands).map(name => name.replace(/\.md$/, '')).filter(name => name !== 'triage');
+
+  test.each(WORKERS)('%s: to look at what an earlier run left in the worktree and its commits, and to go on from there', name => {
+    const text = flat(name);
+    expect(text).toContain('When `.wozka/in/continued.json` is there, an earlier run of this workflow was cut off');
+    expect(text).toContain('Look at what it left before you start, and go on from there');
+    expect(text).toContain('The status and the diff of git show what it left without a commit');
+    expect(text).toContain('`.wozka/in/change.diff` holds what is committed on this branch and not on the base branch');
+    expect(text).toContain('Keep what is right, correct what is not, and do what is missing');
+    expect(command(name).indexOf('## When an earlier run was cut off')).toBeLessThan(command(name).search(/## (What you do|The review)\n/));
+  });
+
+  test('those whose step is followed by a commit with their message always write it, because without it that commit fails', () => {
+    const always = WORKERS.filter(name => flat(name).includes('Then always write `.wozka/out/commit.md`, also when you change nothing'));
+    const committed = Object.keys(BUILT_IN.workflows).flatMap(file => {
+      const nodes = steps(file.replace(/\.yaml$/, ''));
+      return nodes.filter((_, index) => nodes[index + 1]?.bash?.includes('host-step commit --text')).map(node => node.command!);
+    });
+    expect(always.sort()).toEqual([...new Set(committed)].sort());
+  });
+
+  test('triage is told nothing of it', () => {
+    expect(command('triage')).not.toContain('continued.json');
+  });
+
+  test('story-propose: a change that an earlier run made is finished under its name, and no second one is made', () => {
+    const text = flat('story-propose');
+    expect(text).toContain('When an earlier run was cut off, it may have made the ticket\'s OpenSpec change');
+    expect(text).toContain('Then finish that one under the name it has, and make no second one');
+    expect(command('story-propose').indexOf('## A change that is there already')).toBeLessThan(command('story-propose').indexOf('## What you do'));
+  });
+
+  test('story-apply: a change that was archived is not validated and not built again, and what it left gets its commit', () => {
+    const raw = command('story-apply');
+    const text = flat('story-apply');
+    expect(raw.indexOf('## Built and archived already')).toBeGreaterThan(-1);
+    expect(raw.indexOf('## Built and archived already')).toBeLessThan(raw.indexOf('## Validate first'));
+    expect(text).toContain('When it is no longer in its folder, and `openspec/changes/archive/` has one with its name after a date');
+    expect(text).toContain('Then do not validate it, build nothing and change nothing. Only write `.wozka/out/commit.md`');
+    expect(text).toContain('When the status of git shows the one in the archive as new, delete that one');
+  });
+
+  test('story-review: the build is checked against the archived change, which is not archived again', () => {
+    const raw = command('story-review');
+    const text = flat('story-review');
+    expect(raw.indexOf('## A conflict first')).toBeLessThan(raw.indexOf('## Archived already'));
+    expect(raw.indexOf('## Archived already')).toBeLessThan(raw.indexOf('## The review'));
+    expect(text).toContain('review the build against them, as below. Do not validate the change, and do not archive it again');
+    expect(text).toContain('always write `.wozka/out/pull-request.md`');
+    expect(text).toContain('Leave this out when it is archived already');
+  });
+});
+
 describe('a story', () => {
   const STORY = ['openspec-setup', 'story-propose', 'spec-fix', 'story-apply', 'story-review'];
   const short = (node: { bash?: string; command?: string }) => node.bash?.replace(/^"\$WOZKA_BIN\/wozka" host-step /, '') ?? node.command;

@@ -113,8 +113,18 @@ Every run for work first gets the ticket in `.wozka/in/ticket.json` of its workt
 
 A run that the watcher stopped is continued once at its next start, for the same event. So is a run of a process that was killed: a pass that finds runs recorded as running that no process holds ends them as left behind first, so they hold no place, and then continues them (`test/dispatch-events.test.ts`, "a run left behind by a killed process").
 
+**While the budget holds runs, none starts.** The [usage budget](usage.md) holds runs for every ticket from a share of a limit of the Claude plan on, and at its cap on runs in 24 hours. Each pass looks whether it does, with the budget as it is configured then. Meanwhile:
+
+- the events that call for a run stay new, and nothing is posted about it on a ticket. A pull request with the trigger waits unread: its CI is not asked for on GitHub. So its other rows wait too, such as the comment on what a developer's spec is missing;
+- what needs no run goes on: ends, start overs, events that are done, and notices. The commits that a person added on a spec branch are still taken, or the spec pull request is told why not, so that an approval that came too early is answered now and not after the reset;
+- a run that is at work goes on, up to the limit itself.
+
+At the first pass after the hold the oldest tickets start, as many as `parallel` allows. The tests are in `test/dispatch-usage.test.ts`, "while the budget holds runs".
+
+**A run that met a limit goes on by itself.** It ends as interrupted, and its ticket is told nothing. The first pass after its wait at which nothing holds runs continues it once, for the same event, also when `wozka watch` was not running at the reset. Until then no run starts for that ticket, also not for a new comment. A wait for a limit that is not the whole plan's holds that ticket only. A merge or a close meanwhile ends the ticket as usual, and nothing is continued; where several pull requests are open, a merge of one waits for the run, as in the table above (`test/dispatch-usage.test.ts`, "a run that met a limit goes on by itself").
+
 - **One run per ticket, oldest ticket first.** At most `parallel` runs at a time, counted with those of other processes ([configuration.md](configuration.md)). A ticket that does not fit waits for a later pass; its events stay new.
-- **What waits is not said again.** A run that finds the machine full or its ticket paused starts at a later pass, with no second comment.
+- **What waits is not said again.** A run that finds the machine full, its ticket paused or runs held starts at a later pass, with no second comment.
 - **A refusal is said once.** When the engine refuses a start before the admission, for a token, the configuration or an update, standard error names the ticket and the message once, and the start is tried again at each pass (`test/dispatch-events.test.ts`, "a token that is refused").
 - **A pull request is decided by its CI.** A pull request with the trigger is not triaged. Before the rows, the dispatcher reads it and its CI, for that pass only. Once a run of it is admitted, a refusal is said again, as for any ticket.
 
@@ -128,6 +138,9 @@ Lines for runs, without a text of the ticket or of an agent:
 | out | `github.com/acme/webshop #12: triage ended: questions posted` |
 | out | `github.com/acme/webshop #12: triage ended: bugfix chosen, by triage` (or `by label`, `by rule`, `by default`) |
 | out | `github.com/acme/webshop #12: bugfix ended: succeeded` (or `failed`, `cancelled (stopped)`) |
+| out | `github.com/acme/webshop #12: bugfix ended: it waits for the five-hour limit of the Claude plan, and goes on by itself after 2026-01-05 15:00 UTC` (or `the weekly limit of the Claude plan`; `a limit of Claude` for one that holds this ticket only) |
+| err | `No run starts until 2026-01-05 15:00 UTC, because of the weekly limit of the Claude plan (budget.weekly). Runs that are at work go on, and the events wait.` (or `the five-hour limit of the Claude plan (budget.five_hour)`, `the cap on runs in 24 hours (budget.runs)`): once for each hold while `wozka watch` runs (`test/watch.test.ts`, "held during a pass") |
+| out | `Runs start again.`: at the first pass after a hold that was said |
 | err | `github.com/acme/webshop #12: triage failed. <the reason>`: the factory's own reason, or the first line of the engine's message |
 | err | `github.com/acme/webshop #12: bugfix failed. <the reason>` (or `interrupted. It reached the time limit.`): the first line of the engine's message |
 | err | `github.com/acme/webshop #12: bugfix refused: files wait for your approval. See it, and approve it, with: wozka approve github.com/acme/webshop` |

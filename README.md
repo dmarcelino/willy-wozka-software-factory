@@ -49,7 +49,7 @@ Actions:
   add <key> <value>     Add one value to a setting that holds a list, such as people
   remove <key> [value]  Remove one value of a list: a person by login, a project by its repo, a rule by its position. Without a value, the whole setting, which then has its default
 
-Settings: interval, trigger.label, trigger.mode, labels.approved, limits.runs.hour, limits.runs.day, limits.comments.hour, limits.comments.day, parallel, author, author.name, author.email, jira.<site>, apps.<owner>, projects.
+Settings: interval, trigger.label, trigger.mode, labels.approved, limits.runs.hour, limits.runs.day, limits.comments.hour, limits.comments.day, parallel, budget.five_hour, budget.weekly, budget.runs, author, author.name, author.email, jira.<site>, apps.<owner>, projects.
 Settings of a project, with --project when there is more than one: repo, repos, submodules, tracker, tracker.jira, tracker.project, people, inform, tickets, tickets.required, tickets.type, tickets.components, tickets.fields.<id>, status.started, status.review, triage.rules, triage.default.
 
 A list or a map is written in YAML, such as "{ repo: github.com/acme/webshop }". Every change is checked first and shown as the difference it makes to config.yaml. Every setting but interval and status protects the factory: a change of it needs a terminal and your answer, and no option skips the question. More: docs/configuration.md.
@@ -108,12 +108,12 @@ Options:
 
 ### `wozka status`
 
-`wozka status` shows what the factory does without opening GitHub or Jira: whether `wozka watch` runs, each open ticket with what it waits for, such as answers, your approval or a review, and what waits for your confirmation. `wozka status 12` shows one ticket with its runs and the tokens it used, also after it has ended. It cannot see what only GitHub or Jira knows, such as whether the CI of a pull request has finished.
+`wozka status` shows what the factory does without opening GitHub or Jira: whether `wozka watch` runs, how much of your Claude plan was used when last read, each open ticket with what it waits for, such as answers, your approval, a review or a limit of the plan, and what waits for your confirmation. `wozka status 12` shows one ticket with its runs and the tokens each used, also after it has ended. It cannot see what only GitHub or Jira knows, such as whether the CI of a pull request has finished.
 
 ```
 See what the factory does, and what it waits for
 
-Without a ticket: whether wozka watch runs, each ticket that has not ended with its latest run and what it waits for, and the requests that wait for you. With one: its runs, its pause, the events that nothing was done for yet, the tokens it used, and its web addresses. It reads this machine only, asks GitHub and Jira nothing, and changes nothing. The title and text of a ticket are not shown.
+Without a ticket: whether wozka watch runs, how much of your Claude plan was used when last read, with the budget and what it holds, each ticket that has not ended with its latest run and what it waits for, and the requests that wait for you. With one: its runs, its pause, the events that nothing was done for yet, the tokens it used, for each run and in total, and its web addresses. It reads this machine only, asks GitHub and Jira nothing, and changes nothing. The title and text of a ticket are not shown.
 
 Usage: wozka status [ticket] [options]
 
@@ -191,17 +191,21 @@ Options:
 
 The factory pauses a ticket when it starts more runs or posts more comments on it than the limits of your machine configuration allow, and says so on the ticket and in `wozka watch`. Only you end the pause, with `wozka resume 12`. Why, and the limits: "The circuit breaker" in [docs/poller.md](docs/poller.md).
 
+The factory also leaves a part of your Claude plan to you, and waits when a limit of the plan is reached: [docs/usage.md](docs/usage.md). `wozka resume --usage` makes the factory forget how much of your Claude plan is used, and look again before the next run uses a model. Use it when a limit was reset early or you moved to a larger plan. It does not end the hold of the cap on runs.
+
 ```
-Let the factory go on with a ticket that it paused
+Let the factory go on with a ticket that it paused, or look again how much of the Claude plan is used
 
 The factory pauses a ticket when it starts more runs or posts more comments on it than the limits allow. Its runs and comments from before no longer count. The events of the ticket that came during the pause wait, and are handled afterwards. More: docs/poller.md.
+With --usage in place of a ticket, the factory forgets what it knows of the use of your Claude plan, and runs that met a limit no longer wait. The next run reads the figures anew. For when a limit was reset early or you moved to a larger plan. It changes neither the budget nor the count of runs. More: docs/usage.md.
 
-Usage: wozka resume <ticket> [options]
+Usage: wozka resume [ticket] [options]
 
 Arguments:
   ticket   Its key, such as 12. When two repos have that one: github.com/acme/webshop/12
 
 Options:
+  --usage      Forget how much of the Claude plan is used. Not together with a ticket
   -h, --help   Show this help
 ```
 

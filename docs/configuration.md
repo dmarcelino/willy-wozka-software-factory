@@ -2,7 +2,7 @@
 
 Your own settings for the factory on this machine are in `config.yaml` in the factory's folder (`~/.wozka` by default). You write it, in an editor or with [`wozka config`](#changing-it-with-wozka-config). `wozka watch` and the runs only read it, and nothing in a repo can change it or add to it. The code that reads it is in `src/config/machine.ts`.
 
-For now it holds what `wozka watch` needs: which repos to watch, the labels, and who besides you can start work; the limits of the circuit breaker; what runs get; and how triage chooses a workflow. Later versions add keys. A key the factory does not know is refused, so a misspelt key never goes unnoticed.
+For now it holds what `wozka watch` needs: which repos to watch, the labels, and who besides you can start work; the limits of the circuit breaker; the budget; what runs get; and how triage chooses a workflow. Later versions add keys. A key the factory does not know is refused, so a misspelt key never goes unnoticed.
 
 ## Example
 
@@ -39,6 +39,10 @@ limits:                   # per ticket, before the factory pauses it
   runs: { hour: 5, day: 20 }
   comments: { hour: 10, day: 40 }
 parallel: 5               # runs at a time on this machine, for all tickets together
+budget:                   # what the factory leaves of your Claude plan
+  five_hour: 80           # percent of the five-hour limit from which no new run starts
+  weekly: 80              # the same for the weekly limit
+  runs: 100               # runs in 24 hours on this machine, for all tickets together
 author:                   # whose name the factory's commits get; without it, nothing is committed
   name: Ana Lima
   email: ana@acme.example
@@ -66,6 +70,8 @@ The keys for tickets in Jira are [below](#keys-for-jira), and [jira.md](jira.md)
 | `limits.runs.hour`, `limits.runs.day` | `5`, `20` | How many runs the factory starts on one ticket within any hour, and within any 24 hours, before it pauses the ticket |
 | `limits.comments.hour`, `limits.comments.day` | `10`, `40` | The same for the comments it posts on one ticket. The notice of a pause does not count |
 | `parallel` | `5` | How many runs may be active at a time on this machine, for all tickets together. A ticket that waits, for example for a review, does not count |
+| `budget.five_hour`, `budget.weekly` | `80`, `80` | From how much use of your Claude plan's five-hour and weekly limit no new run starts, as a percentage from 1 to 100. Your own use counts too. See [the budget](#the-budget) |
+| `budget.runs` | `100` | How many runs the factory starts on this machine within any 24 hours, for all tickets together |
 | `author.name`, `author.email` | none | Whose name the commits of the factory's runs get, as author and as committer. Without it, runs start, and every step that commits fails and names this key |
 | `apps.<owner>.id` | none | The App ID of [your GitHub App](github-app.md) that posts the factory's comments in the repos of this owner, a user or an organization. Its private key is in the keychain, never in this file: `wozka app-key`. Without an entry the comments appear under your account |
 | `apps.<owner>.spec_pull_requests` | `false` | `true`: the app also opens the spec pull requests of stories, so that you can approve them in a review |
@@ -126,13 +132,30 @@ They hold for every ticket on this machine. Raise them for long review rounds; t
 
 The factory reads the limits again each time it counts a run or a comment, so a change counts from the next one, without a restart. Without a `config.yaml` the defaults hold. While the file has a mistake, no comment is posted and no run starts, and the error is the one `wozka watch` gives.
 
+## The budget
+
+The factory works on your own Claude plan. `budget` leaves a part of it to you: once the plan's five-hour or weekly limit is used up to your share, no new run starts until that limit resets. Your own use of the plan counts too. `runs` holds new runs by their number, whatever they use. What is held is not lost: its event waits.
+
+```bash
+wozka config set budget.weekly 50
+wozka config remove budget.weekly
+```
+
+- **It holds new runs only.** Work that is already running can go past the share, up to the limit itself. The factory also knows the use only from when it last read it. For more room, choose a lower share.
+- **The defaults are a guess.** How much of a plan a run uses was not measured yet.
+- **There is no value that switches a share off.** At `100`, runs start until the limit is used up.
+
+The two shares are whole numbers from 1 to 100, so `80` and not `0.8`. `runs` is a whole number from 1. A key you leave out has its default, also when the file has no `budget` at all.
+
+The factory reads the budget again at each start of a run and each agent step, so a change counts from the next one, without a restart. More: [usage.md](usage.md).
+
 ## Your own instructions
 
 What you want to tell the factory's agents in all your repos goes into `~/.wozka/WOZKA.md`, beside `config.yaml`. It is text for agents and no setting: [wozka-md.md](wozka-md.md) (`test/wozka-md.test.ts`, "a developer's personal file counts least").
 
 ## Runs: parallel and author
 
-`parallel` keeps the factory from using more of your Mac and your Claude subscription than you want: a run that would be one too many does not start, and its event waits for the next try. See [engine.md](engine.md).
+`parallel` keeps the factory from using more of your Mac at a time than you want: a run that would be one too many does not start, and its event waits for the next try. See [engine.md](engine.md).
 
 `author` decides whose name and email address the factory's commits carry. There is no default: who the author of the factory's commits should be is still open, so the factory commits nothing until you name one. It can be you, or a name that tells the factory's commits from yours. Commits are not signed.
 
@@ -185,13 +208,13 @@ The rest of the file stays as you wrote it. Only the part that changes is writte
 
 The file is replaced as a whole, so it is never half written. When it changed between the difference and your answer, nothing is written. The content from before is in `config.yaml.previous`.
 
-The command says from when a change counts. `parallel`, `author`, `limits`, `status`, `triage` and `tickets` count from their next use. For the others, start `wozka watch` again.
+The command says from when a change counts. `parallel`, `budget`, `author`, `limits`, `status`, `triage` and `tickets` count from their next use. For the others, start `wozka watch` again.
 
 **The log.** Each change is a line in `config-changes.jsonl` in the factory's folder: when, through which way, the change itself, and the fingerprints of the file before and after. A change made in an editor or by another program is noted at the next `wozka config` or start of `wozka watch`, as made outside the factory's commands. The log holds what you set, so also email addresses. It is a record and no protection: who can change the file can change the log.
 
 ## What is refused
 
-Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice or in two projects, also as a submodule, a list of `submodules` beside `repos` or with the project's own `repo` in it, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds or over a day, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, an `author` without both a name and an email address on one line, a moment under `status` other than `started` and `review`, a status name that is empty, longer than 100 characters or not on one line, a rule without exactly one `when`, or without a `workflow` or a `repo`, a workflow name that is not a plain name (letters, digits, `.`, `_` and `-`), the mode `account` (a dedicated account is not available yet), and an email address in the place of a login in `people`.
+Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice or in two projects, also as a submodule, a list of `submodules` beside `repos` or with the project's own `repo` in it, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds or over a day, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, a share under `budget` that is no whole number from 1 to 100 or a `budget.runs` that is no whole number from 1, an `author` without both a name and an email address on one line, a moment under `status` other than `started` and `review`, a status name that is empty, longer than 100 characters or not on one line, a rule without exactly one `when`, or without a `workflow` or a `repo`, a workflow name that is not a plain name (letters, digits, `.`, `_` and `-`), the mode `account` (a dedicated account is not available yet), and an email address in the place of a login in `people`.
 
 ### A key that is there twice
 

@@ -10,7 +10,7 @@ export type Outcome = (typeof OUTCOMES)[number];
 export type RunState = 'running' | Outcome;
 
 /** Why a run ended as it did, where the outcome alone does not say. A fixed list, so that no text gets into the store. */
-export const REASONS = ['not-approved', 'busy', 'update', 'stopped', 'left-behind', 'time-limit', 'unknown-status'] as const;
+export const REASONS = ['not-approved', 'busy', 'update', 'stopped', 'left-behind', 'time-limit', 'unknown-status', 'usage-limit'] as const;
 export type Reason = (typeof REASONS)[number];
 
 /** How a triage chose the workflow it routed its ticket to: docs/triage.md. */
@@ -36,6 +36,8 @@ export interface RunRecord {
   /** For a triage that chose a workflow: which, and how. */
   routedTo: string | null;
   routedBy: RoutedBy | null;
+  /** For a run that met a limit of the Claude plan, or the budget: until when it waits. Set while it still runs. */
+  waitsUntil: string | null;
 }
 
 /** As Archon allows the name of a workflow, and the factory the file it is in. */
@@ -74,19 +76,22 @@ export function isContinuedIn(db: Database, run: number): boolean {
 
 /**
  * Whether a run that ended may be continued for `workflow`: a triage that routed its ticket there, or a run of the same
- * workflow that ended because the factory stopped, was killed, or an update began.
+ * workflow that ended because the factory stopped, was killed, an update began, or it met a limit of the Claude plan. Whether
+ * its wait is over, `holdIn` says.
  */
 export function mayContinue(run: RunRecord, workflow: string): boolean {
   if (run.state === 'succeeded') return run.routedTo === workflow;
   if (run.workflow !== workflow) return false;
   return (
-    (run.state === 'cancelled' && run.reason === 'stopped') || (run.state === 'interrupted' && run.reason === 'left-behind') || (run.state === 'refused' && run.reason === 'update')
+    (run.state === 'cancelled' && run.reason === 'stopped') ||
+    (run.state === 'interrupted' && (run.reason === 'left-behind' || run.reason === 'usage-limit')) ||
+    (run.state === 'refused' && run.reason === 'update')
   );
 }
 
 /**
  * The runs that wait to be continued: each the latest of its event, not continued yet, and either a triage that
- * routed or a run that was stopped, left behind or met an update. With the workflow to continue it with. Oldest first.
+ * routed or a run that was stopped, left behind, met an update or a limit of the plan, also while its wait lasts. With the workflow to continue it with. Oldest first.
  */
 export function waitingRuns(store: Store): { run: RunRecord; workflow: string }[] {
   return store.transaction(db =>
@@ -156,11 +161,24 @@ export function setEngineId(store: Store, run: number, engineId: string): void {
 export function endRun(store: Store, run: number, outcome: Outcome, reason?: Reason, within?: (db: Database) => void): boolean {
   if (!OUTCOMES.includes(outcome)) throw new Error(`${String(outcome)} is no outcome of a run, so nothing was recorded`);
   if (reason !== undefined && !REASONS.includes(reason)) throw new Error('This is no reason on the list, so nothing was recorded');
+  if (reason === 'usage-limit' && outcome !== 'interrupted') throw new Error('Only an interrupted run ends at a limit, so nothing was recorded');
   return store.transaction(db => {
+    if (reason === 'usage-limit' && runIn(db, run)?.waitsUntil === null) throw new Error(`Until when run ${run} waits is not recorded, so its end was not either`);
     const ended = db.run("UPDATE run SET state = ?, reason = ?, ended_at = ? WHERE id = ? AND state = 'running'", [outcome, reason ?? null, now(), run]).changes === 1;
     if (ended) within?.(db);
     return ended;
   });
+}
+
+/** Keeps until when a running run waits, which makes the process that holds it end it. The later of two counts. */
+export function setWait(store: Store, run: number, until: string): void {
+  const wait = new Date(until).toISOString();
+  store.transaction(db => db.run("UPDATE run SET waits_until = max(coalesce(waits_until, ''), ?) WHERE id = ? AND state = 'running'", [wait, run]));
+}
+
+/** The running run of a ticket, or undefined. */
+export function activeRun(store: Store, ticket: Ref): RunRecord | undefined {
+  return store.transaction(db => select(db, "WHERE r.ticket_id = ? AND r.state = 'running' ORDER BY r.id DESC LIMIT 1", [ticketId(db, ticket)])[0]);
 }
 
 /** Asks for the running run of a ticket to be cancelled. Returns it, or undefined when none is running. */
@@ -210,13 +228,14 @@ interface Row {
   continues: number | null;
   routed_to: string | null;
   routed_by: string | null;
+  waits_until: string | null;
 }
 
 function select(db: Database, where: string, values: (string | number)[]): RunRecord[] {
   const rows = db
     .query<Row, (string | number)[]>(
       `SELECT r.id, t.tracker, t.key, r.event_id, r.workflow, r.engine_id, r.state, r.reason, r.cancel_asked_at, r.started_at, r.ended_at,
-              r.continues, r.routed_to, r.routed_by
+              r.continues, r.routed_to, r.routed_by, r.waits_until
        FROM run r JOIN ticket t ON t.id = r.ticket_id ${where}`
     )
     .all(...values);
@@ -236,6 +255,7 @@ function select(db: Database, where: string, values: (string | number)[]): RunRe
       continues: row.continues,
       routedTo: row.routed_to !== null && WORKFLOW.test(row.routed_to) ? row.routed_to : null,
       routedBy: ROUTED_BY.includes(row.routed_by as RoutedBy) ? (row.routed_by as RoutedBy) : null,
+      waitsUntil: row.waits_until,
     };
   });
 }

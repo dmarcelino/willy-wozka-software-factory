@@ -78,6 +78,8 @@ An answer never holds the title, text or comments of a ticket, the text of a rev
 
 Names do appear, such as those of repos, labels, statuses and workflows. Characters in them that cannot be seen are shown as codes.
 
+Of your Claude plan, `status` gives percentages, times, your budget and counts of runs and tokens. It gives no plan, name or amount of money (`test/mcp-tools.test.ts`).
+
 ## Limits
 
 At most 10 starts of work and handoffs in an hour come through the server, for all sessions together. No spec can be started there while 10 of your specs are open and not handed over. Your terminal has no such limit.

@@ -2,6 +2,7 @@ import type { Database } from 'bun:sqlite';
 import type { TicketWish, Triage, TriageWish } from '../sandbox/ticket-sandbox.ts';
 import type { Paused } from '../state/breaker.ts';
 import type { RecordedEvent } from '../state/events.ts';
+import type { Hold } from '../state/plan.ts';
 import type { RunRecord } from '../state/runs.ts';
 import type { Ref } from '../state/tickets.ts';
 import type { Worktree } from '../worktree/worktrees.ts';
@@ -21,7 +22,7 @@ interface Request {
   workflow: string;
   /** Other new comment events of the ticket that this run answers too: done with its admission. */
   covers?: readonly number[] | undefined;
-  /** The run of the same event that this one continues: a triage that routed to `workflow`, or one that was stopped. */
+  /** The run of the same event that this one continues: a triage that routed to `workflow`, or one that was stopped or met a limit. */
   continues?: number | undefined;
   /** Called with the run's id once it is admitted, before anything of it runs. */
   admitted?: ((run: number) => void) | undefined;
@@ -73,6 +74,8 @@ export type StartResult =
   | { started: false; why: 'own'; event: RecordedEvent }
   /** The ticket is paused, or this run paused it. `notice` says why its notice was not posted, when it was not. The event is still new. */
   | { started: false; why: 'paused'; event: RecordedEvent; paused: Paused; notice?: string | undefined }
+  /** The budget holds runs, or this run waits for a limit of its own. Nothing was counted, and the event is as it was. */
+  | { started: false; why: 'held'; event: RecordedEvent; hold: Hold }
   /** As many runs as `parallel` allows are active on the machine. Nothing was counted, and the event is still new. */
   | { started: false; why: 'full'; event: RecordedEvent; parallel: number };
 

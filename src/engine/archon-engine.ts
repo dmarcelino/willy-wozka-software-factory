@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Archon, type ArchonPlace, type RunningArchon } from '../archon.ts';
 import { readRunSettings, type RunSettings } from '../config/machine.ts';
@@ -40,11 +40,17 @@ const GRACE_MS = 60_000;
 /** A folder for a source that was never admitted, left by a process that was killed. */
 const UNUSED_SOURCE_MS = 60 * 60_000;
 
+/**
+ * What each run changes in Archon's own settings. By default Archon sleeps within a run until a limit of the Claude plan
+ * resets. An agent step ends the run before that; where it does not know what Claude Code said, the run then fails.
+ */
+export const RUN_CONFIG = 'workflows:\n  autoResumeOnQuotaReset: false\n';
+
 /** The statuses of a run that the pinned Archon has. Any other makes the run failed: docs/engine.md. */
 export const ARCHON_STATUSES = ['pending', 'running', 'completed', 'failed', 'cancelled', 'paused'] as const;
 
 /** How the engine ended a run, when it did. */
-export type Ending = 'cancel' | 'stopped' | 'time-limit';
+export type Ending = 'cancel' | 'stopped' | 'time-limit' | 'usage-limit';
 
 export interface ArchonEngineOptions extends HostStepOptions {
   /** Archon of the active release, with the factory's data. Author, git-lfs and sbx are added for each run. */
@@ -141,7 +147,7 @@ export class ArchonEngine implements Engine {
         if (existsSync(layout.journal)) throw new EngineRefused('update', UPDATE);
         // Asked to stop meanwhile: the event stays new for the next start.
         if (this.stopping !== undefined) throw new EngineRefused('stopping', STOPPING);
-        const admission = admitRun(store, eventId, settings.limits, { workflow, parallel: settings.parallel, continues: request.continues, covers: request.covers });
+        const admission = admitRun(store, eventId, settings.limits, { workflow, parallel: settings.parallel, budget: settings.budget, continues: request.continues, covers: request.covers });
         if (!admission.admitted) throw new NotAdmitted(admission);
         run = admission.run;
         this.admit();
@@ -271,16 +277,18 @@ export class ArchonEngine implements Engine {
     const source = this.folderOf(run);
     const { launch } = this.options.archon;
     const runGit = await writeRunGit(join(source, 'run-git'), [...(repos ?? [{ folder }]), { folder: launch, data: join(launch, '.git'), worktree: launch }, { folder: source }]);
+    const config = join(source, 'run-config.yaml');
+    writeFileSync(config, RUN_CONFIG, { mode: 0o600 });
     const archon = this.archon(author, runGit);
-    const held = await this.hold(run, archon, archon.start(['workflow', 'run', workflow, '--cwd', folder, '--no-worktree', '--workflow-source', source, ...(repos === undefined ? ['--folder'] : [])]), folder);
+    const held = await this.hold(run, archon, archon.start(['workflow', 'run', workflow, '--cwd', folder, '--no-worktree', '--workflow-source', source, '--config', config, ...(repos === undefined ? ['--folder'] : [])]), folder);
     // Under Archon's hold of an update, the run waits as pending until the hold is lifted: the update refuses while a
     // run is pending, and lifts its hold.
     const ended = outcomeOf(held);
-    if (ended.outcome !== 'succeeded' && ended.outcome !== 'cancelled') return { ...ended, error: new Error(`The run of ${visibleName(workflow)} ${ended.outcome === 'interrupted' ? 'took longer than its time limit' : 'failed'}.\n${held.output.trim()}`) };
+    if (ended.outcome !== 'succeeded' && ended.outcome !== 'cancelled' && ended.reason !== 'usage-limit') return { ...ended, error: new Error(`The run of ${visibleName(workflow)} ${ended.outcome === 'interrupted' ? 'took longer than its time limit' : 'failed'}.\n${held.output.trim()}`) };
     return ended;
   }
 
-  /** Waits for Archon to end the run, learns its id, and ends it on a cancel, a signal or the time limit. */
+  /** Waits for Archon to end the run, learns its id, and ends it on a cancel, a signal, a limit of the Claude plan or the time limit. */
   private async hold(run: number, archon: Archon, running: RunningArchon, folder: string): Promise<Held> {
     const { store } = this.options;
     const started = Date.now();
@@ -308,7 +316,10 @@ export class ArchonEngine implements Engine {
         await Promise.race([ended, Bun.sleep(left > 0 ? Math.min(this.pollMs, left) : this.pollMs)]);
         if (done) break;
         if (Date.now() - started >= timeLimit) stop('time-limit');
-        if (runOf(store, run)?.cancelAsked) stop('cancel');
+        const { cancelAsked, waitsUntil } = runOf(store, run) ?? {};
+        if (cancelAsked) stop('cancel');
+        // A step met a limit of the plan, and says nothing more to Archon.
+        if (typeof waitsUntil === 'string') stop('usage-limit');
         if (engineId === undefined) {
           engineId = await findRun(archon, folder, running.pid, ['running', 'pending']).catch(() => undefined);
           if (engineId !== undefined) setEngineId(store, run, engineId);
@@ -330,6 +341,8 @@ export class ArchonEngine implements Engine {
       if (engineId !== undefined) setEngineId(store, run, engineId);
     }
     const status = engineId === undefined ? undefined : await statusOf(archon, engineId);
+    // Archon ended by itself between two looks.
+    if (ending === undefined && status !== 'completed' && typeof runOf(store, run)?.waitsUntil === 'string') ending = 'usage-limit';
     return { code, output, ending, engineId, status };
   }
 
@@ -467,6 +480,7 @@ class NotAdmitted extends Error {
 export function outcomeOf({ code, status, ending }: Pick<Held, 'code' | 'status' | 'ending'>): Ended {
   if (ending === 'stopped') return { outcome: 'cancelled', reason: 'stopped' };
   if (ending === 'cancel') return { outcome: 'cancelled' };
+  if (ending === 'usage-limit') return { outcome: 'interrupted', reason: 'usage-limit' };
   if (ending === 'time-limit') return { outcome: 'interrupted', reason: 'time-limit' };
   if (status !== undefined && !(ARCHON_STATUSES as readonly string[]).includes(status)) return { outcome: 'failed', reason: 'unknown-status' };
   if (status === 'completed' && code === 0) return { outcome: 'succeeded' };

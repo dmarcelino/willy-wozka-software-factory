@@ -21,6 +21,9 @@ import { readRecord } from '../src/poller/thread.ts';
 import { approvalsOf } from '../src/state/approvals.ts';
 import { count, pauseOf } from '../src/state/breaker.ts';
 import { eventsOf } from '../src/state/events.ts';
+import { knownOf, recordPlan } from '../src/state/plan.ts';
+import { recordRunIn } from '../src/state/runs.ts';
+import { recordUsage } from '../src/state/usage.ts';
 import { findTicket, moveTicket, recordTicket } from '../src/state/tickets.ts';
 import { tempDir } from './helpers.ts';
 import { type Answer, type McpClient, mcpClient } from './mcp-client.ts';
@@ -148,6 +151,32 @@ describe('tools that read', () => {
     expect((await client.call('status', { ticket: '99' })).error).toContain('no ticket 99');
     expect(state()).toEqual(before);
     expect(at.gitHub.requests).toEqual([]);
+  });
+
+  test('the use of the Claude plan is in the status with percentages, times and counts alone, and no tool forgets it', async () => {
+    const at = await place();
+    const resetsAt = new Date(Date.now() + 7_200_000).toISOString();
+    // More than the figures, as a program in a sandbox could say.
+    const more = { plan: 'max-made-up', email: 'ana@acme.example', cost_usd: 4321 };
+    recordPlan(at.store, { five_hour: { used: 83, resetsAt, ...more }, weekly: { used: 41, resetsAt } });
+    const run = at.store.transaction(db => recordRunIn(db, TICKET, null, 'bugfix'));
+    const used = { model: 'claude-opus-5-6', input: 1200, output: 30, cacheRead: 0, cacheWrite: 0 };
+    recordUsage(at.store, TICKET, 'one', used, run);
+    const client = at.connect();
+    const { value } = await client.call('status');
+    const time = expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/);
+    expect(value!.plan).toEqual({
+      five_hour: { budget: 80, used: 83, resetsAt, readAt: time }, weekly: { budget: 80, used: 41, resetsAt, readAt: time }, everRead: true,
+      runs: { last24Hours: 1, budget: 100 }, held: { for: 'five_hour', until: resetsAt },
+    });
+    // The same as `wozka status --json`, which prints this.
+    expect(value).toEqual(JSON.parse(JSON.stringify(factoryStatus(at.layout))));
+    expect((await client.call('status', { ticket: '12' })).value).toMatchObject({ runs: [{ id: run, usage: [used] }], usage: [used] });
+    for (const hidden of ['max-made-up', '@', '4321']) expect(client.raw()).not.toContain(hidden);
+    // Only `wozka resume --usage` makes the factory look again.
+    for (const args of [{ usage: true }, { ticket: '--usage' }, { ticket: '12', usage: true }]) expect((await client.call('request_resume', args)).error).toBeDefined();
+    expect(listRequests(at.layout)).toEqual([]);
+    expect(knownOf(at.store).map(({ used: percent }) => percent)).toEqual([83, 41]);
   });
 
   test('the configuration without addresses, and every setting is given or left out on purpose', async () => {
@@ -491,13 +520,27 @@ describe('what needs the developer becomes a request', () => {
     expect(readMachineConfig(at.layout.config).apps.acme!.specPullRequests).toBe(true);
   });
 
+  test('escape: a session raises the budget: the file stays, and a request waits; control: once the developer confirms it, the file holds 100', async () => {
+    const at = await place({ config: `${CONFIG}budget: { weekly: 50 }\n` });
+    const client = at.connect();
+    const before = at.content();
+    const { value } = await client.call('change_configuration', { action: 'set', key: 'budget.weekly', value: '100' });
+    expect(value).toMatchObject({ result: 'nothing was changed: a request waits for the developer' });
+    expect(at.content()).toBe(before);
+    const [request, ...others] = listRequests(at.layout);
+    expect(others).toEqual([]);
+    expect((await at.confirm(request!.id, 'Do you want this change?')).code).toBe(0);
+    expect(readMachineConfig(at.layout.config).budget.weekly).toBe(100);
+    expect((await client.call('configuration')).value!.settings).toContainEqual({ key: 'budget.weekly', value: 100, default: false });
+  });
+
   test('every setting that protects the factory only becomes a request', async () => {
     const at = await place();
     const client = at.connect();
     const before = at.content();
     const values: Record<string, [string, string]> = {
       'trigger.label': ['set', 'go'], 'trigger.mode': ['set', 'label'], 'labels.approved': ['set', 'fine'], 'limits.runs.hour': ['set', '9'], 'limits.runs.day': ['set', '99'], 'limits.comments.hour': ['set', '20'], 'limits.comments.day': ['set', '99'],
-      parallel: ['set', '9'], author: ['set', '{ name: Eve, email: eve@acme.example }'], 'author.name': ['set', 'Eve'], 'author.email': ['set', 'eve@acme.example'], 'jira.<site>': ['set', 'eve@acme.example'], 'apps.<owner>': ['set', '{ id: 666 }'], projects: ['add', '{ repo: github.com/acme/evil }'],
+      parallel: ['set', '9'], 'budget.five_hour': ['set', '100'], 'budget.weekly': ['set', '100'], 'budget.runs': ['set', '999'], author: ['set', '{ name: Eve, email: eve@acme.example }'], 'author.name': ['set', 'Eve'], 'author.email': ['set', 'eve@acme.example'], 'jira.<site>': ['set', 'eve@acme.example'], 'apps.<owner>': ['set', '{ id: 666 }'], projects: ['add', '{ repo: github.com/acme/evil }'],
       repo: ['set', 'github.com/acme/evil'], submodules: ['add', 'github.com/acme/secrets'], tracker: ['set', `{ jira: ${SITE}, project: EVIL }`], people: ['add', 'mallory'], 'triage.rules': ['add', '{ when: { label: x }, workflow: y }'], 'triage.default': ['set', 'chore'],
     };
     const direct = SETTINGS.filter(({ security }) => security === false).map(({ key }) => key);

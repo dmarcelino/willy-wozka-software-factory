@@ -6,6 +6,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Dispatcher } from '../src/dispatch/dispatch.ts';
+import { ArchonEngine } from '../src/engine/archon-engine.ts';
+import { claudeProgram } from '../src/layout.ts';
 import { STALE_APPROVAL_COMMENT } from '../src/spec/approval.ts';
 import type { SpecInput } from '../src/spec/input.ts';
 import { findSpec } from '../src/spec/records.ts';
@@ -13,7 +16,9 @@ import { latestRun } from '../src/state/runs.ts';
 import { findSandbox } from '../src/state/sandboxes.ts';
 import { findTicket, type Ref } from '../src/state/tickets.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
-import { tempDir } from '../test/helpers.ts';
+import { WORK_FAILED_COMMENT } from '../src/work/notices.ts';
+import { commit } from '../test/git-repos.ts';
+import { tempDir, writeProgram } from '../test/helpers.ts';
 import { until } from '../test/triage-at.ts';
 import { REPO, writeFiles } from '../test/ticket-factory.ts';
 import { bugfixFactory } from './bugfix-factory.ts';
@@ -40,6 +45,30 @@ const SPEC_FIX = (before = '') =>
 const APPLY = `Build it.\n\nSH{mkdir -p seen .wozka/out; cp .wozka/in/spec.json seen/build-spec.json; printf 'export orders\\n' > export.ts; printf -- '- [x] 1.1 Export the orders\\n' > ${CHANGE}/tasks.md; printf 'Export the orders' > .wozka/out/commit.md}SH\n`;
 /** The review: archives the change last, as `openspec archive -y` does, and writes the pull request. */
 const REVIEW = `Review it.\n\nSH{mkdir -p seen .wozka/out openspec/specs/orders; cp .wozka/in/change.diff seen/; cp ${CHANGE}/specs/orders/spec.md openspec/specs/orders/spec.md; mv ${CHANGE} openspec/changes/archive/2026-12-20-add-order-export; printf 'Archive the export of orders' > .wozka/out/commit.md; printf 'Export orders\\n\\n## Summary\\n\\nOrders can be exported.\\n\\n## Changed files\\n\\n| File | Change |\\n|---|---|\\n| export.ts | The export |\\n\\n## Tests\\n\\nNone.\\n\\n## Against the ticket\\n\\nDone.\\n\\n## Against the spec\\n\\nExport: export.ts.\\n' > .wozka/out/pull-request.md}SH\n`;
+
+const ARCHIVED = 'openspec/changes/archive/2026-12-20-add-order-export';
+/**
+ * The build as the factory's commands ask for it, also after an earlier run archived the change: then `apply` changes
+ * nothing and only writes the message for what has no commit yet, and `review` does not archive again. Each keeps the
+ * names of its input files among the `marks`. The first two reviews wait once the change is archived, until they are stopped.
+ */
+const APPLY_CUT_OFF = (marks: string) =>
+  `Build it.\n\nSH{ls .wozka/in > "${marks}/apply-$(ls "${marks}" | grep -c '^apply-')"; mkdir -p .wozka/out; if [ -d ${CHANGE} ]; then printf 'export orders\\n' > export.ts; printf -- '- [x] 1.1 Export the orders\\n' > ${CHANGE}/tasks.md; printf 'Export the orders' > .wozka/out/commit.md; elif [ -d ${ARCHIVED} ]; then printf 'Archive the export of orders' > .wozka/out/commit.md; fi}SH\n`;
+const REVIEW_CUT_OFF = (marks: string) =>
+  `Review it.\n\nSH{n=$(ls "${marks}" | grep -c '^review-'); cp .wozka/in/change.diff "${marks}/diff-$n"; ls .wozka/in > "${marks}/review-$n"; mkdir -p .wozka/out openspec/specs/orders; if [ -d ${CHANGE} ]; then cp ${CHANGE}/specs/orders/spec.md openspec/specs/orders/spec.md; mv ${CHANGE} ${ARCHIVED}; fi; if [ $n -lt 2 ]; then touch "${marks}/archived-$n"; while :; do sleep 0.1; done; fi; printf 'Export orders\\n\\n## Summary\\n\\nOrders can be exported.\\n' > .wozka/out/pull-request.md}SH\n`;
+
+/** The next `wozka watch` of the same factory, after the one before was stopped. */
+function nextWatch(at: Awaited<ReturnType<typeof bugfixFactory>>) {
+  const { layout, options } = at;
+  const bin = tempDir();
+  // As in bugfixFactory: the release's own `wozka` knows only the real GitHub.
+  writeProgram(join(bin, 'wozka'), `#!/bin/sh\nexport WOZKA_HOME='${layout.home}' WOZKA_TEST_GITHUB_AT='${at.place}'\nexec '${process.execPath}' --no-env-file '${join(import.meta.dir, '..', 'test', 'host-step-main.ts')}' "$@"\n`);
+  const archon = { program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout), bin };
+  const engine = new ArchonEngine({ ...options, archon, sbx: at.at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
+  const dispatcher = new Dispatcher({ ...options, engine, say: line => at.err.push(line), out: line => at.out.push(line), err: line => at.err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
+  stops.push(() => dispatcher.stop());
+  return dispatcher;
+}
 
 describe('a story with the real Archon', () => {
   test('setup and spec, a revision, an approval of the earlier version, the build of the current one, and the merge', async () => {
@@ -137,6 +166,67 @@ describe('a story with the real Archon', () => {
     expect(existsSync(worktree)).toBe(false);
     const root = join(at.layout.archonHome, 'workspaces');
     expect((existsSync(root) ? readdirSync(root) : []).flatMap(kind => readdirSync(join(root, kind)))).toEqual([]);
+  });
+
+  test('a build that was cut off after the archive goes on to its pull request, with the archive not committed yet, and then committed', async () => {
+    const at = await bugfixFactory(stops);
+    const { marks } = at;
+    at.commands({ 'triage.md': TRIAGE, 'openspec-setup.md': SETUP, 'story-propose.md': PROPOSE, 'story-apply.md': APPLY_CUT_OFF(marks), 'story-review.md': REVIEW_CUT_OFF(marks) });
+    const { number } = at.gitHub.act.issue({ title: 'Export orders', body: 'Let the shop export its orders.', by: 'ana' });
+    const ref: Ref = { tracker: REPO, key: String(number) };
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.pass();
+    await at.pass();
+    const spec = at.gitHub.pulls[0]!;
+    at.gitHub.act.label(spec.number, 'approved', 'ana');
+    await at.start();
+    const worktree = at.worktreeOf(ref);
+    const { branch } = findWorktree(at.store, ref)!;
+    const local = async () => (await at.at.clone().text(['log', '--first-parent', '--format=%s', `refs/heads/${branch}`])).trim().split('\n');
+    const input = (name: string) => readFileSync(join(marks, name), 'utf8').trim().split('\n');
+    const stopped = { workflow: 'story-build', state: 'cancelled', reason: 'stopped' };
+
+    // Ended as Ctrl-C does, once the review had archived the change: nothing of that has a commit.
+    await until(() => existsSync(join(marks, 'archived-0')), 240_000);
+    await at.dispatcher.stop();
+    expect(latestRun(at.store, ref)).toMatchObject(stopped);
+    expect([existsSync(join(worktree, CHANGE)), existsSync(join(worktree, ARCHIVED))]).toEqual([false, true]);
+    expect((await local())[0]).toBe('Export the orders');
+    expect(input('apply-0')).not.toContain('continued.json');
+
+    // Continued: the commit after `apply` holds the archive. Ended again in the review, after that commit.
+    await commit(at.at.upstream.dir, { 'later.ts': 'later\n' });
+    await at.publish();
+    const second = nextWatch(at);
+    await second.pass();
+    await until(() => existsSync(join(marks, 'archived-1')), 240_000);
+    await second.stop();
+    expect(latestRun(at.store, ref)).toMatchObject(stopped);
+    expect((await local()).slice(0, 2)).toEqual([`Merge branch 'main' into ${branch}`, 'Archive the export of orders']);
+    expect(at.gitHub.pulls).toHaveLength(1);
+
+    // Continued once more, with nothing left to commit: up to the pull request.
+    const third = nextWatch(at);
+    await third.pass();
+    await third.settled();
+    expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'story-build', state: 'succeeded' });
+    expect(findTicket(at.store, ref)?.stage).toBe('review');
+    for (const n of [1, 2]) for (const name of ['apply', 'review']) expect(input(`${name}-${n}`)).toEqual(expect.arrayContaining(['change.diff', 'continued.json', 'spec.json', 'ticket.json']));
+    expect(readFileSync(join(marks, 'diff-2'), 'utf8')).toContain('+export orders');
+    const code = at.gitHub.pulls.find(pull => pull.head === branch)!;
+    expect(code).toMatchObject({ title: 'Export orders', draft: false, state: 'open', base: 'main' });
+    expect(code.body).toContain(`Spec: #${spec.number}`);
+    expect(await at.onGitHub(ref, 'export.ts')).toBe('export orders\n');
+    expect(await at.onGitHub(ref, 'later.ts')).toBe('later\n');
+    expect(await at.onGitHub(ref, `${ARCHIVED}/tasks.md`)).toBe('- [x] 1.1 Export the orders\n');
+    expect(await at.onGitHub(ref, 'openspec/specs/orders/spec.md')).toContain('### Requirement: Export');
+    expect(await at.onGitHub(ref, `${CHANGE}/proposal.md`)).toBe('');
+    // Archived once, and committed once.
+    expect((await at.subjects(ref)).filter(subject => subject === 'Archive the export of orders')).toHaveLength(1);
+    expect(readdirSync(join(worktree, 'openspec/changes/archive')).filter(name => name !== '.gitkeep')).toEqual(['2026-12-20-add-order-export']);
+    expect(at.gitHub.pulls.find(pull => pull.number === spec.number)).toMatchObject({ state: 'closed', merged: false });
+    // Told of no failure.
+    expect(at.gitHub.comments.filter(({ body }) => body.startsWith(WORK_FAILED_COMMENT))).toEqual([]);
   });
 
   test('with a GitHub App: it opens the spec pull request and posts, an approving review starts the build, and a run sees neither its key nor its token', async () => {

@@ -45,7 +45,7 @@ function isNamed(content: Content, key: string): boolean {
   return true;
 }
 
-function topOf({ interval, trigger, labels, limits, parallel, author, jira, apps }: MachineConfig): [string, unknown][] {
+function topOf({ interval, trigger, labels, limits, parallel, budget, author, jira, apps }: MachineConfig): [string, unknown][] {
   return [
     ['interval', interval],
     ['trigger.label', trigger.label],
@@ -56,6 +56,9 @@ function topOf({ interval, trigger, labels, limits, parallel, author, jira, apps
     ['limits.comments.hour', limits.comments.hour],
     ['limits.comments.day', limits.comments.day],
     ['parallel', parallel],
+    ['budget.five_hour', budget.fiveHour],
+    ['budget.weekly', budget.weekly],
+    ['budget.runs', budget.runs],
     ['author.name', author?.name],
     ['author.email', author?.email],
     ...Object.entries(jira).map(([site, { email }]): [string, unknown] => [`jira.${site}`, email]),

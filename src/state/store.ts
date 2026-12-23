@@ -254,6 +254,18 @@ export const STEPS: readonly string[] = [
   // The account a comment is posted with: docs/state.md. GitHub's id of a GitHub App's account, or none for the developer's,
   // as for every comment until here. A number, never text.
   `ALTER TABLE announced_comment ADD COLUMN account INTEGER;`,
+  // The usage budget: docs/state.md. How much of a limit of the developer's Claude plan is used, in percent, and when it
+  // resets; until when a run that met a limit waits; and the run that used the tokens of a measurement, none for those until
+  // here. Percentages and times, nothing else of the account.
+  `CREATE TABLE plan_limit (
+     name TEXT PRIMARY KEY,
+     used INTEGER NOT NULL,
+     resets_at TEXT NOT NULL,
+     read_at TEXT NOT NULL
+   ) STRICT;
+   ALTER TABLE run ADD COLUMN waits_until TEXT;
+   ALTER TABLE usage ADD COLUMN run_id INTEGER REFERENCES run (id);
+   CREATE INDEX run_by_start ON run (started_at);`,
 ];
 
 export interface StoreOptions {

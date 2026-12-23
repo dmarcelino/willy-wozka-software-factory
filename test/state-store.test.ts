@@ -7,14 +7,15 @@ import { type Journal, writeJournal } from '../src/journal.ts';
 import { layoutOf } from '../src/layout.ts';
 import { approvalsOf, approve, isApproved, revoke } from '../src/state/approvals.ts';
 import { claimNotice, count, Paused, pauseOf, pausedTickets, resume } from '../src/state/breaker.ts';
-import { DEFAULT_LIMITS, type Limits } from '../src/config/machine.ts';
+import { DEFAULT_BUDGET, DEFAULT_LIMITS, type Limits } from '../src/config/machine.ts';
 import { announceComment, confirmComment, isOwnComment, openAnnouncements, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../src/state/comments.ts';
 import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox } from '../src/state/sandboxes.ts';
 import { copyStore, openStore, STEPS, type Store } from '../src/state/store.ts';
 import { findTicket, moveTicket, openTickets, recordTicket, type Ref } from '../src/state/tickets.ts';
-import { recordUsage, usageOf } from '../src/state/usage.ts';
+import { holdOf, recordPlan } from '../src/state/plan.ts';
+import { recordUsage, usageByRun, usageOf } from '../src/state/usage.ts';
 import { findWorktree, forgetWorktree, recordWorktree, setWorktreeState, ticketIn, worktreesOf } from '../src/state/worktrees.ts';
-import { askCancel, endRun, latestRun, recordRunIn, runOf, runningRuns, setEngineId } from '../src/state/runs.ts';
+import { askCancel, endRun, latestRun, recordRunIn, runOf, runningRuns, setEngineId, setWait } from '../src/state/runs.ts';
 import { claimTicketNotice, forgetTicketNotice, isTicketNoticeSaid, routeTicketIn } from '../src/state/notices.ts';
 import { countViaIn, eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn, setAsideIn } from '../src/state/events.ts';
 import { findThread, openPullRequestsIn, recordThread, setThreadOpen, threadsOf } from '../src/state/threads.ts';
@@ -1603,5 +1604,69 @@ describe('a developer\'s spec', () => {
     store.transaction(db => recordSpecPushIn(db, TICKET, { commit: three, change: 'export-orders' }));
     expect(findSpec(store, TICKET)?.takenAt).toBeUndefined();
     expect(() => store.transaction(db => recordSpecTakenIn(db, TICKET, { from: three, commit: 'Some text', at: AT }))).toThrow('This is not a commit');
+  });
+});
+
+describe('what is known of the plan is kept', () => {
+  const run = (store: Store) => store.transaction(db => recordRunIn(db, TICKET, null, 'bugfix'));
+  const inHours = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
+
+  test('after a restart, runs are still held until the same moment', () => {
+    const layout = layoutOf(tempDir());
+    const before = openStore(layout);
+    recordTicket(before, TICKET);
+    const until = inHours(3);
+    recordPlan(before, { five_hour: { used: 90, resetsAt: until } });
+    const id = run(before);
+    setWait(before, id, until);
+    before.close();
+    const store = openStore(layout);
+    expect(holdOf(store, DEFAULT_BUDGET)).toEqual({ for: 'five_hour', until });
+    expect(runOf(store, id)!.waitsUntil).toBe(until);
+  });
+
+  test('it holds percentages and times, and nothing else of the account', () => {
+    const store = openStore(layoutOf(tempDir()));
+    recordPlan(store, { five_hour: { used: 90, resetsAt: inHours(3) } });
+    expect(store.transaction(db => db.query('SELECT * FROM plan_limit').all())).toEqual([{ name: 'five_hour', used: 90, resets_at: expect.any(String), read_at: expect.any(String) }]);
+  });
+
+  test('usage from before: the total is as it was, and no run is said to have used it. An older version refuses the store', () => {
+    const layout = layoutOf(tempDir());
+    const steps = STEPS.slice(0, STEPS.findIndex(step => step.includes('CREATE TABLE plan_limit')));
+    const before = openStore(layout, { steps });
+    recordTicket(before, TICKET);
+    const ticket = before.transaction(db => db.query<{ id: number }, []>('SELECT id FROM ticket').get()!.id);
+    before.transaction(db => db.run("INSERT INTO run (ticket_id, workflow, state, started_at) VALUES (?, 'bugfix', 'succeeded', ?)", [ticket, inHours(-1)]));
+    before.transaction(db => db.run("INSERT INTO usage VALUES (?, 'made up', 'example', 3, 5, 7, 11, ?)", [ticket, inHours(-1)]));
+    before.close();
+    const store = openStore(layout);
+    const figures = { model: 'example', input: 3, output: 5, cacheRead: 7, cacheWrite: 11 };
+    expect(usageOf(store, TICKET)).toEqual([figures]);
+    expect(usageByRun(store, TICKET).size).toBe(0);
+    const id = run(store);
+    recordUsage(store, TICKET, 'another', figures, id);
+    expect(usageByRun(store, TICKET)).toEqual(new Map([[id, [figures]]]));
+    expect(usageOf(store, TICKET)[0]!.input).toBe(6);
+    store.close();
+    expect(() => openStore(layout, { steps })).toThrow('was changed by a newer version of the factory');
+  });
+
+  test('a run ends at a limit only as interrupted, and with until when it waits', () => {
+    const store = openStore(layoutOf(tempDir()));
+    recordTicket(store, TICKET);
+    const id = run(store);
+    expect(() => endRun(store, id, 'interrupted', 'usage-limit')).toThrow('Until when run');
+    const until = inHours(3);
+    setWait(store, id, until);
+    // The later of two counts, as of two steps at once.
+    setWait(store, id, inHours(1));
+    expect(() => endRun(store, id, 'failed', 'usage-limit')).toThrow('Only an interrupted run');
+    expect(runOf(store, id)!.state).toBe('running');
+    expect(endRun(store, id, 'interrupted', 'usage-limit')).toBe(true);
+    expect(runOf(store, id)).toMatchObject({ state: 'interrupted', reason: 'usage-limit', waitsUntil: until });
+    // Ended: nothing changes its wait any more.
+    setWait(store, id, inHours(9));
+    expect(runOf(store, id)!.waitsUntil).toBe(until);
   });
 });
