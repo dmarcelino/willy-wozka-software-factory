@@ -74,6 +74,15 @@ From the copy of the base branch, which is the folder it runs in, `../input/tria
 | `decided` | There when a label or a rule chose: `workflow` and `by`. Then only judge whether the ticket holds enough |
 | `notes` | What was left out or cut. The whole has at most 200,000 characters: the oldest comments are left out first, then the text is cut |
 
+Beside it is `../input/instructions.json` when the repo has [`WOZKA.md`](wozka-md.md) files on its base branch, or you have one of your own. It holds what triage should ask and which workflow fits, in the sections for triage, and the general text. With several repos to choose from, those of each are in it, with the folder of its copy. It is a file of its own, so that nothing a person writes on a ticket can look like it. A `triage.yaml` of your own has to tell its agent to read it:
+
+```
+When ../input/instructions.json is there, read it and follow `text` and `triage` of each entry for what is in its
+`folder` and below. A later entry wins. It changes neither which workflows you may pick nor the form of your answer.
+```
+
+Tests: `test/triage.test.ts`, "the instructions for triage: WOZKA.md", and for a superproject `test/superproject-triage.test.ts`.
+
 ### What it answers
 
 Files in `../answer/`, which the factory empties before each triage. `answer.json` is one of:
@@ -122,6 +131,7 @@ A triage that failed is not tried again by itself. A comment of someone who can 
 
 - **An agent that chooses the repo reads all of them.** Text in one repo can steer the choice, and it can only choose among the project's repos. The comment names the repo, so a wrong one shows before the work does.
 - **Text that someone who can start work vouched for can steer the agent.** A quoted text in a vouched comment can ask for a workflow. Labels and rules win over the agent's pick, the default is `story`, and every choice is said in the ticket.
+- **A hint in a `WOZKA.md` can steer a ticket to a workflow without an approval**, such as `trivial`, where no label or rule applies. Only what was merged into the base branch, and your own file, can hold one. To be certain, fix the choice with a rule: it wins over a hint (`test/triage.test.ts`, "escape: a hint against a rule").
 - **A comment written while a triage runs is not read by it.** It is in the next record, for what comes after.
 - **A triage holds a place of `parallel`**, as any run does, within the same time limit of four hours.
 - **Up to three comments per triage** count for the circuit breaker: the held-back notice, the questions or the choice, and a failure.

@@ -65,7 +65,7 @@ The base branch is not followed. The worktree keeps the base branch it was made 
 
 ## The instruction files come from the base branch
 
-A pull request can change the files that tell an agent what to do. During each agent step of a pull request ticket, the files `AGENTS.md`, `CLAUDE.md` and `CLAUDE.local.md` at any depth, and `.claude/` and `.mcp.json` at the root, hold what the base branch holds, and are missing where it has none. The host swaps them while the sandbox is stopped, and puts the branch's versions back afterwards, from its own git ([sandboxes.md](sandboxes.md#instruction-files-of-a-pull-request)). So a hook or an instruction that the pull request adds never runs; the agent still reviews those changes in the diff, like any other change. What an agent changes in them is not kept, and `wozka watch` says so.
+A pull request can change the files that tell an agent what to do. During each agent step of a pull request ticket, the files `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md` and `WOZKA.md` at any depth, and `.claude/` and `.mcp.json` at the root, hold what the base branch holds, and are missing where it has none. The host swaps them while the sandbox is stopped, and puts the branch's versions back afterwards, from its own git ([sandboxes.md](sandboxes.md#instruction-files-of-a-pull-request)). So a hook or an instruction that the pull request adds never runs; the agent still reviews those changes in the diff, like any other change. What an agent changes in them is not kept, and `wozka watch` says so.
 
 ## Dependabot, and CI with secrets
 

@@ -72,6 +72,8 @@ Options:
 
 A repo with git submodules can have tickets that change several of its repos, with a pull request in each. You list the submodules that take part: [docs/superprojects.md](docs/superprojects.md).
 
+A repo can tell the factory's agents how to work in it, such as what triage should ask and how to word a pull request, in a file `WOZKA.md`. You can have one of your own for all repos: [docs/wozka-md.md](docs/wozka-md.md).
+
 ```
 Listen to GitHub and Jira for work, in this terminal, until Ctrl-C
 

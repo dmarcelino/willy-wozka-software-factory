@@ -53,14 +53,21 @@ export interface CloneOptions {
   waitMs?: number | undefined;
 }
 
+/** A file of a commit that cannot be read as text. `why` goes on after its name, such as `is a link`. */
+export class FileUnusable extends Error {
+  constructor(name: string, repo: string, readonly why: string) {
+    super(`${name} in ${repo} ${why}`);
+  }
+}
+
+/** The server answers, and has no commit by that id any more. */
+export class CommitGone extends Error {}
+
 /**
  * The factory's own clone of a repo. It is bare, and it has no remote: the address goes along with each
  * call. With one in its configuration, Archon would take all worktrees for one project, at the folder of
  * the first ticket, and refuse every run once that worktree is gone. A test with the real Archon shows it.
  */
-/** The server answers, and has no commit by that id any more. */
-export class CommitGone extends Error {}
-
 export class Clone {
   readonly git: Git;
   private readonly remote: Remote;
@@ -110,12 +117,12 @@ export class Clone {
       names,
       read: async (name, limit) => {
         const object = `${commit}:${name}`;
-        if (names.get(name) !== 'file') throw new Error(`${name} in ${this.repo} is not a file`);
-        const size = Number(await this.git.text(['cat-file', '-s', object]));
-        if (size > limit) throw new Error(`${name} in ${this.repo} is larger than ${limit / 1000} kB`);
-        const text = await this.git.text(['cat-file', 'blob', object]);
+        if (names.get(name) !== 'file') throw new FileUnusable(name, this.repo, names.get(name) === 'link' ? 'is a link' : 'is not a file');
+        const size = Number(await this.git.text(['cat-file', '-s', object], { exactNames: true }));
+        if (size > limit) throw new FileUnusable(name, this.repo, `is larger than ${limit % 1024 === 0 ? `${limit / 1024} KB` : `${limit / 1000} kB`}`);
+        const text = await this.git.text(['cat-file', 'blob', object], { exactNames: true });
         // Otherwise two contents could look the same.
-        if (text.includes('\uFFFD') || Buffer.byteLength(text) !== size) throw new Error(`${name} in ${this.repo} is not text in UTF-8`);
+        if (text.includes('\uFFFD') || Buffer.byteLength(text) !== size) throw new FileUnusable(name, this.repo, 'is not text in UTF-8');
         return text;
       },
     };

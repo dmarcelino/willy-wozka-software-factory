@@ -89,13 +89,15 @@ When the submodules do not agree, no sandbox is made. The error names each versi
 
 A change in the list of submodules' folders makes a new sandbox.
 
+**Instructions.** The [`WOZKA.md`](wozka-md.md) files of the superproject and of each submodule that the ticket may change are given to the agents, each with its folder. Those of a submodule that is only read are not: it can be a stranger's repo (`test/instructions-file.test.ts`, "submodules count as folders").
+
 **How long it takes.** The first opening of a ticket took 15 to 16 seconds with three repos, and 14 to 15 with one. After a stop it took 4 seconds. Measured twice on 22 December 2026 on one Mac with Apple silicon, with sbx 0.56.0 and its image there already. The repos were tiny and on the same Mac, each with a `package.json` that names no version of Node. The time to clone real repos comes on top.
 
 The code: `src/sandbox/ticket-sandbox.ts` and `src/sandbox/needs.ts`. Tests: `test/superproject-sandbox.test.ts` and `test/sandbox-needs.test.ts` with the stand-in for sbx, `sandbox/superproject.test.ts` with the real one.
 
 ## Triage
 
-[Triage](triage.md) reads a copy of the superproject with the latest base commit of each listed submodule in its folder. The folders of the others are empty. Its input names the repos under `superproject`. It is not asked which of them a ticket is about, and an answer that names one is refused. Of the approvals it needs only that of the superproject's `.archon/`.
+[Triage](triage.md) reads a copy of the superproject with the latest base commit of each listed submodule in its folder. The folders of the others are empty. Its input names the repos under `superproject`. It is not asked which of them a ticket is about, and an answer that names one is refused. Of the approvals it needs only that of the superproject's `.archon/`. It is given the same `WOZKA.md` files as the agents that work on the ticket.
 
 Tests: `test/superproject-triage.test.ts`.
 

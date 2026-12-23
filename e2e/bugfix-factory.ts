@@ -30,9 +30,12 @@ export const FIX = (before = '') =>
 /** The review: resolves a conflict when there is one, keeps what it read, and writes the pull request. */
 export const REVIEW = `Review.\n\nSH{mkdir -p seen .wozka/out; cp .wozka/in/change.diff seen/; if [ -f .wozka/in/conflict.json ]; then cp .wozka/in/conflict.json seen/; printf 'total = sum\\nshipping = 0\\n' > cart.ts; fi; printf 'Fix the cart total\\n\\n## Summary\\n\\nThe total was one too low.\\n\\n## Changed files\\n\\n| File | Change |\\n|---|---|\\n| cart.ts | The total |\\n| cart.test.ts | A test of it |\\n\\n## Tests\\n\\ncart.test.ts passes.\\n\\n## Against the ticket\\n\\nThe total is right.\\n' > .wozka/out/pull-request.md}SH\n`;
 
-/** A factory with a repo on the stand-in for GitHub. What has to be stopped after the test goes into `stops`. */
-export async function bugfixFactory(stops: (() => Promise<void>)[]) {
-  const made = await ticketAtGitHub({ files: FILES });
+/**
+ * A factory with a repo on the stand-in for GitHub, which holds `files` besides its own. What has to be stopped after the
+ * test goes into `stops`.
+ */
+export async function bugfixFactory(stops: (() => Promise<void>)[], files: Record<string, string> = {}) {
+  const made = await ticketAtGitHub({ files: { ...FILES, ...files } });
   stops.push(made.gitHub.stop);
   const { at, gitHub } = made;
   const { layout, store } = at;

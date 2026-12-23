@@ -10,6 +10,7 @@ import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox,
 import { findTicket, type Ref } from '../state/tickets.ts';
 import { findWorktree, type PartRecord, ticketIn, worktreesOf } from '../state/worktrees.ts';
 import { type ReposInput, reposInput } from '../work/input.ts';
+import { writeInstructions, writeTriageInstructions } from '../wozka-md/files.ts';
 import { restoreInstructions, swapInstructions, type Swapped } from '../pull/instructions.ts';
 import { visibleName } from '../visible.ts';
 import { Clone, fetchBase } from '../worktree/clone.ts';
@@ -254,6 +255,8 @@ export interface Triage {
   copies?: TriageCopy[] | undefined;
   /** For a superproject with listed submodules: the repos whose code is in the copy, and the folders that are empty. */
   superproject?: ReposInput | undefined;
+  /** The `WOZKA.md` files that could not be used, a line each. */
+  leftOut?: string[] | undefined;
   /** The factory's input for the triage, beside the copy. Nobody in the sandbox can write to it. */
   input: string;
   /** Where the agent writes its answer, beside the copy. Empty when the triage begins. */
@@ -324,6 +327,9 @@ export async function openTriage(options: SandboxOptions, ticket: Ref, wanted: T
     };
     await emptyFolderAt(triage.answer);
     await emptyFolderAt(triage.input);
+    const read = [...sources.map(({ repo, commit, name }) => ({ repo, commit, path: name })), ...inner.filter(({ readOnly }) => !readOnly).map(({ repo, commit, path }) => ({ repo, commit, path, submodule: true }))];
+    const leftOut = await writeTriageInstructions(options, read, triage.input);
+    if (leftOut.length > 0) triage.leftOut = leftOut;
     await prepare?.(triage);
     return triage;
   });
@@ -445,6 +451,8 @@ export async function useSandbox<T>(
     // The files are right again. A folder is not, and nothing may start in it.
     const { replaced } = await settle(options, place.ticket, place.kind, { say });
     if (replaced !== undefined) throw replaced;
+    // Before every step: the one before could write there. Before the swap, so that a failure leaves nothing swapped.
+    if (place.kind === 'work') await writeInstructions(options, place.ticket, place.folder);
     // On a pull request ticket, the agent reads the base branch's instruction files: docs/sandboxes.md.
     const swapped = place.kind === 'work' ? await swapInstructions(options, place.ticket) : undefined;
     if (swapped !== undefined) options.onStep?.('instructions swapped');

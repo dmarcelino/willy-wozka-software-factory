@@ -40,6 +40,8 @@ export interface Layout {
   /** The developer's own workflows and commands: docs/engine.md. */
   workflows: string;
   commands: string;
+  /** The developer's own instructions for agents: docs/wozka-md.md. */
+  instructions: string;
   /** A folder per active run, with the workflows it uses. */
   runs: string;
 }
@@ -71,6 +73,7 @@ export function layoutOf(home: string): Layout {
     watchLookLock: join(home, 'watch-look.lock'),
     workflows: join(home, 'workflows'),
     commands: join(home, 'commands'),
+    instructions: join(home, 'WOZKA.md'),
     runs: join(home, 'runs'),
   };
 }

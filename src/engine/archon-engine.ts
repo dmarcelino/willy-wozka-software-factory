@@ -22,6 +22,7 @@ import { Clone, fetchBase } from '../worktree/clone.ts';
 import { PlaceRefused, placesOf } from '../worktree/gitmodules.ts';
 import type { Submodule } from '../worktree/worktrees.ts';
 import { writeRepos } from '../work/input.ts';
+import { instructionsFor } from '../wozka-md/files.ts';
 import { checkRepos, SubmodulesRefused } from '../work/submodules.ts';
 import { type CancelResult, type Engine, EngineRefused, type StartRequest, type StartResult, TRIAGE_WORKFLOW, type TriagePlace } from './engine.ts';
 import { checkWorkflow, type RepoFile, WorkflowRefused, writeSource } from './workflows.ts';
@@ -163,6 +164,8 @@ export class ArchonEngine implements Engine {
           // The sandbox is stopped here: `openTicket` leaves it so.
           await prepare?.(worktree);
           await writeRepos(this.options, ticket, worktree.folder);
+          // Each agent step writes them again. Here they are read to say what was left out, once per run.
+          this.sayLeftOut(ticket, (await instructionsFor(this.options, ticket)).notes);
           ended = await this.runIn(run!, worktree.folder, workflow, settings.author, reposOf(this.options, ticket));
         }, hooks);
       } else {
@@ -172,6 +175,7 @@ export class ArchonEngine implements Engine {
         // A copy for an older base commit is replaced by one in another folder: Archon's project of the old one goes.
         const earlier = triageCopyOf(this.options, ticket);
         await duringTriage(this.options, ticket, read, prepare && (triage => prepare(placeOf(triage))), async triage => {
+          this.sayLeftOut(ticket, triage.leftOut);
           // A folder left there takes room and does nothing: it is said, and the triage goes on.
           if (earlier !== undefined && earlier !== triage.folder) {
             await this.forget([earlier]).catch((error: Error) => this.options.warn?.(`Archon's folder of an earlier triage copy of ticket ${ticket.key} of ${ticket.tracker} could not be removed: ${error.message.split('\n')[0]}`));
@@ -383,6 +387,10 @@ export class ArchonEngine implements Engine {
       if (error instanceof PlaceRefused) throw new EngineRefused('submodules', error.message);
       throw error;
     }
+  }
+
+  private sayLeftOut(ticket: Ref, notes: readonly string[] = []): void {
+    for (const note of notes) this.options.warn?.(`Ticket ${ticket.key} of ${ticket.tracker}: ${note}`);
   }
 
   /** Writes the source for a run into a new folder, and checks the workflow in it. */

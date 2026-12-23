@@ -115,6 +115,18 @@ export function writeInputFile(folder: string, name: string, content: string): v
   assertFolder(dir);
 }
 
+/** Removes one file from `.wozka/in/`, whatever is in its place. A link on the way is removed as a link, and never followed. */
+export function removeInputFile(folder: string, name: string): void {
+  const [outer, dir] = [join(folder, '.wozka'), join(folder, IN)];
+  for (const path of [outer, dir]) {
+    const found = lstatSync(path, { throwIfNoEntry: false });
+    if (found === undefined) return;
+    // What the link led to would be read in the place of the input.
+    if (!found.isDirectory()) return unlinkSync(path);
+  }
+  rmSync(join(dir, name), { recursive: true, force: true });
+}
+
 /** `.wozka/in/` as a real folder, each part checked before it is used, with no link followed. */
 function inputFolder(folder: string): string {
   let dir = folder;

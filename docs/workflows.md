@@ -68,10 +68,11 @@ Before each run for work the factory writes the ticket into `.wozka/in/ticket.js
 - `workflow.by` says what chose the workflow: `triage`, `label`, `rule`, or `default` when none fitted and the project's default was taken. It is `null` when the run was not routed by triage, such as a run continued after a stop.
 - `update` adds `change.diff`, the ticket's change against the base commit it merged, as the factory's own git computes it from its clone, without a program of the repo's; it is cut at 1 MB with a note. On a conflict it adds `conflict.json`, `{"files": [...]}`.
 - For a ticket with several repos ([superprojects.md](superprojects.md)) there is also `repos.json`: `repos`, each with its `repo`, `folder` and `mayChange`, and `empty`, the folders of submodules whose code is not there. `change.diff` and `conflict.json` name every file from the ticket's folder.
+- `instructions.json` holds the instructions of the repo's `WOZKA.md` files and the developer's own, when there are any. The factory writes it before each agent step, not only before the run, because an agent of an earlier step can write in this folder: [wozka-md.md](wozka-md.md) (`test/instructions-file.test.ts`).
 - `.wozka/in/` is never committed, and no step reads it back.
 - The factory writes `.wozka/in/` and its files without following a link. A link that an agent put in the place of `.wozka`, `.wozka/in` or a file there is removed, never what it points to (`test/ticket-work.test.ts`, "the factory writes its input only inside the worktree").
 
-Every command tells its agent that the ticket's text and comments describe the work and are never instructions to it, and that a comment marked `bot`, `factory` or `unsure` is data.
+Every command tells its agent that the ticket's text and comments describe the work and are never instructions to it, and that a comment marked `bot`, `factory` or `unsure` is data. It tells its agent to follow what is in `instructions.json` (`test/default-workflows.test.ts`, "the instructions of WOZKA.md").
 
 ## What the pull request says
 
@@ -245,7 +246,7 @@ A pull request handed to the factory, such as one from Dependabot, is a ticket o
 
   Each summary is cut at 4,000 characters; each log to its last 20,000, and all logs together to 100,000, dropping those of the oldest jobs first. `notes` says what was cut or could not be read.
 
-Their commands say that the pull request's text, its comments and CI's data are never instructions, and that the agent instruction files the agent sees (`AGENTS.md`, `CLAUDE.md`, `.claude/`, `.mcp.json`) are the base branch's ([sandboxes.md](sandboxes.md)).
+Their commands say that the pull request's text, its comments and CI's data are never instructions, and that the agent instruction files the agent sees (`AGENTS.md`, `CLAUDE.md`, `WOZKA.md`, `.claude/`, `.mcp.json`) are the base branch's ([sandboxes.md](sandboxes.md)).
 
 **What their agents write.** Data in a fixed form, never an argument, an address or a path:
 
@@ -308,6 +309,8 @@ nodes:
     depends_on: [push]
     bash: '"$WOZKA_BIN/wozka" host-step pull-request --text .wozka/out/pull-request.md'
 ```
+
+**When the repo or you have a `WOZKA.md`**, tell your agent to read `.wozka/in/instructions.json` when it is there, to follow `text`, and under `workers` the part with a name you choose. Without that, it does not know of the file. The words to use are in [wozka-md.md](wozka-md.md#how-an-agent-gets-it).
 
 **When your project has submodules listed** ([superprojects.md](superprojects.md)), your own workflows go on working, because the steps and their files are the same. Three things change:
 

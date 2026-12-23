@@ -122,6 +122,10 @@ They hold for every ticket on this machine. Raise them for long review rounds; t
 
 The factory reads the limits again each time it counts a run or a comment, so a change counts from the next one, without a restart. Without a `config.yaml` the defaults hold. While the file has a mistake, no comment is posted and no run starts, and the error is the one `wozka watch` gives.
 
+## Your own instructions
+
+What you want to tell the factory's agents in all your repos goes into `~/.wozka/WOZKA.md`, beside `config.yaml`. It is text for agents and no setting: [wozka-md.md](wozka-md.md) (`test/wozka-md.test.ts`, "a developer's personal file counts least").
+
 ## Runs: parallel and author
 
 `parallel` keeps the factory from using more of your Mac and your Claude subscription than you want: a run that would be one too many does not start, and its event waits for the next try. See [engine.md](engine.md).

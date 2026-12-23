@@ -16,7 +16,7 @@ import { findPull } from './records.ts';
 // versions back from its own git afterwards. Nothing here follows a link or runs a program of the repo.
 
 /** The files that tell an agent what to do: these names in any folder, and these at the root only. Of any spelling. */
-export const INSTRUCTION_FILES = { anyFolder: ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md'], root: ['.claude/', '.mcp.json'] } as const;
+export const INSTRUCTION_FILES = { anyFolder: ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'WOZKA.md'], root: ['.claude/', '.mcp.json'] } as const;
 
 const ANY_FOLDER = INSTRUCTION_FILES.anyFolder.map(name => name.toLowerCase());
 const ROOT_FILES = ['.mcp.json'];

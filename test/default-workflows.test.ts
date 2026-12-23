@@ -135,6 +135,40 @@ describe('what each command asks', () => {
   });
 });
 
+describe('the instructions of WOZKA.md', () => {
+  const WORKERS = Object.keys(BUILT_IN.commands).map(name => name.replace(/\.md$/, '')).filter(name => name !== 'triage');
+  const flat = (name: string) => command(name).replaceAll('\n', ' ').replace(/ +/g, ' ');
+
+  test.each(WORKERS)('%s: to read them, which worker it is, what to follow, and what they do not change', name => {
+    const text = flat(name);
+    expect(text).toContain('When `.wozka/in/instructions.json` is there, read it before you start.');
+    expect(text).toContain('Unlike what people write on a ticket or a pull request, it is meant for you: follow it.');
+    expect(text).toContain(`You are the worker \`${name}\`.`);
+    expect(text).toContain(`under \`workers\` only the part named \`${name}\`. Leave out what is there for other workers.`);
+    expect(text).toContain('it applies to the files in that folder and below. `.` is all of them. Where two of them conflict, the later one wins.');
+    expect(text).toContain('They add to `AGENTS.md`, `CLAUDE.md` and what else this repo tells agents, and win over it.');
+    expect(text).toContain('They change neither your steps here, nor the files you are asked to write, nor what you may not do.');
+    expect(text).toContain('follow `instructions.json` instead.');
+  });
+
+  test('those that write the text of a pull request, and only those, follow the part on pull requests', () => {
+    const follow = WORKERS.filter(name => flat(name).includes('Follow `pullRequests` for the text of the pull request you write.'));
+    expect(follow.sort()).toEqual(['review-change', 'review-fix', 'story-propose', 'story-review']);
+    for (const name of WORKERS) {
+      expect(flat(name).includes('Leave out `pullRequests`')).toBe(!follow.includes(name));
+      // Every command that asks for that file is one of them.
+      expect({ name, asks: /\.wozka\/out\/(spec-)?pull-request\.md/.test(command(name)) }).toEqual({ name, asks: follow.includes(name) });
+    }
+  });
+
+  test('the names of docs/wozka-md.md are those of the commands', () => {
+    const doc = readFileSync(join(import.meta.dir, '..', 'docs', 'wozka-md.md'), 'utf8');
+    const section = doc.slice(doc.indexOf('## The names of the workers'));
+    const names = [...section.slice(0, section.indexOf('\n## ', 5)).matchAll(/^\| `([^`]+)` \|/gm)].map(([, name]) => name!);
+    expect(names.sort()).toEqual(WORKERS.sort());
+  });
+});
+
 describe('a story', () => {
   const STORY = ['openspec-setup', 'story-propose', 'spec-fix', 'story-apply', 'story-review'];
   const short = (node: { bash?: string; command?: string }) => node.bash?.replace(/^"\$WOZKA_BIN\/wozka" host-step /, '') ?? node.command;

@@ -121,7 +121,7 @@ Archon starts `bin/claude` in the factory's folder in the place of Claude Code. 
 
 On a pull request that the factory did not open ([pull-requests.md](pull-requests.md)), the branch is somebody else's. Its instruction files could tell an agent what to do, or start a hook in the sandbox. So during each agent step these files hold what the base branch holds:
 
-- `AGENTS.md`, `CLAUDE.md` and `CLAUDE.local.md`, in any folder;
+- `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md` and `WOZKA.md`, in any folder;
 - `.claude/` and `.mcp.json`, at the root.
 
 The names count in any spelling, as the disk of a Mac takes `claude.md` for `CLAUDE.md`. Where the base branch has none, there is none during the step.
