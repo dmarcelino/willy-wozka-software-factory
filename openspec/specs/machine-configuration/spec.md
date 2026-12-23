@@ -23,7 +23,7 @@ The machine configuration SHALL be the file `config.yaml` in the factory's folde
 - **AND** control: `wozka config set interval 60` changes it
 
 ### Requirement: What it holds so far
-The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, or with a Jira `tracker` and a list `repos` of that form, with a `repo` an optional list `submodules` of that form, an optional `tracker` with `jira` and `project`, an optional list `people`, an optional list `inform`, an optional `tickets`, an optional `status` with `started` and `review`, and an optional `triage` with `rules` and `default`. It MAY hold `jira`, with the `email` of the account for each Jira site, `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, `author` with `name` and `email`, and `apps`, with the `id` and an optional `spec_pull_requests` of the GitHub App for each owner. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, no author, no app, the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`, no triage rules, and the default workflow `story`.
+The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, or with a Jira `tracker` and a list `repos` of that form, with a `repo` an optional list `submodules` of that form, an optional `tracker` with `jira` and `project`, an optional list `people`, an optional list `inform`, an optional `tickets`, an optional `status` with `started` and `review`, and an optional `triage` with `rules` and `default`. It MAY hold `jira`, with the `email` of the account for each Jira site, `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, `budget` with `five_hour`, `weekly` and `runs`, `author` with `name` and `email`, and `apps`, with the `id` and an optional `spec_pull_requests` of the GitHub App for each owner. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, a budget of 80 percent of the five-hour limit, 80 percent of the weekly limit and 100 runs in 24 hours, no author, no app, the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`, no triage rules, and the default workflow `story`.
 
 #### Scenario: Only a repo
 - **WHEN** the file names one project with `repo: github.com/acme/webshop` and nothing else
@@ -32,6 +32,10 @@ The file SHALL hold a list `projects`, each with one `repo` of the form `github.
 #### Scenario: One limit
 - **WHEN** the file holds `limits: { comments: { hour: 20 } }`
 - **THEN** a ticket may get 20 comments an hour, and the other three limits are the defaults
+
+#### Scenario: A budget
+- **WHEN** the file holds `budget: { weekly: 50 }`
+- **THEN** no new run starts from 50% of the weekly limit, and the other two are the defaults
 
 #### Scenario: An author
 - **WHEN** the file holds `author: { name: Ana Lima, email: ana@acme.example }`
@@ -326,3 +330,22 @@ When a key is written in a form in which the factory cannot tell whether it is t
 #### Scenario: Another form for a key
 - **WHEN** a project holds `people: [rui-acme]`, and further down the form with a question mark, `? people`
 - **THEN** the file is refused, and the message asks to write each key as `name: value`
+
+### Requirement: Mistakes about the budget are refused
+A share of the budget SHALL be a whole number from 1 to 100, and `runs` a whole number from 1. Another value or an unknown key under `budget` SHALL be refused with its place in the file.
+
+#### Scenario: A share of nothing
+- **WHEN** the file holds `budget: { five_hour: 0 }`
+- **THEN** it is refused, and the message names `budget.five_hour` and what it can be
+
+#### Scenario: A fraction
+- **WHEN** the file holds `budget: { weekly: 0.8 }`
+- **THEN** it is refused, and the message says that it is a percentage from 1 to 100
+
+### Requirement: The budget is a security setting
+A change of `budget` SHALL wait for the developer's `yes`. It SHALL be read again at each start of a run and each agent step, so that a change counts without a restart.
+
+#### Scenario: Escape: a session raises the budget
+- **WHEN** a session asks through the MCP server to set `budget.weekly` to 100
+- **THEN** the file is unchanged, and a request waits
+- **AND** control: after the developer confirms it in a terminal, the file holds 100
