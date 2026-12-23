@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { type Content, isMap } from '../config/edit.ts';
-import { type MachineConfig, type Project, readMachineConfig } from '../config/machine.ts';
+import { type MachineConfig, parseConfig, type Project, readMachineConfig } from '../config/machine.ts';
 
 // Every setting with its value, for `wozka config show` and the MCP server: docs/configuration.md.
 
@@ -28,7 +28,7 @@ export interface ShownConfig {
 /** Reads the file as `wozka watch` does, and fails as it does. */
 export function shownConfig(path: string): ShownConfig {
   const config = readMachineConfig(path);
-  const content = Bun.YAML.parse(readFileSync(path, 'utf8')) as Content & { projects: Content[] };
+  const content = parseConfig(readFileSync(path, 'utf8'), path) as Content & { projects: Content[] };
   return { file: path, settings: rows(topOf(config), content), projects: config.projects.map((project, index) => ({ repos: project.repos, settings: rows(projectOf(project), content.projects[index] ?? {}) })) };
 }
 

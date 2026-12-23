@@ -684,6 +684,38 @@ describe('runs in wozka watch', () => {
     expect(second.err.some(line => line.startsWith(`${REPO} #${two.number}: triage failed.`))).toBe(true);
   });
 
+  test('a key that is saved twice while it runs: no run starts and nothing is posted until it is corrected, and it says why', async () => {
+    const at = await watching();
+    at.ask('1. Which page?');
+    const good = readFileSync(at.layout.config, 'utf8');
+    const limits = 'limits: { runs: { hour: 1 } }\nlimits: { runs: { hour: 9 } }\n';
+    const line = good.split('\n').length;
+    const seen: unknown[] = [];
+    let number = 0;
+    const { code, out, err } = await at.run(async (pass, stop) => {
+      if (pass === 1) {
+        writeFileSync(at.layout.config, `${good}${limits}`);
+        number = at.issue().number;
+        at.gitHub.act.label(number, 'wozka', 'ana');
+      }
+      // Two passes more after the one that read the label.
+      if (pass === 4) {
+        seen.push(at.lines.out.filter(text => text.includes(`#${number}: triggered by ana`)).length, at.runs(number), at.comments(number));
+        writeFileSync(at.layout.config, good);
+      }
+      if (pass === 5) {
+        await until(() => at.lines.out.some(text => text.includes('triage ended')));
+        stop();
+      }
+    });
+    expect(code).toBe(0);
+    expect(seen).toEqual([1, [], []]);
+    expect(err.filter(text => text.includes('No run starts'))).toEqual([`No run starts: ${at.layout.config}: The key \`limits\` is there twice, in lines ${line} and ${line + 1}. Only the last one counted until now. Keep one of them.`]);
+    // Corrected: the same event starts its run, and its questions are posted.
+    expect(out).toContain(`${REPO} #${number}: triage ended: questions posted`);
+    expect(at.comments(number)).toHaveLength(1);
+  });
+
   test('reading goes on during a run, and events of other tickets start runs', async () => {
     const at = await watching();
     at.holding();

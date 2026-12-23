@@ -349,6 +349,27 @@ describe('tools that act', () => {
   });
 });
 
+test('a key that is there twice: the message of wozka watch for the settings and for a change, and no request', async () => {
+  const text = `${CONFIG}limits:\n  runs: { hour: 1 }\n  runs: { hour: 5 }\n`;
+  const at = await place({ config: text });
+  const client = at.connect();
+  const message = 'The key `runs` is there twice, in lines 6 and 7. Only the last one counted until now. Keep one of them.';
+  expect(() => readMachineConfig(at.layout.config)).toThrow(message);
+  // One setting that changes at once, and one that would become a request.
+  const calls = [client.call('configuration'), ...[['interval', '60'], ['limits.runs.hour', '9']].map(([key, value]) => client.call('change_configuration', { action: 'set', key, value }))];
+  for (const { value, error } of await Promise.all(calls)) {
+    expect(value).toBeUndefined();
+    expect(error).toContain(message);
+  }
+  expect(at.content()).toBe(text);
+  expect(listRequests(at.layout)).toEqual([]);
+  // Control: without the second one, the same two are a change and a request.
+  writeFileSync(at.layout.config, text.replace('  runs: { hour: 5 }\n', ''), { mode: 0o600 });
+  expect((await client.call('change_configuration', { action: 'set', key: 'interval', value: '60' })).value).toMatchObject({ result: 'changed' });
+  expect((await client.call('change_configuration', { action: 'set', key: 'limits.runs.hour', value: '9' })).error).toBeUndefined();
+  expect(listRequests(at.layout)).toHaveLength(1);
+});
+
 describe('a limit on starts through the server', () => {
   test('escape: starting everything, with two sessions', async () => {
     const at = await place();

@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { chmodSync, existsSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { keyThereTwice, lineDifference } from '../src/config/edit.ts';
+import { lineDifference } from '../src/config/edit.ts';
 import { isSecurity, settingNamed, SETTINGS } from '../src/config/keys.ts';
 import { checkConfig, readMachineConfig } from '../src/config/machine.ts';
 import { applyPlan, type ConfigChange, lookUpPeople, planChange, type WriteStep } from '../src/control/config-change.ts';
@@ -356,9 +356,9 @@ describe('the rest of the file stays', () => {
 
   test('a key that is there twice, tabs as indentation, and two documents are refused', () => {
     const files: [string, string][] = [
-      [`${BASE}interval: 90\n`, 'has the key `interval` twice'],
-      [`${BASE}"interval": 90\n`, 'has the key `interval` twice'],
-      [`{"projects":[{"repo":"${SHOP}"}],"interval":30,"interval":90}`, 'has the key `interval` twice'],
+      [`${BASE}interval: 90\n`, 'The key `interval` is there twice, in lines 10 and 11'],
+      [`${BASE}"interval": 90\n`, 'The key `interval` is there twice, in lines 10 and 11'],
+      [`{"projects":[{"repo":"${SHOP}"}],"interval":30,"interval":90}`, 'The key `interval` is there twice, both in line 1'],
       [`${BASE}---\nparallel: 2\n`, 'has to be a map'],
       [`projects:\n\t- repo: ${SHOP}\ninterval: 30\n`, 'no YAML that can be read'],
     ];
@@ -369,8 +369,43 @@ describe('the rest of the file stays', () => {
     }
     // Control: without the check, Bun takes the last one and says nothing.
     expect(Bun.YAML.parse(files[0]![0])).toMatchObject({ interval: 90 });
-    expect(keyThereTwice(BASE)).toBeUndefined();
-    expect(keyThereTwice('{"a": {"b": 1}, "b": [{"a": 2}, "a: b"], c: {a: 3}}')).toBeUndefined();
+  });
+
+  test('a key that is there twice further down: nothing is shown or changed, with the message of wozka watch', async () => {
+    const files: [string, string][] = [
+      [BASE.replace('people: [rui-acme]', 'people: [rui-acme]\n    people: [mallory]'), 'The key `people` is there twice, in lines 5 and 6.'],
+      [BASE.replace('day: 20 }', 'day: 20, hour: 9 }'), 'The key `hour` is there twice, both in line 9.'],
+      [BASE.replace('people: [rui-acme]', 'people: [rui-acme]\n    ? people\n    : [mallory]'), 'The key `people` is written in a form in which the factory cannot tell'],
+    ];
+    for (const [text, message] of files) {
+      const at = factory(text);
+      const said = (act: () => unknown): string => {
+        try {
+          act();
+        } catch (error) {
+          return (error as Error).message;
+        }
+        throw new Error('It was not refused');
+      };
+      const watch = said(() => readMachineConfig(at.layout.config));
+      expect(watch).toContain(message);
+      for (const [, change] of CHANGES) expect(said(() => planChange(at.layout.config, change))).toBe(watch);
+      expect(said(() => shownConfig(at.layout.config))).toBe(watch);
+      // The command itself, to show and to change.
+      for (const args of [['config', 'show'], ['config', 'set', 'interval', '60']]) {
+        const { code, out, err } = await at.run(args);
+        expect([code, out]).toEqual([1, '']);
+        expect(err).toContain(watch);
+      }
+      expect(at.content()).toBe(text);
+    }
+  });
+
+  test('a key that the change does not find by its line is not written a second time', async () => {
+    const at = factory(`projects:\n  - repo: ${SHOP}\n&often interval: 30\n`);
+    await at.change(set('interval', '60'));
+    expect(at.content().match(/interval/g)).toHaveLength(1);
+    expect(readMachineConfig(at.layout.config).interval).toBe(60);
   });
 
   test('an empty file and one with comments only get their first project', async () => {

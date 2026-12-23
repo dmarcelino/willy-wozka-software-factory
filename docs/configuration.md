@@ -181,7 +181,7 @@ Before anything is written, the command checks the whole file as `wozka watch` d
 
 **Only `interval` and `status` are changed at once.** Every other setting protects the factory, such as who can start work and how much it may do. For those the command asks, and only the answer `yes` in a terminal changes the file. A key that a later version adds needs the answer too, until somebody decides otherwise. The question is a hurdle for programs and no proof of a person: a program that runs with your rights can edit the file itself.
 
-The rest of the file stays as you wrote it. Only the part that changes is written anew, so a comment inside that part is lost; the difference shows it. When only a rewrite of the whole file works, the difference shows that as well. A file with a key twice, or that is a link, is not changed by the command: edit it by hand.
+The rest of the file stays as you wrote it. Only the part that changes is written anew, so a comment inside that part is lost; the difference shows it. When only a rewrite of the whole file works, the difference shows that as well. A file that is a link is not changed by the command: edit it by hand. A file with [a key twice](#a-key-that-is-there-twice) is neither shown nor changed.
 
 The file is replaced as a whole, so it is never half written. When it changed between the difference and your answer, nothing is written. The content from before is in `config.yaml.previous`.
 
@@ -192,6 +192,18 @@ The command says from when a change counts. `parallel`, `author`, `limits`, `sta
 ## What is refused
 
 Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice or in two projects, also as a submodule, a list of `submodules` beside `repos` or with the project's own `repo` in it, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds or over a day, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, an `author` without both a name and an email address on one line, a moment under `status` other than `started` and `review`, a status name that is empty, longer than 100 characters or not on one line, a rule without exactly one `when`, or without a `workflow` or a `repo`, a workflow name that is not a plain name (letters, digits, `.`, `_` and `-`), the mode `account` (a dedicated account is not available yet), and an email address in the place of a login in `people`.
+
+### A key that is there twice
+
+A file in which one map holds the same key twice is refused, at every level: a second `people` in a project, a second `runs` under `limits`, or the same owner twice under `apps`. In YAML the last one would count without a word, so the file would not mean what it seems to say. The message names the key and both lines. Keep one of them; until this check came, the last one counted. `interval` and `"interval"` are the same key. The same key in two maps is fine, such as `people` in two projects, and so is a key that overrides one from a merge (`<<: *shop`).
+
+Write each key as `name: value`. In a rarer form, such as `? people`, a key from an alias (`*name :`) or a key without a value in braces (`{people}`), the factory cannot tell whether a key is there twice, and refuses the file too. Inside braces, put a name in quotes when it holds a comma, a bracket or a quote.
+
+When the key is one for a private key or a token, the message says to remove both, and names the command that stores it.
+
+`wozka watch`, `wozka config` and the MCP server all give the same message. When you save such a file while `wozka watch` runs, no run starts and nothing is posted until it is corrected.
+
+### For Jira, and the file itself
 
 For Jira, these are refused too: a site that is not `<name>.atlassian.net`, a `token` under `jira` (it belongs in the keychain, and the message names the command), a `tracker` whose site has no entry under `jira`, a project key that Jira would not allow, a Jira project in two entries, a trigger label with a space, `repo` and `repos` together, and a rule whose `repo` is not one of the project's. Without a `tracker`, `repos`, `inform`, `tickets`, a rule with `jira_type`, `component` or `repo`, and a person's `email` or `jira` are refused.
 

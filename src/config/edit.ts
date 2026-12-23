@@ -1,3 +1,5 @@
+import { keyMistake } from './double-keys.ts';
+
 // Changes the text of `config.yaml` for a changed value, and leaves everything else as it was: design decision D7 of
 // mcp-server-and-commands. Only lines are replaced, and nothing is taken for right until the new text, read again, means
 // exactly what was wanted. So this needs no parser that keeps comments: a file in another style only loses more of its
@@ -35,51 +37,16 @@ function read(key: string): string | undefined {
   }
 }
 
-/** A key of the file that is there twice. `Bun.YAML` takes the last one and says nothing, so a reader could go by the first. */
-export function keyThereTwice(text: string): string | undefined {
-  const keys = topKeys(withoutMark(text));
-  return keys.find((key, index) => keys.indexOf(key) !== index);
-}
-
-function topKeys(text: string): string[] {
-  const lines = text.split('\n');
-  const first = lines.find(line => !saysNothing(line) && !/^(?:---|%)/.test(line)) ?? '';
-  if (!first.trimStart().startsWith('{')) return lines.map(keyOf).filter(key => key !== undefined);
-  // A map in braces, such as JSON: the keys between its own commas.
-  const keys: string[] = [];
-  let [depth, token, before] = [0, '', false];
-  for (let at = text.indexOf('{'); at < text.length; at++) {
-    const character = text[at]!;
-    if (character === '"' || character === "'") {
-      let end = at + 1;
-      while (end < text.length && text[end] !== character) end += character === '"' && text[end] === '\\' ? 2 : 1;
-      token += text.slice(at, end + 1);
-      at = end;
-    } else if (character === '#' && /\s/.test(text[at - 1] ?? ' ')) {
-      while (at < text.length && text[at] !== '\n') at++;
-    } else if ('{['.includes(character)) {
-      if (++depth === 1) [token, before] = ['', true];
-    } else if ('}]'.includes(character)) {
-      if (--depth === 0) break;
-    } else if (depth === 1 && character === ',') [token, before] = ['', true];
-    else if (depth === 1 && character === ':' && before && (/[\s{["']/.test(text[at + 1] ?? ' ') || /["']\s*$/.test(token))) {
-      const key = read(token.trim());
-      if (key !== undefined) keys.push(key);
-      before = false;
-    } else if (depth === 1) token += character;
-  }
-  return keys;
-}
-
 /**
  * The text that means `after`, made from the text that means `before`. First only the lines of the changed entry of
  * `projects` or of the changed key are replaced, then the whole key, then everything. Undefined when none of them reads
- * back as wanted.
+ * back as wanted, with each key there once.
  */
 export function editText(text: string, before: Content, after: Content): string | undefined {
   const means = (made: string): boolean => {
     try {
-      return same(Bun.YAML.parse(made), after);
+      const content = Bun.YAML.parse(made);
+      return same(content, after) && keyMistake(made, content) === undefined;
     } catch {
       return false;
     }

@@ -1,8 +1,8 @@
 import { chmodSync, closeSync, existsSync, fsyncSync, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { type Content, copyOf, editText, isMap, keyThereTwice, lineDifference } from '../config/edit.ts';
+import { type Content, copyOf, editText, isMap, lineDifference } from '../config/edit.ts';
 import { type Form, isSecurity, type Setting, settingNamed, SETTINGS } from '../config/keys.ts';
-import { assertOwnFile, checkConfig, ConfigError, DEFAULT_STATUS, type ListedPerson, type MachineConfig, noYaml, type Project } from '../config/machine.ts';
+import { assertOwnFile, checkConfig, ConfigError, DEFAULT_STATUS, type ListedPerson, type MachineConfig, parseConfig, type Project } from '../config/machine.ts';
 import { GitHub } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import { Jira } from '../jira/api.ts';
@@ -86,15 +86,8 @@ export function planChange(path: string, change: ConfigChange, settings: readonl
   if (action !== 'remove' && value === undefined) throw new Told(`A value is missing for \`${visibleName(key)}\``);
 
   const text = textOf(path);
-  let content: unknown;
-  try {
-    content = text === undefined ? {} : (Bun.YAML.parse(text) ?? {});
-  } catch (error) {
-    throw noYaml(path, error);
-  }
+  const content = text === undefined ? {} : (parseConfig(text, path) ?? {});
   if (!isMap(content)) throw new ConfigError(`${path}: The file has to be a map of keys and values`);
-  const twice = text === undefined ? undefined : keyThereTwice(text);
-  if (twice !== undefined) throw new ConfigError(`${path}: The file has the key \`${visibleName(twice)}\` twice. Only the last one counts, so remove the other by hand first`);
 
   const wanted = copyOf(content);
   const target = setting.ofProject === true ? projectOf(wanted, change) : wanted;
@@ -117,7 +110,7 @@ export function planChange(path: string, change: ConfigChange, settings: readonl
   if (action !== 'remove' && before !== undefined && Bun.deepEquals(before, after)) return undefined;
   const made = text === undefined ? `${Bun.YAML.stringify(wanted, null, 2)!}\n` : editText(text, content, wanted);
   // The text is what `wozka watch` reads, so it counts and not the value it was made from.
-  if (made === undefined || !Bun.deepEquals(checked(Bun.YAML.parse(made), path), after)) {
+  if (made === undefined || !Bun.deepEquals(checked(parseConfig(made, path), path), after)) {
     throw new Told(`${path} is written in a way in which the factory cannot make this change alone, so nothing was changed. Edit it by hand.`);
   }
   return { change: plain, setting, security: isSecurity(setting), before: text, after: made, config: after, added: addedPeople(before, after) };

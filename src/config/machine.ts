@@ -4,8 +4,9 @@ import { appKeyCommand } from '../github/app-key.ts';
 import { jiraTokenCommand } from '../jira/token.ts';
 import { ACCOUNT_ID, PROJECT_KEY, SITE } from '../jira/types.ts';
 import type { Ref } from '../state/tickets.ts';
-import { visible } from '../visible.ts';
+import { visible, visibleName } from '../visible.ts';
 import { checkedRepo } from '../worktree/names.ts';
+import { type KeyMistake, keyMistake } from './double-keys.ts';
 
 // The developer's own settings on this machine: docs/configuration.md. Only `wozka config`, a confirmed request and the
 // MCP server write the file: src/control/config-change.ts. A repo has no say in it. What the poller needs, the limits of the circuit breaker, and what runs get. Another key is refused, so that a later
@@ -177,16 +178,37 @@ export function readMachineConfig(path: string): MachineConfig {
     throw new ConfigError(`There is no machine configuration. Write ${path}, for example:\n\n${EXAMPLE}\nSee docs/configuration.md.`);
   }
   assertOwnFile(path);
-  let content: unknown;
-  try {
-    content = Bun.YAML.parse(readFileSync(path, 'utf8'));
-  } catch (error) {
-    throw noYaml(path, error);
-  }
-  return checkConfig(content, path);
+  return checkConfig(parseConfig(readFileSync(path, 'utf8'), path), path);
 }
 
-export const noYaml = (path: string, error: unknown): ConfigError => new ConfigError(`${path} is no YAML that can be read: ${visible((error as Error).message)}`);
+/**
+ * The content of the file's text, not checked yet. The one way from text to content: the parser keeps the last of two equal
+ * keys and says nothing, so a text that holds a key twice is refused here.
+ */
+export function parseConfig(text: string, path: string): unknown {
+  let content: unknown;
+  try {
+    content = Bun.YAML.parse(text);
+  } catch (error) {
+    throw new ConfigError(`${path} is no YAML that can be read: ${visible((error as Error).message)}`);
+  }
+  const mistake = keyMistake(text, content);
+  if (mistake !== undefined) throw new ConfigError(`${path}: ${saidOf(mistake, text)}`);
+  return content;
+}
+
+/** Without the values, and without a name that somebody pasted a private key or a token into. */
+function saidOf(mistake: KeyMistake, text: string): string {
+  const named = (key: string | undefined): string => (key === undefined ? 'A key' : SECRET.test(key) ? 'A key that looks like a private key or a token' : `The key \`${visibleName(key)}\``);
+  if ('unclear' in mistake) return `${named(mistake.unclear)} is written in a form in which the factory cannot tell whether it is there twice. Write each key as \`name: value\`, with the name in quotes when it holds a comma, a bracket or a quote.${SECRET.test(text) ? ` ${NEVER_HERE}` : ''}`;
+  const { key, lines: [first, second], within: [top, entry, ...deeper] } = mistake;
+  const twice = `${named(key)} is there twice, ${first === second ? `both in line ${first}` : `in lines ${first} and ${second}`}.`;
+  const ofEntry = entry !== undefined && deeper.length === 0;
+  // Keeping one would leave a secret in the file.
+  if (top === 'jira' && ofEntry && key === 'token') return `${twice} Remove both. A token is never in this file: add it to the keychain${SITE.test(entry) ? ` with: ${jiraTokenCommand(entry)}` : ''}`;
+  if (SECRET.test(key) || (top === 'apps' && ofEntry && SECRET_NAME.test(key))) return `${twice} Remove both. ${NEVER_HERE}`;
+  return `${twice} Only the last one counted until now. Keep one of them.${SECRET.test(text) ? ` ${NEVER_HERE}` : ''}`;
+}
 
 /** Refuses a file that another account owns or can change. */
 export function assertOwnFile(path: string): void {
@@ -358,6 +380,9 @@ function jiraAt(value: unknown, wrong: Wrong): MachineConfig['jira'] {
 
 /** What a private key, or a token of GitHub's, looks like. */
 const SECRET = /PRIVATE KEY|\bgh[a-z]_|github_pat_/;
+/** A key of an app that is for one of them. */
+const SECRET_NAME = /key|token|secret|pem/i;
+const NEVER_HERE = "A private key or a token is never in this file: remove it, and store an app's private key in the keychain with: wozka app-key <id> <file>";
 
 /** `apps`: the GitHub App of each owner. No value is shown, because somebody could have put the key there. */
 function appsAt(value: unknown, wrong: Wrong): MachineConfig['apps'] {
@@ -373,7 +398,7 @@ function appsAt(value: unknown, wrong: Wrong): MachineConfig['apps'] {
     if (Object.hasOwn(apps, owner)) throw wrong(where, 'is there twice. GitHub sees no difference of case in a login');
     if (typeof entry === 'string' && SECRET.test(entry)) throw never(where);
     const app = objectAt(entry, where, wrong);
-    if (Object.entries(app).some(([key, held]) => /key|token|secret|pem/i.test(key) || (typeof held === 'string' && SECRET.test(held)))) throw never(where, app.id);
+    if (Object.entries(app).some(([key, held]) => SECRET_NAME.test(key) || (typeof held === 'string' && SECRET.test(held)))) throw never(where, app.id);
     onlyKeys(app, ['id', 'spec_pull_requests'], where, wrong);
     if (typeof app.id !== 'number' || !Number.isSafeInteger(app.id) || app.id < 1) throw wrong(`\`apps.${name}.id\``, 'has to be the App ID, a whole number of at least 1, as GitHub shows it on the page of the app');
     const { spec_pull_requests: specs = false } = app;

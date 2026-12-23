@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import { checkConfig, ConfigError, appAt, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readApp, readLimits, readMachineConfig, readRunSettings, placeOf, projectAt, readProject, readStatusNames, readTriage } from '../src/config/machine.ts';
+import { checkConfig, ConfigError, appAt, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readApp, parseConfig, readLimits, readMachineConfig, readRunSettings, placeOf, projectAt, readProject, readStatusNames, readTriage } from '../src/config/machine.ts';
 import { tempDir } from './helpers.ts';
 
 const write = (text: string, mode = 0o600) => {
@@ -82,6 +82,111 @@ describe('what it holds so far', () => {
     expect(checkConfig(Bun.YAML.parse(examples[1]!)).projects[0]!.status).toEqual(STATUS);
     // And a project's triage, with a rule and the default.
     expect(checkConfig(Bun.YAML.parse(examples[1]!)).projects[0]!.triage).toEqual({ rules: [{ label: 'bug', workflow: 'bugfix' }], default: 'story' });
+  });
+});
+
+describe('a key that is there twice', () => {
+  const SHOP = 'projects:\n  - repo: github.com/acme/webshop\n';
+
+  test('at the top, with and without quotes: the key and both lines', () => {
+    const path = write(`${SHOP}interval: 30\nparallel: 2\n"interval": 60\n`);
+    expect(() => readMachineConfig(path)).toThrow(new ConfigError(`${path}: The key \`interval\` is there twice, in lines 3 and 5. Only the last one counted until now. Keep one of them.`));
+  });
+
+  test('escape: a second list of people; control: one list with both', () => {
+    const text = `${SHOP}    people: [rui-acme]\n    status: { review: QA }\n    people: [mallory]\n`;
+    // Without the check, the second list counts.
+    expect(checkConfig(Bun.YAML.parse(text)).projects[0]!.people).toEqual([{ github: 'mallory' }]);
+    const message = refusal(text);
+    expect(message).toContain('The key `people` is there twice, in lines 3 and 5');
+    expect(message).not.toContain('mallory');
+    expect(() => readProject(write(text), 'github.com/acme/webshop')).toThrow('`people` is there twice');
+    expect(readMachineConfig(write(`${SHOP}    people: [rui-acme, mallory]\n`)).projects[0]!.people).toEqual([{ github: 'rui-acme' }, { github: 'mallory' }]);
+  });
+
+  test('escape: a second `limits`, for each reader of the file', () => {
+    const path = write(`${SHOP}limits: { runs: { hour: 1, day: 1 } }\nlimits: {}\n`);
+    for (const read of [readLimits, readRunSettings]) expect(() => read(path)).toThrow('The key `limits` is there twice, in lines 3 and 4');
+  });
+
+  test('the same owner twice in one spelling: neither app posts', () => {
+    const path = write(`${SHOP}apps:\n  acme: { id: 1 }\n  acme: { id: 2 }\n`);
+    expect(() => readApp(path, 'github.com/acme/webshop')).toThrow('The key `acme` is there twice, in lines 4 and 5');
+  });
+
+  test('in one line of JSON', () => {
+    expect(refusal('{"projects":[{"repo":"github.com/acme/webshop"}],"limits":{"runs":{"hour":1},"runs":{"hour":5}}}')).toContain('The key `runs` is there twice, both in line 1.');
+  });
+
+  test('its value is not shown, and neither is a key that is a private key or a token itself', () => {
+    const pem = '-----BEGIN RSA PRIVATE KEY-----\\nmade-up-key\\n-----END RSA PRIVATE KEY-----';
+    expect(refusal(`${SHOP}apps:\n  acme: { id: 1, key: "${pem}", key: "${pem}" }\n`)).toMatch(/The key `key` is there twice, both in line 4\. Remove both\. (?!.*made-up-key)/s);
+    for (const name of [`"${pem}"`, 'ghs_made-up-key']) {
+      const message = refusal(`${SHOP}apps:\n  ${name}: { id: 1 }\n  ${name}: { id: 2 }\n`);
+      expect(message).toContain('A key that looks like a private key or a token is there twice, in lines 4 and 5');
+      expect(message).not.toContain('made-up-key');
+    }
+  });
+
+  test('a private key or a token that is there twice: remove both, with the command that stores it; control: another key', () => {
+    const pem = '-----BEGIN RSA PRIVATE KEY-----\\nmade-up-key\\n-----END RSA PRIVATE KEY-----';
+    for (const twice of ['private_key: made-up-key, private_key: made-up-key', `"${pem}": 1, "${pem}": 2`, 'token: made-up-key, token: made-up-key']) {
+      const message = refusal(`${SHOP}apps: { acme: { id: 1, ${twice} } }\n`);
+      for (const part of ['is there twice, both in line 3. Remove both.', 'never in this file', 'wozka app-key <id> <file>']) expect(message).toContain(part);
+      expect(message).not.toMatch(/made-up-key|Keep one/);
+    }
+    // The key says nothing of it, and one of its values does.
+    const id = refusal(`${SHOP}apps: { acme: { id: "${pem}", id: 1 } }\n`);
+    for (const part of ['`id` is there twice', 'never in this file', 'wozka app-key <id> <file>']) expect(id).toContain(part);
+    expect(id).not.toContain('made-up-key');
+    const jira = refusal(`${SHOP}jira: { acme.atlassian.net: { email: ana@acme.example, token: made-up, token: made-up } }\n`);
+    for (const part of ['`token` is there twice', 'Remove both.', 'security add-generic-password']) expect(jira).toContain(part);
+    const other = refusal(`${SHOP}apps: { acme: { id: 1, id: 2 } }\n`);
+    expect(other).toEndWith('Keep one of them.');
+  });
+
+  test('a key without quotes that holds a comma or brackets is accepted; in braces the message says to use quotes', () => {
+    const fields = (text: string) => `projects:\n  - repo: github.com/acme/webshop\n    tracker: { jira: acme.atlassian.net, project: SHOP }\n    tickets:\n      required: true\n      type: Task\n      fields:\n        customfield_1:\n${text}jira: { acme.atlassian.net: { email: ana@acme.example } }\n`;
+    expect(readMachineConfig(write(fields('          Points (a, b): 1\n'))).projects[0]!.tickets!.fields).toEqual({ customfield_1: { 'Points (a, b)': 1 } });
+    expect(refusal(fields('          Points (a, b): 1\n          Points (a, b): 2\n'))).toContain('The key `Points (a, b)` is there twice, in lines 9 and 10');
+    expect(refusal(fields('          { 5": 1 }\n'))).toContain('Write each key as `name: value`, with the name in quotes when it holds a comma, a bracket or a quote.');
+    expect(readMachineConfig(write(fields('          { "5\\"": 1 }\n'))).projects[0]!.tickets!.fields).toEqual({ customfield_1: { '5"': 1 } });
+  });
+
+  test('a name with characters that cannot be seen is shown with their codes', () => {
+    expect(refusal('"a\u202eb": 1\n"a\u202eb": 2\n')).toContain('`a\\u{202e}b` is there twice');
+  });
+
+  test('the same key in different places is accepted', () => {
+    const two = readMachineConfig(write(`${SHOP}    people: [rui-acme]\n  - repo: github.com/acme/api\n    people: [ana-acme]\nlimits:\n  runs: { hour: 2 }\n  comments: { hour: 3 }\n`));
+    expect(two.projects.map(({ people }) => people)).toEqual([[{ github: 'rui-acme' }], [{ github: 'ana-acme' }]]);
+    expect([two.limits.runs.hour, two.limits.comments.hour]).toEqual([2, 3]);
+  });
+
+  test('text that looks like a key is accepted, and the one key counts', () => {
+    const text = `# interval: 60\n${SHOP}    status:\n      started: "interval: 60"\n      review: >-\n        interval: 60\n        interval: 60\ninterval: 45 # interval: 60\n`;
+    expect(readMachineConfig(write(text))).toMatchObject({ interval: 45, projects: [{ status: { started: ['interval: 60'], review: ['interval: 60 interval: 60'] } }] });
+  });
+
+  test('a key that overrides a merged one is accepted, and counts', () => {
+    const { projects } = readMachineConfig(write('projects:\n  - &shop\n    repo: github.com/acme/webshop\n    people: [rui-acme]\n  - <<: *shop\n    repo: github.com/acme/api\n'));
+    expect(projects.map(({ repos, people }) => [repos, people])).toEqual([[['github.com/acme/webshop'], [{ github: 'rui-acme' }]], [['github.com/acme/api'], [{ github: 'rui-acme' }]]]);
+  });
+
+  test('a form in which it cannot be checked is refused, with what to write', () => {
+    for (const [form, name] of [['    ? people\n    : [mallory]\n', '`people`'], ['    *name : [mallory]\n', '`*name`']] as const) {
+      const message = refusal(`${SHOP}    &name people: [rui-acme]\n${form}`);
+      expect(message).toContain(`The key ${name} is written in a form in which the factory cannot tell whether it is there twice. Write each key as \`name: value\`,`);
+      expect(message).not.toContain('mallory');
+    }
+    expect(refusal(`${SHOP}? { a: 1 }\n: 2\n`)).toContain(': A key is written in a form');
+  });
+
+  test('every YAML example in the docs passes', () => {
+    const docs = join(import.meta.dir, '../docs');
+    const examples = [join(docs, '../README.md'), ...readdirSync(docs).filter(name => name.endsWith('.md')).map(name => join(docs, name))].flatMap(path => [...readFileSync(path, 'utf8').matchAll(/^( *)```ya?ml\n([\s\S]*?)^ *```/gm)].map(([, indent, text]) => text!.replaceAll(new RegExp(`^${indent}`, 'gm'), '')));
+    expect(examples.length).toBeGreaterThanOrEqual(12);
+    for (const text of examples) expect(() => parseConfig(text, 'config.yaml')).not.toThrow();
   });
 });
 
