@@ -40,6 +40,14 @@ The factory SHALL add to the spec pull request its mark, a link to the ticket wi
 - **WHEN** the spec pull request is opened for issue 12
 - **THEN** it says that the factory made it, holds `For #12`, does not hold `Closes #12`, and names the approval label and the comment `approved`
 
+#### Scenario: Opened by the app
+- **WHEN** the app opens the spec pull request
+- **THEN** its text also says that an approving review starts the build, and that the text of such a review is not read
+
+#### Scenario: Opened under the developer's account
+- **WHEN** the spec pull request is opened under the developer's account
+- **THEN** its text does not name an approving review, which GitHub does not take from the developer there
+
 ### Requirement: Opening the spec pull request moves the ticket to spec-approval
 Recording the spec pull request SHALL move the ticket from `spec` to `spec-approval` in the same transaction. In any other stage, the step SHALL fail and record nothing, unless it finds the spec pull request it recorded already.
 
@@ -82,6 +90,15 @@ An approval event on the ticket's spec pull request, of a ticket in `spec-approv
 - **WHEN** an approval names a person's commit that the factory took, but GitHub's time of the approval is before the factory first read that commit
 - **THEN** no run starts, and the spec pull request gets the comment that the current version needs approving
 - **AND** control: an approval after the factory first read the commit starts `story-build`
+
+#### Scenario: An approving review
+- **WHEN** the app opened the spec pull request of ticket 12, and the developer submits an approving review for the commit the factory pushed last
+- **THEN** a run of `story-build` starts for that approval
+
+#### Scenario: Escape: an approving review of an earlier commit
+- **WHEN** the approving review names the commit before the one the factory pushed last, and the poller reads it after that push
+- **THEN** no run starts, and the spec pull request gets the comment that the current version needs approving
+- **AND** control: an approving review of the last pushed commit starts `story-build`
 
 ### Requirement: An approval for another commit is told
 When an approval on the spec pull request starts nothing because it names another commit than the one the factory last pushed, the factory SHALL post one comment on the spec pull request that the approval was for another version and that the current one needs approving, and `wozka watch` SHALL say so.
@@ -194,3 +211,25 @@ When the spec branch on GitHub holds commits that the factory cannot take, becau
 - **WHEN** a person force-pushes the spec branch so that the factory's last pushed commit is no longer in it, and the developer approves the new head
 - **THEN** nothing is taken, `story-build` does not start, and the spec pull request gets one comment that the branch was rewritten
 - **AND** control: a branch with commits added on top is taken
+
+### Requirement: Who opens the spec pull request
+The factory SHALL open the spec pull request under the developer's account, unless the app configured for the repo's owner has `spec_pull_requests: true`. Then the app SHALL open it. A spec pull request that is open already SHALL be found and kept, whoever opened it.
+
+#### Scenario: Not asked for
+- **WHEN** an app is configured without `spec_pull_requests`
+- **THEN** the author of the spec pull request is the developer, and the factory's comments on it are by the app's account
+
+#### Scenario: Asked for
+- **WHEN** the app has `spec_pull_requests: true`
+- **THEN** the author of the spec pull request is the app's account, and it is still a draft from the spec branch
+
+#### Scenario: Closed by the factory
+- **WHEN** the code pull request of a story is open and its spec pull request was opened by the app
+- **THEN** the factory closes the spec pull request as any other
+
+### Requirement: The text of an approving review is not read by the build
+An approving review that is an approval SHALL start the build of the spec as it stands. When it has a text, `wozka watch` SHALL say, without showing it, that the build does not read it.
+
+#### Scenario: Approved with a remark
+- **WHEN** the developer approves the spec in a review with the text "and add a date filter"
+- **THEN** `story-build` starts for the spec as it is, and `wozka watch` says that the review had a text that the build does not read

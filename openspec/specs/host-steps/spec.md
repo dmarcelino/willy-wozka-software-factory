@@ -160,7 +160,7 @@ The factory SHALL add to each pull request it opens that it was made by the fact
 - **AND** control: with `Closes acme/platform#12` in it, the merge closes the issue
 
 ### Requirement: Comments are recorded before they are posted
-On request the factory SHALL post a comment on the ticket's issue or pull request. It SHALL record the comment's fingerprint before and its id after posting, and SHALL withdraw the record only when GitHub clearly refused the comment. When a record with the same fingerprint for the same thread has neither been confirmed nor withdrawn, the factory SHALL first look in that thread for a comment from the developer's account with that fingerprint, created after that record, and SHALL take the one it finds as its own instead of posting again.
+On request the factory SHALL post a comment on the ticket's issue or pull request. It SHALL record the comment's fingerprint before and its id after posting, and SHALL withdraw the record only when GitHub clearly refused the comment. When a record with the same fingerprint for the same thread has neither been confirmed nor withdrawn, the factory SHALL first look in that thread for a comment with that fingerprint from the account that record was made for, the developer's or the app's, created after that record, and SHALL take the one it finds as its own instead of posting again.
 
 #### Scenario: Posted
 - **WHEN** a comment was posted
@@ -185,6 +185,15 @@ On request the factory SHALL post a comment on the ticket's issue or pull reques
 #### Scenario: Repeated after the comment did not arrive
 - **WHEN** the connection ended before GitHub took a comment, and the step is repeated
 - **THEN** the comment is posted once
+
+#### Scenario: Repeated with an app
+- **WHEN** the factory is killed after GitHub took a comment of the app's and before its id was recorded, and the step is repeated
+- **THEN** no second comment is posted, and the step returns the id of the first
+
+#### Scenario: Escape: somebody else's comment with the same text
+- **WHEN** the step is repeated, the app's comment did not arrive, and the developer posted the same text in that thread meanwhile
+- **THEN** the developer's comment is not taken for the factory's, and the app posts its own
+- **AND** control: the same text by the app's account is taken, and nothing is posted
 
 ### Requirement: Output of an agent is data
 A host step SHALL take text of an agent only from files in the folder `.wozka/out/` of the worktree that the workflow names. No part of it SHALL become an argument of a program, a branch, an address or the name of a repo.
