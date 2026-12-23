@@ -1,5 +1,5 @@
-// Stand-in releases of the factory, installed by install.sh in a user folder of their own: for test/install.test.ts and
-// test/update.test.ts.
+// Stand-in releases of the factory, installed by install.sh in a user folder of their own: for test/install.test.ts,
+// test/update.test.ts and test/update-sandbox.test.ts.
 import { beforeAll, expect } from 'bun:test';
 import { appendFileSync, cpSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

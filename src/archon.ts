@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { exec, type ExecResult, flow, SYSTEM_PATH } from './exec.ts';
 import { type Author, gitEnvironment } from './git.ts';
 
@@ -20,6 +20,8 @@ export interface ArchonPlace {
   gitLfs?: string | undefined;
   /** The folder with the factory's program, for workflows. By default the one of `claude`. */
   bin?: string | undefined;
+  /** The folder with the git of a run, which Archon then finds before the system's: src/run-git.ts. */
+  runGit?: string | undefined;
   /** Whose name the commits of a run get. Without one, no step can commit. */
   author?: Author | undefined;
 }
@@ -68,7 +70,7 @@ export class Archon {
       USER: username,
       LOGNAME: username,
       LANG: 'en_US.UTF-8',
-      PATH: SYSTEM_PATH,
+      PATH: this.place.runGit === undefined ? SYSTEM_PATH : `${this.place.runGit}${delimiter}${SYSTEM_PATH}`,
       TMPDIR: this.place.tmp,
       ARCHON_HOME: this.place.home,
       // Its server would otherwise listen on every network of the machine, without a sign-in.
@@ -83,7 +85,7 @@ export class Archon {
       WOZKA_AUTHOR_EMAIL: this.place.author?.email ?? '',
       DO_NOT_TRACK: '1',
       ARCHON_TELEMETRY_DISABLED: '1',
-      // For the git it starts. This does not cover a `.git` file an agent has changed: docs/worktrees.md.
+      // For the git it starts. That a changed `.git` file leads it nowhere during a run is up to `runGit`.
       ...gitEnvironment(),
     };
   }

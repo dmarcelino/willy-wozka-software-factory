@@ -57,7 +57,7 @@ Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paus
 
 Steps 1 to 7 refuse with an `EngineRefused`, and nothing is counted. From step 8 on, every start has a record.
 
-Archon gets only the factory's own environment, the place of `git-lfs` and `sbx`, and the `author` of `config.yaml` for a host step that commits. Nothing else of yours reaches it. Without an `author`, a run starts, and a step that commits fails with a message that names the key. Tests: "what every run gets".
+Archon gets only the factory's own environment, [a `git` for this run](worktrees.md#the-git-of-a-run), the place of `git-lfs` and `sbx`, and the `author` of `config.yaml` for a host step that commits. Nothing else of yours reaches it. Without an `author`, a run starts, and a step that commits fails with a message that names the key. Tests: "what every run gets".
 
 ## What a run for work is given
 

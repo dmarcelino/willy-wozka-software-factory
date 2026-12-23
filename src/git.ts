@@ -2,9 +2,10 @@ import { dirname, join } from 'node:path';
 import { exec, type ExecResult, findProgram, flow, SYSTEM_PATH } from './exec.ts';
 import { basicHeader, withoutToken } from './github/token.ts';
 
-// The only file that starts git or git-lfs. A test checks that. What these settings are for, and what
-// they do not cover: decisions 1 and 2 in the design of the OpenSpec change worktree-manager.
-const PROGRAM = '/usr/bin/git';
+// The only file that starts git or git-lfs, next to the program that src/run-git.ts writes for a run. A test checks that.
+// What these settings are for, and what they do not cover: decisions 1 and 2 in the design of the OpenSpec change
+// worktree-manager.
+export const SYSTEM_GIT = '/usr/bin/git';
 
 /** A call that connects to a server, and waiting for another that does. */
 export const NETWORK_LIMIT_MS = 30 * 60_000;
@@ -113,7 +114,7 @@ export class Git {
   }
 
   async run(args: readonly string[], options: CallOptions = {}): Promise<ExecResult> {
-    return await this.start(PROGRAM, [...this.place(), ...args], nameOf(args), options);
+    return await this.start(SYSTEM_GIT, [...this.place(), ...args], nameOf(args), options);
   }
 
   private place(): string[] {
@@ -133,7 +134,7 @@ export class Git {
     const { signal } = this.options;
     const name = nameOf(args);
     let said = '';
-    const git = flow(PROGRAM, [...this.place(), ...args], { cwd: this.dir, env: this.environment(options, undefined), onOutput, onError: chunk => void (said += chunk) });
+    const git = flow(SYSTEM_GIT, [...this.place(), ...args], { cwd: this.dir, env: this.environment(options, undefined), onOutput, onError: chunk => void (said += chunk) });
     const limit = AbortSignal.timeout(LOCAL_LIMIT_MS);
     const end = signal === undefined ? limit : AbortSignal.any([signal, limit]);
     const stop = () => git.signal('SIGKILL');
@@ -230,11 +231,18 @@ function authorVariables({ name, email }: Author): Record<string, string> {
   return { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
 }
 
+/** The folder with the programs that git starts for itself. */
+export async function programsOfGit(): Promise<string> {
+  const { code, stdout, stderr } = await exec(SYSTEM_GIT, ['--exec-path'], { cwd: '/', env: { PATH: SYSTEM_PATH, ...gitEnvironment() }, timeoutMs: LOCAL_LIMIT_MS });
+  if (code !== 0) throw new GitError(`git --exec-path failed: ${stderr.trim()}`, 'git --exec-path', code ?? undefined);
+  return stdout.trimEnd();
+}
+
 /** An empty repo without hooks or templates, with its files in `dir`, or bare when there are none. */
 export async function initRepo(dir: string, { bare = false } = {}): Promise<void> {
   const args = ['init', '--quiet', '--template=', '--initial-branch=main', ...(bare ? ['--bare'] : []), dir];
   const env = { PATH: SYSTEM_PATH, HOME: dirname(dir), ...gitEnvironment() };
-  const result = await exec(PROGRAM, args, { cwd: dirname(dir), env, timeoutMs: LOCAL_LIMIT_MS });
+  const result = await exec(SYSTEM_GIT, args, { cwd: dirname(dir), env, timeoutMs: LOCAL_LIMIT_MS });
   if (result.code !== 0) throw new GitError(`git init failed in ${dir}: ${result.stderr.trim()}`, 'git init', result.code ?? undefined);
 }
 
@@ -244,5 +252,5 @@ export async function initRepo(dir: string, { bare = false } = {}): Promise<void
  */
 export function carelessGit(dir: string, args: readonly string[], more: Record<string, string> = {}): Promise<ExecResult> {
   const env = { PATH: SYSTEM_PATH, HOME: join(dir, '..'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', ...more };
-  return exec(PROGRAM, args, { cwd: dir, env, timeoutMs: 30_000 });
+  return exec(SYSTEM_GIT, args, { cwd: dir, env, timeoutMs: 30_000 });
 }

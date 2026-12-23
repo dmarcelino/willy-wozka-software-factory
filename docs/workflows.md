@@ -32,6 +32,22 @@ The host steps are those of [sandboxes.md](sandboxes.md#steps-for-github). No ho
 
 **A conflict is left for the agent.** When the base branch conflicts with the ticket's branch, `update` leaves the merged files with their conflict markers in the worktree and succeeds with `conflict` ([worktrees.md](worktrees.md#a-conflict-left-for-an-agent)). The review step's agent resolves each file listed in `conflict.json`, keeping the intent of both sides. The commit after it is then the merge commit, with both parents, and is refused while a file of the conflict still holds a marker line. The files come from the factory's records, not from `conflict.json`, which the agent can change. A conflict that is not resolved fails the run at that commit; the next run starts from the branch as it was before the merge.
 
+## Git in a host step of your own
+
+In a workflow of your own, `git` in a host step (`bash`) is [the git of the run](worktrees.md#the-git-of-a-run). It works in the ticket's worktree, and in the folders of its submodules, as you expect: `git status`, `git diff` and `git log` give their usual answers. It refuses every other repo, because an agent can make one in the worktree whose settings start a program on your Mac:
+
+```
+fatal: the git of a run works only on the repos of its ticket. It was refused in /tmp/fixtures: git init -q
+```
+
+This also stops a tool that clones with git, such as a package manager with a dependency from a git address. For a repo that no agent can write to, call the system's git by its path, in a folder outside the worktree:
+
+```sh
+cd "$(mktemp -d)" && /usr/bin/git clone --quiet https://github.com/acme/fixtures.git
+```
+
+Do not do this in the worktree: that git follows whatever an agent left there. Do not start a script from the worktree for it either, because an agent can change the script.
+
 ## What the agent reads
 
 Before each run for work the factory writes the ticket into `.wozka/in/ticket.json` in its worktree, while the sandbox is stopped, and removes anything else in `.wozka/in/` first. It is the engine's `prepare` ([engine.md](engine.md#what-a-run-for-work-is-given)), in `src/work/input.ts`.

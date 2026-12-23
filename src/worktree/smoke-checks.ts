@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { carelessGit, Git, gitEnvironment, initRepo } from '../git.ts';
 import { layoutOf } from '../layout.ts';
 import { Outgoing } from '../outgoing/text.ts';
+import { callRunGit, reposOf, writeRunGit } from '../run-git.ts';
 import type { SmokeCheck } from '../smoke-test.ts';
 import { openStore } from '../state/store.ts';
 import { recordTicket } from '../state/tickets.ts';
@@ -53,10 +54,16 @@ export const hostGit: SmokeCheck = {
       for (const args of [['status'], ['diff'], commit, ['ls-remote', 'ssh://git.example.invalid/x']]) await carelessGit(folder, args);
       traps.assertAllRan(['hook', 'monitor', 'SSH command', 'diff program', 'filter']);
 
-      // The way Archon's own git runs. It follows the .git file, so only these two are stopped.
+      // The git of the system with what Archon passes on. It follows the .git file, so only these two are stopped.
       traps.reset();
       for (const args of [['status'], commit]) await carelessGit(folder, args, gitEnvironment());
-      traps.assertNoneRan("Archon's own git", ['hook', 'monitor']);
+      traps.assertNoneRan("plain git with Archon's settings", ['hook', 'monitor']);
+
+      // What Archon calls in a run.
+      traps.reset();
+      writeFileSync(join(folder, 'example.txt'), 'new\n');
+      await assertRunGit(options, traps, join(place, 'run-git'), folder, REPO);
+      rmSync(join(folder, 'example.txt'));
 
       traps.reset();
       await upstream.commit({ 'file.txt': 'two\n' });
@@ -88,6 +95,22 @@ export const hostGit: SmokeCheck = {
     await superproject(join(scratch, 'superproject'), signal);
   },
 };
+
+/** Calls the git of a run in the folder of a worktree. It starts nothing that was planted, and answers as the factory's own git does. */
+async function assertRunGit(options: WorktreeOptions, traps: Traps, place: string, folder: string, repo: string): Promise<void> {
+  const own = await writeRunGit(place, reposOf(options, TICKET));
+  const calls = [['status', '--porcelain', '--ignore-submodules=none'], ['diff'], ['rev-parse', '--absolute-git-dir', 'HEAD']];
+  const answers = [];
+  for (const args of calls) answers.push({ args, ...(await callRunGit(own, folder, args)) });
+  traps.assertNoneRan('the git of a run');
+  const git = Clone.reader(options.layout, repo, options).worktree(folder);
+  const expected = [];
+  for (const args of calls) expected.push(await git.text(args));
+  traps.assertNoneRan('the git of the factory');
+  for (const [i, { args, code, stdout, stderr }] of answers.entries()) {
+    if (code !== 0 || stdout !== expected[i]) throw new Error(`The git of a run gave another answer to git ${args[0]} than the factory's own: ${stdout}${stderr}`);
+  }
+}
 
 const PART = 'github.com/example/part';
 const OTHER = 'github.com/example/other';
@@ -130,7 +153,9 @@ async function superproject(place: string, signal: AbortSignal): Promise<void> {
     traps.reset();
     for (const name of ['lib', 'other']) plant(join(folder, name));
     await carelessGit(folder, look, gitEnvironment());
-    traps.assertNoneRan("Archon's own git, in a superproject");
+    traps.assertNoneRan("plain git with Archon's settings, in a superproject");
+    await assertRunGit(options, traps, join(place, 'run-git'), folder, REPO);
+    await assertRunGit(options, traps, join(place, 'run-git-lib'), join(folder, 'lib'), PART);
 
     const use = async () => {
       const refusal = await commitAll(options).then(({ result }) => result, (error: Error) => error.message);

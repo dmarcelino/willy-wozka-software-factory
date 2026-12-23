@@ -147,10 +147,12 @@ describe('the check of git', () => {
 
   test.each([
     ['the place of the git data', { 'git.ts': FOLLOW_THE_WORKTREE }, /the git of the factory ran what was planted: .*filter/],
-    ['the setting for hooks', { 'git.ts': ["  'core.hooksPath': '/dev/null',\n", ''] }, /Archon's own git ran what was planted: hook$/],
-    ['the setting for the monitor', { 'git.ts': ["  'core.fsmonitor': 'false',\n", ''] }, /Archon's own git ran what was planted: monitor$/],
+    ['the setting for hooks', { 'git.ts': ["  'core.hooksPath': '/dev/null',\n", ''] }, /git with Archon's settings ran what was planted: hook$/],
+    ['the setting for the monitor', { 'git.ts': ["  'core.fsmonitor': 'false',\n", ''] }, /git with Archon's settings ran what was planted: monitor$/],
     ['the refusal of a repo in the folder of a submodule', { 'worktree/commit.ts': [REFUSE, ''] }, /a repo in the folder of a submodule was not refused/],
-    ['the mark on the submodules', { 'worktree/worktrees.ts': MARK }, /Archon's own git, in a superproject ran what was planted: nested filter$/],
+    ['the mark on the submodules', { 'worktree/worktrees.ts': MARK }, /git with Archon's settings, in a superproject ran what was planted: nested filter$/],
+    ['the git of a run, with the system\'s in its place,', { 'run-git.ts': ['PATH: `${bin}${delimiter}${SYSTEM_PATH}`', 'PATH: SYSTEM_PATH'] }, /the git of a run ran what was planted: .*filter/],
+    ['what the git of a run starts', { 'run-git.ts': ['exec ${SYSTEM_GIT} -c', 'exec /usr/bin/true -c'] }, /The git of a run gave another answer to git status than the factory's own/],
   ] as [string, Record<string, [string, string]>, RegExp][])('fails when %s is left out', async (_, changes, message) => {
     const [check] = await checkWith('host git', changes);
     expect(check).toMatchObject({ ok: false, output: expect.stringMatching(message) });
@@ -167,7 +169,7 @@ describe('the check of git', () => {
   });
 
   test('fails when plain git runs nothing that was planted', async () => {
-    const [check] = await checkWith('host git', { 'git.ts': ['exec(PROGRAM, args, { cwd: dir, env, timeoutMs: 30_000 })', "exec('/usr/bin/true', args, { cwd: dir, env, timeoutMs: 30_000 })"] });
+    const [check] = await checkWith('host git', { 'git.ts': ['exec(SYSTEM_GIT, args, { cwd: dir, env, timeoutMs: 30_000 })', "exec('/usr/bin/true', args, { cwd: dir, env, timeoutMs: 30_000 })"] });
     expect(check).toMatchObject({ ok: false, output: expect.stringContaining('so nothing was tested') });
   });
 });

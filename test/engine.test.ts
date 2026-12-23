@@ -1,8 +1,8 @@
 // The engine (spec engine-runs) with the stand-in Archon of test/stand-in-archon.sh, the stand-in sbx and the
 // stand-in GitHub. Holders that are signalled or killed are programs of their own: test/engine-driver.ts.
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { DEFAULT_LIMITS } from '../src/config/machine.ts';
 import { outcomeOf } from '../src/engine/archon-engine.ts';
 import { EngineRefused, type TriageRequest } from '../src/engine/engine.ts';
@@ -280,6 +280,53 @@ describe('what every run gets', () => {
   });
 });
 
+// The program itself: test/engine-git.test.ts.
+describe('the git of a run', () => {
+  const left = (at: At) => (existsSync(at.layout.runs) ? readdirSync(at.layout.runs) : []);
+
+  test('a host step finds it by its name: it works in the worktree, and makes no other repo', async () => {
+    const at = await engineAt();
+    const other = join(tempDir(), 'other');
+    at.step('build', `echo new > new.txt; git status --porcelain > "${at.mark('status')}"; git rev-parse --show-toplevel > "${at.mark('top')}"
+      mkdir "${other}"; git init -q "${other}" 2> "${at.mark('named')}"; echo $? >> "${at.mark('named')}"; cd "${other}"; git init -q 2> "${at.mark('there')}"; /usr/bin/git init -q`);
+    expect(await at.start(at.event())).toMatchObject({ started: true, run: { state: 'succeeded' } });
+    expect(readFileSync(at.mark('status'), 'utf8')).toBe('?? new.txt\n');
+    const folder = realpathSync(at.folder);
+    expect(readFileSync(at.mark('top'), 'utf8')).toBe(`${folder}\n`);
+    const refused = 'fatal: the git of a run works only on the repos of its ticket. It was refused in';
+    expect(readFileSync(at.mark('named'), 'utf8')).toBe(`${refused} ${folder}: git init -q ${other}\n128\n`);
+    expect(readFileSync(at.mark('there'), 'utf8')).toBe(`${refused} ${other}: git init -q\n`);
+    // The way out of docs/workflows.md: the system's git, by its path.
+    expect(existsSync(join(other, '.git', 'HEAD'))).toBe(true);
+    expect(left(at)).toEqual([]);
+  });
+
+  test('two runs at the same time: each works on its own ticket and refuses the other\'s worktree, and nothing of them is left', async () => {
+    const at = await engineAt();
+    await at.at.open(OTHER);
+    const folders = [TICKET, OTHER].map(ticket => realpathSync(at.at.folder(ticket)));
+    // Each waits until the other one has started. The second fails, which leaves nothing either.
+    at.step('build', `me=$(basename "$PWD"); touch "${at.marks}/began-$me"; for i in $(seq 1 600); do [ "$(ls "${at.marks}" | grep -c began)" = 2 ] && break; sleep 0.05; done
+      for folder in "${folders[0]}" "${folders[1]}"; do git -C "$folder" rev-parse --show-toplevel 2>&1; done > "${at.marks}/said-$me"; ls "${at.layout.runs}" | wc -l >> "${at.marks}/said-$me"
+      touch "${at.marks}/ended-$me"; for i in $(seq 1 600); do [ "$(ls "${at.marks}" | grep -c ended)" = 2 ] && break; sleep 0.05; done; [ "$PWD" = "${folders[0]}" ]`);
+    const results = await Promise.all([at.start(at.event()), at.start(at.event(OTHER), 'build', OTHER)]);
+    expect(results.map(result => result.started && result.run.state)).toEqual(['succeeded', 'failed']);
+    const refused = (folder: string) => `fatal: the git of a run works only on the repos of its ticket. It was refused in ${folder}: git rev-parse`;
+    const said = folders.map(folder => readFileSync(join(at.marks, `said-${basename(folder)}`), 'utf8').trim().split('\n').map(line => line.trim()));
+    expect(said).toEqual([[folders[0]!, refused(folders[1]!), '2'], [refused(folders[0]!), folders[1]!, '2']]);
+    expect(left(at)).toEqual([]);
+  });
+
+  test('a triage has no repo, also when its copy holds one', async () => {
+    const at = await engineAt();
+    at.workflow('triage', 'name: triage\ndescription: Triage.\nnodes:\n  - id: look\n    bash: echo\n');
+    at.step('triage', `/usr/bin/git init -q; git status 2> "${at.mark('said')}"; rm -rf .git`);
+    expect(await at.engine.start({ event: at.event(OTHER), workflow: 'triage', triage: { repo: REPO } })).toMatchObject({ started: true, run: { state: 'succeeded' } });
+    expect(readFileSync(at.mark('said'), 'utf8')).toContain('not a git repository');
+    expect(left(at)).toEqual([]);
+  });
+});
+
 describe('a prepare for a run for work', () => {
   test('is called in the opened worktree, with the sandbox stopped, before Archon starts', async () => {
     const at = await engineAt();
@@ -449,13 +496,16 @@ describe('a run ends with the factory', () => {
     const left = latestRun(at.store, TICKET)!;
     holder.kill('SIGKILL');
     await holder.exited;
-    // Archon goes on until the next start.
+    // Archon goes on until the next start, with the git of its run.
+    const git = join(at.layout.runs, String(left.id), 'run-git', 'bin', 'git');
+    expect(existsSync(git)).toBe(true);
     expect(at.archonDb()).toContain(`run=${left.engineId}|build|running|`);
     at.step('other', `grep -q "run=${left.engineId}|build|failed|" "${join(at.archon.home, 'archon.db')}" && touch "${at.mark('after')}"`);
     at.workflow('other', BUILD.replace('name: build', 'name: other'));
     const result = await at.start(at.event(OTHER), 'other', OTHER);
     expect(result).toMatchObject({ started: true, run: { state: 'succeeded' } });
     expect(existsSync(at.mark('after'))).toBe(true);
+    expect(existsSync(at.layout.runs) ? readdirSync(at.layout.runs) : []).toEqual([]);
     expect(latestRun(at.store, TICKET)).toMatchObject({ id: left.id, state: 'interrupted', reason: 'left-behind' });
   });
 

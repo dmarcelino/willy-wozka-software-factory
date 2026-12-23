@@ -7,6 +7,7 @@ import type { Author } from '../git.ts';
 import { GitHub } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import { approvedOnBase, NotApproved } from '../guard/guard.ts';
+import { reposOf, type RunRepo, writeRunGit } from '../run-git.ts';
 import { type HostStepOptions, noticePause } from '../host-steps/host-steps.ts';
 import { removeProjects } from './projects.ts';
 import { SandboxLocks } from '../sandbox/locks.ts';
@@ -46,7 +47,7 @@ export type Ending = 'cancel' | 'stopped' | 'time-limit';
 
 export interface ArchonEngineOptions extends HostStepOptions {
   /** Archon of the active release, with the factory's data. Author, git-lfs and sbx are added for each run. */
-  archon: Omit<ArchonPlace, 'author' | 'gitLfs' | 'sbx'>;
+  archon: Omit<ArchonPlace, 'author' | 'gitLfs' | 'sbx' | 'runGit'>;
   /** The developer's sbx, which the program in the place of Claude Code uses. */
   sbx?: string | undefined;
   /** Lines for the developer that change nothing, such as files of the `workflows` folder that are not used. */
@@ -162,7 +163,7 @@ export class ArchonEngine implements Engine {
           // The sandbox is stopped here: `openTicket` leaves it so.
           await prepare?.(worktree);
           await writeRepos(this.options, ticket, worktree.folder);
-          ended = await this.runIn(run!, worktree.folder, workflow, settings.author);
+          ended = await this.runIn(run!, worktree.folder, workflow, settings.author, reposOf(this.options, ticket));
         }, hooks);
       } else {
         const { prepare, answered } = request.triage;
@@ -175,7 +176,7 @@ export class ArchonEngine implements Engine {
           if (earlier !== undefined && earlier !== triage.folder) {
             await this.forget([earlier]).catch((error: Error) => this.options.warn?.(`Archon's folder of an earlier triage copy of ticket ${ticket.key} of ${ticket.tracker} could not be removed: ${error.message.split('\n')[0]}`));
           }
-          ended = await this.runIn(run!, triage.folder, workflow, settings.author, true);
+          ended = await this.runIn(run!, triage.folder, workflow, settings.author);
         }, {
           ...hooks,
           stopped: async triage => {
@@ -255,14 +256,17 @@ export class ArchonEngine implements Engine {
     return this.options.pollMs ?? POLL_MS;
   }
 
-  /** `plain`: the folder is no git repository, but a triage's copy, which Archon then runs in as a folder project. */
-  private async runIn(run: number, folder: string, workflow: string, author: Author | undefined, plain = false): Promise<Ended> {
+  /** Without `repos`, the folder is no git repository, but a triage's copy, which Archon then runs in as a folder project. */
+  private async runIn(run: number, folder: string, workflow: string, author: Author | undefined, repos?: readonly RunRepo[]): Promise<Ended> {
     // Asked while the ticket was opened, which can take minutes for a new sandbox.
     if (this.stopping !== undefined) return { outcome: 'cancelled', reason: 'stopped' };
     if (runOf(this.options.store, run)?.cancelAsked) return { outcome: 'cancelled' };
     if (existsSync(this.options.layout.journal)) return { outcome: 'refused', reason: 'update' };
-    const archon = this.archon(author);
-    const held = await this.hold(run, archon, archon.start(['workflow', 'run', workflow, '--cwd', folder, '--no-worktree', '--workflow-source', this.folderOf(run), ...(plain ? ['--folder'] : [])]), folder);
+    const source = this.folderOf(run);
+    const { launch } = this.options.archon;
+    const runGit = await writeRunGit(join(source, 'run-git'), [...(repos ?? [{ folder }]), { folder: launch, data: join(launch, '.git'), worktree: launch }, { folder: source }]);
+    const archon = this.archon(author, runGit);
+    const held = await this.hold(run, archon, archon.start(['workflow', 'run', workflow, '--cwd', folder, '--no-worktree', '--workflow-source', source, ...(repos === undefined ? ['--folder'] : [])]), folder);
     // Under Archon's hold of an update, the run waits as pending until the hold is lifted: the update refuses while a
     // run is pending, and lifts its hold.
     const ended = outcomeOf(held);
@@ -415,9 +419,9 @@ export class ArchonEngine implements Engine {
     if (signal !== undefined && this.options.raiseAgain !== false) process.kill(process.pid, signal);
   }
 
-  private archon(author: Author | undefined): Archon {
+  private archon(author: Author | undefined, runGit?: string): Archon {
     const { archon, gitLfs, sbx, signal } = this.options;
-    return new Archon({ ...archon, author, gitLfs, sbx }, signal);
+    return new Archon({ ...archon, author, gitLfs, sbx, runGit }, signal);
   }
 
   private folderOf(run: number): string {

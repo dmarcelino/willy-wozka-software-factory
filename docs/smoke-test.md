@@ -10,7 +10,7 @@ Two checks are about programs of this machine, which no release brings along. Th
 
 | Check of this machine | Passes when |
 |---|---|
-| `host git` | Creating, updating, committing in and removing a worktree runs none of the planted programs, also not one in a git repo in the folder of a submodule, listed for a [superproject](superprojects.md) or not. A commit holds what was changed and nothing else. First the check shows that plain git does run them. It also tries the settings Archon's own git gets, which only have to stop a hook and a file-system monitor |
+| `host git` | Creating, updating, committing in and removing a worktree runs none of the planted programs, also not one in a git repo in the folder of a submodule, listed for a [superproject](superprojects.md) or not. A commit holds what was changed and nothing else. First the check shows that plain git does run them. The settings that Archon passes on to git only have to stop a hook and a file-system monitor. [The git of a run](worktrees.md#the-git-of-a-run), which Archon calls, has to run none of them, and to give the same answers as the factory's own |
 | `Git LFS` | A worktree holds the real content of an LFS file, a new one is uploaded with a push, and neither a planted program nor a planted address is used. Left out without a warning when there is no `git-lfs` |
 
 A `git-lfs` that fails its check stops the update, also when none of your repos use LFS. Update it, or take it off your `PATH`.

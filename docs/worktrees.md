@@ -10,7 +10,7 @@ Each ticket gets its own copy of the code: one git worktree, made from the facto
 
 Your own checkouts are not used or touched.
 
-**An agent writes in the worktree, so nothing in it can be trusted.** The factory's git therefore gets the place of the git data from the factory's own records. It ignores the `.git` file in the worktree and your own git settings, and runs no hooks. This is all in `src/git.ts`. Start git through `Git` there and nowhere else. A test fails when another file starts it.
+**An agent writes in the worktree, so nothing in it can be trusted.** The factory's git therefore gets the place of the git data from the factory's own records. It ignores the `.git` file in the worktree and your own git settings, and runs no hooks. This is all in `src/git.ts`. Start git through `Git` there and nowhere else. A test fails when another file starts it. Archon and the host steps of a workflow call `git` themselves, and get [one that does the same](#the-git-of-a-run).
 
 ## Make, update and remove
 
@@ -96,7 +96,7 @@ It refuses, names the files and changes nothing when the worktree has
 
 With several repos, one refusal stops the commit in all of them.
 
-Git itself stays out of a submodule's folder too. The factory marks each submodule in the index of the worktree (`skip-worktree`), each time it writes that index and each time it opens the worktree. Git then takes the folder for unchanged and does not look into it. This matters for Archon, which runs `git status --ignore-submodules=none` on the host between the steps of a run, and before it tries a step again also while a parallel step works. Without the mark, git would start the programs that a repo in such a folder names, and an agent can make one there without root. The index is in the factory's clone, where no agent can write (`test/worktree.test.ts`, "a repo an agent makes in the folder of a submodule runs nothing"). For you it means that `git status` in the worktree shows no change of a submodule.
+Git itself stays out of a submodule's folder too. The factory marks each submodule in the index of the worktree (`skip-worktree`), each time it writes that index and each time it opens the worktree. Git then takes the folder for unchanged and does not look into it. The mark holds for every git on the host, also for one that a host step calls by its path. Archon runs `git status --ignore-submodules=none` on the host between the steps of a run, and before it tries a step again also while a parallel step works. Without the mark, git would start the programs that a repo in such a folder names, and an agent can make one there without root. The index is in the factory's clone, where no agent can write (`test/worktree.test.ts`, "a repo an agent makes in the folder of a submodule runs nothing"). For you it means that `git status` in the worktree shows no change of a submodule.
 
 `pushWorktree` pushes the commits to the branch that is recorded for the ticket, and nothing else: no tag, no other branch, never by force. It refuses while a merge waits for its commit. The files in Git LFS are uploaded first. When one is missing, nothing is pushed. A file that only looks like a pointer to one, and that the repo does not keep in LFS, is an ordinary file.
 
@@ -107,6 +107,27 @@ Git itself stays out of a submodule's folder too. The factory marks each submodu
 | `moved` | The branch on GitHub has commits that the worktree does not have. Nothing was pushed | Has to decide. What happens then is still open |
 
 It refuses the base branch of the ticket, and the branch that is the default on GitHub at that moment.
+
+## The git of a run
+
+Archon calls `git` by its name, in the worktree and in the clone. The host steps of a workflow can do so too. The system's git would follow the `.git` file in the worktree, which a program with root in the sandbox can replace while an agent step works. The factory restores the file after each step. With agent steps side by side, that is too late: Archon can look at the worktree for one step while another still works.
+
+So the engine writes a `git` for each run, in `~/.wozka/runs/<run>/run-git/`, and puts it first on Archon's `PATH`. It is a small shell script (`src/run-git.ts`) with a list of the run's repos, taken from the factory's records. It looks at no `.git` file or folder:
+
+| Called in | It does |
+|---|---|
+| A worktree of the ticket, or any folder in one | Starts `/usr/bin/git` with the git data of that worktree. The deepest worktree counts, so `libs/api` is the submodule's |
+| The clone of one of the ticket's repos, or Archon's launch folder | Starts `/usr/bin/git` with that repo |
+| The folder with the run's workflows, or a triage copy | Starts `/usr/bin/git` and tells it that there is no repo, whatever is in the folder |
+| Anywhere else | Fails with exit code 128, and names the folder |
+
+- **A repo that the call names** (`--git-dir`, `GIT_DIR`) has to be on the list, written as it is there. A work tree has to be the one of that repo.
+- **No other repo.** `init`, `clone`, `worktree` with anything but `list`, `--recurse-submodules` and a fetch from a folder on this Mac are refused. The message leaves out the arguments, which can hold a token, except those of `init`.
+- **Git that starts git.** Git starts itself for the same repo, for example in `git stash`, `git commit` and `git gc`. That works as usual. It also does so for a repo in a folder of the worktree, for example after a host step ran `git add --all`. That second git is the factory's too, and it fails. The call then fails as well, and with it the step or the run.
+- **What it costs.** 5 to 6 ms for each call, and 15 ms for each run, measured on 23 December 2026 on one Mac with Apple silicon.
+- **What it does not cover.** A host step that calls `/usr/bin/git` by its path gets the system's git ([workflows.md](workflows.md#git-in-a-host-step-of-your-own)).
+
+The folder goes with the run. Tests: `test/engine-git.test.ts`, `test/engine.test.ts` ("the git of a run"), and with the real Archon `e2e/engine-git.test.ts` and `e2e/superproject-archon.test.ts`. When you pin another Archon, run those two: they fail when it calls git by its path.
 
 ## Branches
 

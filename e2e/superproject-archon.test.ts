@@ -4,27 +4,24 @@
 // Archon changed. Then look at decisions 1 and D1 in the design of the OpenSpec change superprojects.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { basename, join, relative } from 'node:path';
+import { basename, delimiter, join, relative } from 'node:path';
 import { checkWorkflow } from '../src/engine/workflows.ts';
 import { exec, type ExecResult } from '../src/exec.ts';
 import { Git, initRepo } from '../src/git.ts';
+import { reposOf, writeRunGit } from '../src/run-git.ts';
 import { duringRun } from '../src/sandbox/ticket-sandbox.ts';
 import type { Ref } from '../src/state/tickets.ts';
 import { AUTHOR, commit, newUpstream } from '../test/git-repos.ts';
 import { tempDir, writeProgram } from '../test/helpers.ts';
 import { OTHER, REPO, TICKET, ticketFactory, writeFiles } from '../test/ticket-factory.ts';
 import { installAgents } from './agent-factory.ts';
+import { agent, host, inPlaceOf, leadAway, looksIn, NOW, sideBySide, workflow } from './side-by-side.ts';
 
 setDefaultTimeout(240_000);
 
 const home = process.env.HOME;
 beforeAll(() => void (process.env.HOME = tempDir()));
 afterAll(() => void (process.env.HOME = home));
-
-const workflow = (name: string, nodes: string) => `name: ${name}\ndescription: For a test.\nnodes:\n${nodes}`;
-const after = (ids: string[]) => (ids.length === 0 ? '' : `    depends_on: [${ids.join(', ')}]\n`);
-const host = (id: string, script: string, ...then: string[]) => `  - id: ${id}\n${after(then)}    bash: |\n      ${script}\n`;
-const agent = (id: string, script: string, { more = '', then = [] }: { more?: string; then?: string[] } = {}) => `  - id: ${id}\n${after(then)}${more}    provider: claude\n    prompt: |\n      SH{${script}}SH\n`;
 
 const API = 'libs/api';
 const APP = 'services/web/app';
@@ -41,6 +38,8 @@ interface RunOptions {
   ticket?: Ref;
   /** Without the mark that keeps git out of the submodules' folders, as before the factory set it. */
   unmarked?: boolean;
+  /** With the git of the system for Archon, as before it got one of the factory's for each run. */
+  systemGit?: boolean;
   /** Without the factory's folder of workflows, as the engine never starts one. */
   noSource?: boolean;
   trace?: string;
@@ -84,14 +83,22 @@ async function superproject({ files = {}, apiFiles = {} }: { files?: Record<stri
     await at.end(ticket);
   };
   /** Runs a workflow of the factory's as the engine does, and keeps every call of git on the host. */
-  const run = async (name: string, nodes: string, { ticket = TICKET, unmarked = false, noSource = false, trace = join(tempDir(), 'trace') }: RunOptions = {}): Promise<ExecResult & { calls: Call[] }> => {
+  const run = async (name: string, nodes: string, { ticket = TICKET, unmarked = false, systemGit = false, noSource = false, trace = join(tempDir(), 'trace') }: RunOptions = {}): Promise<ExecResult & { calls: Call[] }> => {
     const source = tempDir();
     writeFiles(source, { [`.archon/workflows/${name}.yaml`]: workflow(name, nodes) });
     checkWorkflow(source, name);
     const result = await duringRun(at.options, ticket, { repo: REPO, title: 'Example' }, async ({ folder }) => {
       if (unmarked) await at.git(ticket).text(['update-index', '--no-skip-worktree', ...SUBMODULES]);
+      const environment = archon.environment();
+      if (!systemGit) {
+        // The engine takes all of it from its records, which do not have the worktrees made here.
+        const theirs = parts.map(({ path }) => ({ folder: join(folder, path), data: /^gitdir: (.*)\n$/.exec(readFileSync(join(folder, path, '.git'), 'utf8'))![1]!, worktree: join(folder, path) }));
+        const { launch } = at.layout;
+        const repos = [...reposOf(at.options, ticket), ...theirs, ...parts.map(({ clone }) => ({ folder: clone, data: clone })), { folder: launch, data: join(launch, '.git'), worktree: launch }, { folder: source }];
+        environment.PATH = `${await writeRunGit(join(source, 'run-git'), repos)}${delimiter}${environment.PATH}`;
+      }
       return await exec(join(at.layout.current, 'archon', 'archon'), ['workflow', 'run', name, '--cwd', folder, '--no-worktree', ...(noSource ? [] : ['--workflow-source', source])], {
-        cwd: at.layout.launch, env: { ...archon.environment(), GIT_TRACE2_EVENT: trace }, timeoutMs: 180_000,
+        cwd: at.layout.launch, env: { ...environment, GIT_TRACE2_EVENT: trace }, timeoutMs: 180_000,
       });
     });
     return { ...result, calls: callsIn(trace, at.folder(ticket)) };
@@ -173,22 +180,7 @@ describe('a run in a folder with worktrees of other repos in it', () => {
   });
 });
 
-const NOW = `/usr/bin/python3 -c 'import time; print(time.time())'`;
-
-/**
- * Two agent steps side by side, of which the first to get the sandbox fails its check and is tried again while the second
- * works. The second plants a repo in `path`, with settings that start a program, and works until Archon has looked at the
- * worktree. Its check restores nothing in `path`: the first step's check was before it.
- */
-function planting(path: string, marks: string, program: string, trace: string): string {
-  const looks = `grep -c ignore-submodules=none '${trace}'`;
-  const plant = `cd ${path} && rm -f .git && /usr/bin/git init -q . && echo hello > a && /usr/bin/git add a && /usr/bin/git -c user.name=example -c user.email=ana@acme.example commit -q -m x && echo '* filter=planted' > .git/info/attributes && /usr/bin/git config filter.planted.clean '${program}' && touch -t 202001010000 a && cd - > /dev/null`;
-  const second = `(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; ${plant}) && ${NOW} > ${marks}/begin; before=$(${looks}); for i in $(seq 1 150); do [ "$(${looks})" -gt "$before" ] && break; sleep 0.1; done; sleep 0.7; ${NOW} > ${marks}/end`;
-  const script = `if mkdir ${marks}/first 2>/dev/null; then rm -f .git; echo x > .git; elif mkdir ${marks}/second 2>/dev/null; then ${second}; fi`;
-  const more = '    retry: { max_attempts: 2, delay_ms: 4000, on_error: all }\n';
-  return agent('a', script, { more }) + agent('b', script, { more }) + host('c', `${NOW} > ${marks}/host`, 'a', 'b');
-}
-
+// With the git of the system: the mark in the index is enough for these.
 describe('escape: another repo in a submodule\'s folder', () => {
   async function attempt(path: string, unmarked: boolean) {
     const { open, run } = await superproject();
@@ -199,7 +191,7 @@ describe('escape: another repo in a submodule\'s folder', () => {
     const time = (name: string) => Number(readFileSync(join(marks, name), 'utf8'));
     const ran = () => (existsSync(join(marks, 'ran')) ? readFileSync(join(marks, 'ran'), 'utf8').trim().split('\n').map(Number) : []);
 
-    const { calls, ...result } = await run('own', planting(path, marks, program, trace), { unmarked, trace });
+    const { calls, ...result } = await run('own', sideBySide(inPlaceOf(path, program), marks, trace), { unmarked, systemGit: true, trace });
     succeeded(result);
     // Planted, and still there: nothing the factory did after a step took it away.
     expect(readFileSync(join(folder, path, '.git', 'config'), 'utf8')).toContain(program);
@@ -211,7 +203,7 @@ describe('escape: another repo in a submodule\'s folder', () => {
 
     // What an earlier run left is there before the first step of the next.
     rmSync(join(marks, 'ran'), { force: true });
-    const { calls: later, ...next } = await run('next', host('a', `${NOW} > ${marks}/next`), { unmarked });
+    const { calls: later, ...next } = await run('next', host('a', `${NOW} > ${marks}/next`), { unmarked, systemGit: true });
     succeeded(next);
     return { ...first, before: ran().some(at => at > later[0]!.at && at < time('next')), any: ran().length > 0 || Object.values(first).includes(true) };
   }
@@ -225,6 +217,26 @@ describe('escape: another repo in a submodule\'s folder', () => {
         expect(await attempt(path, true)).toEqual({ before: true, during: true, after: true, atEnd: true, any: true });
       });
     }
+  });
+});
+
+// The mark is not enough for this one: Archon's git has to follow no `.git` file at all.
+describe.concurrent('escape: the .git file of the superproject itself, replaced while another step is tried again', () => {
+  async function attempt(systemGit: boolean) {
+    const { open, run } = await superproject();
+    await open();
+    const marks = tempDir();
+    const program = writeProgram(join(tempDir(), 'program'), `#!/bin/sh\necho ran >> '${marks}/ran'\nexec cat\n`);
+    const trace = join(tempDir(), 'trace');
+    const { code } = await run('own', sideBySide(leadAway(program), marks, trace), { systemGit, trace });
+    const time = (name: string) => Number(readFileSync(join(marks, name), 'utf8'));
+    return { code, looked: looksIn(readFileSync(trace, 'utf8')).some(at => at > time('begin') && at < time('end')), ran: existsSync(join(marks, 'ran')) };
+  }
+  test('its program does not run on the host, and the run goes on', async () => {
+    expect(await attempt(false)).toEqual({ code: 0, looked: true, ran: false });
+  });
+  test('control: with the git of the system, it runs', async () => {
+    expect(await attempt(true)).toMatchObject({ looked: true, ran: true });
   });
 });
 

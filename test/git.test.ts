@@ -240,14 +240,14 @@ function startsGit(source: string): string[] {
   return source.split('\n').filter(line => named.test(line.replace(/\['git-lfs'\]|^\s*'git-lfs':/g, '').replace(/new Error\(.*$/, '')));
 }
 
-test('only src/git.ts starts git or git-lfs', () => {
+test('only src/git.ts starts git or git-lfs, and src/run-git.ts writes the git of a run', () => {
   for (const line of ["exec('/usr/bin/git', [])", 'spawn("git", args)', "Bun.which('git-lfs')", '`git status`', "exec('/bin/sh', ['-c', 'git status'])"]) {
     expect(startsGit(line)).toEqual([line]);
   }
   const src = join(import.meta.dir, '..', 'src');
   const files = (readdirSync(src, { recursive: true }) as string[]).filter(file => file.endsWith('.ts'));
   const found = files.filter(file => startsGit(readFileSync(join(src, file), 'utf8')).length > 0);
-  expect(found).toEqual(['git.ts']);
+  expect(found.sort()).toEqual(['git.ts', 'run-git.ts']);
 });
 
 // Design decision 8 of existing-pull-requests: the factory's own trial merge decides whether a pull request conflicts with its base.
