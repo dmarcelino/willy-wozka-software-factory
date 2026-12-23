@@ -1,3 +1,4 @@
 docs/factory/
 node_modules/
 dist/
+*.bun-build
