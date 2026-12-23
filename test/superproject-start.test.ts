@@ -37,6 +37,27 @@ async function refused(at: At, check: string, ...says: string[]): Promise<void> 
 }
 const readOnly = (at: At) => worktreesOf(at.store, TICKET).map(part => [part.repo, part.readOnly]);
 
+describe('the app of the owner', () => {
+  test('not installed on a submodule that the ticket may change: no run, and the message names that repo; control: installed there too, it starts', async () => {
+    const at = await superprojectEngine();
+    at.config([API, APP], 'apps: { acme: { id: 123456 } }\n');
+    const app = at.platform.app({ id: 123456, repos: ['acme/platform', 'acme/platform-app'] });
+    for (const gitHub of Object.values(at.gitHubs)) if (gitHub !== at.platform) gitHub.apps.push(app);
+    await refused(at, 'token', `is not installed on ${API}`, 'Install it there');
+    app.repos.push('acme/platform-api');
+    await started(at);
+  });
+
+  test('one that is only for reading does not need it', async () => {
+    const at = await superprojectEngine({ open: [API], noToken: [API] });
+    at.config([API, APP], 'apps: { acme: { id: 123456 } }\n');
+    const app = at.platform.app({ id: 123456, repos: ['acme/platform', 'acme/platform-app'] });
+    at.app.apps.push(app);
+    await started(at);
+    expect(readOnly(at)).toContainEqual([API, true]);
+  });
+});
+
 describe('the tokens', () => {
   test('with all three, the run starts and works in all three repos', async () => {
     const at = await superprojectEngine();

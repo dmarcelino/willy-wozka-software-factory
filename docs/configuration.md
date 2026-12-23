@@ -67,6 +67,10 @@ The keys for tickets in Jira are [below](#keys-for-jira), and [jira.md](jira.md)
 | `limits.comments.hour`, `limits.comments.day` | `10`, `40` | The same for the comments it posts on one ticket. The notice of a pause does not count |
 | `parallel` | `5` | How many runs may be active at a time on this machine, for all tickets together. A ticket that waits, for example for a review, does not count |
 | `author.name`, `author.email` | none | Whose name the commits of the factory's runs get, as author and as committer. Without it, runs start, and every step that commits fails and names this key |
+| `apps.<owner>.id` | none | The App ID of [your GitHub App](github-app.md) that posts the factory's comments in the repos of this owner, a user or an organization. Its private key is in the keychain, never in this file: `wozka app-key`. Without an entry the comments appear under your account |
+| `apps.<owner>.spec_pull_requests` | `false` | `true`: the app also opens the spec pull requests of stories, so that you can approve them in a review |
+
+The factory reads `apps` again for each step that posts and before each run. `wozka watch` looks up the accounts of the apps at its start, and before each pass that of an app you added or that it could not look up.
 
 **You** are the owner of the repos' tokens. All tokens have to belong to the same GitHub account.
 

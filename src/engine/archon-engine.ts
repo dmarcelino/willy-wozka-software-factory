@@ -8,7 +8,7 @@ import { GitHub } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import { approvedOnBase, NotApproved } from '../guard/guard.ts';
 import { reposOf, type RunRepo, writeRunGit } from '../run-git.ts';
-import { type HostStepOptions, noticePause } from '../host-steps/host-steps.ts';
+import { checkAppOf, type HostStepOptions, noticePause } from '../host-steps/host-steps.ts';
 import { removeProjects } from './projects.ts';
 import { SandboxLocks } from '../sandbox/locks.ts';
 import { duringRun, duringTriage, TicketBusy, triageCopyOf, type Triage, type TriageWish } from '../sandbox/ticket-sandbox.ts';
@@ -115,6 +115,8 @@ export class ArchonEngine implements Engine {
     try {
       if (!alone) submodules = await checkRepos(this.options, request.triage === undefined ? ticket : undefined, repos[0]!);
       else for (const repo of repos) await new GitHub({ repo, tokens: this.options.tokens ?? keychainTokens(), signal: this.options.signal, address: this.options.address }).checkToken();
+      // What a run posts there needs the app of the owner, when there is one: docs/github-app.md.
+      for (const repo of [...repos, ...submodules.filter(({ readOnly }) => !readOnly).map(({ repo }) => repo)]) await checkAppOf(this.options, repo);
     } catch (error) {
       throw new EngineRefused(error instanceof SubmodulesRefused ? 'submodules' : 'token', (error as Error).message);
     }

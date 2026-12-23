@@ -237,6 +237,66 @@ describe('reviews', () => {
   });
 });
 
+describe('an approving review of the spec', () => {
+  const since = at(10);
+  const review = (author: Account | null, more: Partial<ReviewItem> = {}): ReviewItem => ({ id: 3001, number: 101, author, state: 'APPROVED', commit: 'c'.repeat(40), submittedAt: at(20), body: '', ...more });
+  const ofSpec = { own: false, unsure: false, ofSpec: true };
+
+  test('of someone who can start work is one approval of the commit that was reviewed, and no review', () => {
+    for (const by of [ana, rui]) {
+      expect(reviewDecision(review(by), since, who, undefined, ofSpec)).toEqual({
+        result: 'event', kind: 'approval', key: 'approval-review-3001', actor: by, at: at(20), thread: 101, commit: 'c'.repeat(40), via: 'review', comment: 'review-3001',
+      });
+    }
+  });
+
+  test('escape: of a colleague with write access it is a review; control: of someone on the list an approval', () => {
+    for (const rights of ['write', 'admin'] as const) expect(reviewDecision(review(bob), since, who, rights, ofSpec)).toMatchObject({ kind: 'review', key: 'review-3001' });
+    expect(reviewDecision(review(rui), since, who, undefined, ofSpec)).toMatchObject({ kind: 'approval' });
+  });
+
+  test('of the code, one that asks for changes or only comments, and one that was dismissed are reviews as before', () => {
+    expect(reviewDecision(review(ana), since, who, undefined)).toMatchObject({ kind: 'review', key: 'review-3001' });
+    expect(reviewDecision(review(ana), since, who, undefined, { ...ofSpec, ofSpec: false })).toMatchObject({ kind: 'review' });
+    for (const state of ['CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED'] as const) expect(reviewDecision(review(ana, { state, body: 'approved' }), since, who, undefined, ofSpec)).toMatchObject({ kind: 'review' });
+  });
+
+  test('pending, from before the pull request was recorded, the factory\'s own, or perhaps its own: no approval', () => {
+    expect(reviewDecision(review(ana, { state: 'PENDING', submittedAt: undefined }), since, who, undefined, ofSpec)).toEqual({ result: 'none' });
+    expect(reviewDecision(review(ana, { submittedAt: at(5) }), since, who, undefined, ofSpec)).toEqual({ result: 'none' });
+    expect(reviewDecision(review(ana), since, who, undefined, { ...ofSpec, own: true })).toEqual({ result: 'none' });
+    expect(reviewDecision(review(ana), since, who, undefined, { ...ofSpec, unsure: true })).toMatchObject({ result: 'ignored' });
+  });
+});
+
+describe('the app\'s account decides nothing', () => {
+  // As if GitHub did not mark it as a bot: the rule rests on its id.
+  const app: Account = { id: 900, login: 'acme-wozka[bot]', bot: false };
+  const known: Who = { ...who, apps: new Set([app.id]) };
+  const review: ReviewItem = { id: 3001, number: 101, author: app, state: 'APPROVED', commit: 'c'.repeat(40), submittedAt: at(20), body: '' };
+
+  test('escape: its review, although it has write access; control: the same account when no app has it', () => {
+    expect(reviewNeedsRights(review, known, at(10))).toBe(false);
+    for (const ofSpec of [true, false]) expect(reviewDecision(review, at(10), known, 'write', { own: false, unsure: false, ofSpec })).toEqual({ result: 'none' });
+    expect(reviewNeedsRights(review, who, at(10))).toBe(true);
+    expect(reviewDecision(review, at(10), who, 'write')).toMatchObject({ result: 'event', kind: 'review' });
+  });
+
+  test('escape: its comment, also one that says approved: neither an event nor held back; control: by the developer', () => {
+    const comment = { id: 6001, number: 101, author: app, createdAt: at(20), updatedAt: at(20), body: 'approved' };
+    const place: CommentPlace = { thread: 'pull-request', own: false, unsure: false, known: false, since: at(10) };
+    expect(commentDecision(comment, place, known)).toEqual({ result: 'ignored', why: 'acme-wozka[bot] is the app of the factory', thread: 101, by: app });
+    expect(commentDecision({ ...comment, author: ana }, place, known)).toMatchObject({ result: 'event', kind: 'approval' });
+  });
+
+  test('escape: a trigger or approval label, or an assignment by it; control: by the developer', () => {
+    expect(triggerOf(issue(), [labelled(app), assigned()], known, both)).toMatchObject({ result: 'ignored' });
+    expect(triggerOf(issue(), [labelled(), assigned(app)], known, both)).toMatchObject({ result: 'ignored' });
+    expect(threadEventOf(labelled(app, 'approved'), 'pull-request', known, both)).toMatchObject({ result: 'ignored' });
+    expect(threadEventOf(labelled(ana, 'approved'), 'pull-request', known, both)).toMatchObject({ result: 'event', kind: 'approval' });
+  });
+});
+
 describe('when unsure whose a comment is', () => {
   const created = '2026-01-05T08:10:00Z';
   const comment = (author: Account | null = ana, createdAt = created): Pick<CommentItem, 'author' | 'createdAt'> => ({ author, createdAt });

@@ -186,6 +186,42 @@ describe('checks before the admission', () => {
     untouched(at, id);
   });
 
+  describe('the app of the owner', () => {
+    const withApp = async () => {
+      const at = await engineAt();
+      at.config('apps: { acme: { id: 123456 } }\n');
+      return at;
+    };
+
+    test('not installed, without a key or suspended: refused with what to do, and the event stays new; control: once it can be used, the run starts', async () => {
+      const at = await withApp();
+      const id = at.event();
+      const refusedWith = async (says: string) => {
+        const refused = await refusal(at.start(id));
+        expect(refused.check).toBe('token');
+        expect(refused.message).toContain(says);
+        untouched(at, id);
+      };
+      await refusedWith('store it with: wozka app-key 123456 <file>');
+      const app = at.gitHub.app({ id: 123456, repos: ['acme/other'] });
+      await refusedWith('is not installed on github.com/acme/webshop');
+      app.repos = ['acme/webshop'];
+      app.suspendedAt = '2026-01-05T08:00:00Z';
+      await refusedWith('is suspended for github.com/acme/webshop');
+      app.suspendedAt = undefined;
+      expect(await at.start(id)).toMatchObject({ started: true, run: { state: 'succeeded' } });
+      // The check asks for no token of the app.
+      expect(app.tokens).toEqual([]);
+    });
+
+    test('an app for another owner is not asked for', async () => {
+      const at = await engineAt();
+      at.config('apps: { other: { id: 123456 } }\n');
+      expect(await at.start(at.event())).toMatchObject({ started: true });
+      expect(at.gitHub.requests.filter(request => request.endsWith('/installation'))).toEqual([]);
+    });
+  });
+
   test('a run of the ticket is active: no second run starts', async () => {
     const at = await engineAt();
     const id = at.event();

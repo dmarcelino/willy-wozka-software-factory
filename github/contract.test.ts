@@ -1,7 +1,8 @@
 import { setDefaultTimeout } from 'bun:test';
 import { describe } from 'bun:test';
-import { describeGitHub, describeGitHubCi, describeGitHubProjects, describeGitHubPullProjects } from '../test/github-contract.ts';
-import { describeReal, named, realGitHub, tokens } from './place.ts';
+import { keychainAppKeys } from '../src/github/app-key.ts';
+import { describeGitHub, describeGitHubApp, describeGitHubCi, describeGitHubProjects, describeGitHubPullProjects } from '../test/github-contract.ts';
+import { asDeveloper, describeReal, named, realGitHub, tokens } from './place.ts';
 
 setDefaultTimeout(120_000);
 
@@ -21,3 +22,14 @@ else describe.skip('the real GitHub, Projects of a pull request (WOZKA_TEST_GITH
 const ciRights = process.env.WOZKA_TEST_GITHUB_CI_RIGHTS;
 if (ciRights === 'none' || ciRights === 'read') describeReal(`the real GitHub, CI (rights: ${ciRights})`, () => describeGitHubCi(() => ({ ...realGitHub(), ciRights }), { log: process.env.WOZKA_TEST_GITHUB_CI_LOG || undefined }));
 else describe.skip('the real GitHub, CI (WOZKA_TEST_GITHUB_CI_RIGHTS is not none or read)', () => describeGitHubCi(() => ({ ...realGitHub(), ciRights: 'none' }), { log: 'never read' }));
+
+// The developer's GitHub App for tests, installed on the repo for tests, with its key in the keychain: docs/testing.md.
+const appId = Number(process.env.WOZKA_TEST_GITHUB_APP ?? '');
+const withApp = () => describeGitHubApp(() => ({
+  ...realGitHub(), app: { id: appId, keys: keychainAppKeys() },
+  // A public repo of GitHub's own, which no app of the developer's can be installed on. Nothing is written there.
+  without: 'github.com/octocat/hello-world',
+  approve: async number => (await asDeveloper('POST', `/pulls/${number}/reviews`, { event: 'APPROVE' })).id,
+}));
+if (Number.isSafeInteger(appId) && appId > 0) describeReal('the real GitHub, a GitHub App', withApp);
+else describe.skip('the real GitHub, a GitHub App (WOZKA_TEST_GITHUB_APP is not set)', withApp);

@@ -2,7 +2,7 @@
 
 The factory reads your repos and writes to them with a token that you store per repo. Seven steps write: commit, push, open a pull request, comment, reply to review comments, move the status of the ticket's issue on its Projects, and close a story's spec pull request (`close-spec`). Push, pull request and reply also go to a story's spec branch and spec pull request with `--spec` ([stories.md](stories.md)). They are in `src/host-steps/host-steps.ts`, and their options in [sandboxes.md](sandboxes.md#steps-for-github). Besides them only the end of a ticket writes: it closes the ticket's pull requests and deletes the branches the factory made ([review.md](review.md)). Agents cannot reach GitHub or the token.
 
-Everything appears under your account, because the token is yours.
+Everything appears under your account, because the token is yours. With [a GitHub App of your own](github-app.md), the comments, replies and notices appear under the app's name instead. Everything else stays under your account, except a story's spec pull request when you ask for that.
 
 ## The token
 
@@ -42,12 +42,12 @@ A token in your shell (`GITHUB_TOKEN`), of `gh` or in your git settings is not u
 
 ## What the poller reads
 
-`wozka watch` only reads, with the same token, and needs no other right: reading is part of the rights above. The calls are in `src/github/api.ts`, and what is made of them in [poller.md](poller.md).
+`wozka watch` only reads, with the same token (never with one of an app), and needs no other right: reading is part of the rights above. The calls are in `src/github/api.ts`, and what is made of them in [poller.md](poller.md).
 
 | Call | For |
 |---|---|
 | `GET /user` | Whose token it is: that account is "the developer" |
-| `GET /users/{login}` | The numeric id of each person in the [configuration](configuration.md). Only ids are compared |
+| `GET /users/{login}` | The numeric id of each person in the [configuration](configuration.md), and of the account of [your app](github-app.md). Only ids are compared |
 | `GET /repos/{repo}/issues/events` | Labels, assignments, merges and closes of the whole repo, conditionally, page by page up to 10 pages |
 | `GET /repos/{repo}/issues/comments?since=…&sort=updated&direction=asc` | Comments of the whole repo since the last one read, also on pull requests, conditionally |
 | `GET /repos/{repo}/pulls/{number}/reviews` | Reviews of each open pull request of a ticket, conditionally |
@@ -97,6 +97,17 @@ The calls of the [review loop and the close](review.md), in `src/github/api.ts`.
 A branch that GitHub answers with 404, or with 422 and "Reference does not exist", is gone already, as when the repo deletes merged branches by itself. Any other refusal leaves it, and `wozka watch` says GitHub's reason. A call without an answer leaves the ticket where it is, and the next pass tries again (`test/github-api.test.ts`, "the calls of the review loop and the close").
 
 **What the tests with GitHub showed** (19 December 2026, `github/contract.test.ts`): a reply makes a new review by your account, in the state `COMMENTED`, named in the answer as `pull_request_review_id`, and names the comment it answers in `in_reply_to_id`. Marking a draft ready and converting it back gives the issue events `ready_for_review` and `convert_to_draft`. Closing a closed pull request answers 200 with it closed. Deleting a branch that is not there answers 422 "Reference does not exist". Not tried: deleting a protected branch, which needs a repo where GitHub offers protection.
+
+## What the factory asks as your app
+
+Only where [an app](github-app.md) is configured for the owner of the repo. The calls are in `src/github/app.ts`. A step that posts makes the first two, then posts with the token it got; the check before a run and at the start of `wozka watch` makes only the first.
+
+| Call | For | Signed with |
+|---|---|---|
+| `GET /repos/{repo}/installation` | Whether the app is installed there, is not suspended, and has the rights it needs and no other | The app's key |
+| `POST /app/installations/{id}/access_tokens` | A token for this one repo, to write issues and pull requests. An answer with any other right or repo is refused | The app's key |
+| `GET /app` | `wozka app-key` only: whether the key is that of the app with this id | The app's key |
+| `POST /repos/{repo}/issues/{number}/comments`, `POST /repos/{repo}/pulls/{number}/comments/{id}/replies`, and with `spec_pull_requests` `POST /repos/{repo}/pulls` | Posting | The app's token |
 
 ## The steps
 

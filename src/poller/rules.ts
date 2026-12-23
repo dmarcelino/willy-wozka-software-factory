@@ -13,7 +13,12 @@ export interface Who {
   developer: number;
   /** The ids of the people on the project's list. */
   people: ReadonlySet<number>;
+  /** The accounts of the GitHub Apps that post for the factory. What they do decides nothing, whatever rights they have. */
+  apps?: ReadonlySet<number> | undefined;
 }
+
+/** Whether this is the account of an app that posts for the factory. */
+export const isApp = (who: Who, account: Pick<Account, 'id'> | null | undefined): boolean => account !== null && account !== undefined && who.apps?.has(account.id) === true;
 
 export interface Labels {
   trigger: string;
@@ -118,7 +123,7 @@ export const UNSURE_AFTER_MS = 300_000;
 
 /**
  * Whether the factory may have written a comment that it does not know as its own: it is from the developer's
- * account, the only one the factory posts with, and was created from a minute before to five minutes after an
+ * account, for which the announcements in `announcedAt` were made, and was created from a minute before to five minutes after an
  * announcement in its thread that nobody resolved. `announcedAt` are those times, by this machine's clock.
  */
 export function mayBeOwn(comment: Pick<CommentItem, 'author' | 'createdAt'>, who: Who, announcedAt: readonly string[]): boolean {
@@ -138,7 +143,7 @@ export function commentDecision(comment: CommentItem, place: CommentPlace, who: 
   const { own, unsure, known, since, thread } = place;
   if (own) return NONE;
   const by = comment.author;
-  if (by?.bot) return { result: 'ignored', why: `${by.login} is a bot`, thread: comment.number, by };
+  if (by?.bot || isApp(who, by)) return { result: 'ignored', why: `${loginOf(by)} is ${by?.bot ? 'a bot' : 'the app of the factory'}`, thread: comment.number, by };
   // An edit is never an event. One of someone who cannot start work is held back.
   if (known) return NONE;
   // When unsure whose it is, ignore it: neither an event nor held back.
@@ -156,7 +161,7 @@ export function commentDecision(comment: CommentItem, place: CommentPlace, who: 
 
 /** Whether the rights of the review's author have to be asked for. */
 export function reviewNeedsRights(review: ReviewItem, who: Who, since: string): boolean {
-  return review.submittedAt !== undefined && review.submittedAt > since && review.author !== null && !canStart(who, review.author);
+  return review.submittedAt !== undefined && review.submittedAt > since && review.author !== null && !isApp(who, review.author) && !canStart(who, review.author);
 }
 
 /** Whose a review may be: the factory's own (GitHub makes one for each reply it posts), or perhaps, as for comments. */
@@ -165,22 +170,25 @@ export interface ReviewPlace {
   own: boolean;
   /** From the developer's account, submitted within the unsure window of an open announcement in its thread. */
   unsure: boolean;
+  /** Its pull request is the open spec pull request that the factory opened for the ticket: an approving review approves the spec. */
+  ofSpec?: boolean | undefined;
 }
 
 /**
  * A review of a pull request of a ticket. It counts when it was submitted after the ticket started, and its author can
  * start work or has write access, unless it is the factory's own or may be. `rights` is GitHub's answer, or the reason
- * why there is none. Its event names the review as its cause.
+ * why there is none. Its event names the review as its cause. An approving review of the spec by someone who can start
+ * work is an approval of the commit that they reviewed.
  */
 export function reviewDecision(review: ReviewItem, since: string, who: Who, rights: Rights | { failed: string } | undefined, place: ReviewPlace = { own: false, unsure: false }): Decision {
   if (review.submittedAt === undefined || review.state === 'PENDING' || review.submittedAt <= since) return NONE;
-  if (place.own) return NONE;
   const by = review.author;
+  if (place.own || isApp(who, by)) return NONE;
   if (place.unsure) return { result: 'ignored', why: "a review that may be the factory's own", thread: review.number, by };
   const event: Decision = {
     result: 'event', kind: 'review', key: `review-${review.id}`, actor: by, at: review.submittedAt, thread: review.number, commit: review.commit, via: 'review', comment: ownReviewId(review.id),
   };
-  if (canStart(who, by)) return event;
+  if (canStart(who, by)) return place.ofSpec === true && review.state === 'APPROVED' ? { ...event, kind: 'approval', key: approvalReviewKey(review.id) } : event;
   if (by === null) return { result: 'ignored', why: 'a review by a person GitHub does not name', thread: review.number, by };
   if (rights === 'admin' || rights === 'write') return event;
   if (rights === undefined || typeof rights === 'object') {
@@ -188,6 +196,9 @@ export function reviewDecision(review: ReviewItem, since: string, who: Who, righ
   }
   return { result: 'ignored', why: `a review by ${by.login}, who has ${rights === 'none' ? 'no' : 'only read'} access`, thread: review.number, by };
 }
+
+/** The key of the event of a review that approves a spec. */
+export const approvalReviewKey = (id: number): string => `approval-review-${id}`;
 
 /** The id by which the factory knows a comment of GitHub's issues and pull requests as its own, and as a cause. */
 export const ownCommentId = (id: number | string): string => `comment-${id}`;

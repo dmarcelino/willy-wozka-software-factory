@@ -446,7 +446,7 @@ describe('own comments', () => {
     announce(store, TICKET, sha('other'));
     announce(store, PR);
     expect(openAnnouncements(store, TICKET)).toHaveLength(2);
-    expect(pendingAnnouncements(store, TICKET, text)).toEqual([openAnnouncements(store, TICKET)[0]!]);
+    expect(pendingAnnouncements(store, TICKET, text)).toEqual([{ at: openAnnouncements(store, TICKET)[0]!, account: undefined }]);
     expect(pendingAnnouncements(store, TICKET, sha('never'))).toEqual([]);
     confirmComment(store, first, 'comment-1');
     expect(pendingAnnouncements(store, TICKET, text)).toEqual([]);
@@ -467,6 +467,68 @@ describe('own comments', () => {
     confirmComment(store, announce(store), 'comment-8');
     expect(isOwnComment(store, TICKET, { id: 'comment-8', fingerprint: text })).toBe(true);
     expect(seenUnconfirmed(store, TICKET, text)).toBeUndefined();
+  });
+
+  describe('with the account of an app', () => {
+    const APP = 7001;
+    const DEVELOPER = 501;
+    const byApp = { ticket: TICKET, thread: TICKET, fingerprint: text, account: APP };
+
+    test('an announcement that was open in a store of the version before is the developer\'s, and an older release refuses the store', () => {
+      const layout = place();
+      const steps = STEPS.slice(0, STEPS.findIndex(step => step.includes('announced_comment ADD COLUMN account')));
+      const before = openStore(layout, { steps });
+      recordTicket(before, TICKET);
+      // As the release before wrote it.
+      before.transaction(db => db.run("INSERT INTO announced_comment (ticket_id, tracker, key, fingerprint, announced_at) VALUES (1, ?, ?, ?, '2026-01-05T08:00:00.000Z')", [TICKET.tracker, TICKET.key, text]));
+      before.close();
+      const store = openStore(layout);
+      expect(openAnnouncements(store, TICKET)).toEqual(['2026-01-05T08:00:00.000Z']);
+      expect(pendingAnnouncements(store, TICKET, text)).toEqual([{ at: '2026-01-05T08:00:00.000Z', account: undefined }]);
+      confirmComment(store, { ticket: TICKET, thread: TICKET, fingerprint: text }, 'comment-1');
+      expect(leftOver(store)).toEqual([]);
+      store.close();
+      expect(() => openStore(layout, { steps })).toThrow('was changed by a newer version of the factory');
+    });
+
+    test('it is pending with that account, and not among those that a comment of the developer\'s could be', () => {
+      const store = opened();
+      announceComment(store, byApp);
+      expect(openAnnouncements(store, TICKET)).toEqual([]);
+      expect(pendingAnnouncements(store, TICKET, text)).toEqual([{ at: expect.any(String), account: APP }]);
+      confirmComment(store, byApp, 'comment-1');
+      expect(leftOver(store)).toEqual([]);
+      for (const account of [0, -1, 1.5]) expect(() => announceComment(store, { ...byApp, account })).toThrow('not the id of an account');
+    });
+
+    test('escape: the same text by the developer is not taken for the app\'s; control: by the app\'s account it is', () => {
+      const store = opened();
+      announceComment(store, byApp);
+      expect(isOwnComment(store, TICKET, { id: 'comment-1', fingerprint: text, author: DEVELOPER })).toBe(false);
+      expect(isOwnComment(store, TICKET, { id: 'comment-1', fingerprint: text })).toBe(false);
+      expect(pendingAnnouncements(store, TICKET, text)).toHaveLength(1);
+      expect(isOwnComment(store, TICKET, { id: 'comment-2', fingerprint: text, author: APP })).toBe(true);
+      expect(leftOver(store)).toEqual([]);
+    });
+
+    test('one for each account with the same text: each is confirmed, withdrawn and recognised by its own', () => {
+      const mine = { ticket: TICKET, thread: TICKET, fingerprint: text };
+      for (const end of [
+        (store: Store) => confirmComment(store, byApp, 'comment-1'),
+        (store: Store) => withdrawComment(store, byApp),
+        (store: Store) => isOwnComment(store, TICKET, { id: 'comment-1', fingerprint: text, author: APP }),
+      ]) {
+        const store = opened();
+        announceComment(store, mine);
+        announceComment(store, byApp);
+        end(store);
+        // What protects the developer's comments around the first one is still there.
+        expect(openAnnouncements(store, TICKET)).toHaveLength(1);
+        expect(pendingAnnouncements(store, TICKET, text)).toEqual([{ at: expect.any(String), account: undefined }]);
+        withdrawComment(store, mine);
+        expect(leftOver(store)).toEqual([]);
+      }
+    });
   });
 });
 
@@ -833,9 +895,9 @@ describe('several worktrees of a ticket', () => {
   const FIRST = { repo: TICKET.tracker, branch: 'wozka/12-example', base: 'main', folder: `${TICKET.tracker}/12`, ownBranch: true };
   const API = { ...FIRST, repo: 'github.com/acme/platform-api', folder: `${FIRST.folder}/libs/api`, path: 'libs/api' };
 
-  test('a store of the previous version keeps its worktree as the first, and its work goes on', () => {
+  test('a store of the version before keeps its worktree as the first, and its work goes on', () => {
     const layout = place();
-    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    const before = openStore(layout, { steps: STEPS.slice(0, STEPS.findIndex(step => step.includes('worktree_of_part'))) });
     recordTicket(before, TICKET);
     moveTicket(before, TICKET, 'triage', 'review');
     before.transaction(db => {

@@ -1,14 +1,15 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { createPrivateKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
-import { commentFingerprint, GitHub, type GitHubError, MAX_PROJECT_ITEMS } from '../src/github/api.ts';
+import { commentFingerprint, developerPoster, GitHub, type GitHubError, MAX_PROJECT_ITEMS } from '../src/github/api.ts';
 import { Git } from '../src/git.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { newUpstream } from './git-repos.ts';
 import { readCi } from '../src/github/ci.ts';
-import { describeGitHub, describeGitHubCi, describeGitHubProjects, type GitHubPlace } from './github-contract.ts';
-import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
+import { describeGitHub, describeGitHubApp, describeGitHubCi, describeGitHubProjects, type GitHubPlace } from './github-contract.ts';
+import { type StandInApp, type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 
 setDefaultTimeout(60_000);
 
@@ -51,6 +52,16 @@ describe('the stand-in for GitHub', () => {
   });
   describeGitHub(place);
 
+  describe('with a GitHub App', () => {
+    let app: StandInApp;
+    beforeAll(() => void (app = gitHub.app()));
+    describeGitHubApp(() => ({
+      ...place(), without: 'github.com/acme/without-app',
+      app: { id: app.id, keys: async () => createPrivateKey(app.pem).export({ type: 'pkcs1', format: 'der' }).toString('base64') },
+      approve: async number => (await gitHub.act.review(number, 'ana', 'APPROVED')).id,
+    }));
+  });
+
   describe('CI of a private repo, with a token without the rights to read it', () => {
     describeGitHubCi(() => ((gitHub.ci.refuse = { checks: 403, statuses: 403, actions: 403 }), { ...place(), ciRights: 'none' }));
   });
@@ -92,11 +103,12 @@ describe('calls', () => {
   beforeEach(async () => void (gitHub = await withMain()));
   afterEach(() => gitHub.stop());
   const as = (token: string | undefined = TOKEN, address = gitHub.address) => new GitHub({ repo: REPO, tokens: async () => token, address });
+  const poster = (address = gitHub.address) => developerPoster({ repo: REPO, tokens: async () => TOKEN, address });
   const refusal = (call: Promise<unknown>): Promise<GitHubError> => call.then(() => { throw new Error('It was not refused'); }, (error: GitHubError) => error);
   const answerWith = (status: number, body: unknown = {}, headers: Record<string, string> = {}) => void (gitHub.intercept = () => Response.json(body, { status, headers }));
 
   test('without a token nothing is sent', async () => {
-    expect((await refusal(new GitHub({ repo: REPO, tokens: async () => undefined, address: gitHub.address }).comment(12, text('x')))).message).toContain('There is no GitHub token');
+    expect((await refusal(developerPoster({ repo: REPO, tokens: async () => undefined, address: gitHub.address }).comment(12, text('x')))).message).toContain('There is no GitHub token');
     expect(gitHub.requests).toEqual([]);
   });
 
@@ -135,7 +147,7 @@ describe('calls', () => {
     [403, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 900) }, 900],
   ])('%i with %j says from when to try again, and the call is not repeated', async (status, headers, seconds) => {
     answerWith(status, { message: 'slow down' }, headers as Record<string, string>);
-    const { message } = await refusal(as().comment(12, text('x')));
+    const { message } = await refusal(poster().comment(12, text('x')));
     const until = Date.parse(/Try again after (\S+)\.$/.exec(message)![1]!);
     expect(Math.abs(until - Date.now() - seconds * 1000)).toBeLessThan(20_000);
     expect(gitHub.requests).toHaveLength(1);
@@ -143,7 +155,7 @@ describe('calls', () => {
 
   test('what GitHub answers is shown without the token, and with its details', async () => {
     gitHub.intercept = request => Response.json({ message: `You sent ${request.headers.get('authorization')}`, errors: ['a \u202Eb', { message: 'c' }, { code: 'd' }] }, { status: 422 });
-    const { message } = await refusal(as().comment(12, text('x')));
+    const { message } = await refusal(poster().comment(12, text('x')));
     expect(message).toBe('Posting a comment on #12 failed: GitHub answered 422, "You sent Bearer [token]: a \\u{202e}b: c: {"code":"d"}".');
   });
 
@@ -151,7 +163,7 @@ describe('calls', () => {
     const seen: string[] = [];
     const other = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: request => (seen.push(request.url), Response.json({ id: 1 })) });
     gitHub.intercept = () => new Response('', { status: 307, headers: { location: `http://127.0.0.1:${other.port}/` } });
-    const error = await refusal(as().comment(12, text('x')));
+    const error = await refusal(poster().comment(12, text('x')));
     await other.stop(true);
     expect(error.message).toContain('GitHub answered 307');
     expect(error.refused).toBe(false);
@@ -196,7 +208,7 @@ describe('calls', () => {
 
     test('without an answer the deletion, the close and a reply throw, and nobody knows whether they were done', async () => {
       for (const call of [as(TOKEN, 'http://127.0.0.1:9').deleteBranch('wozka/12-cart'), as(TOKEN, 'http://127.0.0.1:9').closePullRequest(34),
-        as(TOKEN, 'http://127.0.0.1:9').reply(34, 9001, text('x'))]) {
+        poster('http://127.0.0.1:9').reply(34, 9001, text('x'))]) {
         const error = await refusal(call);
         expect(error.message).toContain('no answer from GitHub');
         expect([error.status, error.refused]).toEqual([undefined, false]);
@@ -205,20 +217,20 @@ describe('calls', () => {
 
     test('a reply whose answer names no review gives its id alone, and the rights are named', async () => {
       answerWith(201, { id: 9002 });
-      expect(await as().reply(34, 9001, text('Done.'))).toEqual({ id: 'review-comment-9002' });
+      expect(await poster().reply(34, 9001, text('Done.'))).toEqual({ id: 'review-comment-9002' });
       answerWith(403, { message: 'Resource not accessible by personal access token' });
-      expect((await refusal(as().reply(34, 9001, text('Done.')))).message).toEndWith('The token may lack the right "Pull requests: write".');
+      expect((await refusal(poster().reply(34, 9001, text('Done.')))).message).toEndWith('The token may lack the right "Pull requests: write".');
       expect((await refusal(as().closePullRequest(34))).message).toEndWith('The token may lack the right "Pull requests: write".');
       expect((await refusal(as().reviewComments(34))).message).toEndWith('The token may lack the right "Pull requests: read".');
     });
   });
 
   test('without an answer nobody knows whether it was done', async () => {
-    const error = await refusal(as(TOKEN, 'http://127.0.0.1:9').comment(12, text('x')));
+    const error = await refusal(poster('http://127.0.0.1:9').comment(12, text('x')));
     expect(error.message).toContain('no answer from GitHub');
     expect([error.status, error.refused]).toEqual([undefined, false]);
     answerWith(200, 'hello');
-    expect((await refusal(as().comment(12, text('x')))).message).toContain('cannot be read');
+    expect((await refusal(poster().comment(12, text('x')))).message).toContain('cannot be read');
   });
 
   describe('the next page of a list', () => {

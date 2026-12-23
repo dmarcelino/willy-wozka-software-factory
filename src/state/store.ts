@@ -251,6 +251,9 @@ export const STEPS: readonly string[] = [
    DROP TABLE worktree;
    ALTER TABLE worktree_of_part RENAME TO worktree;
    ALTER TABLE thread ADD COLUMN outcome TEXT;`,
+  // The account a comment is posted with: docs/state.md. GitHub's id of a GitHub App's account, or none for the developer's,
+  // as for every comment until here. A number, never text.
+  `ALTER TABLE announced_comment ADD COLUMN account INTEGER;`,
 ];
 
 export interface StoreOptions {

@@ -15,7 +15,7 @@ import { findTicket, type Ref } from '../src/state/tickets.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
 import { tempDir } from '../test/helpers.ts';
 import { until } from '../test/triage-at.ts';
-import { REPO } from '../test/ticket-factory.ts';
+import { REPO, writeFiles } from '../test/ticket-factory.ts';
 import { bugfixFactory } from './bugfix-factory.ts';
 
 setDefaultTimeout(600_000);
@@ -137,5 +137,62 @@ describe('a story with the real Archon', () => {
     expect(existsSync(worktree)).toBe(false);
     const root = join(at.layout.archonHome, 'workspaces');
     expect((existsSync(root) ? readdirSync(root) : []).flatMap(kind => readdirSync(join(root, kind)))).toEqual([]);
+  });
+
+  test('with a GitHub App: it opens the spec pull request and posts, an approving review starts the build, and a run sees neither its key nor its token', async () => {
+    const at = await bugfixFactory(stops, {}, { app: 123456 });
+    const { app } = at;
+    const APP = 'acme-wozka[bot]';
+    const seen = join(at.marks, 'environment');
+    at.commands({ 'triage.md': TRIAGE, 'openspec-setup.md': SETUP, 'story-propose.md': PROPOSE, 'spec-fix.md': SPEC_FIX(), 'story-apply.md': APPLY, 'story-review.md': REVIEW });
+    // The developer's own `spec-fix`: as the factory's, with a shell step that prints its environment after the app posted.
+    const step = (name: string) => `bash: '"$WOZKA_BIN/wozka" host-step ${name}'`;
+    writeFiles(at.layout.workflows, {
+      'spec-fix.yaml': `name: spec-fix\ndescription: The factory's, and prints its environment.\nnodes:\n  - id: fix\n    provider: claude\n    command: spec-fix\n  - id: commit\n    depends_on: [fix]\n    ${step('commit --text .wozka/out/commit.md')}\n  - id: push\n    depends_on: [commit]\n    ${step('push --spec')}\n  - id: reply\n    depends_on: [push]\n    ${step('reply --spec --text .wozka/out/replies.json')}\n  - id: look\n    depends_on: [reply]\n    bash: 'env > "${seen}"'\n`,
+    });
+    const { number } = at.gitHub.act.issue({ title: 'Export orders', body: 'Let the shop export its orders.', by: 'ana' });
+    const ref: Ref = { tracker: REPO, key: String(number) };
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.pass();
+    await at.pass();
+    expect(at.err).toEqual([]);
+    expect(findTicket(at.store, ref)?.stage).toBe('spec-approval');
+    const spec = at.gitHub.pulls[0]!;
+    expect(spec).toMatchObject({ user: { login: APP }, draft: true, state: 'open' });
+    expect(spec.body).toContain('approve this pull request in a review');
+    const on = () => at.gitHub.comments.filter(comment => comment.number === spec.number).map(({ body, user }) => ({ body, by: user.login }));
+
+    // A comment starts the revision, and the app answers. Its answer starts nothing.
+    at.gitHub.act.comment(spec.number, 'The export needs a date filter', 'ana');
+    await at.start();
+    await at.gitHub.act.review(spec.number, 'ana', 'APPROVED');
+    const first = findSpec(at.store, ref)!.pushedCommit!;
+    await at.dispatcher.settled();
+    expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'spec-fix', state: 'succeeded' });
+    expect(findSpec(at.store, ref)!.pushedCommit).not.toBe(first);
+    expect(on()).toContainEqual({ body: expect.stringContaining('Added a date filter to the proposal.'), by: APP });
+
+    // Escape: what the shell step printed. Control: the author of the configuration, which is put into that environment, is found.
+    const environment = readFileSync(seen, 'utf8');
+    expect(environment).toContain('ana@acme.example');
+    expect(app!.tokens.length).toBeGreaterThan(0);
+    for (const secret of [app!.key, app!.key.slice(100, 140), app!.pem.split('\n')[3]!, ...app!.tokens.map(({ token }) => token)]) expect(environment).not.toContain(secret);
+
+    // The approving review was of the commit before the revision: told by the app, and nothing starts.
+    await at.pass();
+    expect(on().filter(({ body }) => body.startsWith(STALE_APPROVAL_COMMENT)).map(({ by }) => by)).toEqual([APP]);
+    expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'spec-fix' });
+
+    // One of the current commit starts the build, and the code pull request is the developer's.
+    await at.gitHub.act.review(spec.number, 'ana', 'APPROVED');
+    await at.pass();
+    expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'story-build', state: 'succeeded' });
+    expect(findTicket(at.store, ref)?.stage).toBe('review');
+    const code = at.gitHub.pulls.find(pull => pull.number !== spec.number)!;
+    expect(code).toMatchObject({ user: { login: 'ana' }, draft: false, state: 'open' });
+    expect(at.gitHub.pulls.find(pull => pull.number === spec.number)).toMatchObject({ state: 'closed', merged: false });
+    expect(on().at(-1)).toMatchObject({ body: expect.stringContaining(`pull/${code.number}`), by: APP });
+    // All the factory's comments are the app's: the developer wrote one.
+    expect(at.gitHub.comments.filter(({ user }) => user.login !== APP).map(({ body }) => body)).toEqual(['The export needs a date filter']);
   });
 });

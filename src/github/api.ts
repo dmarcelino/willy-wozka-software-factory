@@ -5,8 +5,8 @@ import { visible } from '../visible.ts';
 import { checkedRepo } from '../worktree/names.ts';
 import { noToken, notValid, replaceCommand, type Tokens, withoutToken } from './token.ts';
 
-// The only file that calls GitHub's API. What GitHub documents about these calls: the tables in the design of the
-// OpenSpec change host-steps.
+// The only file that calls GitHub's API: `ask`, which `app.ts` uses too, for the calls of a GitHub App. What GitHub documents
+// about the calls here: the tables in the design of the OpenSpec change host-steps.
 const ADDRESS = 'https://api.github.com';
 const LIMIT_MS = 60_000;
 
@@ -45,6 +45,19 @@ export interface Reply {
   id: string;
   /** `review-1234`, when GitHub's answer names the review. */
   review?: string | undefined;
+}
+
+/** Who posts the factory's comments: the developer, or the GitHub App of the repo's owner. Made only by `posterFor`. */
+export interface Poster {
+  /** The id of the app's account. Undefined for the developer: an announcement then holds no account. */
+  account: number | undefined;
+  /** Posts a comment on an issue or a pull request, and returns its id. */
+  comment(number: number, text: Outgoing<'text'>): Promise<string>;
+  /**
+   * Posts a reply in the thread of a review comment of a pull request. Returns the reply's id and, when GitHub gives it,
+   * the id of the review that GitHub makes of the reply, in the forms the factory knows its own by.
+   */
+  reply(number: number, to: number, text: Outgoing<'text'>): Promise<Reply>;
 }
 
 /** A person or a bot on GitHub. The id stays when the login changes. */
@@ -165,7 +178,7 @@ export interface GitHubOptions {
   address?: string | undefined;
 }
 
-interface Call {
+export interface Call {
   /** What the call is for, in words for an error. */
   what: string;
   /** The right that it needs. */
@@ -178,7 +191,7 @@ interface Call {
   headers?: Record<string, string>;
 }
 
-interface Answer {
+export interface Answer {
   status: number;
   answer: unknown;
   headers: Headers;
@@ -191,9 +204,8 @@ export class GitHub {
   private id: Promise<string> | undefined;
 
   constructor(private readonly options: GitHubOptions) {
-    const [, owner, name] = checkedRepo(options.repo).split('/') as [string, string, string];
-    this.owner = owner;
-    this.path = `/repos/${owner}/${name}`;
+    this.path = pathOf(options.repo);
+    this.owner = this.path.split('/')[2]!;
   }
 
   /**
@@ -231,33 +243,8 @@ export class GitHub {
     return own && { ...pullRequestOf(own), ...answered(headers) };
   }
 
-  async createPullRequest({ branch, base, title, text, draft }: { branch: string; base: string; title: Outgoing<'title'>; text: Outgoing<'text'>; draft: boolean }): Promise<PullRequest> {
-    const { answer, headers } = await this.call('POST', '/pulls', {
-      what: `Opening a pull request from ${visible(branch)} to ${visible(base)}`, right: 'Pull requests: write',
-      body: { title: title.text, head: branch, base, body: text.text, draft, maintainer_can_modify: false },
-    });
-    return { ...pullRequestOf(answer), ...answered(headers) };
-  }
-
-  /** Posts a comment on an issue or a pull request, and returns its id. */
-  async comment(number: number, text: Outgoing<'text'>): Promise<string> {
-    const { answer } = await this.call('POST', `/issues/${number}/comments`, { what: `Posting a comment on #${number}`, right: 'Issues: write', body: { body: text.text } });
-    const { id } = (answer ?? {}) as { id?: unknown };
-    if (typeof id !== 'number') throw unreadable('Posting a comment');
-    // GitHub numbers the comments of reviews on their own.
-    return `comment-${id}`;
-  }
-
-  /**
-   * Posts a reply in the thread of a review comment of a pull request. Returns the reply's id and, when GitHub gives it,
-   * the id of the review that GitHub makes of the reply, in the forms the factory knows its own by.
-   */
-  async reply(number: number, to: number, text: Outgoing<'text'>): Promise<Reply> {
-    const what = `Replying to review comment ${positive(to)} on pull request #${positive(number)}`;
-    const { answer } = await this.call('POST', `/pulls/${number}/comments/${to}/replies`, { what, right: 'Pull requests: write', body: { body: text.text } });
-    const { id, pull_request_review_id: review } = (answer ?? {}) as { id?: unknown; pull_request_review_id?: unknown };
-    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) throw unreadable(what);
-    return { id: `review-comment-${id}`, ...(typeof review === 'number' && Number.isSafeInteger(review) && review > 0 && { review: `review-${review}` }) };
+  async createPullRequest(wanted: NewPullRequest): Promise<PullRequest> {
+    return await openWith((path, call) => this.call('POST', path, call), wanted);
   }
 
   /** The review comments of a pull request, oldest first, as GitHub gives them. */
@@ -549,63 +536,142 @@ export class GitHub {
     return this.path.slice('/repos/'.length).toLowerCase();
   }
 
-  /** Never repeats a call by itself: one that writes could be carried out twice. */
-  private async call(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, { what, right, body, accept = [], outside = false, headers: more = {} }: Call): Promise<Answer> {
-    const { repo, tokens, signal, address = ADDRESS } = this.options;
-    let token: string | undefined;
-    try {
-      token = await tokens(repo);
-      if (token === undefined) throw noToken(repo);
-    } catch (error) {
-      throw new GitHubError((error as Error).message, undefined, false);
-    }
-    let response: Response;
-    let text: string;
-    const limit = AbortSignal.timeout(LIMIT_MS);
-    try {
-      response = await fetch(`${address}${outside ? '' : this.path}${path}`, {
-        method,
-        headers: {
-          accept: 'application/vnd.github+json', authorization: `Bearer ${token}`, 'x-github-api-version': '2022-11-28', 'user-agent': 'willy-wozka-software-factory',
-          ...(body && { 'content-type': 'application/json' }),
-          ...more,
-        },
-        ...(body && { body: JSON.stringify(body) }),
-        // Another server must not get the token.
-        redirect: 'manual',
-        signal: signal === undefined ? limit : AbortSignal.any([signal, limit]),
-      });
-      text = await response.text();
-    } catch (error) {
-      throw new GitHubError(withoutToken(`${what} failed: no answer from GitHub (${(error as Error).message})`, token), undefined, true, undefined, what);
-    }
-    const { status, headers } = response;
-    let answer: unknown;
-    try {
-      answer = JSON.parse(text);
-    } catch {
-      answer = undefined;
-    }
-    const wait = waitUntil(status, headers, messageOf(answer));
-    if (wait !== undefined) throw new GitHubError(`${what} failed: GitHub got too many requests (${status}). Try again after ${new Date(wait).toISOString()}.`, status, true, wait, what);
-    if (status >= 200 && status < 300) {
-      // 204 has no content, as for a deleted branch.
-      if (answer === undefined && status !== 204) throw unreadable(what);
-      return { status, answer, headers };
-    }
-    if (accept.includes(status)) return { status, answer, headers };
-    const said = withoutToken(visible(shorten(messageOf(answer) ?? text, 500)), token);
-    throw new GitHubError(`${what} failed: GitHub answered ${status}${said === '' ? '' : `, "${said}"`}.${hint(status, repo, right)}`, status, true, undefined, what);
+  private async call(method: Method, path: string, call: Call): Promise<Answer> {
+    return await askAsDeveloper(this.options, method, `${call.outside ? '' : this.path}${path}`, call);
   }
+}
+
+type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE';
+
+/** A call with the developer's token for the repo, read again for each. */
+async function askAsDeveloper({ repo, tokens, signal, address }: GitHubOptions, method: Method, path: string, call: Call): Promise<Answer> {
+  let token: string | undefined;
+  try {
+    token = await tokens(repo);
+    if (token === undefined) throw noToken(repo);
+  } catch (error) {
+    throw new GitHubError((error as Error).message, undefined, false);
+  }
+  return await ask({ ...call, method, path, token, signal, address, hint: status => hint(status, repo, call.right) });
+}
+
+export interface Asked extends Omit<Call, 'right' | 'outside'> {
+  method: Method;
+  /** From the root of the API, such as `/user`. */
+  path: string;
+  /** What the call is signed in with: no error shows it. */
+  token: string;
+  signal?: AbortSignal | undefined;
+  /** Only tests take another server. */
+  address?: string | undefined;
+  /** What to do about a refusal, with a space before it, or nothing. */
+  hint: (status: number) => string;
+}
+
+/**
+ * One call of GitHub's API. Follows no redirect. Never repeats a call by itself: one that writes could be carried out
+ * twice.
+ */
+export async function ask({ method, path, what, token, body, accept = [], headers: more = {}, signal, address = ADDRESS, hint }: Asked): Promise<Answer> {
+  let response: Response;
+  let text: string;
+  const limit = AbortSignal.timeout(LIMIT_MS);
+  try {
+    response = await fetch(`${address}${path}`, {
+      method,
+      headers: {
+        accept: 'application/vnd.github+json', authorization: `Bearer ${token}`, 'x-github-api-version': '2022-11-28', 'user-agent': 'willy-wozka-software-factory',
+        ...(body && { 'content-type': 'application/json' }),
+        ...more,
+      },
+      ...(body && { body: JSON.stringify(body) }),
+      // Another server must not get the token.
+      redirect: 'manual',
+      signal: signal === undefined ? limit : AbortSignal.any([signal, limit]),
+    });
+    text = await response.text();
+  } catch (error) {
+    throw new GitHubError(withoutToken(`${what} failed: no answer from GitHub (${(error as Error).message})`, token), undefined, true, undefined, what);
+  }
+  const { status, headers } = response;
+  let answer: unknown;
+  try {
+    answer = JSON.parse(text);
+  } catch {
+    answer = undefined;
+  }
+  const wait = waitUntil(status, headers, messageOf(answer));
+  if (wait !== undefined) throw new GitHubError(`${what} failed: GitHub got too many requests (${status}). Try again after ${new Date(wait).toISOString()}.`, status, true, wait, what);
+  if (status >= 200 && status < 300) {
+    // 204 has no content, as for a deleted branch.
+    if (answer === undefined && status !== 204) throw unreadable(what);
+    return { status, answer, headers };
+  }
+  if (accept.includes(status)) return { status, answer, headers };
+  // Without the token before it is made shorter: a part of one would not be found.
+  const said = visible(shorten(withoutToken(messageOf(answer) ?? text, token), 500));
+  throw new GitHubError(`${what} failed: GitHub answered ${status}${said === '' ? '' : `, "${said}"`}.${hint(status)}`, status, true, undefined, what);
+}
+
+/** Sends one call that posts something in a repo, by its path below it. */
+export type Send = (path: string, call: Call) => Promise<Answer>;
+
+/** Comments and replies through `send`, for the account that signs in there. */
+export function posterWith(send: Send, account: number | undefined): Poster {
+  return {
+    account,
+    async comment(number, text) {
+      const { answer } = await send(`/issues/${number}/comments`, { what: `Posting a comment on #${number}`, right: 'Issues: write', body: { body: text.text } });
+      const { id } = (answer ?? {}) as { id?: unknown };
+      if (typeof id !== 'number') throw unreadable('Posting a comment');
+      // GitHub numbers the comments of reviews on their own.
+      return `comment-${id}`;
+    },
+    async reply(number, to, text) {
+      const what = `Replying to review comment ${positive(to)} on pull request #${positive(number)}`;
+      const { answer } = await send(`/pulls/${number}/comments/${to}/replies`, { what, right: 'Pull requests: write', body: { body: text.text } });
+      const { id, pull_request_review_id: review } = (answer ?? {}) as { id?: unknown; pull_request_review_id?: unknown };
+      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) throw unreadable(what);
+      return { id: `review-comment-${id}`, ...(typeof review === 'number' && Number.isSafeInteger(review) && review > 0 && { review: `review-${review}` }) };
+    },
+  };
+}
+
+/** The developer as the one who posts. Only `posterFor` of the host steps makes it, for a repo whose owner has no app. */
+export const developerPoster = (options: GitHubOptions): Poster => posterWith((path, call) => askAsDeveloper(options, 'POST', `${pathOf(options.repo)}${path}`, call), undefined);
+
+export interface NewPullRequest {
+  branch: string;
+  base: string;
+  title: Outgoing<'title'>;
+  text: Outgoing<'text'>;
+  draft: boolean;
+}
+
+/** Opens a pull request through `send`. */
+export async function openWith(send: Send, { branch, base, title, text, draft }: NewPullRequest): Promise<PullRequest> {
+  const { answer, headers } = await send('/pulls', {
+    what: `Opening a pull request from ${visible(branch)} to ${visible(base)}`, right: 'Pull requests: write',
+    body: { title: title.text, head: branch, base, body: text.text, draft, maintainer_can_modify: false },
+  });
+  return { ...pullRequestOf(answer), ...answered(headers) };
+}
+
+/** Where the API has a repo. */
+export function pathOf(repo: string): string {
+  const [, owner, name] = checkedRepo(repo).split('/') as [string, string, string];
+  return `/repos/${owner}/${name}`;
 }
 
 /** What to do about a refusal. */
 function hint(status: number, repo: string, right: string): string {
   if (status === 401) return ` ${notValid(repo)}`;
   if (status === 403 || status === 404) return ` The token may lack the right "${right}".`;
-  if (status >= 300 && status < 400) return ' The repo may have been renamed or moved. The factory does not follow that with a token.';
-  return '';
+  return movedHint(status);
 }
+
+/** For a redirect. */
+export const movedHint = (status: number): string => (status >= 300 && status < 400 ? ' The repo may have been renamed or moved. The factory does not follow that with a token.' : '');
 
 /** When GitHub asks to wait, the moment until which, in milliseconds. A 403 can mean that too. */
 function waitUntil(status: number, headers: Headers, said = ''): number | undefined {
@@ -655,7 +721,7 @@ function accountOf(answer: unknown, what: string): Account {
   return { id, login, bot: type === 'Bot' };
 }
 
-function objectOf(answer: unknown, what: string): Record<string, unknown> {
+export function objectOf(answer: unknown, what: string): Record<string, unknown> {
   if (typeof answer !== 'object' || answer === null || Array.isArray(answer)) throw unreadable(what);
   return answer as Record<string, unknown>;
 }
@@ -712,7 +778,7 @@ function graphQLError(what: string, error: GraphQLError, right: string): GitHubE
   return new GraphQLRefused(`${what} failed: GitHub refused it${kind}${said === '' ? '' : `, "${said}"`}.${hinted}`, undefined, true, undefined, what);
 }
 
-const unreadable = (what: string): GitHubError => new GitHubError(`${what}: GitHub gave an answer that cannot be read`, undefined, true, undefined, what);
+export const unreadable = (what: string): GitHubError => new GitHubError(`${what}: GitHub gave an answer that cannot be read`, undefined, true, undefined, what);
 
 /** By this the factory knows a comment of its own again. The text comes back with other line breaks, and without white space at the end. */
 export const commentFingerprint = (text: string): string => createHash('sha256').update(text.replace(/\r\n?/g, '\n').trimEnd()).digest('hex');

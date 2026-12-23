@@ -71,7 +71,7 @@ const remove = (key: string, value?: string, project?: string): ConfigChange => 
 /** A file that has every map that `checkConfig` reads, for asking it which keys it knows. */
 const FULL = () => ({
   projects: [{ repo: SHOP, submodules: ['github.com/acme/webshop-api'], tracker: { jira: 'acme.atlassian.net', project: 'PLAT' }, people: [{ github: 'rui-acme' }], inform: ['Developers'], tickets: { required: true, type: 'Task', components: ['Shop'], fields: { priority: 1 } }, status: { started: 'A', review: 'B' }, triage: { rules: [{ when: { label: 'bug' }, workflow: 'bugfix' }], default: 'story' } }],
-  jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, trigger: { label: 'wozka', mode: 'label' }, labels: { approved: 'ok' }, interval: 30, limits: { runs: { hour: 1, day: 2 }, comments: { hour: 1, day: 2 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' },
+  jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, trigger: { label: 'wozka', mode: 'label' }, labels: { approved: 'ok' }, interval: 30, limits: { runs: { hour: 1, day: 2 }, comments: { hour: 1, day: 2 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, spec_pull_requests: true } },
 }) as Record<string, any>;
 
 /** The keys that `checkConfig` names as known, for the map at `path`. */
@@ -94,7 +94,7 @@ describe('the table of settings', () => {
     const walk = (path: (string | number)[], front: string, inner: readonly string[]) => {
       for (const key of knownAt(path)) if (!inner.includes(key)) expected.push(`${front}${key}`);
     };
-    walk([], '', ['jira', 'trigger', 'labels', 'limits', 'author']);
+    walk([], '', ['jira', 'trigger', 'labels', 'limits', 'author', 'apps']);
     walk(['trigger'], 'trigger.', []);
     walk(['labels'], 'labels.', []);
     walk(['limits'], 'limits.', ['runs', 'comments']);
@@ -103,7 +103,9 @@ describe('the table of settings', () => {
     walk(['author'], 'author.', []);
     // Its one key is the address that `jira.<site>` takes.
     expect(knownAt(['jira', 'acme.atlassian.net'])).toEqual(['email']);
-    expected.push('jira.<site>', 'author');
+    // The entry of an app is changed as a whole.
+    expect(knownAt(['apps', 'acme'])).toEqual(['id', 'spec_pull_requests']);
+    expected.push('jira.<site>', 'author', 'apps.<owner>');
     expect(SETTINGS.filter(({ ofProject }) => ofProject !== true).map(({ key }) => key).sort()).toEqual(expected.sort());
 
     expected.length = 0;
@@ -129,7 +131,7 @@ describe('the table of settings', () => {
     expect(planChange(at.layout.config, set('interval', '60'), settings)?.security).toBe(false);
     // One that is not in the table at all cannot be changed.
     expect(() => planChange(at.layout.config, set('parallel', '9'), SETTINGS.filter(({ key }) => key !== 'parallel'))).toThrow('There is no setting `parallel`');
-    for (const key of ['people.0', 'jira', 'jira.', 'jira.<site>', 'tickets.fields', '__proto__', 'interval.x', '']) expect(settingNamed(key)).toBeUndefined();
+    for (const key of ['people.0', 'jira', 'jira.', 'jira.<site>', 'apps', 'apps.', 'apps.<owner>', 'tickets.fields', '__proto__', 'interval.x', '']) expect(settingNamed(key)).toBeUndefined();
   });
 
   test('escape: a session adds a repo to the submodules', async () => {
@@ -155,7 +157,7 @@ describe('the table of settings', () => {
   test('every setting has a value in what is shown', () => {
     const at = factory(Bun.YAML.stringify({ ...FULL(), projects: [...FULL().projects, { repos: ['github.com/acme/api', 'github.com/acme/app'], tracker: { jira: 'acme.atlassian.net', project: 'APP' } }] }));
     const { settings, projects } = shownConfig(at.layout.config);
-    const keys = new Set([...settings, ...projects.flatMap(project => project.settings)].map(({ key }) => key.replace('jira.acme.atlassian.net', 'jira.<site>').replace('fields.priority', 'fields.<id>')));
+    const keys = new Set([...settings, ...projects.flatMap(project => project.settings)].map(({ key }) => key.replace('jira.acme.atlassian.net', 'jira.<site>').replace('apps.acme', 'apps.<owner>').replace('fields.priority', 'fields.<id>')));
     // Those that hold others, and the list of projects itself, are shown by their parts.
     expect(SETTINGS.map(({ key }) => key).filter(key => !['author', 'tracker', 'tickets', 'projects'].includes(key)).sort()).toEqual([...keys].sort());
   });
@@ -198,6 +200,33 @@ describe('settings are changed by their key', () => {
     await at.change(add('projects', '{ repo: github.com/acme/api }'));
     await at.change(remove('projects', 'PLAT'));
     expect(readMachineConfig(at.layout.config).projects.map(({ repos }) => repos)).toEqual([['github.com/acme/api']]);
+  });
+
+  test('an app: set, changed in another spelling of its owner, and removed with the map that held it', async () => {
+    const at = factory();
+    const apps = () => readMachineConfig(at.layout.config).apps;
+    expect(await at.change(set('apps.acme', '{ id: 123456 }'))).toMatchObject({ security: true });
+    expect(apps()).toEqual({ acme: { id: 123456, specPullRequests: false } });
+    await at.change(set('apps.ACME', '{ id: 123456, spec_pull_requests: true }'));
+    expect(apps()).toEqual({ acme: { id: 123456, specPullRequests: true } });
+    expect(at.content()).toContain('# keep these low');
+    await at.change(remove('apps.Acme'));
+    expect(apps()).toEqual({});
+    expect(at.content()).not.toContain('apps');
+    // Refused as in the file, and nothing of a key is said or kept.
+    const refused = (value: string, key = 'apps.acme') => {
+      try {
+        planChange(at.layout.config, set(key, value));
+      } catch (error) {
+        return (error as Error).message;
+      }
+      throw new Error('It was not refused');
+    };
+    expect(refused('{ id: 123456 }', 'apps.acme/webshop')).toContain('an owner is expected');
+    expect(refused('{ id: 123456, key: made-up-key }')).toContain('wozka app-key 123456 <file>');
+    expect(refused('{ id: 123456, key: made-up-key }')).not.toContain('made-up-key');
+    expect(refused('123456')).toContain('`apps.acme`');
+    expect(JSON.stringify(changesIn(at.layout))).not.toContain('made-up-key');
   });
 
   test('one of the default status names is removed: the others are written out', async () => {

@@ -200,8 +200,8 @@ function edit(root: Content, path: readonly string[], setting: Setting, { action
     parents.push(next);
   }
   const holder = parents.at(-1)!;
-  // The name of a site is the same in any case.
-  const last = setting.key === 'jira.<site>' ? (Object.keys(holder).find(name => name.toLowerCase() === path.at(-1)!.toLowerCase()) ?? path.at(-1)!) : path.at(-1)!;
+  // The name of a site is the same in any case, and so is a login on GitHub.
+  const last = setting.key === 'jira.<site>' || setting.key === 'apps.<owner>' ? (Object.keys(holder).find(name => name.toLowerCase() === path.at(-1)!.toLowerCase()) ?? path.at(-1)!) : path.at(-1)!;
   const now = Object.hasOwn(holder, last) ? holder[last] : undefined;
 
   if (action === 'set') {

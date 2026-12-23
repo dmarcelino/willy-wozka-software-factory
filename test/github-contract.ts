@@ -1,7 +1,9 @@
 // What the factory takes for granted about GitHub. `github-api.test.ts` tries it with the stand-in, and `github/contract.test.ts` with GitHub itself.
 import { expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
-import { commentFingerprint, GitHub, type GitHubError } from '../src/github/api.ts';
+import { commentFingerprint, developerPoster, GitHub, type GitHubError } from '../src/github/api.ts';
+import { appClient, type AppOptions, findApp, signedToken } from '../src/github/app.ts';
+import type { AppKeys } from '../src/github/app-key.ts';
 import { readCi } from '../src/github/ci.ts';
 import { headOf, issueEventOf, issueOf, pullAsIssueOf } from '../src/poller/items.ts';
 import type { Tokens } from '../src/github/token.ts';
@@ -91,6 +93,10 @@ export function describeGitHub(place: () => GitHubPlace): void {
     const { repo, tokens, address } = place();
     return new GitHub({ repo, tokens, address });
   };
+  const poster = () => {
+    const { repo, tokens, address } = place();
+    return developerPoster({ repo, tokens, address });
+  };
   /** Does `work` with a branch of its own, and cleans up, also after a failure. */
   const withBranch = async (work: (branch: string) => Promise<void>) => {
     const branch = `wozka/contract-${randomBytes(4).toString('hex')}`;
@@ -130,7 +136,7 @@ export function describeGitHub(place: () => GitHubPlace): void {
     const again = await refusal(gitHub().createPullRequest(wanted));
     expect(again).toMatchObject({ status: 422 });
     expect(again!.message).toContain('already exists');
-    expect(await gitHub().comment(made.number, Outgoing.comment('A comment for a test.', place().repo))).toMatch(/^comment-\d+$/);
+    expect(await poster().comment(made.number, Outgoing.comment('A comment for a test.', place().repo))).toMatch(/^comment-\d+$/);
   }));
 
   test('a draft marked ready and converted back: the events ready_for_review and convert_to_draft', () => withBranch(async branch => {
@@ -152,7 +158,7 @@ export function describeGitHub(place: () => GitHubPlace): void {
     const made = await gitHub().createPullRequest({ branch, base: main, title: Outgoing.title('Contract: a reply'), text: Outgoing.comment('For a test.', place().repo), draft: false });
     const asked = await place().acts.review(made.number, { path: 'contract.txt', line: 1, body: 'Why one?' });
     const owner = await gitHub().tokenOwner();
-    const reply = await gitHub().reply(made.number, asked.comment, Outgoing.comment('Because it comes first.', place().repo));
+    const reply = await poster().reply(made.number, asked.comment, Outgoing.comment('Because it comes first.', place().repo));
     expect(reply.id).toMatch(/^review-comment-[1-9]\d*$/);
     expect(reply.review).toMatch(/^review-[1-9]\d*$/);
     const reviewId = Number(reply.review!.slice('review-'.length));
@@ -166,7 +172,7 @@ export function describeGitHub(place: () => GitHubPlace): void {
     expect(comments.find(item => item.id === asked.comment)).toMatchObject({ pull_request_review_id: asked.review, path: 'contract.txt' });
     expect(comments.find(item => item.id === asked.comment)?.in_reply_to_id).toBeUndefined();
     // A comment that is not on this pull request.
-    expect(await refusal(gitHub().reply(made.number, 1, Outgoing.comment('Nothing.', place().repo)))).toMatchObject({ status: 404 });
+    expect(await refusal(poster().reply(made.number, 1, Outgoing.comment('Nothing.', place().repo)))).toMatchObject({ status: 404 });
   }));
 
   test('PATCH /pulls and DELETE /git/refs: closed, closed again, and a branch deleted, then gone', () => withBranch(async branch => {
@@ -348,7 +354,7 @@ export function describeGitHub(place: () => GitHubPlace): void {
       // zero-width space that it puts into a mention, which it sends.
       const text = Outgoing.comment('Which colour, @ana?  \r\nBlue or green.\r\n\r\n  \n', repo);
       expect(text.text).toBe('Which colour, @\u200Bana?\nBlue or green.');
-      const id = await gitHub().comment(number, text);
+      const id = await poster().comment(number, text);
       const items = await waitForList(gitHub(), `/issues/${number}/comments?per_page=100`, items => items.some(item => `comment-${item.id}` === id));
       const back = items.find(item => `comment-${item.id}` === id)!;
       expect(commentFingerprint(String(back.body))).toBe(commentFingerprint(text.text));
@@ -472,5 +478,124 @@ export function describeGitHubCi(place: () => CiPlace, { log }: { log?: string |
     const failed = found.ci.checkRuns.filter(run => run.jobId !== undefined && run.conclusion === 'failure');
     expect(failed).not.toEqual([]);
     expect(failed.map(run => found.ci.logs.get(run.id))).toContainEqual({ text: expect.stringContaining(log!), cut: false });
+  });
+}
+
+export interface AppPlace extends GitHubPlace {
+  app: { id: number; keys: AppKeys };
+  /** A repo that the app is not installed on. */
+  without: string;
+  /** The owner of the token approves a pull request in a review: its id. */
+  approve(number: number): Promise<number>;
+}
+
+/** What the factory takes for granted about GitHub Apps: docs/github-app.md. The app is installed on the repo of the place, with the rights it needs. */
+export function describeGitHubApp(place: () => AppPlace): void {
+  const gitHub = () => {
+    const { repo, tokens, address } = place();
+    return new GitHub({ repo, tokens, address });
+  };
+  const options = (more: Partial<AppOptions> = {}): AppOptions => {
+    const { repo, tokens, address, app } = place();
+    return { repo, tokens, address, id: app.id, keys: app.keys, ...more };
+  };
+  /** A call with a token of the app that the factory itself never makes. Returns the status and the answer. */
+  const asApp = async (permissions: Record<string, string>, path: string, body: Record<string, unknown>) => {
+    const { repo, address = 'https://api.github.com', app } = place();
+    const call = async (path: string, bearer: string, body: Record<string, unknown>) => {
+      const answer = await fetch(`${address}${path}`, {
+        method: 'POST', redirect: 'manual', body: JSON.stringify(body),
+        headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${bearer}`, 'x-github-api-version': '2022-11-28', 'content-type': 'application/json', 'user-agent': 'willy-wozka-software-factory-tests' },
+      });
+      return { status: answer.status, answer: (await answer.json()) as Record<string, any> };
+    };
+    const { installation } = await findApp(options());
+    const name = repo.slice('github.com/'.length);
+    const { status, answer } = await call(`/app/installations/${installation}/access_tokens`, signedToken(app.id, (await app.keys(app.id))!), { repositories: [name.split('/')[1]], permissions });
+    expect(status).toBe(201);
+    return await call(`/repos/${name}${path}`, answer.token as string, body);
+  };
+  const text = (words: string) => Outgoing.comment(words, place().repo);
+  const withBranch = async (work: (branch: string) => Promise<void>) => {
+    const branch = `wozka/contract-${randomBytes(4).toString('hex')}`;
+    try {
+      await work(branch);
+    } finally {
+      await place().clean([branch]);
+    }
+  };
+
+  test('the app is found on the repo with its account, which is a bot and not the owner of the token', async () => {
+    const found = await findApp(options());
+    expect(found.id).toBe(place().app.id);
+    expect(await gitHub().account(`${found.slug}[bot]`)).toMatchObject({ id: found.account, bot: true });
+    expect((await gitHub().tokenOwner()).id).not.toBe(found.account);
+  });
+
+  test('a comment of the app comes back from its account, with its fingerprint', async () => {
+    const { acts } = place();
+    const number = await acts.issue('Contract: a comment of the app');
+    try {
+      const { poster } = await appClient(options());
+      const words = text('Which colour, @ana?');
+      const id = await poster.comment(number, words);
+      const items = await waitForList(gitHub(), `/issues/${number}/comments?per_page=100`, items => items.some(item => `comment-${item.id}` === id));
+      const back = items.find(item => `comment-${item.id}` === id)!;
+      expect(back.user).toMatchObject({ id: poster.account, type: 'Bot' });
+      expect(commentFingerprint(String(back.body))).toBe(commentFingerprint(words.text));
+    } finally {
+      await acts.close(number);
+    }
+  });
+
+  test('a reply of the app in a review comment\'s thread, and the review GitHub makes of it, are both from its account', () => withBranch(async branch => {
+    const { main, withFile, push } = await cloned(place());
+    await push(await withFile('start', 'contract.txt', 'one\ntwo\n'), branch);
+    const made = await gitHub().createPullRequest({ branch, base: main, title: Outgoing.title('Contract: a reply of the app'), text: text('For a test.'), draft: false });
+    const asked = await place().acts.review(made.number, { path: 'contract.txt', line: 1, body: 'Why one?' });
+    const { poster } = await appClient(options());
+    const reply = await poster.reply(made.number, asked.comment, text('Because it comes first.'));
+    const comments = await waitForList(gitHub(), `/pulls/${made.number}/comments?per_page=100`, items => items.some(item => `review-comment-${item.id}` === reply.id));
+    expect(comments.find(item => `review-comment-${item.id}` === reply.id)).toMatchObject({ in_reply_to_id: asked.comment, user: { id: poster.account } });
+    const reviews = await waitForList(gitHub(), `/pulls/${made.number}/reviews?per_page=100`, items => items.some(item => `review-${item.id}` === reply.review));
+    expect(reviews.find(item => `review-${item.id}` === reply.review)).toMatchObject({ user: { id: poster.account }, state: 'COMMENTED' });
+  }));
+
+  test('a draft opened by the app without any right for the content; the owner of the token can approve it, and the review keeps its commit after a later push', () => withBranch(async branch => {
+    const { main, withFile, commit, push } = await cloned(place());
+    const one = await withFile('start', 'contract.txt', 'one\n');
+    await push(one, branch);
+    const client = await appClient(options());
+    const made = await client.createSpecPullRequest({ branch, base: main, title: Outgoing.title('Contract: a spec of the app'), text: text('For a test.') });
+    expect(await gitHub().openPullRequest(branch, main)).toEqual({ ...made, answeredAt: expect.any(String) });
+    expect(await gitHub().pullRequest(made.number)).toMatchObject({ draft: true, state: 'open', user: { id: client.poster.account } });
+    const approved = await place().approve(made.number);
+    const two = await commit(one, 'two');
+    expect((await push(two, branch)).code).toBe(0);
+    let head = '';
+    for (const until = Date.now() + 60_000; head !== two && Date.now() < until; await Bun.sleep(1000)) head = headOf(await gitHub().pullRequest(made.number));
+    expect(head).toBe(two);
+    const reviews = await waitForList(gitHub(), `/pulls/${made.number}/reviews?per_page=100`, items => items.some(item => item.id === approved));
+    expect(reviews.find(item => item.id === approved)).toMatchObject({ user: { id: (await gitHub().tokenOwner()).id }, state: 'APPROVED', commit_id: one });
+    // The developer's token closes what the app opened.
+    expect(await gitHub().closePullRequest(made.number)).toBe('closed');
+  }));
+
+  test('a repo without the app is answered as "not installed", and a call without the right for it with 403', async () => {
+    await expect(findApp(options({ repo: place().without }))).rejects.toThrow('is not installed on');
+    expect(await asApp({ issues: 'write' }, '/pulls', { title: 'Contract', head: 'wozka/contract-none', base: 'main' })).toMatchObject({ status: 403 });
+  });
+
+  test('a label that the app adds names the app\'s account as its actor', async () => {
+    const { acts } = place();
+    const number = await acts.issue('Contract: a label of the app');
+    try {
+      expect((await asApp({ issues: 'write' }, `/issues/${number}/labels`, { labels: ['wozka-contract'] })).status).toBe(200);
+      const found = (item: Record<string, any>) => item.issue?.number === number && item.event === 'labeled';
+      const events = await waitForList(gitHub(), '/issues/events?per_page=100', items => items.some(found));
+      expect(events.find(found)).toMatchObject({ actor: { id: (await findApp(options())).account }, label: { name: 'wozka-contract' } });
+    } finally {
+      await acts.close(number);
+    }
   });
 }

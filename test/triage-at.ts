@@ -36,9 +36,11 @@ export async function triageAt(config = '', more: Partial<ArchonEngineOptions> =
   at.config(config);
   const rui = at.gitHub.person('rui-acme');
   const said: string[] = [];
+  // What the poller said.
+  const polled: string[] = [];
   const reader: RepoReader = {
     repo: REPO, gitHub: new GitHub({ repo: REPO, tokens: async () => TOKEN, address: at.gitHub.address }), store: at.store, layout: at.layout,
-    who: { developer: at.gitHub.people.get('ana')!.id, people: new Set([rui.id]) }, labels: { trigger: 'wozka', approved: 'approved', mode: 'label' }, memory: newMemory(), say: () => {},
+    who: { developer: at.gitHub.people.get('ana')!.id, people: new Set([rui.id]) }, labels: { trigger: 'wozka', approved: 'approved', mode: 'label' }, memory: newMemory(), say: line => void polled.push(line),
   };
   await readRepo(reader);
   // What the engine was asked, to see the folder of the run.
@@ -81,6 +83,6 @@ export async function triageAt(config = '', more: Partial<ArchonEngineOptions> =
       .filter(comment => comment.number === number && isOwnComment(at.store, { tracker: REPO, key: String(number) }, { id: `comment-${comment.id}`, fingerprint: commentFingerprint(comment.body) }))
       .map(({ body }) => body);
   const input = () => JSON.parse(readFileSync(at.mark('input'), 'utf8')) as TriageInput;
-  return { ...at, engineOptions: at.options, said, sources, options, agent, answerWith, ask, issue, triageOf, comments, input, pass: () => readRepo(reader) };
+  return { ...at, engineOptions: at.options, said, polled, sources, options, agent, answerWith, ask, issue, triageOf, comments, input, pass: () => readRepo(reader) };
 }
 export type TriageAt = Awaited<ReturnType<typeof triageAt>>;

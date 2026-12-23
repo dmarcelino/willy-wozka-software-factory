@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { commentFingerprint, GitHub } from '../src/github/api.ts';
+import { commentFingerprint, developerPoster, GitHub } from '../src/github/api.ts';
 import { Git } from '../src/git.ts';
 import { layoutOf } from '../src/layout.ts';
 import { newMemory, readRepo, type RepoReader } from '../src/poller/read.ts';
@@ -131,7 +131,7 @@ describe('reviews in the record', () => {
     const text = Outgoing.comment('Rounded now.', REPO);
     const announced = { ticket: at.ref, thread: { tracker: REPO, key: String(pull) }, fingerprint: commentFingerprint(text.text) };
     announceComment(at.store, announced);
-    const reply = await at.reader.gitHub.reply(pull, asked.id, text);
+    const reply = await developerPoster({ repo: REPO, tokens: async () => TOKEN, address: at.gitHub.address }).reply(pull, asked.id, text);
     confirmComment(at.store, announced, reply.id, reply.review);
     // No event of the factory's review: taken again at the developer's next comment.
     expect(eventsOf(at.store, at.ref).filter(({ kind }) => kind === 'review')).toHaveLength(1);

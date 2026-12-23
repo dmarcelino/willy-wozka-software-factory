@@ -38,7 +38,7 @@ What a caller does with each answer:
 | `own` | Set aside now: a comment of the factory's own caused it | Nothing |
 | `paused` | Still new | The ticket waits for the developer. `notice` says why its notice was not posted, when it was not |
 | `full` | Still new | Try again later: as many runs as `parallel` are active on the machine |
-| `EngineRefused` | Still new, nothing counted | Show the message. `check` says which check refused: `event`, `stopping`, `config`, `update`, `active`, `token` or `workflow` |
+| `EngineRefused` | Still new, nothing counted | Show the message. `check` says which check refused: `event`, `stopping`, `config`, `update`, `active`, `token` (also for the GitHub App that posts) or `workflow` |
 
 Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paused ticket is told", "checks before the admission", "the parallel limit".
 
@@ -49,7 +49,7 @@ Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paus
 3. End the runs left behind by a process that was killed (see [After a crash](#after-a-crash)).
 4. Refuse during an update: its journal, or Archon's hold.
 5. Refuse when a run of the ticket is active, for work or a triage.
-6. Check the GitHub token of the repo.
+6. Check the GitHub token of each repo of the ticket. Where the configuration names [a GitHub App](github-app.md) for the owner of a repo that the run may change, look the app up there too: its key, whether it is installed on that repo and not suspended, and its rights. When it cannot be used, the start is refused as `token`, with what to do (`test/engine.test.ts`, "the app of the owner"; for a submodule `test/superproject-start.test.ts`, "the app of the owner").
 7. Write the folder of the run and check the workflow (see [The workflows of a run](#the-workflows-of-a-run)).
 8. Take the ticket's lock, refuse when an update began or a signal came meanwhile, and admit the run. The admission checks the event, the pause and `parallel`, and records the run, all in one transaction of the [state](state.md).
 9. Open the ticket's sandbox and worktree, call the request's `prepare` when it has one ([below](#what-a-run-for-work-is-given)), and run Archon in the foreground: `workflow run <name> --cwd <worktree> --no-worktree --workflow-source <folder of the run>`. A triage opens its triage sandbox in their place, and adds `--folder`: its copy has no `.git`, and Archon runs in a folder that is no git repository only as a project of the kind `folder`. [A triage start](#a-triage-start).

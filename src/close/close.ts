@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import type { Engine } from '../engine/engine.ts';
 import { placeOf, readProject } from '../config/machine.ts';
 import { GitHubError } from '../github/api.ts';
+import { isAppUnusable } from '../github/app.ts';
 import { gitHubFor, type HostStepOptions, postOnIssue, postOnThread } from '../host-steps/host-steps.ts';
 import { headOf } from '../poller/items.ts';
 import { endTicket, endTriage, resetTicketPart, triageCopyOf } from '../sandbox/ticket-sandbox.ts';
@@ -439,7 +440,7 @@ async function refusedIsSaid(options: CloseOptions, ticket: Ref, post: () => Pro
   try {
     await post();
   } catch (error) {
-    if (!isRefusal(error, error instanceof JiraError ? REFUSED_IN_JIRA : REFUSED_COMMENT)) throw error;
+    if (!isAppUnusable(error) && !isRefusal(error, error instanceof JiraError ? REFUSED_IN_JIRA : REFUSED_COMMENT)) throw error;
     options.say(`Ticket ${ticket.key} of ${ticket.tracker}: ${(error as Error).message}`);
   }
 }

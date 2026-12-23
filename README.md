@@ -49,7 +49,7 @@ Actions:
   add <key> <value>     Add one value to a setting that holds a list, such as people
   remove <key> [value]  Remove one value of a list: a person by login, a project by its repo, a rule by its position. Without a value, the whole setting, which then has its default
 
-Settings: interval, trigger.label, trigger.mode, labels.approved, limits.runs.hour, limits.runs.day, limits.comments.hour, limits.comments.day, parallel, author, author.name, author.email, jira.<site>, projects.
+Settings: interval, trigger.label, trigger.mode, labels.approved, limits.runs.hour, limits.runs.day, limits.comments.hour, limits.comments.day, parallel, author, author.name, author.email, jira.<site>, apps.<owner>, projects.
 Settings of a project, with --project when there is more than one: repo, repos, submodules, tracker, tracker.jira, tracker.project, people, inform, tickets, tickets.required, tickets.type, tickets.components, tickets.fields.<id>, status.started, status.review, triage.rules, triage.default.
 
 A list or a map is written in YAML, such as "{ repo: github.com/acme/webshop }". Every change is checked first and shown as the difference it makes to config.yaml. Every setting but interval and status protects the factory: a change of it needs a terminal and your answer, and no option skips the question. More: docs/configuration.md.
@@ -64,6 +64,25 @@ Options:
   --project <name>   The project of the setting: one of its repos, such as github.com/acme/webshop, or the key of its Jira project
   --json             For show: answer in JSON
   -h, --help         Show this help
+```
+
+### `wozka app-key`
+
+Everything the factory writes on GitHub appears under your account. With a GitHub App of your own, its comments and replies appear under the app's name instead. That is optional. `wozka app-key 123456 key.pem` stores the app's private key in the keychain. How to make the app, what it may do, and what was not tried with the real GitHub: [docs/github-app.md](docs/github-app.md).
+
+```
+Store the private key of the GitHub App that posts for the factory
+
+Reads the file with the private key that GitHub gave you, asks GitHub with it whether it is the key of that app, and stores it in the keychain, in the place of another for the same app. It changes no setting, and leaves the file as it is: remove it afterwards. See docs/github-app.md.
+
+Usage: wozka app-key <id> <file> [options]
+
+Arguments:
+  id     The App ID, as the page of the app on GitHub shows it, such as 123456
+  file   The private key as GitHub gave it, a file that ends in .pem
+
+Options:
+  -h, --help   Show this help
 ```
 
 ### `wozka watch`

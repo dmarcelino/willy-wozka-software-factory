@@ -13,7 +13,7 @@ export type Form =
   | 'yaml';
 
 export interface Setting {
-  /** As in the file. `<site>` and `<id>` stand for a name. */
+  /** As in the file. `<site>`, `<owner>` and `<id>` stand for a name. */
   key: string;
   /** A key of one entry of `projects`. */
   ofProject?: boolean;
@@ -45,6 +45,8 @@ export const SETTINGS: readonly Setting[] = [
   top('author.email', 'text', 'use'),
   // The value is the address: a site holds dots, so `jira.<site>.email` would not be clear.
   top('jira.<site>', 'text', 'start'),
+  // Who posts for the factory, and with `spec_pull_requests` whose spec pull requests the developer can approve in a review.
+  top('apps.<owner>', 'yaml', 'use'),
   top('projects', 'yaml', 'start', { list: true }),
   ofProject('repo', 'text', 'start'),
   ofProject('repos', 'text-or-yaml', 'start', { list: true }),

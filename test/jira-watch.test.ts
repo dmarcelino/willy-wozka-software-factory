@@ -68,6 +68,7 @@ async function factory(...entries: Entry[]) {
     return said(await watch({
       layout, out, err, signal: new AbortController().signal, once: true, openStore: () => openStore(layout), sweep,
       gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: async () => TOKEN, address: gitHubs.get(repo)!.address }),
+      appFor: async () => { throw new Error('This test has no app'); },
       jiraFor: (site, email, signal) => new Jira({ site, email, signal, tokens: async () => jiraToken ?? undefined, address: jira.address }),
       ...overrides,
     }));

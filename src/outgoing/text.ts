@@ -97,12 +97,17 @@ export class Outgoing<Kind extends 'text' | 'title' | 'message' | 'jira' = 'text
 
   /**
    * The description of a story's spec pull request: what the factory says below it links the ticket without closing
-   * it, and says how to approve. `label` is the approval label of the machine configuration.
+   * it, and says how to approve. `label` is the approval label of the machine configuration. `byApp`: a GitHub App opens it,
+   * so the developer can approve it in a review too. GitHub does not take that from who opened it.
    */
-  static specPullRequest(text: string, repo: string, ticket: Ref, label: string): Outgoing<'text'> {
+  static specPullRequest(text: string, repo: string, ticket: Ref, label: string, byApp = false): Outgoing<'text'> {
+    const shownLabel = `\`${visible(label).replace(/`/g, '')}\``;
+    const how = byApp
+      ? `approve this pull request in a review, add the label ${shownLabel} or comment \`approved\`. The text of an approving review is not read. To ask for changes, comment here or request changes. `
+      : `add the label ${shownLabel} or comment \`approved\`. To ask for changes, comment here. `;
     const own =
       `\n\n---\n\n${MARK}\n\n${forTicket(ticket, repo)}. This pull request holds only the spec. ` +
-      `To start the build, add the label \`${visible(label).replace(/`/g, '')}\` or comment \`approved\`. To ask for changes, comment here. ` +
+      `To start the build, ${how}` +
       'The factory closes it without a merge once the code pull request is open.';
     const { written, shown } = rewrite(text, repo, TEXT_LIMIT - own.length);
     return new Outgoing('text', written + own, [text, shown, written]);

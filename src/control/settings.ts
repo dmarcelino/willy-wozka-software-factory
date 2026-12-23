@@ -35,8 +35,8 @@ export function shownConfig(path: string): ShownConfig {
 const rows = (values: readonly (readonly [string, unknown])[], content: Content): ShownSetting[] => values.map(([key, value]) => ({ key, value: value ?? null, default: !isNamed(content, key) }));
 
 function isNamed(content: Content, key: string): boolean {
-  // The name of a site holds dots, and an entry of `jira` is there only when the file has it.
-  if (key.startsWith('jira.')) return true;
+  // The name of a site holds dots, and an entry of `jira` or `apps` is there only when the file has it.
+  if (key.startsWith('jira.') || key.startsWith('apps.')) return true;
   let at: unknown = content;
   for (const part of key.split('.')) {
     if (!isMap(at) || !Object.hasOwn(at, part)) return false;
@@ -45,7 +45,7 @@ function isNamed(content: Content, key: string): boolean {
   return true;
 }
 
-function topOf({ interval, trigger, labels, limits, parallel, author, jira }: MachineConfig): [string, unknown][] {
+function topOf({ interval, trigger, labels, limits, parallel, author, jira, apps }: MachineConfig): [string, unknown][] {
   return [
     ['interval', interval],
     ['trigger.label', trigger.label],
@@ -59,6 +59,7 @@ function topOf({ interval, trigger, labels, limits, parallel, author, jira }: Ma
     ['author.name', author?.name],
     ['author.email', author?.email],
     ...Object.entries(jira).map(([site, { email }]): [string, unknown] => [`jira.${site}`, email]),
+    ...Object.entries(apps).map(([owner, { id, specPullRequests }]): [string, unknown] => [`apps.${owner}`, { id, spec_pull_requests: specPullRequests }]),
   ];
 }
 

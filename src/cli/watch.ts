@@ -1,6 +1,8 @@
 import { constants } from 'node:os';
 import type { GitHubOptions } from '../github/api.ts';
 import { GitHub } from '../github/api.ts';
+import { findApp } from '../github/app.ts';
+import { type AppKeys, keychainAppKeys } from '../github/app-key.ts';
 import { keychainTokens } from '../github/token.ts';
 import { Dispatcher } from '../dispatch/dispatch.ts';
 import { Jira, type JiraOptions } from '../jira/api.ts';
@@ -20,7 +22,7 @@ const NAME = 'watch';
 
 /** Only tests take GitHub and Jira from elsewhere, another sweeper, another engine or none, and another way to end the process. */
 export const watchCommand = (
-  elsewhere: Partial<Pick<GitHubOptions, 'tokens' | 'address'>> & { jiraTokens?: JiraOptions['tokens']; jiraAddress?: string } & Partial<Pick<WatchOptions, 'sweep' | 'sleep' | 'now' | 'dispatch'>> & { exit?: (code: number) => void } = {}
+  elsewhere: Partial<Pick<GitHubOptions, 'tokens' | 'address'>> & { appKeys?: AppKeys } & { jiraTokens?: JiraOptions['tokens']; jiraAddress?: string } & Partial<Pick<WatchOptions, 'sweep' | 'sleep' | 'now' | 'dispatch'>> & { exit?: (code: number) => void } = {}
 ): Command => command({
   name: NAME,
   summary: 'Listen to GitHub and Jira for work, in this terminal, until Ctrl-C',
@@ -53,9 +55,10 @@ export const watchCommand = (
         layout, out, err, signal: stopping.signal, once: values.once, json: values.json,
         openStore: () => openStore(layout),
         gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: elsewhere.tokens ?? keychainTokens(), address: elsewhere.address }),
+        appFor: async (repo, id, signal) => await findApp({ repo, id, signal, keys: elsewhere.appKeys ?? keychainAppKeys(), tokens: elsewhere.tokens ?? keychainTokens(), address: elsewhere.address }),
         jiraFor: (site, email, signal) => new Jira({ site, email, signal, tokens: elsewhere.jiraTokens ?? keychainJiraTokens(), address: elsewhere.jiraAddress }),
         sweep: elsewhere.sweep ?? (store => sweep({ layout, store, driver: new SbxDriver({ program: findSbx(env.PATH) }) })),
-        dispatch: elsewhere.dispatch ?? (store => dispatcherFor(layout, store, env, { out, err, tokens: elsewhere.tokens, address: elsewhere.address, jiraTokens: elsewhere.jiraTokens, jiraAddress: elsewhere.jiraAddress })),
+        dispatch: elsewhere.dispatch ?? (store => dispatcherFor(layout, store, env, { out, err, tokens: elsewhere.tokens, appKeys: elsewhere.appKeys, address: elsewhere.address, jiraTokens: elsewhere.jiraTokens, jiraAddress: elsewhere.jiraAddress })),
         ...(elsewhere.sleep !== undefined && { sleep: elsewhere.sleep }),
         ...(elsewhere.now !== undefined && { now: elsewhere.now }),
       });
@@ -72,13 +75,13 @@ function dispatcherFor(
   layout: Layout,
   store: Store,
   env: Readonly<Record<string, string | undefined>>,
-  { out, err, tokens, address, jiraTokens, jiraAddress }: {
-    out: (line: string) => void; err: (line: string) => void; tokens: GitHubOptions['tokens'] | undefined; address: string | undefined;
+  { out, err, tokens, appKeys, address, jiraTokens, jiraAddress }: {
+    out: (line: string) => void; err: (line: string) => void; tokens: GitHubOptions['tokens'] | undefined; appKeys: AppKeys | undefined; address: string | undefined;
     jiraTokens: JiraOptions['tokens'] | undefined; jiraAddress: string | undefined;
   }
 ): Dispatcher {
   const sbx = findSbx(env.PATH);
-  const shared = { layout, store, driver: new SbxDriver({ program: sbx }), gitLfs: findGitLfs(env.PATH), tokens: tokens ?? keychainTokens(), address, jiraTokens, jiraAddress };
+  const shared = { layout, store, driver: new SbxDriver({ program: sbx }), gitLfs: findGitLfs(env.PATH), tokens: tokens ?? keychainTokens(), appKeys, address, jiraTokens, jiraAddress };
   const engine = new ArchonEngine({
     ...shared, sbx, warn: err, raiseAgain: false,
     archon: { program: archonProgram(layout.current), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) },

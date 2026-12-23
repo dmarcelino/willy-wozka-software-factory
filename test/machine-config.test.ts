@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import { checkConfig, ConfigError, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readLimits, readMachineConfig, readRunSettings, placeOf, projectAt, readProject, readStatusNames, readTriage } from '../src/config/machine.ts';
+import { checkConfig, ConfigError, appAt, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readApp, readLimits, readMachineConfig, readRunSettings, placeOf, projectAt, readProject, readStatusNames, readTriage } from '../src/config/machine.ts';
 import { tempDir } from './helpers.ts';
 
 const write = (text: string, mode = 0o600) => {
@@ -53,16 +53,16 @@ describe('what it holds so far', () => {
     expect(readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n'))).toEqual({
       projects: [{ repos: ['github.com/acme/webshop'], people: [], status: STATUS, triage: TRIAGE }], jira: {},
       trigger: { label: 'wozka', mode: 'label+assignee' }, labels: { approved: 'approved' }, interval: 30,
-      limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } }, parallel: 5, author: undefined,
+      limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } }, parallel: 5, author: undefined, apps: {},
     });
   });
 
   test('every key', () => {
-    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\n    status: { started: Doing, review: [Code Review] }\n    triage: { rules: [{ when: { label: bug }, workflow: bugfix }], default: trivial }\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nauthor: { name: Ana Lima, email: ana@acme.example }\n';
+    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\n    status: { started: Doing, review: [Code Review] }\n    triage: { rules: [{ when: { label: bug }, workflow: bugfix }], default: trivial }\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nauthor: { name: Ana Lima, email: ana@acme.example }\napps: { acme: { id: 123456, spec_pull_requests: true } }\n';
     expect(readMachineConfig(write(text))).toEqual({
       projects: [{ repos: ['github.com/acme/webshop'], people: [{ github: 'rui-acme' }, { github: 'ana-acme' }], status: { started: ['Doing'], review: ['Code Review'] }, triage: { rules: [{ label: 'bug', workflow: 'bugfix' }], default: 'trivial' } }], jira: {},
       trigger: { label: 'factory', mode: 'label' }, labels: { approved: 'ok' }, interval: 60,
-      limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' },
+      limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, specPullRequests: true } },
     });
   });
 
@@ -645,5 +645,56 @@ describe('a Jira project', () => {
     expect(readTriage(path, { ...place, project: 'SHOP' })).toEqual(TRIAGE);
     expect(readProject(path, { ...place, project: 'SHOP' })).toBeUndefined();
     expect(readProject(join(tempDir(), 'config.yaml'), place)).toBeUndefined();
+  });
+});
+
+describe('the apps that post', () => {
+  const REPOS = 'projects: [{ repo: github.com/acme/webshop }]\n';
+  const refused = (apps: string, ...holds: string[]) => {
+    const message = refusal(`${REPOS}apps: ${apps}\n`);
+    for (const part of holds) expect(message).toContain(part);
+    return message;
+  };
+
+  test('an app posts in every repo of its owner, in any case, and opens no spec pull request unless asked', () => {
+    const config = readMachineConfig(write(`${REPOS}apps: { Acme: { id: 123456 }, ana-l: { id: 7, spec_pull_requests: true } }\n`));
+    expect(config.apps).toEqual({ acme: { id: 123456, specPullRequests: false }, 'ana-l': { id: 7, specPullRequests: true } });
+    for (const repo of ['github.com/acme/webshop', 'github.com/ACME/other']) expect(appAt(config, repo)).toEqual({ id: 123456, specPullRequests: false });
+    for (const repo of ['github.com/acme-2/webshop', 'github.com/bob/acme', 'github.com/constructor/x']) expect(appAt(config, repo)).toBeUndefined();
+  });
+
+  test('a file without one means what it meant before', () => {
+    expect(readMachineConfig(write(REPOS)).apps).toEqual({});
+    expect(readMachineConfig(write(`${REPOS}apps: {}\n`)).apps).toEqual({});
+    expect(readApp(join(tempDir(), 'config.yaml'), 'github.com/acme/webshop')).toBeUndefined();
+  });
+
+  test('read again at each use: an app that is taken out no longer posts', () => {
+    const path = write(`${REPOS}apps: { acme: { id: 123456 } }\n`);
+    expect(readApp(path, 'github.com/acme/webshop')?.id).toBe(123456);
+    writeFileSync(path, REPOS);
+    expect(readApp(path, 'github.com/acme/webshop')).toBeUndefined();
+  });
+
+  test('mistakes are refused with the key', () => {
+    refused('{ acme: {} }', '`apps.acme.id`');
+    for (const id of ['0', '-1', '1.5', '"123456"', '~', '[1]', '1e30']) refused(`{ acme: { id: ${id} } }`, '`apps.acme.id`', 'whole number');
+    refused('{ acme/webshop: { id: 123456 } }', '`apps`', '`acme/webshop`', 'an owner is expected');
+    for (const name of ['github.com', '"acme-wozka[bot]"', '-acme', '"a b"']) refused(`{ ${name}: { id: 1 } }`, 'an owner is expected');
+    refused('{ acme: { id: 1 }, Acme: { id: 2 } }', '`apps.Acme`', 'twice');
+    for (const value of ['yes please', '1', '~', '"true"']) refused(`{ acme: { id: 1, spec_pull_requests: ${value} } }`, '`apps.acme.spec_pull_requests`', '`true` or `false`');
+    refused('{ acme: { id: 1, slug: x } }', '`apps.acme`', '`slug`');
+    for (const value of ['[]', '7', '~']) refused(value, '`apps`');
+    refused('{ acme: 123456 }', '`apps.acme`');
+  });
+
+  test('a private key or a token is refused without showing it, with the command that stores a key', () => {
+    const pem = '-----BEGIN RSA PRIVATE KEY-----\\nmade-up-key\\n-----END RSA PRIVATE KEY-----';
+    for (const entry of [`{ id: 123456, key: "${pem}" }`, `{ id: 123456, private_key: "made-up-key" }`, `{ id: 123456, slug: "ghs_made-up-key" }`, `{ token: github_pat_made-up-key }`, `{ id: "${pem}" }`, `"${pem}"`, `{ id: 123456, pem: { a: made-up-key } }`]) {
+      const message = refused(`{ acme: ${entry} }`, '`apps.acme`', 'wozka app-key');
+      expect(message).not.toContain('made-up-key');
+      if (entry.includes('id: 123456')) expect(message).toContain('wozka app-key 123456 <file>');
+    }
+    for (const whole of [`"${pem}"`, `{ "${pem}": { id: 1 } }`]) expect(refused(whole, 'wozka app-key')).not.toContain('made-up-key');
   });
 });

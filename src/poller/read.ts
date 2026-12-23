@@ -1,4 +1,5 @@
 import { isTerminalTicket } from '../spec/developer.ts';
+import { findSpec } from '../spec/records.ts';
 import type { Database } from 'bun:sqlite';
 import { type Account, commentFingerprint, type GitHub, GitHubError, type Listed, type Rights } from '../github/api.ts';
 import type { Layout } from '../layout.ts';
@@ -363,13 +364,19 @@ async function decideComment(pass: Pass, comment: CommentItem): Promise<{ decisi
   const ref = { tracker: repo, key: String(comment.number) };
   const thread = findThread(store, ref);
   if (thread === undefined) return undefined;
-  const own = isOwnComment(store, ref, { id: ownCommentId(comment.id), fingerprint: commentFingerprint(comment.body) });
+  const own = isOwnComment(store, ref, { id: ownCommentId(comment.id), fingerprint: commentFingerprint(comment.body), author: comment.author?.id });
   const unsure = !own && mayBeOwn(comment, who, openAnnouncements(store, ref));
   const known = isKnownEvent(store, repo, `comment-${comment.id}`) || isKnownEvent(store, repo, `approval-comment-${comment.id}`);
   const decision = commentDecision(comment, { thread: thread.kind, own, unsure, known, since: threadSince(store, thread) }, who);
   if (decision.result !== 'event') return { decision, ticket: thread.ticket };
   const commit = decision.kind === 'approval' ? await headOfPull(pass, comment.number) : undefined;
   return { decision, event: toEvent(pass, decision, thread.ticket, commit), ticket: thread.ticket };
+}
+
+/** Whether this is the open spec pull request that the factory opened for the ticket, and not a developer's own spec. */
+function isSpecPull(store: Store, { ticket, key }: Thread, repo: string): boolean {
+  const spec = findSpec(store, ticket);
+  return spec !== undefined && !spec.closed && !spec.byDeveloper && spec.thread === key && spec.repo.toLowerCase() === repo.toLowerCase();
 }
 
 async function readReviews(pass: Pass): Promise<void> {
@@ -385,6 +392,7 @@ async function readReviews(pass: Pass): Promise<void> {
     const position = Number(feed?.position ?? 0);
     const reviews = answer.items.map(item => reviewOf(item, number)).filter(({ id }) => id > position);
     const since = threadSince(store, thread);
+    const ofSpec = isSpecPull(store, thread, repo);
     const found: Found = { events: [], open: [] };
     const held: { ticket: Ref; review: ReviewItem }[] = [];
     let highest = position;
@@ -397,8 +405,11 @@ async function readReviews(pass: Pass): Promise<void> {
       const own = store.transaction(db => isOwnIn(db, repo, ownReviewId(review.id)));
       const unsure = !own && mayBeOwn({ author: review.author, createdAt: review.submittedAt }, who, openAnnouncements(store, { tracker: repo, key: thread.key }));
       const rights = !own && !unsure && reviewNeedsRights(review, who, since) ? await rightsOf(pass, review.author!) : undefined;
-      const decision = reviewDecision(review, since, who, rights, { own, unsure });
+      const decision = reviewDecision(review, since, who, rights, { own, unsure, ofSpec });
       tell(pass, decision, `${repo} review ${review.id}`, ` (review ${review.id})`);
+      if (decision.result === 'event' && decision.kind === 'approval' && review.body.trim() !== '') {
+        sayOnce(pass, `${repo} review ${review.id} text`, `${repo} #${number}: the approving review ${review.id} has a text, which the build does not read. To change the spec, comment there or request changes.`);
+      }
       if (decision.result === 'event') found.events.push({ event: toEvent(pass, decision, thread.ticket, decision.commit), by: decision.actor, ticket: undefined });
       // A review that does not count is held back in the record until the next one is taken, as a comment of others is.
       else if (decision.result === 'ignored' && !own && !unsure) held.push({ ticket: thread.ticket, review });

@@ -273,6 +273,15 @@ describe('what the factory adds to a pull request', () => {
     expect(long).toEndWith(`\n\n---\n\n${MARK}\n\n${end}`);
   });
 
+  test('a spec pull request names the ways to approve it: a review only when the app opened it', () => {
+    const start = `Text\n\n---\n\n${MARK}\n\nFor #12. This pull request holds only the spec. To start the build, `;
+    const end = ' The factory closes it without a merge once the code pull request is open.';
+    expect(Outgoing.specPullRequest('Text', REPO, ISSUE, 'approved').text)
+      .toBe(`${start}add the label \`approved\` or comment \`approved\`. To ask for changes, comment here.${end}`);
+    expect(Outgoing.specPullRequest('Text', REPO, ISSUE, 'spec-ok', true).text)
+      .toBe(`${start}approve this pull request in a review, add the label \`spec-ok\` or comment \`approved\`. The text of an approving review is not read. To ask for changes, comment here or request changes.${end}`);
+  });
+
   test('it is there after a text that is cut, and after one that says the same', () => {
     const long = Outgoing.pullRequest(`\`\`\`\n${'x\n'.repeat(50_000)}`, REPO, ISSUE).text;
     expect(long.length).toBeLessThanOrEqual(60_000);
@@ -369,7 +378,7 @@ test('a function that posts does not take a text that was not cleaned', async ()
   try {
     const check = async (value: string) => {
       const file = join(dir, 'example.ts');
-      writeFileSync(file, `import type { GitHub } from '../../src/github/api.ts';\nimport { Outgoing } from '../../src/outgoing/text.ts';\nexport const post = (gitHub: GitHub, text: string) => gitHub.comment(12, ${value});\nvoid Outgoing;\n`);
+      writeFileSync(file, `import type { Poster } from '../../src/github/api.ts';\nimport { Outgoing } from '../../src/outgoing/text.ts';\nexport const post = (poster: Poster, text: string) => poster.comment(12, ${value});\nvoid Outgoing;\n`);
       const args = ['--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck', '--target', 'ESNext', '--module', 'Preserve', '--moduleResolution', 'bundler', '--allowImportingTsExtensions', '--types', 'bun', file];
       const { code, stdout } = await exec(join(import.meta.dir, '..', 'node_modules', '.bin', 'tsc'), args, { cwd: join(import.meta.dir, '..'), env: { PATH: `${join(process.execPath, '..')}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin` }, timeoutMs: 50_000 });
       return { code, said: stdout };

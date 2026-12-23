@@ -17,7 +17,7 @@ import { cloneFolder } from '../src/worktree/names.ts';
 import { commit } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 import { fillStandIn } from './releases.ts';
-import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
+import { appKeysOf, type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 import { standInSbx } from './stand-ins.ts';
 import { API, APP, BRANCH, newSuperproject, OTHER, PLACES, PLATFORM, SECRETS, SUBMODULES, TICKET, TITLE } from './superproject-at.ts';
 
@@ -75,6 +75,7 @@ export async function superprojectAtGitHub({ files, open = [], noToken = [], lis
     layout, store, address,
     driver: new SbxDriver({ program: sbx.program, resolve: async () => ['203.0.113.1'] }),
     tokens: async repo => (without.has(repo) ? undefined : TOKEN),
+    appKeys: appKeysOf(gitHubs[PLATFORM]!),
     remote: repo => {
       const { url, lfsUrl } = gitHubs[repo.toLowerCase()]!;
       return { url, lfsUrl, protocol: 'http' };

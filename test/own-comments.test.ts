@@ -1,7 +1,7 @@
 // The factory's own comments end to end: the host step that posts them, the stand-in for GitHub, and the poller on
 // the same state store. People as in poller.test.ts. Escape tests are marked: each has its control.
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { commentFingerprint, GitHub } from '../src/github/api.ts';
 import { commitWork, openPullRequest, postComment, postReplies, pushWork } from '../src/host-steps/host-steps.ts';
@@ -110,6 +110,61 @@ describe('no comment that reads as an approval', () => {
     await pulled(made);
     await made.post('The spec is ready to be approved.', 'pull request');
     expect(made.gitHub.comments.map(({ body }) => body)).toEqual(['The spec is ready to be approved.']);
+  });
+});
+
+describe('with an app, only an announcement for the developer\'s account makes a comment of the developer\'s unsure', () => {
+  const APPS = `projects:\n  - repo: ${REPO}\napps: { acme: { id: 123456 } }\n`;
+  const configure = (made: TicketAtGitHub, text: string) => writeFileSync(made.options.layout.config, text, { mode: 0o600 });
+  /** Killed while it posted, by the clocks of both: GitHub got the comment with another text, or not at all. */
+  const killed = async (made: Awaited<ReturnType<typeof place>>, by?: string) => {
+    onComment(made, body => {
+      agreeing(made);
+      if (by !== undefined) made.gitHub.act.comment(12, body.replace('?', ' ?'), by);
+      return new Response('oops', { status: 502 });
+    });
+    expect(await messageOf(made.post('Which colour?'))).toContain('Posting a comment on #12');
+    expect(announcements(made)).toBe(1);
+  };
+
+  test('the app was posting: a comment of the developer\'s a minute later is an event', async () => {
+    const made = await place();
+    made.gitHub.app({ id: 123456 });
+    configure(made, APPS);
+    await killed(made, 'acme-wozka[bot]');
+    const theirs = made.gitHub.act.comment(12, 'Blue', 'ana');
+    await made.pass();
+    expect(made.events().map(({ key }) => key)).toEqual([`comment-${theirs.id}`]);
+  });
+
+  test('escape: the app was configured after a comment under the developer\'s account was announced: that comment starts nothing; control: one ten minutes later does', async () => {
+    const made = await place();
+    made.gitHub.app({ id: 123456 });
+    await killed(made, 'ana');
+    configure(made, APPS);
+    await made.pass();
+    expect(made.events()).toEqual([]);
+    expect(made.said.join('\n')).toContain("ignored a comment that may be the factory's own");
+    made.gitHub.clockTo(Date.parse(made.gitHub.now()) + 600_000);
+    const theirs = made.gitHub.act.comment(12, 'Blue', 'ana');
+    await made.pass();
+    expect(made.events().map(({ key }) => key)).toEqual([`comment-${theirs.id}`]);
+  });
+
+  test('escape: the developer writes the very text the app was posting: it is theirs; control: by the app it is the factory\'s', async () => {
+    const made = await place();
+    made.gitHub.app({ id: 123456 });
+    configure(made, APPS);
+    await killed(made);
+    const theirs = made.gitHub.act.comment(12, 'Which colour?', 'ana');
+    await made.pass();
+    expect(made.events().map(({ key }) => key)).toEqual([`comment-${theirs.id}`]);
+    expect(announcements(made)).toBe(1);
+    const own = made.gitHub.act.comment(12, 'Which colour?', 'acme-wozka[bot]');
+    await made.pass();
+    expect(announcements(made)).toBe(0);
+    expect(isOwnComment(made.store, ISSUE, { id: `comment-${own.id}`, fingerprint: commentFingerprint('x') })).toBe(true);
+    expect(made.events()).toHaveLength(1);
   });
 });
 

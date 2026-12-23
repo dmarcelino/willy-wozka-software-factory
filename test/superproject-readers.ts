@@ -84,7 +84,7 @@ export async function superprojectReaders() {
     for (const one of at.values()) one.requests.length = 0;
     const code = await watch({
       layout, out: line => out.push(line), err: line => err.push(line), signal: new AbortController().signal, once: true, openStore: () => openStore(layout),
-      gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens, address: gitHub(repo).address }), sweep: async () => ({ done: [], failed: [] }), ...rest,
+      gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens, address: gitHub(repo).address }), appFor: async () => { throw new Error('This test has no app'); }, sweep: async () => ({ done: [], failed: [] }), ...rest,
     });
     sync();
     return { code, out, err, lists: (repo: string) => gitHub(repo).requests.filter(call => /\/issues\/(?:events|comments)$|\/reviews$/.test(call.split('?')[0]!)).length };

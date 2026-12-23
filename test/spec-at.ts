@@ -20,8 +20,9 @@ const worker = (name: string) => `name: ${name}\ndescription: For a test.\nnodes
  * `spec-approval`. `spec-fix` and `story-build` each copy what they read among the marks, numbered, and then run their
  * script. `before` runs after the story's run, before the spec pull request is opened.
  */
-export async function inSpecApproval({ fix = 'true', build = 'true', before = async () => {} }: { fix?: string; build?: string; before?: (at: Awaited<ReturnType<typeof triageAt>>, number: number) => Promise<void> } = {}) {
-  const at = await triageAt('', { raiseAgain: false });
+export async function inSpecApproval({ fix = 'true', build = 'true', app, config = '', before = async () => {} }: { fix?: string; build?: string; /** An app of this id, installed on the repo, and `config` that names it. */ app?: number; config?: string; before?: (at: Awaited<ReturnType<typeof triageAt>>, number: number) => Promise<void> } = {}) {
+  const at = await triageAt(config, { raiseAgain: false });
+  if (app !== undefined) at.gitHub.app({ id: app });
   at.workflow('spec-fix', worker('spec-fix'));
   at.workflow('story-build', worker('story-build'));
   const out: string[] = [];

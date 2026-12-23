@@ -168,7 +168,7 @@ const GIVEN: ReadonlySet<string> = new Set([
 function configurationOf(layout: Layout) {
   const { settings, projects } = shownConfig(layout.config);
   const given = (all: readonly ShownSetting[]) =>
-    all.filter(({ key }) => GIVEN.has(key)).map(({ key, value, default: isDefault }) => ({ key, value: key === 'people' ? loginsOf(value) : plain(value), default: isDefault }));
+    all.filter(({ key }) => GIVEN.has(key) || key.startsWith('apps.')).map(({ key, value, default: isDefault }) => ({ key, value: key === 'people' ? loginsOf(value) : plain(value), default: isDefault }));
   return {
     settings: given(settings),
     jiraSites: settings.filter(({ key }) => key.startsWith('jira.')).map(({ key }) => key.slice('jira.'.length)),

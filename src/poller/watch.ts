@@ -1,7 +1,8 @@
-import { ConfigError, type MachineConfig, placeOf, type Project, readMachineConfig, reposIn } from '../config/machine.ts';
+import { appAt, ConfigError, type MachineConfig, placeOf, type Project, readMachineConfig, reposIn } from '../config/machine.ts';
 import { lookForOutsideChange } from '../control/config-log.ts';
 import { newRequestLines } from '../control/requests.ts';
 import { type Account, type GitHub, GitHubError } from '../github/api.ts';
+import type { InstalledApp } from '../github/app.ts';
 import { noToken } from '../github/token.ts';
 import { Jira, JiraError } from '../jira/api.ts';
 import { type InformPlace, jiraStart, resolvePeople, UnknownPerson } from '../jira/people.ts';
@@ -20,6 +21,7 @@ import { nameOf } from './jira/rules.ts';
 import { newMemory, type ReaderMemory, type Recorded, readRepo } from './read.ts';
 import type { Labels, Who } from './rules.ts';
 import { OtherRepoFailed } from './thread.ts';
+import { visibleName } from '../visible.ts';
 
 // `wozka watch`: docs/poller.md. In the foreground, one pass over every repo at the interval, until it is stopped.
 
@@ -29,7 +31,9 @@ export interface WatchOptions {
   openStore: () => Store;
   /** GitHub for a repo, with the signal that stops the call in progress. */
   gitHubFor: (repo: string, signal: AbortSignal) => GitHub;
-  /** The same for a Jira site, as the account with this address. Without it, with the token in the keychain. */
+  /** The GitHub App with this id, when it can post in the repo. Throws with what to do when it cannot. */
+  appFor: (repo: string, id: number, signal: AbortSignal) => Promise<InstalledApp>;
+  /** The same as `gitHubFor` for a Jira site, as the account with this address. Without it, with the token in the keychain. */
   jiraFor?: (site: string, email: string, signal: AbortSignal) => Jira;
   /** The sweeper of the sandbox driver. */
   sweep: (store: Store) => Promise<Swept>;
@@ -83,6 +87,20 @@ interface WatchedJira {
 interface Sources {
   repos: Watched[];
   jira: WatchedJira[];
+  apps: Apps;
+}
+
+/** What is known of the apps that post in the watched repos. */
+interface Apps {
+  /** Their accounts, for the rules: each repo has this same set. One stays in it until the watcher ends. */
+  accounts: Set<number>;
+  /** The apps by their id whose account is known. */
+  known: Set<number>;
+  /** What was looked up, as `<id> <repo>`, and why it failed. */
+  looked: Set<string>;
+  said: Set<string>;
+  /** Until when GitHub asked to wait, by the app's id. */
+  waits: Map<number, number>;
 }
 
 class Stopped extends Error {}
@@ -175,6 +193,9 @@ async function start(options: WatchOptions, config: MachineConfig, store: Store)
     err('No repo can be watched. Nothing was read.');
     return undefined;
   }
+  const apps: Apps = { accounts: new Set(), known: new Set(), looked: new Set(), said: new Set(), waits: new Map() };
+  await lookUpApps(options, config, ready.map(({ repo }) => repo), apps);
+  if (signal.aborted) return undefined;
   const repos: Watched[] = [];
   /** The people of a project, looked up once for all its repos. */
   const people = new Map<Project, Set<number>>();
@@ -197,10 +218,55 @@ async function start(options: WatchOptions, config: MachineConfig, store: Store)
       ids.add(account.id);
     }
     people.set(project, ids);
-    repos.push({ repo, superproject, gitHub, who: { developer: owner.id, people: ids }, memory: newMemory() });
+    repos.push({ repo, superproject, gitHub, who: { developer: owner.id, people: ids, apps: apps.accounts }, memory: newMemory() });
   }
   const jira = await startJira(options, config, repos);
-  return jira && { repos, jira };
+  return jira && { repos, jira, apps };
+}
+
+/**
+ * Looks up the apps that post in the watched repos, for the rules: each once per repo, and one whose account is not known yet
+ * again in each pass. Says which app posts where, and once per app and reason why one cannot: those repos are read all the
+ * same, and no run starts there.
+ */
+async function lookUpApps({ appFor, err, signal, now = Date.now }: WatchOptions, config: MachineConfig, repos: readonly string[], { accounts, known, looked, said, waits }: Apps): Promise<void> {
+  /** What is said, with the repos it is about. */
+  const lines = new Map<string, { repos: string[]; line: (repos: string) => string }>();
+  const say = (key: string, repo: string, line: (repos: string) => string) => {
+    const same = lines.get(key);
+    if (same === undefined) lines.set(key, { repos: [repo], line });
+    else same.repos.push(repo);
+  };
+  for (const repo of repos) {
+    const app = appAt(config, repo);
+    if (app === undefined || (looked.has(`${app.id} ${repo}`) && known.has(app.id)) || (waits.get(app.id) ?? 0) > now()) continue;
+    if (signal.aborted) return;
+    try {
+      const { slug, account } = await appFor(repo, app.id, signal);
+      accounts.add(account);
+      known.add(app.id);
+      say(`${app.id}`, repo, names => `The GitHub App ${visibleName(slug)} (${app.id}) posts the factory's comments in ${names}.`);
+    } catch (error) {
+      if (signal.aborted) return;
+      const { message } = error as Error;
+      if (error instanceof GitHubError && error.waitUntil !== undefined) waits.set(app.id, error.waitUntil);
+      const reason = `${app.id} ${message.replaceAll(repo, '')}`;
+      if (!said.has(`${reason} ${repo}`)) say(reason, repo, names => `No run starts in ${names} until its GitHub App can post there. It is read as usual. ${message}`);
+      said.add(`${reason} ${repo}`);
+    }
+    looked.add(`${app.id} ${repo}`);
+  }
+  for (const { repos: names, line } of lines.values()) err(line(names.join(', ')));
+}
+
+/** The configuration as it is now. One with a mistake is said where a run starts, and here the one before goes on. */
+function configNow(layout: Layout, before: MachineConfig): MachineConfig {
+  try {
+    return readMachineConfig(layout.config);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return before;
+  }
 }
 
 /**
@@ -274,7 +340,7 @@ async function passes(options: WatchOptions, store: Store, config: MachineConfig
   }
 }
 
-async function passesWith(options: WatchOptions, store: Store, config: MachineConfig, { repos, jira: projects }: Sources, dispatcher: Dispatch | undefined): Promise<number> {
+async function passesWith(options: WatchOptions, store: Store, config: MachineConfig, { repos, jira: projects, apps }: Sources, dispatcher: Dispatch | undefined): Promise<number> {
   const { out, err, signal, once, json, now = Date.now, sleep = abortableSleep } = options;
   const labels: Labels = { trigger: config.trigger.label, approved: config.labels.approved, mode: config.trigger.mode };
   const checkStop = () => {
@@ -319,6 +385,7 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
   /** The repos whose failure was said in this pass. */
   const told = new Set<string>();
   let requestsProblem: string | undefined;
+  let first = true;
   try {
     while (!signal.aborted) {
       const started = now();
@@ -334,6 +401,9 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
       }
       silent.clear();
       told.clear();
+      // Before anything is read: an app that was added, or that could not be looked up, may have posted since the last pass.
+      if (!first) await lookUpApps(options, configNow(options.layout, config), repos.map(({ repo }) => repo), apps);
+      first = false;
       for (const { repo, superproject, gitHub, who, memory } of repos) {
         if (signal.aborted) break;
         if (waiting(repo)) continue;
@@ -384,7 +454,7 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
 }
 
 /** A line for each paused ticket of a watched repo or Jira project that was not said yet. Never a text of GitHub or Jira. */
-function pausedLines(store: Store, { repos: watched, jira }: Sources, said: Set<string>): string[] {
+function pausedLines(store: Store, { repos: watched, jira }: Pick<Sources, 'repos' | 'jira'>, said: Set<string>): string[] {
   const repos = new Set(watched.map(({ repo }) => repo.toLowerCase()));
   const isWatched = (ticket: Ref) => {
     const place = placeOf(ticket);

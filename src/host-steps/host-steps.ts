@@ -1,7 +1,9 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { type Moment, placeOf, readApprovedLabel, readLimits, readProject, readStatusNames } from '../config/machine.ts';
-import { commentFingerprint, GitHub, GitHubError, type PullRequest, secondOf } from '../github/api.ts';
+import { type Moment, placeOf, readApp, readApprovedLabel, readLimits, readProject, readStatusNames } from '../config/machine.ts';
+import { commentFingerprint, developerPoster, GitHub, GitHubError, type Poster, type PullRequest, secondOf } from '../github/api.ts';
+import { appClient, type AppOptions, type InstalledApp, findApp } from '../github/app.ts';
+import { type AppKeys, keychainAppKeys } from '../github/app-key.ts';
 import { keychainTokens } from '../github/token.ts';
 import type { Author } from '../git.ts';
 import { adfFingerprint, markdownOf } from '../jira/adf.ts';
@@ -21,7 +23,7 @@ import { claimNotice, Paused, pauseOf } from '../state/breaker.ts';
 import { isJiraTicket, issueOf, type JiraIssueRef } from '../state/jira.ts';
 import { claimTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
 import { repoOf } from '../state/repo.ts';
-import { type Announcement, announceComment, confirmComment, countRepliesStep, isOwnIn, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../state/comments.ts';
+import { type Announcement, announceComment, confirmComment, countRepliesStep, isOwnIn, type PendingAnnouncement, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../state/comments.ts';
 import { isDeveloperSpec, isTerminalTicket } from '../spec/developer.ts';
 import { closeSpecIn, findSpec, recordSpecPullIn, recordSpecPushedAtIn } from '../spec/records.ts';
 import { coveredBy } from '../review/input.ts';
@@ -47,6 +49,8 @@ import { decide, type ProjectResult, type StatusResult } from './status.ts';
 export interface HostStepOptions extends SandboxOptions, Pick<JiraOptions, 'jiraTokens' | 'jiraAddress'> {
   /** Only tests take another server for GitHub's API. */
   address?: string | undefined;
+  /** The keys of GitHub Apps. Only tests take another place than the keychain. */
+  appKeys?: AppKeys | undefined;
   /** How long to wait for another step of the ticket. By default as long as a step can take. */
   patienceMs?: number | undefined;
 }
@@ -527,9 +531,13 @@ async function openSpecPullRequest(options: HostStepOptions, ticket: Ref, { text
     const [first = '', ...rest] = file.text.trimStart().split('\n');
     const title = Outgoing.title(first);
     if (title.text === '') throw new Error(`The first line of ${name} has to be the title of the pull request. None was opened.`);
-    const text = Outgoing.specPullRequest(rest.join('\n'), repo, ticket, readApprovedLabel(options.layout.config));
+    // Only when the developer asked for it: GitHub then takes their own approval of the spec.
+    const configured = readApp(options.layout.config, record.repo);
+    const app = configured?.specPullRequests === true ? await appClient(appOptionsFor(options, record.repo, configured.id)) : undefined;
+    const text = Outgoing.specPullRequest(rest.join('\n'), repo, ticket, readApprovedLabel(options.layout.config), app !== undefined);
     for (const part of [title, text]) assertNoSecret(secrets, part, name);
-    const made = await gitHub.createPullRequest({ branch: record.branch, base, title, text, draft: true });
+    const wanted = { branch: record.branch, base, title, text };
+    const made = app === undefined ? await gitHub.createPullRequest({ ...wanted, draft: true }) : await app.createSpecPullRequest(wanted);
     const { answeredAt, draft: _, ...opened } = made;
     recordSpecPull(options, ticket, { repo: record.repo, number: made.number, at: answeredAt, then });
     const linked = await linkOnIssue(options, ticket, record.repo, made.number);
@@ -615,13 +623,13 @@ export async function postComment(options: HostStepOptions, ticket: Ref, { text:
     const oldest = on === 'pull request' && worktreesOf(options.store, ticket).length > 1 ? codePullsOf(options, ticket).find(({ open }) => open) : undefined;
     const place = on === 'issue' ? repoOf(options.store, ticket) : (oldest?.tracker ?? repo);
     const gitHub = gitHubFor(options, place);
-    await gitHub.checkToken();
+    const poster = await posterFor(options, place);
     // A pull request handed to the factory is its own ticket: its comments go on it, whatever its branch.
     const pull = findPull(options.store, ticket);
     const number = on === 'issue' || pull !== undefined ? Number(ticket.key) : oldest !== undefined ? Number(oldest.key) : (await gitHub.openPullRequest(branch, base))?.number;
     if (number === undefined) throw new Error(`There is no open pull request from ${branch} to ${base} in ${repo}. Nothing was posted.`);
     const file = readAgentFile(folder, name);
-    const id = await postText(options, ticket, { gitHub, place, number, text: file.text, what: name, secrets });
+    const id = await postText(options, ticket, { gitHub, poster, place, number, text: file.text, what: name, secrets });
     file.remove();
     return { id };
   });
@@ -648,9 +656,7 @@ export async function postVerdict(options: HostStepOptions, ticket: Ref, { text:
     const submodules = (readProject(options.layout.config, repo)?.submodules ?? []).length > 0;
     // The commit the agent saw: the worktree's, from the factory's own git.
     const commit = await Clone.use(options.layout, repo, options, clone => clone.commitOf(`refs/heads/${branch}`));
-    const gitHub = gitHubFor(options, repo);
-    await gitHub.checkToken();
-    const id = await postText(options, ticket, { gitHub, place: repo, number: pull.number, text: verdictText(wanted, commit, pull.fork, submodules), what: name, secrets });
+    const id = await postText(options, ticket, { gitHub: gitHubFor(options, repo), poster: await posterFor(options, repo), place: repo, number: pull.number, text: verdictText(wanted, commit, pull.fork, submodules), what: name, secrets });
     file.remove();
     return { id, verdict: wanted.verdict, commit };
   });
@@ -690,9 +696,7 @@ export async function postOnIssue(options: HostStepOptions, ticket: Ref, text: s
   assertIssue(ticket, 'issue');
   if (isJiraTicket(ticket)) return { id: await postAt(options, ticket, issueDesk(options, ticket), { text, what, secrets: [], uncounted }) };
   const repo = repoOf(options.store, ticket);
-  const gitHub = gitHubFor(options, repo);
-  await gitHub.checkToken();
-  return { id: await postText(options, ticket, { gitHub, place: repo, number: Number(ticket.key), text, what, secrets: [], uncounted }) };
+  return { id: await postText(options, ticket, { gitHub: gitHubFor(options, repo), poster: await posterFor(options, repo), place: repo, number: Number(ticket.key), text, what, secrets: [], uncounted }) };
 }
 
 /**
@@ -704,9 +708,8 @@ export async function postOnThread(options: HostStepOptions, ticket: Ref, thread
   if (known === undefined || known.ticket.tracker !== ticket.tracker || known.ticket.key !== ticket.key) {
     throw new Error(`#${thread.key} of ${thread.tracker} is not a thread of ticket ${ticket.key}. Nothing was posted.`);
   }
-  const gitHub = gitHubFor(options, thread.tracker);
-  await gitHub.checkToken();
-  return { id: await postText(options, ticket, { gitHub, place: thread.tracker, number: Number(thread.key), text, what, secrets: [], uncounted }) };
+  const poster = await posterFor(options, thread.tracker);
+  return { id: await postText(options, ticket, { gitHub: gitHubFor(options, thread.tracker), poster, place: thread.tracker, number: Number(thread.key), text, what, secrets: [], uncounted }) };
 }
 
 function assertIssue(ticket: Ref, on: 'issue' | 'pull request'): void {
@@ -719,7 +722,10 @@ function assertIssue(ticket: Ref, on: 'issue' | 'pull request'): void {
 const hasOwnIssue = ({ tracker, key }: Ref): boolean => /^github\.com\/[^/]+\/[^/]+#[1-9]\d*$/.test(`${tracker}#${key}`) || SITE.test(tracker.toLowerCase());
 
 interface Posting {
+  /** Reads, with the developer's token. */
   gitHub: GitHub;
+  /** Posts: the developer, or the app of the repo's owner. */
+  poster: Poster;
   /** The repo the issue or pull request is in. */
   place: string;
   number: number;
@@ -740,28 +746,37 @@ interface Posting {
 interface Desk {
   /** As the factory announces it and the poller looks for it. */
   thread: Ref;
+  /** The account it is posted with, as an announcement holds it: none for the developer's. */
+  account?: number | undefined;
   /** The text in the form of that place, and the fingerprint by which the poller knows the comment there. */
   write(raw: string): { text: Outgoing<'text'> | Outgoing<'jira'>; plain: string; fingerprint: string };
   /** The comment that an earlier try posted without recording its id. */
-  first(announced: Announcement): Promise<{ id: string; review?: string | undefined } | undefined>;
+  first(announced: Announcement): Promise<First | undefined>;
   send(raw: string): Promise<{ id: string; review?: string | undefined }>;
 }
 
-function gitHubDesk(options: HostStepOptions, { gitHub, place, number, reply }: Pick<Posting, 'gitHub' | 'place' | 'number' | 'reply'>): Desk {
+/** A comment of the factory's from an earlier try. `account`: whose it is, which can be another than who posts now. */
+interface First {
+  id: string;
+  review?: string | undefined;
+  account?: number | undefined;
+}
+
+function gitHubDesk(options: HostStepOptions, { gitHub, poster, place, number, reply }: Pick<Posting, 'gitHub' | 'poster' | 'place' | 'number' | 'reply'>): Desk {
   return {
     thread: { tracker: place, key: String(number) },
+    account: poster.account,
     write: raw => {
       const text = Outgoing.comment(raw, place);
       return { text, plain: text.text, fingerprint: commentFingerprint(text.text) };
     },
     first: async announced => {
       if (reply !== undefined) return await firstReply(options, gitHub, announced, number, reply);
-      const id = await firstPosted(options, gitHub, announced, number);
-      return id === undefined ? undefined : { id };
+      return await firstPosted(options, gitHub, announced, number);
     },
     send: async raw => {
       const text = Outgoing.comment(raw, place);
-      return reply === undefined ? { id: await gitHub.comment(number, text) } : await gitHub.reply(number, reply, text);
+      return reply === undefined ? { id: await poster.comment(number, text) } : await poster.reply(number, reply, text);
     },
   };
 }
@@ -799,19 +814,19 @@ function jiraDesk(options: HostStepOptions, { site, issueId, key }: JiraIssueRef
 }
 
 /** The part of a comment on GitHub that every comment of the factory's goes through. Returns the comment's id. */
-export async function postText(options: HostStepOptions, ticket: Ref, { gitHub, place, number, reply, ...posting }: Posting): Promise<string> {
-  return await postAt(options, ticket, gitHubDesk(options, { gitHub, place, number, reply }), posting);
+export async function postText(options: HostStepOptions, ticket: Ref, { gitHub, poster, place, number, reply, ...posting }: Posting): Promise<string> {
+  return await postAt(options, ticket, gitHubDesk(options, { gitHub, poster, place, number, reply }), posting);
 }
 
 /** The same for either place. */
 async function postAt(options: HostStepOptions, ticket: Ref, desk: Desk, { text: raw, what, secrets, uncounted = false }: Pick<Posting, 'text' | 'what' | 'secrets' | 'uncounted'>): Promise<string> {
   const { fingerprint } = checkedText(raw, desk, what, secrets);
-  const announced = { ticket, thread: desk.thread, fingerprint };
+  const announced = { ticket, thread: desk.thread, fingerprint, account: desk.account };
 
   // A repeated step: the first one may have been posted without its id being recorded.
   const first = await desk.first(announced);
   if (first !== undefined) {
-    confirmComment(options.store, announced, first.id, first.review);
+    confirmComment(options.store, { ...announced, account: first.account }, first.id, first.review);
     return first.id;
   }
 
@@ -833,7 +848,7 @@ function checkedText(raw: string, desk: Pick<Desk, 'write'>, what: string, secre
   const written = desk.write(raw);
   if (written.plain.trim() === '') throw new Error(`${what} is empty. Nothing was posted.`);
   assertNoSecret(secrets, written.text, what);
-  // The poller would take it for an approval by the developer, whose account the factory posts with.
+  // Without an app, the poller would take it for an approval by the developer, whose account the factory then posts with.
   if (isApprovalText(written.plain)) throw new Error(`${what} says only "approved", which would read as an approval of the developer's. Nothing was posted.`);
   return written;
 }
@@ -855,27 +870,41 @@ async function posted(options: HostStepOptions, desk: Desk, announced: Announcem
   return made.id;
 }
 
+/** Around an open announcement a comment can be the one it was made for: a minute before to five minutes after it. */
+const isNear = (created: number, at: string): boolean => created >= Date.parse(at) - UNSURE_BEFORE_MS && created <= Date.parse(at) + UNSURE_AFTER_MS;
+
 /** Whether a time is a minute before to five minutes after an open announcement of this text. Undefined without one. */
 function nearAnnounced({ store }: HostStepOptions, thread: Ref, fingerprint: string): ((created: number) => boolean) | undefined {
-  const pending = pendingAnnouncements(store, thread, fingerprint).map(at => Date.parse(at));
-  return pending.length === 0 ? undefined : created => pending.some(at => created >= at - UNSURE_BEFORE_MS && created <= at + UNSURE_AFTER_MS);
+  const pending = pendingAnnouncements(store, thread, fingerprint);
+  return pending.length === 0 ? undefined : created => pending.some(({ at }) => isNear(created, at));
 }
 
 /**
- * The reply that an earlier try of this step posted in the thread of `to` without recording its ids: from the token
- * owner's account, with the same text, in that thread, written from a minute before to five minutes after an open
- * announcement of it, and not known as the factory's. Two calls, only for a repeated step.
+ * The same with the author: finds the announcement of this text that a comment by this author at this time can be the one
+ * for. The author has to be the account it was made for: an app's, or without one the token's owner. Undefined without any.
  */
-async function firstReply(options: HostStepOptions, gitHub: GitHub, { thread, fingerprint }: Announcement, number: number, to: number): Promise<{ id: string; review?: string | undefined } | undefined> {
-  const near = nearAnnounced(options, thread, fingerprint);
-  if (near === undefined) return undefined;
-  const owner = await gitHub.tokenOwner();
+async function announcedFor({ store }: HostStepOptions, gitHub: GitHub, thread: Ref, fingerprint: string): Promise<((author: number | undefined, created: number) => PendingAnnouncement | undefined) | undefined> {
+  const pending = pendingAnnouncements(store, thread, fingerprint);
+  if (pending.length === 0) return undefined;
+  const developer = pending.some(({ account }) => account === undefined) ? (await gitHub.tokenOwner()).id : undefined;
+  return (author, created) => (author === undefined ? undefined : pending.find(({ at, account }) => (account ?? developer) === author && isNear(created, at)));
+}
+
+/**
+ * The reply that an earlier try of this step posted in the thread of `to` without recording its ids: from the account
+ * it was announced for, with the same text, in that thread, written from a minute before to five minutes after an open
+ * announcement of it, and not known as the factory's. At most two calls, only for a repeated step.
+ */
+async function firstReply(options: HostStepOptions, gitHub: GitHub, { thread, fingerprint }: Announcement, number: number, to: number): Promise<First | undefined> {
+  const announced = await announcedFor(options, gitHub, thread, fingerprint);
+  if (announced === undefined) return undefined;
   const listed = await gitHub.reviewComments(number);
   if (!listed.modified) return undefined;
   for (const comment of listed.items.map(item => reviewCommentOf(item, number))) {
     const id = ownReviewCommentId(comment.id);
-    if (comment.inReplyTo !== to || comment.author?.id !== owner.id || !near(Date.parse(comment.createdAt)) || commentFingerprint(comment.body) !== fingerprint) continue;
-    if (!options.store.transaction(db => isOwnIn(db, thread.tracker, id))) return { id, review: comment.review === null ? undefined : ownReviewId(comment.review) };
+    const by = announced(comment.author?.id, Date.parse(comment.createdAt));
+    if (comment.inReplyTo !== to || by === undefined || commentFingerprint(comment.body) !== fingerprint) continue;
+    if (!options.store.transaction(db => isOwnIn(db, thread.tracker, id))) return { id, account: by.account, review: comment.review === null ? undefined : ownReviewId(comment.review) };
   }
   return undefined;
 }
@@ -903,6 +932,7 @@ interface Answerable {
   repo: string;
   number: number;
   gitHub: GitHub;
+  poster: Poster;
   all: VouchedReviewComment[];
   /** Those that are not the factory's own, by id. */
   allowed: Map<number, VouchedReviewComment>;
@@ -926,9 +956,9 @@ export async function postReplies(options: HostStepOptions, ticket: Ref, { text:
     const pulls = several ? await openPullsOf(options, ticket) : [await openPullFrom(options, { repo, branch: record?.branch ?? own, base })];
     // From the factory's records, never from a file of the worktree.
     const vouched = readRecord(options, ticket)?.reviewComments ?? [];
-    const answerable = pulls.map(({ repo, number, gitHub }): Answerable => {
+    const answerable = pulls.map(({ repo, number, gitHub, poster }): Answerable => {
       const all = vouched.filter(comment => (several ? isIn(comment, { tracker: repo, key: String(number) }) : comment.thread === number));
-      return { repo, number, gitHub, all, allowed: new Map(all.filter(({ from }) => from === 'person' || from === 'bot').map(comment => [comment.id, comment])) };
+      return { repo, number, gitHub, poster, all, allowed: new Map(all.filter(({ from }) => from === 'person' || from === 'bot').map(comment => [comment.id, comment])) };
     });
     // One can be merged while the run works, which cancels no run: what the agent answered there is not posted, but named.
     const skipped = several ? wanted.replies.filter(({ to, repo }) => isInEnded(options, ticket, vouched, { id: to, repo: repo! }, pulls)) : [];
@@ -971,7 +1001,7 @@ export async function postReplies(options: HostStepOptions, ticket: Ref, { text:
     const ids: string[] = [];
     const post = async (at: Answerable, text: string, what: string, reply?: number) => {
       const found = before.get(at)?.take(reply, Outgoing.comment(text, at.repo).text);
-      ids.push(found ?? (await postText(options, ticket, { gitHub: at.gitHub, place: at.repo, number: at.number, text, what, secrets, uncounted: true, reply })));
+      ids.push(found ?? (await postText(options, ticket, { gitHub: at.gitHub, poster: at.poster, place: at.repo, number: at.number, text, what, secrets, uncounted: true, reply })));
     };
     for (const reply of wanted.replies) {
       const at = placeOf(reply)!;
@@ -986,16 +1016,16 @@ export async function postReplies(options: HostStepOptions, ticket: Ref, { text:
   });
 }
 
-const deskOf = (options: HostStepOptions, { gitHub, repo, number }: Answerable): Desk => gitHubDesk(options, { gitHub, place: repo, number });
+const deskOf = (options: HostStepOptions, { gitHub, poster, repo, number }: Answerable): Desk => gitHubDesk(options, { gitHub, poster, place: repo, number });
 
-type OpenPull = Pick<Answerable, 'repo' | 'number' | 'gitHub'>;
+type OpenPull = Pick<Answerable, 'repo' | 'number' | 'gitHub' | 'poster'>;
 
 async function openPullFrom(options: HostStepOptions, { repo, branch, base }: { repo: string; branch: string; base: string }): Promise<OpenPull> {
   const gitHub = gitHubFor(options, repo);
-  await gitHub.checkToken();
+  const poster = await posterFor(options, repo);
   const open = await gitHub.openPullRequest(branch, base);
   if (open === undefined) throw new Error(`There is no open pull request from ${branch} to ${base} in ${repo}. Nothing was posted.`);
-  return { repo, number: open.number, gitHub };
+  return { repo, number: open.number, gitHub, poster };
 }
 
 /** The recorded pull requests of a ticket with several repos that are open on GitHub now, the oldest first. */
@@ -1003,8 +1033,8 @@ async function openPullsOf(options: HostStepOptions, ticket: Ref): Promise<OpenP
   const found: OpenPull[] = [];
   for (const { tracker: repo, key } of codePullsOf(options, ticket).filter(({ open }) => open)) {
     const gitHub = gitHubFor(options, repo);
-    await gitHub.checkToken();
-    if ((await gitHub.pullRequest(Number(key))).state === 'open') found.push({ repo, number: Number(key), gitHub });
+    const poster = await posterFor(options, repo);
+    if ((await gitHub.pullRequest(Number(key))).state === 'open') found.push({ repo, number: Number(key), gitHub, poster });
   }
   if (found.length === 0) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no open pull request. Nothing was posted.`);
   return found;
@@ -1093,23 +1123,23 @@ function repliesOf(raw: string, name: string, several: boolean): Replies {
 /**
  * The comment that an earlier try of this step posted without recording its id. Either the poller recognised it by its
  * fingerprint meanwhile, or the same text was announced in the thread and neither confirmed nor withdrawn: then it is a
- * comment from the token owner's account with that fingerprint, created from a minute before to five minutes after
- * such an announcement, as for the poller's unsure window, and not known as the factory's already. Two calls, only for
- * a repeated step.
+ * comment with that fingerprint from the account that announcement was made for, created from a minute before to five
+ * minutes after it, as for the poller's unsure window, and not known as the factory's already. At most two calls, only
+ * for a repeated step.
  */
-async function firstPosted(options: HostStepOptions, gitHub: GitHub, { thread, fingerprint }: Announcement, number: number): Promise<string | undefined> {
+async function firstPosted(options: HostStepOptions, gitHub: GitHub, { thread, fingerprint }: Announcement, number: number): Promise<First | undefined> {
   const seen = seenUnconfirmed(options.store, thread, fingerprint);
-  if (seen !== undefined) return seen;
-  const near = nearAnnounced(options, thread, fingerprint);
-  if (near === undefined) return undefined;
-  const owner = await gitHub.tokenOwner();
+  if (seen !== undefined) return { id: seen };
+  const announced = await announcedFor(options, gitHub, thread, fingerprint);
+  if (announced === undefined) return undefined;
   const listed = await gitHub.list(`/issues/${number}/comments?per_page=100`);
   if (!listed.modified) return undefined;
   for (const comment of listed.items.map(item => commentOf(item, number))) {
     const id = `comment-${comment.id}`;
-    if (comment.author?.id !== owner.id || !near(Date.parse(comment.createdAt)) || commentFingerprint(comment.body) !== fingerprint) continue;
+    const by = announced(comment.author?.id, Date.parse(comment.createdAt));
+    if (by === undefined || commentFingerprint(comment.body) !== fingerprint) continue;
     // One that is known by its id is another comment of the factory's, with the same text.
-    if (!options.store.transaction(db => isOwnIn(db, thread.tracker, id))) return id;
+    if (!options.store.transaction(db => isOwnIn(db, thread.tracker, id))) return { id, account: by.account };
   }
   return undefined;
 }
@@ -1209,14 +1239,15 @@ async function moveOnProjects(options: HostStepOptions, ticket: Ref, moment: Mom
  */
 export async function noticePause(options: HostStepOptions, ticket: Ref, otherwise?: Ref): Promise<string | undefined> {
   const pause = pauseOf(options.store, ticket);
-  if (pause === undefined || !claimNotice(options.store, ticket)) return undefined;
+  if (pause === undefined || pause.noticed) return undefined;
   const thread = hasOwnIssue(ticket) ? ticket : otherwise;
-  if (thread === undefined) return 'There was no issue or pull request to post the notice of the pause on.';
-  const announced = { ticket, thread, fingerprint: '' };
+  if (thread === undefined) return !claimNotice(options.store, ticket) ? undefined : 'There was no issue or pull request to post the notice of the pause on.';
   try {
-    const desk = isJiraTicket(thread) ? issueDesk(options, ticket) : gitHubDesk(options, { gitHub: gitHubFor(options, thread.tracker), place: thread.tracker, number: Number(thread.key) });
+    const desk = isJiraTicket(thread) ? issueDesk(options, ticket) : gitHubDesk(options, { gitHub: gitHubFor(options, thread.tracker), poster: await posterFor(options, thread.tracker), place: thread.tracker, number: Number(thread.key) });
+    // Only now: a check that failed before anything was sent leaves the notice to the next try.
+    if (!claimNotice(options.store, ticket)) return undefined;
     const text = noticeText(ticket, pause.reason);
-    announced.fingerprint = desk.write(text).fingerprint;
+    const announced = { ticket, thread, fingerprint: desk.write(text).fingerprint, account: desk.account };
     announceComment(options.store, announced, UNCOUNTED);
     await posted(options, desk, announced, text);
     return undefined;
@@ -1237,3 +1268,24 @@ async function step<T>(options: HostStepOptions, ticket: Ref, work: (place: Work
 
 /** The client of GitHub's API for a repo, with the developer's token from the keychain unless the options give others. */
 export const gitHubFor = ({ tokens = keychainTokens(), signal, address }: HostStepOptions, repo: string): GitHub => new GitHub({ repo, tokens, signal, address });
+
+const appOptionsFor = (options: HostStepOptions, repo: string, id: number): AppOptions => ({ repo, id, keys: options.appKeys ?? keychainAppKeys(), tokens: options.tokens ?? keychainTokens(), signal: options.signal, address: options.address });
+
+/**
+ * Who posts in a repo: the GitHub App that the machine configuration names for its owner, or the developer. The only
+ * place that decides it. The developer's token is checked in both cases, because it reads the thread and looks up the
+ * app. With an app that cannot be used it throws: nothing is ever posted under the developer's account in its place.
+ */
+export async function posterFor(options: HostStepOptions, repo: string): Promise<Poster> {
+  const app = readApp(options.layout.config, repo);
+  await gitHubFor(options, repo).checkToken();
+  if (app !== undefined) return (await appClient(appOptionsFor(options, repo, app.id))).poster;
+  const { tokens = keychainTokens(), signal, address } = options;
+  return developerPoster({ repo, tokens, signal, address });
+}
+
+/** The app that posts in a repo, once it is known that it can. Undefined when the developer does. Throws with what to do when it cannot. */
+export async function checkAppOf(options: HostStepOptions, repo: string): Promise<InstalledApp | undefined> {
+  const app = readApp(options.layout.config, repo);
+  return app === undefined ? undefined : await findApp(appOptionsFor(options, repo, app.id));
+}

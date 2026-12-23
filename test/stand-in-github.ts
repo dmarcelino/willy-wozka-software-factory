@@ -8,9 +8,15 @@
 // For the poller it keeps people, issues, their events, comments and reviews. A test acts as any person with `act`. Its
 // clock is its own: it moves one second per action, so that times only grow and never tie. The order of the list of a
 // repo's events, newest first, is what the factory expects of GitHub; `github-contract.ts` tries it there.
+//
+// It also keeps GitHub Apps, for `src/github/app.ts`: who signed a JWT and for how long, where an app is installed, and what a
+// token of it may do. What it answers there is what GitHub documents; `describeGitHubApp` tries it with GitHub when there is
+// an app for tests. The times of a JWT and of a token are this machine's, not those of the stand-in's clock.
 import { spawn } from 'node:child_process';
+import { createPrivateKey, createPublicKey, generateKeyPairSync, type KeyObject, verify } from 'node:crypto';
 import { join } from 'node:path';
 import { Git, initRepo } from '../src/git.ts';
+import type { AppKeys } from '../src/github/app-key.ts';
 import { tempDir } from './helpers.ts';
 
 export const TOKEN = 'github_pat_made_up_for_tests';
@@ -202,6 +208,55 @@ export interface StandInCi {
   refuse: { checks?: 403 | 404 | undefined; statuses?: 403 | 404 | undefined; actions?: 403 | 404 | undefined };
 }
 
+/** What an app may do, as GitHub names it: `{ issues: 'write' }`. */
+export type AppRights = Record<string, 'read' | 'write' | 'admin'>;
+
+/** A GitHub App, installed on repos of one owner. A test changes it directly. */
+export interface StandInApp {
+  id: number;
+  slug: string;
+  name: string;
+  /** The login of the account that owns it. */
+  owner: string;
+  /** Its account, `<slug>[bot]`, which is one of `people`. */
+  account: Person;
+  /** The private key as GitHub gives it: a PEM file with PKCS#1. */
+  pem: string;
+  /** The keys with which GitHub checks what it signed. */
+  keys: KeyObject[];
+  permissions: AppRights;
+  /** The repos it is installed on, as `owner/name`. */
+  repos: string[];
+  /** When an owner suspended it. */
+  suspendedAt: string | undefined;
+  /** The tokens it got, with what each may do and where. */
+  tokens: { token: string; repos: string[]; permissions: AppRights; expiresAt: number }[];
+}
+
+/** A comment that a token of an app posted in another repo than the stand-in's, which it keeps no issues of. */
+export interface PostedElsewhere {
+  repo: string;
+  number: number;
+  body: string;
+  user: Person;
+}
+
+let appKey: { pem: string; key: KeyObject } | undefined;
+/** A key for the apps of tests. Making one takes a while, so the tests of a file share it. */
+export function madeUpKey(fresh = false): { pem: string; key: KeyObject } {
+  if (appKey !== undefined && !fresh) return appKey;
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const made = { pem: privateKey.export({ type: 'pkcs1', format: 'pem' }) as string, key: publicKey };
+  if (!fresh) appKey = made;
+  return made;
+}
+
+/** The keys of the stand-in's apps, in the place of the keychain. Of the app as it is when the key is read. */
+export const appKeysOf = (gitHub: Pick<StandInGitHub, 'apps'>): AppKeys => async id => {
+  const app = gitHub.apps.find(app => app.id === id);
+  return app === undefined ? undefined : createPrivateKey(app.pem).export({ type: 'pkcs1', format: 'der' }).toString('base64');
+};
+
 export interface StandInGitHub {
   /** The folder with the repo that git gets. Bare, with `main` as the default branch. */
   dir: string;
@@ -257,13 +312,21 @@ export interface StandInGitHub {
   intercept: ((request: Request, body: string) => Response | undefined | Promise<Response | undefined>) | undefined;
   /** CI of commits: the calls of `src/github/ci.ts`. */
   ci: StandInCi;
+  apps: StandInApp[];
+  /** Adds an app of the repo's owner, installed on the repo with the rights the factory needs unless the fields say otherwise. */
+  app(fields?: Partial<Pick<StandInApp, 'id' | 'slug' | 'owner' | 'pem' | 'permissions' | 'repos'>>): StandInApp;
+  /** The end of the tokens that apps get, for a token much longer than most. */
+  appTokenTail: string;
+  /** What tokens of apps posted in other repos. */
+  elsewhere: PostedElsewhere[];
   stop(): Promise<void>;
 }
 
 /** Each stand-in a repo of its own id. */
 let repoIds = 4_200;
 
-export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic = false, isAdmin = false } = {}): Promise<StandInGitHub> {
+/** `apps` is the list of another stand-in, for a test in which an app is installed on the repos of several. */
+export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic = false, isAdmin = false, apps = [] as StandInApp[] } = {}): Promise<StandInGitHub> {
   const name = repo.slice('github.com/'.length);
   const root = tempDir();
   const dir = join(root, 'repo.git');
@@ -486,6 +549,80 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     body: comment.body, user: userOf(comment.user), created_at: comment.created_at, updated_at: comment.updated_at,
     pull_request_url: `https://api.github.com/repos/${name}/pulls/${comment.number}`, author_association: comment.user.permission === 'none' ? 'NONE' : 'MEMBER',
   });
+  const elsewhere: PostedElsewhere[] = [];
+  const app: StandInGitHub['app'] = ({ id: wanted = 123_456 + apps.length, slug = `${name.split('/')[0]}-wozka${apps.length === 0 ? '' : `-${apps.length + 1}`}`, owner = name.split('/')[0]!, pem = madeUpKey().pem, permissions, repos = [name] } = {}) => {
+    const installed: StandInApp = {
+      id: wanted, slug, name: slug, owner, account: person(`${slug}[bot]`, { type: 'Bot', permission: 'none' }), pem, keys: [createPublicKey(pem)],
+      permissions: permissions ?? { issues: 'write', pull_requests: 'write', metadata: 'read' }, repos, suspendedAt: undefined, tokens: [],
+    };
+    apps.push(installed);
+    return installed;
+  };
+  const bearerOf = (request: Request) => /^Bearer (\S+)$/.exec(request.headers.get('authorization') ?? '')?.[1];
+  /** The app that signed the JWT, or what GitHub says of one it does not take. */
+  const signedBy = (jwt: string): StandInApp | Response => {
+    const [head = '', claims = '', signature = ''] = jwt.split('.');
+    const read = (part: string) => JSON.parse(Buffer.from(part, 'base64url').toString()) as Record<string, unknown>;
+    let given: Record<string, unknown>;
+    try {
+      if (read(head).alg !== 'RS256') return refusal(401, 'A JSON web token could not be decoded');
+      given = read(claims);
+    } catch {
+      return refusal(401, 'A JSON web token could not be decoded');
+    }
+    const now = Date.now() / 1000;
+    if (typeof given.iat !== 'number' || given.iat > now) return refusal(401, "'Issued at' claim ('iat') must be an Integer representing the time that the assertion was issued");
+    if (typeof given.exp !== 'number' || given.exp <= now) return refusal(401, "'Expiration time' claim ('exp') must be a numeric value representing the future time at which the assertion expires");
+    if (given.exp > now + 600) return refusal(401, "'Expiration time' claim ('exp') is too far in the future");
+    const found = apps.find(one => String(one.id) === String(given.iss));
+    if (found === undefined) return refusal(404, 'Integration not found');
+    if (!found.keys.some(key => verify('RSA-SHA256', Buffer.from(`${head}.${claims}`), key, Buffer.from(signature, 'base64url')))) return refusal(401, 'A JSON web token could not be decoded');
+    return found;
+  };
+  const shownInstallation = (one: StandInApp) => ({
+    id: 40_000 + one.id, app_id: one.id, app_slug: one.slug, account: { login: one.owner }, permissions: one.permissions, repository_selection: 'selected',
+    suspended_at: one.suspendedAt ?? null, suspended_by: one.suspendedAt === undefined ? null : userOf(developer),
+  });
+  /** The calls that an app makes with a JWT, or undefined for another call. */
+  function asApp(request: Request, path: string, body: Record<string, any>): Response | undefined {
+    const call = `${request.method} ${path}`;
+    const asked = /^GET \/repos\/([^/]+\/[^/]+)\/installation$/.exec(call);
+    const token = /^POST \/app\/installations\/(\d+)\/access_tokens$/.exec(call);
+    if (call !== 'GET /app' && asked === null && token === null) return undefined;
+    const by = signedBy(bearerOf(request) ?? '');
+    if (by instanceof Response) return by;
+    if (call === 'GET /app') return Response.json({ id: by.id, slug: by.slug, name: by.name, owner: { login: by.owner }, permissions: by.permissions });
+    if (asked !== null) return by.repos.some(repo => repo.toLowerCase() === asked[1]!.toLowerCase()) ? Response.json(shownInstallation(by)) : refusal(404, 'Not Found');
+    if (Number(token![1]) !== shownInstallation(by).id) return refusal(404, 'Not Found');
+    if (by.suspendedAt !== undefined) return refusal(403, 'This installation has been suspended');
+    const named = (body.repositories as string[] | undefined)?.map(one => `${by.owner}/${one}`);
+    if (named?.some(one => !by.repos.some(repo => repo.toLowerCase() === one.toLowerCase()))) return refusal(422, 'There is at least one repository that does not exist or is not accessible to the parent installation.');
+    const wanted = body.permissions as AppRights | undefined;
+    const rank = { read: 1, write: 2, admin: 3 };
+    if (wanted !== undefined && Object.entries(wanted).some(([right, level]) => rank[by.permissions[right] ?? 'read'] < rank[level] || by.permissions[right] === undefined)) return refusal(422, 'The permissions requested are not granted to this installation.');
+    const issued = {
+      token: `ghs_made_up_${by.id}_${by.tokens.length + 1}${made.appTokenTail}`, repos: named ?? [...by.repos], permissions: wanted === undefined ? { ...by.permissions } : { ...wanted, metadata: 'read' as const }, expiresAt: Date.now() + 3_600_000,
+    };
+    by.tokens.push(issued);
+    return Response.json({
+      token: issued.token, expires_at: new Date(issued.expiresAt).toISOString().replace(/\.\d{3}Z$/, 'Z'), permissions: issued.permissions, repository_selection: named === undefined ? 'all' : 'selected',
+      ...(named !== undefined && { repositories: named.map(full => ({ name: full.split('/')[1], full_name: full })) }),
+    }, { status: 201 });
+  }
+  /** Who sends a call: the developer, or an app with a token. Undefined for nobody that GitHub knows. */
+  const senderOf = (request: Request): { person: Person; token?: StandInApp['tokens'][number] } | undefined => {
+    if (signedIn(request)) return { person: developer };
+    const bearer = bearerOf(request);
+    for (const one of apps) {
+      const token = one.tokens.find(other => other.token === bearer && other.expiresAt > Date.now());
+      if (token !== undefined && one.suspendedAt === undefined) return { person: one.account, token };
+    }
+    return undefined;
+  };
+  /** The rights of which one is enough for a call that writes, by what GitHub documents. */
+  const rightsFor = (call: string): string[] =>
+    /^POST \/issues\/\d+\/comments$/.test(call) || /^POST \/issues\/\d+\/labels$/.test(call) ? ['issues', 'pull_requests']
+      : /^(?:POST|PATCH) \/pulls/.test(call) ? ['pull_requests'] : /^PATCH \/issues/.test(call) ? ['issues'] : ['contents'];
   const signedIn = (request: Request) => [`Bearer ${TOKEN}`, `Basic ${Buffer.from(`x-access-token:${TOKEN}`).toString('base64')}`].includes(request.headers.get('authorization') ?? '');
   // As on GitHub, a pull request has an id of its own, another than its issue's, and the labels, assignees and author of its issue.
   const shown = (pull: Pull, sha = '') => ({
@@ -613,7 +750,25 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
 
   async function api(request: Request, path: string, query: URLSearchParams, text: string): Promise<Response> {
     const body = text === '' ? {} : (JSON.parse(text) as Record<string, any>);
-    if (!signedIn(request)) return refusal(401, 'Bad credentials');
+    const forApp = asApp(request, path, body);
+    if (forApp !== undefined) return forApp;
+    const sender = senderOf(request);
+    if (sender === undefined) return refusal(401, 'Bad credentials');
+    if (sender.token !== undefined) {
+      const { token, person: account } = sender;
+      const [, other, rest] = /^\/repos\/([^/]+\/[^/]+)(\/.*)?$/.exec(path) ?? [];
+      if (path === '/user' || path === '/graphql') return refusal(403, 'Resource not accessible by integration');
+      if (other !== undefined) {
+        if (!token.repos.some(repo => repo.toLowerCase() === other.toLowerCase())) return refusal(404, 'Not Found');
+        if (request.method !== 'GET' && !rightsFor(`${request.method} ${rest}`).some(right => token.permissions[right] === 'write')) return refusal(403, 'Resource not accessible by integration');
+        const there = /^\/issues\/(\d+)\/comments$/.exec(rest ?? '');
+        if (other.toLowerCase() !== name.toLowerCase() && request.method === 'POST' && there !== null) {
+          elsewhere.push({ repo: other, number: Number(there[1]), body: String(body.body), user: account });
+          return Response.json({ id: ++id }, { status: 201 });
+        }
+      }
+    }
+    const by = sender.person;
     if (request.method === 'GET' && path === '/user') return Response.json(userOf(developer));
     if (request.method === 'POST' && path === '/graphql') return graphql(body);
     const user = /^\/users\/([^/]+)$/.exec(path);
@@ -648,27 +803,33 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       const at = tick();
       const pull: Pull = {
         number: ++number, id: ++issueId, title: body.title, body: body.body, head: body.head, base: body.base, draft: body.draft, state: 'open', merged: false,
-        labels: [], assignees: [], user: developer, created_at: at, updated_at: at,
+        labels: [], assignees: [], user: by, created_at: at, updated_at: at,
       };
       pulls.push(pull);
       return Response.json(shown(pull), { status: 201 });
     }
     if (comment !== null) {
-      const posted = act.comment(Number(comment[1]), String(body.body), developer.login);
+      const posted = act.comment(Number(comment[1]), String(body.body), by.login);
       return Response.json(shownComment(posted), { status: 201 });
     }
     const replying = /^POST \/pulls\/(\d+)\/comments\/(\d+)\/replies$/.exec(call);
     if (replying !== null) {
       const [n, to] = [Number(replying[1]), Number(replying[2])];
       if (!pulls.some(pull => pull.number === n) || !reviewComments.some(other => other.id === to && other.number === n)) return refusal(404, 'Not Found');
-      return Response.json(shownReviewComment(await replyIn(n, to, String(body.body), developer)), { status: 201 });
+      return Response.json(shownReviewComment(await replyIn(n, to, String(body.body), by)), { status: 201 });
+    }
+    // Only an app labels through the API here, in the tests of what a label of its account does. The factory never does.
+    const labelling = /^POST \/issues\/(\d+)\/labels$/.exec(call);
+    if (labelling !== null && sender.token !== undefined) {
+      for (const label of body.labels as string[]) act.label(Number(labelling[1]), label, by.login);
+      return Response.json(thread(Number(labelling[1])).labels.map(label => ({ name: label })));
     }
     const patching = /^PATCH \/pulls\/(\d+)$/.exec(call);
     if (patching !== null) {
       const pull = pulls.find(other => other.number === Number(patching[1]));
       if (pull === undefined) return refusal(404, 'Not Found');
       // Closing one that is closed already changes nothing, and is answered as any other change.
-      if (body.state === 'closed' && pull.state === 'open') act.close(pull.number, developer.login);
+      if (body.state === 'closed' && pull.state === 'open') act.close(pull.number, by.login);
       return Response.json(shown(pull, await headOf(pull)));
     }
     const closing = /^PATCH \/issues\/(\d+)$/.exec(call);
@@ -676,7 +837,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       const issue = issues.find(other => other.number === Number(closing[1]));
       if (issue === undefined || body.state !== 'closed') throw new Error(`The stand-in for GitHub only closes issues it has, and not ${call}`);
       // Closing one that is closed already is answered as any other change, and can change why it was closed.
-      if (issue.state === 'open') act.close(issue.number, developer.login);
+      if (issue.state === 'open') act.close(issue.number, by.login);
       issue.state_reason = body.state_reason ?? issue.state_reason;
       return Response.json(shownIssue(issue));
     }
@@ -863,7 +1024,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     set oldestFirst(value) {
       oldestFirst = value;
     },
-    files, requests, answered, intercept: undefined, refuseProjects: false, ci,
+    files, requests, answered, intercept: undefined, refuseProjects: false, ci, apps, app, appTokenTail: '', elsewhere,
     stop: async () => {
       await Promise.all([server.stop(true), store.stop(true)]);
     },

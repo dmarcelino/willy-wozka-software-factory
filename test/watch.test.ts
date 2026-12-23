@@ -12,6 +12,8 @@ import { mcpSource } from '../src/control/source.ts';
 import { Dispatcher } from '../src/dispatch/dispatch.ts';
 import { ArchonEngine } from '../src/engine/archon-engine.ts';
 import { GitHub } from '../src/github/api.ts';
+import { Git } from '../src/git.ts';
+import { findApp } from '../src/github/app.ts';
 import { layoutOf } from '../src/layout.ts';
 import { tryLock } from '../src/lock.ts';
 import { watch, type WatchOptions } from '../src/poller/watch.ts';
@@ -21,9 +23,11 @@ import { count, resume } from '../src/state/breaker.ts';
 import { eventsOf } from '../src/state/events.ts';
 import { recordSandbox } from '../src/state/sandboxes.ts';
 import { openStore } from '../src/state/store.ts';
+import { recordThread } from '../src/state/threads.ts';
 import { findTicket, moveTicket, recordTicket } from '../src/state/tickets.ts';
+import { newUpstream } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
-import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
+import { appKeysOf, type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 import { triageAt, until } from './triage-at.ts';
 
 setDefaultTimeout(60_000);
@@ -50,7 +54,7 @@ async function factory(config = `projects:\n  - repo: ${REPO}\n    people: [rui-
   /** The command, as the developer runs it. */
   const wozka = async (...args: string[]) => {
     [lines.out.length, lines.err.length] = [0, 0];
-    const code = await runCli(['watch', ...args], context, [watchCommand({ tokens: async () => TOKEN, address: gitHub.address, sweep: noSweep })]);
+    const code = await runCli(['watch', ...args], context, [watchCommand({ tokens: async () => TOKEN, appKeys: appKeysOf(gitHub), address: gitHub.address, sweep: noSweep })]);
     return { code, out: lines.out.join('\n'), err: lines.err.join('\n') };
   };
   /** The loop itself, with a signal of the test's and tokens per repo. */
@@ -59,7 +63,8 @@ async function factory(config = `projects:\n  - repo: ${REPO}\n    people: [rui-
     const { tokens = async () => TOKEN, address = () => gitHub.address, ...rest } = overrides;
     const code = await watch({
       layout, out: context.out, err: context.err, signal: new AbortController().signal, once: true, openStore: () => openStore(layout),
-      gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: async () => tokens(repo), address: address(repo) }), sweep: noSweep, ...rest,
+      gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: async () => tokens(repo), address: address(repo) }), sweep: noSweep,
+      appFor: (repo, id, signal) => findApp({ repo, id, signal, keys: appKeysOf(gitHub), tokens: async () => tokens(repo), address: address(repo) }), ...rest,
     });
     return { code, out: lines.out.join('\n'), err: lines.err.join('\n') };
   };
@@ -184,6 +189,121 @@ describe('--once and --json', () => {
     const { code, err } = await at.wozka('--json');
     expect(code).toBe(2);
     expect(err).toContain('--json works only with --once');
+  });
+});
+
+describe('the apps are checked at the start', () => {
+  const PROJECTS = `projects:\n  - repo: ${REPO}\n  - repo: ${OTHER}\napps: { acme: { id: 123456 } }\n`;
+  /** Two repos of one owner, both on the stand-in of the first as far as the app is asked. */
+  const both = async (config = PROJECTS) => {
+    const at = await factory(config);
+    const other = await standInGitHub({ repo: OTHER, apps: at.gitHub.apps });
+    open.push(other);
+    return { ...at, other, once: () => at.run({ address: repo => (repo === OTHER ? other.address : at.gitHub.address) }) };
+  };
+  const read = (at: { gitHub: StandInGitHub }) => at.gitHub.requests.some(request => request.endsWith('/repos/acme/webshop/issues/events'));
+
+  test('ready: it says once which app posts where, and asks for no token of the app', async () => {
+    const at = await both();
+    const app = at.gitHub.app({ id: 123456, repos: [REPO, OTHER].map(repo => repo.slice('github.com/'.length)) });
+    // One GitHub, on two stand-ins: the other knows the app's account too.
+    at.other.people.set('acme-wozka[bot]', app.account);
+    const { code, err } = await at.once();
+    expect(code).toBe(0);
+    expect(err.split('\n').filter(line => line.includes('GitHub App'))).toEqual([`The GitHub App acme-wozka (123456) posts the factory's comments in ${REPO}, ${OTHER}.`]);
+    expect(app.tokens).toEqual([]);
+  });
+
+  test('no key: said once with the command that stores one, and the repos are read', async () => {
+    const at = await both();
+    const { code, err } = await at.once();
+    expect(code).toBe(0);
+    const lines = err.split('\n').filter(line => line.includes('GitHub App'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith(`No run starts in ${REPO}, ${OTHER} until its GitHub App can post there. It is read as usual.`);
+    expect(lines[0]).toContain('wozka app-key 123456 <file>');
+    expect(read(at)).toBe(true);
+  });
+
+  test('installed on one repo only: that one is named as ready, and the other with what to do', async () => {
+    const at = await both();
+    at.gitHub.app({ id: 123456 });
+    const { err } = await at.once();
+    expect(err).toContain(`posts the factory's comments in ${REPO}.`);
+    expect(err).toContain(`No run starts in ${OTHER} until`);
+    expect(err).toContain(`is not installed on ${OTHER}`);
+  });
+
+  /** A pass, then `then`, and one more pass. What was said in each. */
+  const twoPasses = async (at: Awaited<ReturnType<typeof factory>>, then: () => void | Promise<void>, more: Partial<WatchOptions> = {}) => {
+    const stop = new AbortController();
+    const said: string[][] = [];
+    const { code } = await at.run({
+      once: false, signal: stop.signal, ...more,
+      sleep: async () => {
+        said.push(at.lines.err.splice(0));
+        if (said.length === 2) stop.abort();
+        else await then();
+      },
+    });
+    expect(code).toBe(0);
+    return said.map(lines => lines.filter(line => line.includes('GitHub App')));
+  };
+  /** The accounts that the rules take for an app's at the end of each pass. */
+  const seen = () => {
+    const accounts: number[][] = [];
+    const dispatch: WatchOptions['dispatch'] = () => ({ pass: async who => void accounts.push([...(who!.get(REPO)!.apps ?? [])]), stop: async () => {} });
+    return { accounts, dispatch };
+  };
+
+  test('escape: an app that could not be looked up at the start is looked up again, before the next pass reads; control: one that was is not asked for again', async () => {
+    const at = await factory(`projects:\n  - repo: ${REPO}\napps: { acme: { id: 123456 } }\n`);
+    const app = at.gitHub.app({ id: 123456 });
+    at.gitHub.intercept = request => (request.url.endsWith('/installation') ? Response.json({ message: 'Try later' }, { status: 502 }) : undefined);
+    const { accounts, dispatch } = seen();
+    const said = await twoPasses(at, () => void (at.gitHub.intercept = undefined), { dispatch });
+    expect(said[0]).toEqual([expect.stringContaining(`No run starts in ${REPO} until`)]);
+    expect(said[1]).toEqual([`The GitHub App acme-wozka (123456) posts the factory's comments in ${REPO}.`]);
+    expect(accounts).toEqual([[], [app.account.id]]);
+    at.gitHub.requests.length = 0;
+    expect((await twoPasses(at, () => {}))[1]).toEqual([]);
+    expect(at.gitHub.requests.filter(request => request.endsWith('/installation'))).toHaveLength(1);
+  });
+
+  test('one that is added while it runs counts from the next pass, and one that stays unusable is said once', async () => {
+    const at = await factory(`projects:\n  - repo: ${REPO}\n`);
+    const app = at.gitHub.app({ id: 123456 });
+    const { accounts, dispatch } = seen();
+    const added = `projects:\n  - repo: ${REPO}\napps: { acme: { id: 123456 } }\n`;
+    const said = await twoPasses(at, () => writeFileSync(at.layout.config, added, { mode: 0o600 }), { dispatch });
+    expect(said).toEqual([[], [`The GitHub App acme-wozka (123456) posts the factory's comments in ${REPO}.`]]);
+    expect(accounts).toEqual([[], [app.account.id]]);
+    app.suspendedAt = '2026-01-05T08:00:00Z';
+    expect((await twoPasses(at, () => {})).map(lines => lines.length)).toEqual([1, 0]);
+  });
+
+  test('no app: nothing is said or asked', async () => {
+    const at = await both(PROJECTS.replace(/apps.*\n/, ''));
+    at.gitHub.app({ id: 123456 });
+    expect((await at.once()).err).not.toContain('GitHub App');
+    expect(at.gitHub.requests.filter(request => request.endsWith('/installation'))).toEqual([]);
+  });
+
+  test('the command itself knows the account: a review of the app\'s with write access is no event', async () => {
+    const at = await factory(`projects:\n  - repo: ${REPO}\napps: { acme: { id: 123456 } }\n`);
+    at.gitHub.app({ id: 123456 }).account.permission = 'write';
+    const issue = await triggered(at);
+    await at.wozka('--once');
+    const store = at.store();
+    const main = join((await newUpstream()).dir, '.git');
+    await new Git(main, { protocol: 'file' }).text(['push', '--quiet', at.gitHub.dir, 'main']);
+    const pull = at.gitHub.act.pull({ head: 'main', draft: true });
+    recordThread(store, { tracker: REPO, key: String(pull.number) }, { tracker: REPO, key: String(issue.number) }, 'pull-request', pull.created_at);
+    store.close();
+    await at.gitHub.act.review(pull.number, 'acme-wozka[bot]', 'CHANGES_REQUESTED');
+    expect((await at.wozka('--once')).out).toBe('');
+    await at.gitHub.act.review(pull.number, 'bob', 'CHANGES_REQUESTED');
+    expect((await at.wozka('--once')).out).toContain('review by bob');
   });
 });
 
@@ -486,7 +606,7 @@ describe('runs in wozka watch', () => {
       [lines.out.length, lines.err.length] = [0, 0];
       const code = await watch({
         layout: at.layout, out: line => lines.out.push(line), err: line => lines.err.push(line), signal: stopping.signal, once, openStore: () => openStore(at.layout),
-        gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: async () => TOKEN, address: at.gitHub.address }), sweep: async () => ({ done: [], failed: [] }),
+        gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: async () => TOKEN, address: at.gitHub.address }), appFor: async () => { throw new Error('This test has no app'); }, sweep: async () => ({ done: [], failed: [] }),
         dispatch: store => {
           made++;
           return new Dispatcher({ ...at.options, engine, store, out: line => lines.out.push(line), err: line => lines.err.push(line), stopRuns, cleanUp });

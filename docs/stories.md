@@ -54,19 +54,29 @@ The factory deletes the spec branch at the end of the ticket, and when it starts
 
 > For #12. This pull request holds only the spec. To start the build, add the label `approved` or comment `approved`. To ask for changes, comment here. The factory closes it without a merge once the code pull request is open.
 
+With [a GitHub App of your own](github-app.md#spec-pull-requests) and `spec_pull_requests: true`, the app opens this pull request, and the footer names one more way to approve:
+
+> To start the build, approve this pull request in a review, add the label `approved` or comment `approved`. The text of an approving review is not read. To ask for changes, comment here or request changes.
+
+The code pull request is opened under your account in both cases (`test/host-steps-app.test.ts`, "who opens the spec pull request").
+
 "For" is no closing word: merging the spec pull request closes no issue. The label is `labels.approved` of the machine configuration. The step records the pull request and the workflow its approval starts, and moves the ticket from `spec` to `spec-approval`, in one transaction. A repeated step finds the one it opened. The code pull request links the spec pull request below `Closes #12` (`test/host-steps-pull-request.test.ts`, "the spec pull request").
 
 ## How to approve
 
-Add the label `approved` to the spec pull request, or comment `approved` on it. An approval starts the build only when:
+Add the label `approved` to the spec pull request, comment `approved` on it, or approve it in a review. GitHub offers the review only to somebody other than the one who opened the pull request: to you when [the app opens it](github-app.md#spec-pull-requests), and otherwise to the other people on the project's list. An approval starts the build only when:
 
-- it comes from someone who can start work ([poller.md](poller.md#who-can-start-work)). A label or comment of anyone else is not an approval;
+- it comes from someone who can start work ([poller.md](poller.md#who-can-start-work)). A label, comment or review of anyone else is not an approval;
 - it is on the ticket's spec pull request;
-- GitHub's head of the spec pull request, when the poller read the approval, is the commit the factory pushed last, or the commit of a person's that it took last ([Pushing to the spec branch](#pushing-to-the-spec-branch)). Any other commit on the spec branch makes it another version;
+- GitHub's head of the spec pull request, when the poller read the approval, is the commit the factory pushed last, or the commit of a person's that it took last ([Pushing to the spec branch](#pushing-to-the-spec-branch)). Any other commit on the spec branch makes it another version. For a review it is the commit that GitHub names as the one reviewed;
 - GitHub's time of the approval is later than GitHub's time that the factory asked for right after that push, or, for a commit it took, when it first read that commit. The poller learns the head only when it reads the approval, which can be after a revision was pushed: an approval made before the push is for the version before, even when the head is the new commit by then. An approval in the same second as the push counts as before it, so approve again if you are told so;
 - the ticket's branch in the factory's clone is still at that commit. A revision that committed and whose push failed leaves it ahead: then nothing starts, the approval is done, and `wozka watch` says why. A comment starts the revision again.
 
-An approving review of a colleague is a review, not an approval: it is answered by a revision, like a comment. Taking an approving review as an approval is left for later.
+**An approving review** of someone who can start work is an approval of the commit they reviewed. Of a colleague who cannot, it is a review: it is answered by a revision, like a comment. So is a review that requests changes or only comments, whoever wrote it.
+
+**The build does not read the text of an approving review**, nor the comments on lines that come with it. When it has a text, `wozka watch` says so, without the text. To have something changed first, comment or request changes. The tests: `test/spec-approval-review.test.ts`, "an approving review, when the app opened the spec pull request".
+
+**Where a repo requires a review before a merge**, your approval on a spec pull request that the app opened counts for GitHub as that of a second person. The factory closes that pull request without a merge, but does not keep a person from merging it: [github-app.md](github-app.md#spec-pull-requests).
 
 When approvals and comments wait together, the newest, by GitHub's time, decides. An approval after a comment starts the build, and the comment is done; a comment after an approval starts a revision, and the approval is done (`test/spec-approval.test.ts`).
 

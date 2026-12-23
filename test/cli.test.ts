@@ -165,7 +165,7 @@ describe('the real commands', () => {
     const { code, out } = await wozka([form]);
     expect(code).toBe(0);
     const listed = [...out.matchAll(/^  (\S+) {3,}\S/gm)].map(match => match[1]);
-    expect(listed).toEqual(['version', 'install', 'update', 'shell', 'start', 'spec', 'approve', 'approvals', 'revoke', 'config', 'watch', 'status', 'requests', 'mcp', 'resume', 'help']);
+    expect(listed).toEqual(['version', 'install', 'update', 'shell', 'start', 'spec', 'approve', 'approvals', 'revoke', 'config', 'app-key', 'watch', 'status', 'requests', 'mcp', 'resume', 'help']);
   });
 
   test.each([...COMMANDS.map(({ name }) => name), 'help'])('%s explains itself in the same way in both forms', async name => {
@@ -311,10 +311,10 @@ describe('wozka resume', () => {
     expect(at.pause()?.reason).toBe('comments');
   });
 
-  test('wozka help resume shows what the README says of it', async () => {
-    const { out } = await wozka(['help', 'resume']);
+  test.each(['resume', 'app-key', 'config'])('wozka help %s shows what the README says of it', async command => {
+    const { out } = await wozka(['help', command]);
     const readme = readFileSync(join(import.meta.dir, '..', 'README.md'), 'utf8');
-    expect(/### `wozka resume`\n[^#]*?```\n([\s\S]*?)\n```/.exec(readme)?.[1]).toBe(out);
+    expect(new RegExp(`### \`wozka ${command}\`\\n[^]*?\`\`\`\\n([^]*?)\\n\`\`\``).exec(readme)?.[1]).toBe(out);
   });
 
   test('its help names the ticket and what happens to the events', async () => {

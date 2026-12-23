@@ -148,6 +148,14 @@ WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_CI_RIGHTS=read
 
 Without `WOZKA_TEST_GITHUB_CI_LOG` that test is reported as skipped. A commit pushed to the default branch after the run moves its head away from the failed job: start the workflow again.
 
+For [your app](github-app.md), make a GitHub App for these tests alone, install it on that repo only, and store its key with `wozka app-key`. The tests post a comment and a reply as the app, open a draft pull request with it and approve that as you, and have the app add a label. They take the App ID:
+
+```bash
+WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_APP=123456 bun run test:github
+```
+
+Without `WOZKA_TEST_GITHUB_APP` those tests are reported as skipped. **Nobody has run them yet:** what the factory and the stand-in take for granted about GitHub Apps comes from GitHub's documentation.
+
 `github/contract.test.ts` runs the same tests as `test/github-api.test.ts` does with the stand-in. A test that fails with GitHub alone means that the stand-in is wrong, and perhaps the factory too.
 
 ## The Jira suite

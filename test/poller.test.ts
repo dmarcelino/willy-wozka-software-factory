@@ -402,6 +402,52 @@ describe('the approval rule', () => {
   });
 });
 
+describe('the app\'s account decides nothing', () => {
+  const APP = 'acme-wozka[bot]';
+  /** A ticket with its pull request. The store never heard of anything the app posted, as after it was lost. */
+  const withApp = async () => {
+    const at = await place();
+    const app = at.gitHub.app();
+    app.account.permission = 'write';
+    at.reader.who = { ...at.reader.who, apps: new Set([app.account.id]) };
+    const { ref } = await at.ticket();
+    return { ...at, ref, pull: await at.pullOf(ref) };
+  };
+
+  test('escape: the approval label by the app; control: by the developer it is an approval', async () => {
+    const at = await withApp();
+    at.gitHub.act.label(at.pull.number, 'approved', APP);
+    expect(await at.kinds()).toEqual([]);
+    expect(at.said).toContain(`${REPO} #${at.pull.number}: ignored the approval label was added by ${APP}, who cannot start work`);
+    at.gitHub.act.unlabel(at.pull.number, 'approved', 'ana');
+    at.gitHub.act.label(at.pull.number, 'approved', 'ana');
+    expect(await at.kinds()).toEqual([`approval #${at.pull.number} by ana`]);
+  });
+
+  test('escape: a comment of the app\'s that the store does not know, as after it was lost; control: the same by the developer', async () => {
+    const at = await withApp();
+    at.gitHub.act.comment(Number(at.ref.key), 'Which colour?', APP);
+    at.gitHub.act.comment(at.pull.number, 'approved', APP);
+    expect(await at.kinds()).toEqual([]);
+    expect(readRecord(at, at.ref)!.heldBack).toEqual([]);
+    at.gitHub.act.comment(Number(at.ref.key), 'Which colour?', 'ana');
+    expect(await at.kinds()).toEqual([`comment #${at.ref.key} by ana`]);
+    // In the record it is marked as not a person's, so it vouches for nothing.
+    expect(readRecord(at, at.ref)!.comments.map(({ by, from }) => [by?.login, from])).toEqual([[APP, 'bot'], ['ana', 'person'], [APP, 'bot']]);
+  });
+
+  test('escape: a review of the app\'s that the store does not know, with write access, and one of a reply; control: a colleague\'s with write access', async () => {
+    const at = await withApp();
+    for (const state of ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED'] as const) await at.gitHub.act.review(at.pull.number, APP, state);
+    at.gitHub.requests.length = 0;
+    expect(await at.kinds()).toEqual([]);
+    // GitHub is not even asked.
+    expect(at.gitHub.requests.filter(request => request.includes('/collaborators/'))).toEqual([]);
+    await at.gitHub.act.review(at.pull.number, 'bob', 'APPROVED');
+    expect(await at.kinds()).toEqual([`review #${at.pull.number} by bob`]);
+  });
+});
+
 describe('reviews', () => {
   test('escape: a review by someone with read access, and the control by a colleague with write access', async () => {
     const at = await place();

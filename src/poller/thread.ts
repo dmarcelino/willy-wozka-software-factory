@@ -11,7 +11,7 @@ import type { Store } from '../state/store.ts';
 import { threadsOf } from '../state/threads.ts';
 import { type Ref, ticketId } from '../state/tickets.ts';
 import { commentOf, type IssueEventItem, issueEventOf, issueOf, reviewCommentOf, reviewOf } from './items.ts';
-import { canStart, mayBeOwn, ownCommentId, ownReviewCommentId, ownReviewId, type Who } from './rules.ts';
+import { approvalReviewKey, canStart, isApp, mayBeOwn, ownCommentId, ownReviewCommentId, ownReviewId, type Who } from './rules.ts';
 
 // The thread of a ticket as someone who can start work vouched for it: docs/poller.md. A file per ticket in the
 // factory's folder, outside every worktree and sandbox. Agents are to read this, and not GitHub (piece 14).
@@ -368,12 +368,12 @@ export async function commentsOf({ gitHub, store, repo, who, checkStop = () => {
     for (const comment of listed.items.map(item => commentOf(item, number))) {
       const by = comment.author;
       const shown = { repo, thread: number, id: comment.id, by: person(by), createdAt: comment.createdAt, updatedAt: comment.updatedAt, text: comment.body };
-      const own = isOwnComment(store, place, { id: ownCommentId(comment.id), fingerprint: commentFingerprint(comment.body) });
+      const own = isOwnComment(store, place, { id: ownCommentId(comment.id), fingerprint: commentFingerprint(comment.body), author: comment.author?.id });
       // As the poller decided: a comment it made an event of is the developer's, whatever was announced later.
       const decided = isKnownEvent(store, repo, ownCommentId(comment.id)) || isKnownEvent(store, repo, `approval-${ownCommentId(comment.id)}`);
       // Read again for each comment: recognising one uses up its announcement.
       const unsure = !decided && mayBeOwn(comment, who, openAnnouncements(store, place));
-      const from = own ? 'factory' : by?.bot ? 'bot' : unsure ? 'unsure' : 'person';
+      const from = own ? 'factory' : by?.bot || isApp(who, by) ? 'bot' : unsure ? 'unsure' : 'person';
       if (from !== 'person') {
         comments.push({ ...shown, from });
         continue;
@@ -418,9 +418,9 @@ export async function reviewsOf(options: RecordOptions, ticket: Ref, heldBack: H
       if (review.submittedAt === undefined || review.state === 'PENDING') continue;
       const by = review.author;
       const own = store.transaction(db => isOwnIn(db, repo, ownReviewId(review.id)));
-      const decided = isKnownEvent(store, repo, ownReviewId(review.id));
+      const decided = isKnownEvent(store, repo, ownReviewId(review.id)) || isKnownEvent(store, repo, approvalReviewKey(review.id));
       const unsure = !own && !decided && mayBeOwn({ author: by, createdAt: review.submittedAt }, who, openAnnouncements(store, place));
-      const from = own ? 'factory' : by?.bot ? 'bot' : unsure ? 'unsure' : 'person';
+      const from = own ? 'factory' : by?.bot || isApp(who, by) ? 'bot' : unsure ? 'unsure' : 'person';
       if (from === 'person' && !decided && !canStart(who, by)) {
         marks.set(review.id, 'held');
         heldBack.push({ what: 'review', repo, thread: number, id: review.id, by: person(by), at: review.submittedAt });

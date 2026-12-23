@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { Author } from '../git.ts';
+import { appKeyCommand } from '../github/app-key.ts';
 import { jiraTokenCommand } from '../jira/token.ts';
 import { ACCOUNT_ID, PROJECT_KEY, SITE } from '../jira/types.ts';
 import type { Ref } from '../state/tickets.ts';
@@ -130,6 +131,15 @@ export interface MachineConfig {
   parallel: number;
   /** Whose name the commits of runs get. Without one, no step commits. */
   author: Author | undefined;
+  /** The GitHub App that posts for the factory in the repos of an owner, by the owner in lower case. Its key is in the keychain only. */
+  apps: Record<string, AppSettings>;
+}
+
+export interface AppSettings {
+  /** The App ID, as GitHub shows it on the page of the app. */
+  id: number;
+  /** Whether it also opens the spec pull requests, so that the developer can approve them in a review. */
+  specPullRequests: boolean;
 }
 
 /** What a run reads from the file at its start. */
@@ -207,6 +217,17 @@ export function readRunSettings(path: string): RunSettings {
   return { limits, parallel, author };
 }
 
+/** The app that posts in a repo, by the repo's owner. Undefined when it is the developer. */
+export function appAt({ apps }: Pick<MachineConfig, 'apps'>, repo: string): AppSettings | undefined {
+  const owner = checkedRepo(repo).split('/')[1]!.toLowerCase();
+  return Object.hasOwn(apps, owner) ? apps[owner] : undefined;
+}
+
+/** The same from the file, read again at each call so that a change counts from the next comment. Without a file, none. */
+export function readApp(path: string, repo: string): AppSettings | undefined {
+  return existsSync(path) ? appAt(readMachineConfig(path), repo) : undefined;
+}
+
 /** The entry that a repo, also as a submodule, or a Jira project belongs to. GitHub sees no difference of case in a repo, and nobody in a site. */
 export function projectAt({ projects }: Pick<MachineConfig, 'projects'>, place: Place): Project | undefined {
   if (typeof place === 'string') return projects.find(project => reposIn(project).some(repo => sameName(repo, place)));
@@ -245,7 +266,7 @@ const copyOf = ({ runs, comments }: Limits): Limits => ({ runs: { ...runs }, com
 export function checkConfig(content: unknown, path = 'The machine configuration'): MachineConfig {
   const wrong = (where: string, what: string) => new ConfigError(`${path}: ${where} ${what}`);
   const top = objectAt(content, 'The file', wrong);
-  onlyKeys(top, ['projects', 'jira', 'trigger', 'labels', 'interval', 'limits', 'parallel', 'author'], 'The file', wrong);
+  onlyKeys(top, ['projects', 'jira', 'trigger', 'labels', 'interval', 'limits', 'parallel', 'author', 'apps'], 'The file', wrong);
 
   const trigger = top.trigger === undefined ? {} : objectAt(top.trigger, '`trigger`', wrong);
   onlyKeys(trigger, ['label', 'mode'], '`trigger`', wrong);
@@ -274,6 +295,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
   const author = authorAt(top.author, wrong);
 
   const jira = jiraAt(top.jira, wrong);
+  const apps = appsAt(top.apps, wrong);
 
   if (!Array.isArray(top.projects) || top.projects.length === 0) throw wrong('`projects`', 'has to be a list with at least one project');
   const projects: Project[] = [];
@@ -305,7 +327,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
       triage: triageAt(project.triage, where, { repos, tracker }, wrong),
     });
   });
-  return { projects, jira, trigger: { label, mode }, labels: { approved }, interval, limits, parallel, author };
+  return { projects, jira, trigger: { label, mode }, labels: { approved }, interval, limits, parallel, author, apps };
 }
 
 type Wrong = (where: string, what: string) => ConfigError;
@@ -332,6 +354,33 @@ function jiraAt(value: unknown, wrong: Wrong): MachineConfig['jira'] {
     jira[site] = { email: account.email };
   }
   return jira;
+}
+
+/** What a private key, or a token of GitHub's, looks like. */
+const SECRET = /PRIVATE KEY|\bgh[a-z]_|github_pat_/;
+
+/** `apps`: the GitHub App of each owner. No value is shown, because somebody could have put the key there. */
+function appsAt(value: unknown, wrong: Wrong): MachineConfig['apps'] {
+  const apps: MachineConfig['apps'] = {};
+  if (value === undefined) return apps;
+  const never = (where: string, id?: unknown) => wrong(where, `holds a private key or a token, or a key for one. Neither is ever in this file: remove it here, and store the app's private key in the keychain with: ${typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? appKeyCommand(id) : 'wozka app-key <id> <file>'}`);
+  if (typeof value === 'string' && SECRET.test(value)) throw never('`apps`');
+  for (const [name, entry] of Object.entries(objectAt(value, '`apps`', wrong))) {
+    if (SECRET.test(name)) throw never('`apps`');
+    if (!LOGIN.test(name)) throw wrong('`apps`', `holds ${shown(name)}, and an owner is expected: the login of an account or organization on GitHub, such as \`acme\`, without a repo`);
+    const owner = name.toLowerCase();
+    const where = `\`apps.${name}\``;
+    if (Object.hasOwn(apps, owner)) throw wrong(where, 'is there twice. GitHub sees no difference of case in a login');
+    if (typeof entry === 'string' && SECRET.test(entry)) throw never(where);
+    const app = objectAt(entry, where, wrong);
+    if (Object.entries(app).some(([key, held]) => /key|token|secret|pem/i.test(key) || (typeof held === 'string' && SECRET.test(held)))) throw never(where, app.id);
+    onlyKeys(app, ['id', 'spec_pull_requests'], where, wrong);
+    if (typeof app.id !== 'number' || !Number.isSafeInteger(app.id) || app.id < 1) throw wrong(`\`apps.${name}.id\``, 'has to be the App ID, a whole number of at least 1, as GitHub shows it on the page of the app');
+    const { spec_pull_requests: specs = false } = app;
+    if (typeof specs !== 'boolean') throw wrong(`\`apps.${name}.spec_pull_requests\``, 'has to be `true` or `false`');
+    apps[owner] = { id: app.id, specPullRequests: specs };
+  }
+  return apps;
 }
 
 /** The token goes to the site this names, so nothing but Jira Cloud's own form is taken. */

@@ -26,7 +26,7 @@ const STEPS: Record<string, { text: boolean; options: readonly string[] }> = {
 };
 
 /** Only tests take a repo from elsewhere than GitHub. */
-export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tokens' | 'address'> = {}): Command => command({
+export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tokens' | 'appKeys' | 'address'> = {}): Command => command({
   name: NAME,
   summary: 'Commit, update with the base branch, push, open the pull request or the spec pull request, comment, reply to review comments, move the status, post the verdict on a pull request, check whether OpenSpec is set up or close the spec pull request, for the ticket whose folder this is started in',
   details: `The steps are ${Object.keys(STEPS).join(', ')}. Each prints its result as JSON, except openspec-check, which prints set-up or missing, and fails with exit code 1 when it was refused. Workflows call it: docs/sandboxes.md.`,

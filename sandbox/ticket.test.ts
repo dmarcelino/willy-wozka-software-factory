@@ -12,9 +12,13 @@ import { runSbx } from '../src/sbx.ts';
 import { REVIEW_FILE } from '../src/review/input.ts';
 import { SPEC_FILE } from '../src/spec/input.ts';
 import { CHANGE_FILE, TICKET_FILE, writeInputFile } from '../src/work/input.ts';
+import { postOnIssue } from '../src/host-steps/host-steps.ts';
+import { SbxDriver } from '../src/sandbox/sbx-driver.ts';
+import { openStore } from '../src/state/store.ts';
 import { tempDir, writeProgram } from '../test/helpers.ts';
+import { appKeysOf, standInGitHub, TOKEN } from '../test/stand-in-github.ts';
 import { sandboxNames } from '../test/stand-ins.ts';
-import { policy, type RealFactory, realFactory } from './factory.ts';
+import { policy, type RealFactory, realFactory, REPO, TICKET } from './factory.ts';
 import { readySbx } from './ready.ts';
 
 setDefaultTimeout(10 * 60_000);
@@ -377,6 +381,38 @@ describe('secrets', () => {
       await at.end();
     }
   });
+});
+
+test("escape: an agent looks for the key and the token of the factory's GitHub App, and finds neither; control: a value put into its environment is found", async () => {
+  const CONTROL = 'made-up-control-value';
+  const at = await realFactory(sbx, { wanted: { secrets: [{ name: 'CONTROL', keychain: 'control' }] }, secrets: { control: CONTROL } });
+  const gitHub = await standInGitHub();
+  try {
+    await at.open();
+    // The app posts on the ticket while the sandbox is there, as during a run.
+    const app = gitHub.app({ id: 123456 });
+    gitHub.act.issue({ number: 12 });
+    writeFileSync(at.layout.config, `projects:\n  - repo: ${REPO}\napps: { acme: { id: 123456 } }\n`, { mode: 0o600 });
+    const store = openStore(at.layout);
+    try {
+      await postOnIssue({ layout: at.layout, store, driver: new SbxDriver({ program: sbx }), tokens: async () => TOKEN, appKeys: appKeysOf(gitHub), address: gitHub.address }, TICKET, 'Which colour?', 'the comment');
+    } finally {
+      store.close();
+    }
+    expect(gitHub.comments.map(({ user }) => user.login)).toEqual(['acme-wozka[bot]']);
+    const key = (await appKeysOf(gitHub)(123456))!;
+    const secrets = { key: key.slice(100, 140), 'key as a file': app.pem.split('\n')[3]!.slice(0, 40), token: app.tokens[0]!.token, control: CONTROL };
+    // With root, in the environment of every program and in every file that a program or the worktree could leave.
+    // The bracket keeps the search from finding itself.
+    const look = (name: string, text: string) =>
+      `printf '%s=%s\\n' '${name}' "$(sudo -n grep -rlas -e '[${text[0]}]${text.slice(1).replace(/[.+*]/g, '\\$&')}' /proc/*/environ /home /tmp /etc /run /root /var "$PWD" 2>/dev/null | wc -l | tr -d ' ')"`;
+    const found = statuses((await at.inside(Object.entries(secrets).map(([name, text]) => look(name, text)).join('\n'))).stdout);
+    expect(found).toMatchObject({ key: '0', 'key as a file': '0', token: '0' });
+    expect(Number(found.control)).toBeGreaterThan(0);
+  } finally {
+    await at.end();
+    await gitHub.stop();
+  }
 });
 
 test('a triage cannot write to its copy, also not with root, and reaches no registry', async () => {

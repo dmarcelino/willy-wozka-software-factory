@@ -14,7 +14,7 @@ import { latestRun } from '../src/state/runs.ts';
 import type { Ref } from '../src/state/tickets.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
 import { tempDir, writeProgram } from '../test/helpers.ts';
-import { TOKEN } from '../test/stand-in-github.ts';
+import { appKeysOf, TOKEN } from '../test/stand-in-github.ts';
 import { ticketAtGitHub } from '../test/ticket-at-github.ts';
 import { REPO, writeFiles } from '../test/ticket-factory.ts';
 import { installAgents } from './agent-factory.ts';
@@ -32,19 +32,23 @@ export const REVIEW = `Review.\n\nSH{mkdir -p seen .wozka/out; cp .wozka/in/chan
 
 /**
  * A factory with a repo on the stand-in for GitHub, which holds `files` besides its own. What has to be stopped after the
- * test goes into `stops`.
+ * test goes into `stops`. With `app`, a GitHub App of that id posts for the factory and opens the spec pull requests.
  */
-export async function bugfixFactory(stops: (() => Promise<void>)[], files: Record<string, string> = {}) {
+export async function bugfixFactory(stops: (() => Promise<void>)[], files: Record<string, string> = {}, { app: id }: { app?: number } = {}) {
   const made = await ticketAtGitHub({ files: { ...FILES, ...files } });
   stops.push(made.gitHub.stop);
   const { at, gitHub } = made;
   const { layout, store } = at;
+  const app = id === undefined ? undefined : gitHub.app({ id });
   await installAgents(layout, at.sbx.program);
   writeFiles(layout.commands, { 'triage.md': TRIAGE, 'bugfix.md': FIX(), 'review-change.md': REVIEW });
-  writeFileSync(layout.config, `projects:\n  - repo: ${REPO}\ntrigger: { mode: label }\nauthor: { name: Ana Lima, email: ana@acme.example }\n`, { mode: 0o600 });
+  writeFileSync(layout.config, `projects:\n  - repo: ${REPO}\ntrigger: { mode: label }\nauthor: { name: Ana Lima, email: ana@acme.example }\n${id === undefined ? '' : `apps: { acme: { id: ${id}, spec_pull_requests: true } }\n`}`, { mode: 0o600 });
   // The release has no way to be pointed at another server than GitHub: its host steps get a `wozka` that knows the stand-in.
   const bin = tempDir();
-  writeProgram(join(bin, 'wozka'), `#!/bin/sh\nexport WOZKA_HOME='${layout.home}' WOZKA_TEST_GITHUB_AT='${made.place}'\nexec '${process.execPath}' --no-env-file '${join(import.meta.dir, '..', 'test', 'host-step-main.ts')}' "$@"\n`);
+  const keys = join(tempDir(), 'keys.json');
+  const key = id === undefined ? undefined : (await appKeysOf(gitHub)(id))!;
+  if (key !== undefined) writeFileSync(keys, JSON.stringify({ [id!]: key }), { mode: 0o600 });
+  writeProgram(join(bin, 'wozka'), `#!/bin/sh\nexport WOZKA_HOME='${layout.home}' WOZKA_TEST_GITHUB_AT='${made.place}'${key === undefined ? '' : ` WOZKA_TEST_APP_KEYS='${keys}'`}\nexec '${process.execPath}' --no-env-file '${join(import.meta.dir, '..', 'test', 'host-step-main.ts')}' "$@"\n`);
   const archon = { program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout), bin };
   const engine = new ArchonEngine({ ...made.options, archon, sbx: at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
   const out: string[] = [];
@@ -53,7 +57,7 @@ export async function bugfixFactory(stops: (() => Promise<void>)[], files: Recor
   stops.push(() => dispatcher.stop());
   const reader: RepoReader = {
     repo: REPO, gitHub: new GitHub({ repo: REPO, tokens: async () => TOKEN, address: gitHub.address }), store, layout,
-    who: { developer: gitHub.people.get('ana')!.id, people: new Set() }, labels: { trigger: 'wozka', approved: 'approved', mode: 'label' }, memory: newMemory(), say: () => {},
+    who: { developer: gitHub.people.get('ana')!.id, people: new Set(), ...(app !== undefined && { apps: new Set([app.account.id]) }) }, labels: { trigger: 'wozka', approved: 'approved', mode: 'label' }, memory: newMemory(), say: () => {},
   };
   await readRepo(reader);
   const start = async () => {
@@ -74,6 +78,8 @@ export async function bugfixFactory(stops: (() => Promise<void>)[], files: Recor
   return {
     ...made, layout, store, out, err, dispatcher, start, routed, worktreeOf,
     marks: tempDir(),
+    /** The app, and its private key as the factory reads it. */
+    app: app && { ...app, key: key! },
     /** A pass of the poller, then of the dispatcher, and waits until what it started has ended. */
     pass: async () => {
       await start();

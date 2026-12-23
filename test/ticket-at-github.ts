@@ -5,7 +5,7 @@ import { Git } from '../src/git.ts';
 import type { HostStepOptions } from '../src/host-steps/host-steps.ts';
 import { openTicket, type TicketWish } from '../src/sandbox/ticket-sandbox.ts';
 import type { Ref } from '../src/state/tickets.ts';
-import { standInGitHub, TOKEN } from './stand-in-github.ts';
+import { appKeysOf, standInGitHub, TOKEN } from './stand-in-github.ts';
 import { REPO, TICKET, ticketFactory, writeFiles } from './ticket-factory.ts';
 
 /** `branches` are made on GitHub from the first commit too, before the worktree is opened, as for a pull request's branch. */
@@ -17,7 +17,7 @@ export async function ticketAtGitHub({ files = { 'README.md': 'example\n', 'src/
   for (const branch of branches) await publish(branch);
   const values = { ...secrets };
   const options: HostStepOptions = {
-    ...at.options, tokens: async () => TOKEN, address: gitHub.address,
+    ...at.options, tokens: async () => TOKEN, appKeys: appKeysOf(gitHub), address: gitHub.address,
     remote: () => ({ url: gitHub.url, lfsUrl: gitHub.lfsUrl, protocol: 'http' }),
     keychain: async name => {
       if (values[name] === undefined) throw new Error(`The keychain has no secret ${name}`);

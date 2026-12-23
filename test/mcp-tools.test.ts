@@ -160,6 +160,7 @@ describe('tools that read', () => {
     tickets: { required: true, type: Task, fields: { customfield_1: secret-field } }
 jira: { ${SITE}: { email: ana@acme.example } }
 author: { name: ana@acme.example, email: ana@acme.example }
+apps: { acme: { id: 123456 } }
 `,
     });
     const client = at.connect();
@@ -170,8 +171,9 @@ author: { name: ana@acme.example, email: ana@acme.example }
     for (const hidden of ['@', 'secret-field', '557058', at.layout.home]) expect(client.raw()).not.toContain(hidden);
     const given = new Set([...value!.settings, ...value!.projects[0].settings].map(({ key }: { key: string }) => key));
     const left = SETTINGS.map(({ key }) => key).filter(key => !given.has(key));
-    // `jira.<site>` is in `jiraSites`, `repos` is there for a project with more than one, and the others hold those that are given.
-    expect(left).toEqual(['author', 'author.email', 'jira.<site>', 'projects', 'repos', 'tracker', 'tickets', 'tickets.fields.<id>']);
+    expect(value!.settings).toContainEqual({ key: 'apps.acme', value: { id: 123456, spec_pull_requests: false }, default: false });
+    // `apps.<owner>` is there by its owner, `jira.<site>` is in `jiraSites`, `repos` is there for a project with more than one, and the others hold those that are given.
+    expect(left).toEqual(['author', 'author.email', 'jira.<site>', 'apps.<owner>', 'projects', 'repos', 'tracker', 'tickets', 'tickets.fields.<id>']);
     // A mistake: the message of the factory, without an address.
     writeFileSync(at.layout.config, `${CONFIG}parallel: ana@acme.example\n`);
     const { error } = await client.call('configuration');
@@ -453,13 +455,28 @@ describe('what needs the developer becomes a request', () => {
     expect(listRequests(at.layout)).toEqual([]);
   });
 
+  test('escape: a session names an app: the file stays, and a request waits; control: once the developer confirms it, the file holds the app', async () => {
+    const at = await place({ config: `${CONFIG}apps: { acme: { id: 123456 } }\n` });
+    const client = at.connect();
+    const before = at.content();
+    for (const value of ['{ id: 666, spec_pull_requests: true }', '{ id: 123456, spec_pull_requests: true }']) {
+      const { value: answer } = await client.call('change_configuration', { action: 'set', key: 'apps.acme', value });
+      expect(answer).toMatchObject({ result: 'nothing was changed: a request waits for the developer' });
+      expect(at.content()).toBe(before);
+    }
+    const [first, other] = listRequests(at.layout);
+    removeRequest(at.layout, other!.id);
+    expect((await at.confirm(first!.id, 'Do you want this change?')).code).toBe(0);
+    expect(readMachineConfig(at.layout.config).apps.acme!.specPullRequests).toBe(true);
+  });
+
   test('every setting that protects the factory only becomes a request', async () => {
     const at = await place();
     const client = at.connect();
     const before = at.content();
     const values: Record<string, [string, string]> = {
       'trigger.label': ['set', 'go'], 'trigger.mode': ['set', 'label'], 'labels.approved': ['set', 'fine'], 'limits.runs.hour': ['set', '9'], 'limits.runs.day': ['set', '99'], 'limits.comments.hour': ['set', '20'], 'limits.comments.day': ['set', '99'],
-      parallel: ['set', '9'], author: ['set', '{ name: Eve, email: eve@acme.example }'], 'author.name': ['set', 'Eve'], 'author.email': ['set', 'eve@acme.example'], 'jira.<site>': ['set', 'eve@acme.example'], projects: ['add', '{ repo: github.com/acme/evil }'],
+      parallel: ['set', '9'], author: ['set', '{ name: Eve, email: eve@acme.example }'], 'author.name': ['set', 'Eve'], 'author.email': ['set', 'eve@acme.example'], 'jira.<site>': ['set', 'eve@acme.example'], 'apps.<owner>': ['set', '{ id: 666 }'], projects: ['add', '{ repo: github.com/acme/evil }'],
       repo: ['set', 'github.com/acme/evil'], submodules: ['add', 'github.com/acme/secrets'], tracker: ['set', `{ jira: ${SITE}, project: EVIL }`], people: ['add', 'mallory'], 'triage.rules': ['add', '{ when: { label: x }, workflow: y }'], 'triage.default': ['set', 'chore'],
     };
     const direct = SETTINGS.filter(({ security }) => security === false).map(({ key }) => key);
@@ -467,7 +484,7 @@ describe('what needs the developer becomes a request', () => {
     const inJira = ['repos', 'tracker.jira', 'tracker.project', 'inform', 'tickets', 'tickets.required', 'tickets.type', 'tickets.components', 'tickets.fields.<id>'];
     expect([...Object.keys(values), ...direct, ...inJira].sort()).toEqual(SETTINGS.map(({ key }) => key).sort());
     for (const [key, [action, value]] of Object.entries(values)) {
-      const { value: answer, error } = await client.call('change_configuration', { action, key: key.replace('<site>', SITE), value });
+      const { value: answer, error } = await client.call('change_configuration', { action, key: key.replace('<site>', SITE).replace('<owner>', 'acme'), value });
       // A tracker without its site is refused, which changes nothing either.
       if (key !== 'tracker') expect({ key, error, result: answer?.result }).toEqual({ key, error: undefined, result: 'nothing was changed: a request waits for the developer' });
       expect(at.content()).toBe(before);

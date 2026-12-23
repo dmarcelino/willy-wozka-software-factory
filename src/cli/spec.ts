@@ -78,7 +78,7 @@ const DESCRIPTION: Description = {
 };
 
 /** What tests give in the place of GitHub, sbx, the keychain and Archon. */
-export interface SpecElsewhere extends Pick<HostStepOptions, 'remote' | 'tokens' | 'address' | 'keychain' | 'jiraTokens' | 'jiraAddress'> {
+export interface SpecElsewhere extends Pick<HostStepOptions, 'remote' | 'tokens' | 'appKeys' | 'address' | 'keychain' | 'jiraTokens' | 'jiraAddress'> {
   driver?: SandboxDriver | undefined;
   engine?: Pick<Engine, 'forget'> | undefined;
 }
@@ -149,9 +149,9 @@ async function withStore(run: Run, work: (store: Store, layout: Layout) => Promi
 }
 
 function optionsFor({ context: { env }, elsewhere }: Run, layout: Layout, store: Store, signal?: AbortSignal): HostStepOptions {
-  const { remote, tokens, address, keychain, driver, jiraTokens, jiraAddress } = elsewhere;
+  const { remote, tokens, appKeys, address, keychain, driver, jiraTokens, jiraAddress } = elsewhere;
   return {
-    layout, store, signal, remote, tokens, address, keychain, jiraTokens, jiraAddress,
+    layout, store, signal, remote, tokens, appKeys, address, keychain, jiraTokens, jiraAddress,
     driver: driver ?? new SbxDriver({ program: findSbx(env.PATH) }),
     gitLfs: findGitLfs(env.PATH),
   };
