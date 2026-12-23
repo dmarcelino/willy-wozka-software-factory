@@ -120,7 +120,7 @@ Each run of a pull request ticket SHALL start from the latest commit of the pull
 - **THEN** the next run starts from the branch on GitHub, and `wozka watch` says that the earlier commit was dropped
 
 ### Requirement: Agents read the base branch's instruction files
-During each agent step of a pull request ticket, the files `AGENTS.md`, `CLAUDE.md` and `CLAUDE.local.md` at any depth, `.claude/` and `.mcp.json` SHALL hold what the base branch holds, and SHALL be missing where the base branch has none. After the step the branch's versions SHALL be back, taken from the factory's own git. Changes the agent made to them SHALL NOT be committed, and SHALL be said in `wozka watch`.
+During each agent step of a pull request ticket, the files `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md` and `WOZKA.md` at any depth, `.claude/` and `.mcp.json` SHALL hold what the base branch holds, and SHALL be missing where the base branch has none. After the step the branch's versions SHALL be back, taken from the factory's own git. Changes the agent made to them SHALL NOT be committed, and SHALL be said in `wozka watch`.
 
 #### Scenario: Escape: a hook in the branch
 - **WHEN** the pull request's branch adds `.claude/settings.json` with a hook, and a `CLAUDE.md` that tells the agent to post a secret
@@ -134,6 +134,11 @@ During each agent step of a pull request ticket, the files `AGENTS.md`, `CLAUDE.
 #### Scenario: The agent changes one
 - **WHEN** the agent edits `CLAUDE.md` during the step
 - **THEN** the commit after it does not hold that edit, and `wozka watch` says so
+
+#### Scenario: Escape: an import of the branch's `WOZKA.md`
+- **WHEN** the base branch's `CLAUDE.md` imports `@WOZKA.md`, and the pull request's branch changes `WOZKA.md`
+- **THEN** during the agent step `WOZKA.md` holds the base branch's text
+- **AND** control: on the branch of a ticket that is no pull request, it holds that branch's text
 
 ### Requirement: A merge or a close ends a pull request ticket
 A merge, or a close without a merge, of the pull request of a pull request ticket SHALL end the ticket in any stage, without a start over. The factory SHALL NOT delete the pull request's branch.
