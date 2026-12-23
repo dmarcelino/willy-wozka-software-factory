@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
 import { carelessGit, Git, initRepo, type Lfs } from '../src/git.ts';
@@ -1324,6 +1324,8 @@ describe('less usual situations', () => {
       const at = await factory();
       await commitRaw(at.upstream.dir, CRLF);
       await at.ensure();
+      // Git reads the file again only when its time is not that in the index, or when both were written in the same second.
+      utimesSync(join(at.folder(), 'windows line.txt'), 1, 1);
       // Control: it is shown as changed.
       expect(await at.git().text(['status', '--porcelain'])).toBe(' M "windows line.txt"\n');
       await commitRaw(at.upstream.dir, { 'later.txt': 'later\n' });

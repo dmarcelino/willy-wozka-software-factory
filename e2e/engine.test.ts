@@ -443,11 +443,11 @@ describe('one run, end to end', () => {
     expect(at.said('agent-finished')).toBeUndefined();
 
     // Killed during the agent step, and then another start.
-    writeFileSync(join(at.folder, 'agent-started'), '');
+    rmSync(join(at.folder, 'agent-started'));
     const killed = at.drive(at.event(), 'wait');
     await until(() => latestRun(at.store, TICKET)?.engineId !== null && latestRun(at.store, TICKET)?.state === 'running');
     const left = latestRun(at.store, TICKET)!;
-    await Bun.sleep(1_000);
+    await until(() => at.said('agent-started') !== undefined);
     killed.kill('SIGKILL');
     await killed.exited;
     at.define('next', host('a', 'echo next > next'));
