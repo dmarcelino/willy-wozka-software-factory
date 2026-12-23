@@ -110,11 +110,19 @@ The record SHALL say whether the ticket is a pull request, and SHALL hold the la
 - **THEN** the record says that the ticket is a pull request
 
 ### Requirement: The record holds reviews and review comments
-The record SHALL hold each submitted review of the ticket's pull requests, with its author, state, commit, time and text, and each review comment with its id, the review it belongs to, the comment it replies to, its file and line, its author, its times and its text. Reviews and review comments SHALL be marked as comments are: from a person, the factory, a bot, or unsure.
+The record SHALL hold each submitted review of the ticket's pull requests, in every repo that has one, with the repo and number of its pull request, its author, state, commit, time and text, and each review comment with its pull request, its id, the review it belongs to, the comment it replies to, its file and line, its author, its times and its text. Reviews and review comments SHALL be marked as comments are: from a person, the factory, a bot, or unsure.
 
 #### Scenario: A reply of the factory
 - **WHEN** the record is taken after the factory replied in the thread of a review comment
 - **THEN** the reply is in it, marked as the factory's, and so is the review GitHub made of it
+
+#### Scenario: The same number in two repos
+- **WHEN** a ticket has the pull requests `acme/platform-api#7` and `acme/platform-app#7`, each with a review
+- **THEN** the record holds both reviews, each with its repo
+
+#### Scenario: A record from before
+- **WHEN** a record was written before it named the repo
+- **THEN** its reviews count for the ticket's one repo
 
 ### Requirement: A review vouches for itself only
 A review that counts SHALL be vouched with its own text and review comments. A review that does not count, and the review comments in it, SHALL be held back. A review by someone who cannot start work SHALL NOT vouch for any other text: comments and reviews of others after the latest action of someone who can start work SHALL stay held back.

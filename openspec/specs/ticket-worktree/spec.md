@@ -33,7 +33,7 @@ The base branch SHALL be the repo's default branch, unless the caller names anot
 - **THEN** the call fails and names it, and no worktree is made
 
 ### Requirement: One worktree per ticket
-A ticket SHALL have at most one worktree, in a folder that follows from its tracker and key, with a branch of its own that is checked out in no other worktree. Asking again SHALL return the same worktree with everything in it.
+A ticket SHALL have at most one worktree of each of its repos, the first in a folder that follows from its tracker and key and those of a superproject's submodules inside it, each with a branch of its own that is checked out in no other worktree. Asking again SHALL return the same worktree with everything in it.
 
 #### Scenario: Asked for again
 - **WHEN** a worktree is asked for a ticket that has one, with changes that are not committed
@@ -50,6 +50,10 @@ A ticket SHALL have at most one worktree, in a folder that follows from its trac
 #### Scenario: A name that would leave the folder
 - **WHEN** a repo, tracker or key holds `..` or another part that is not a plain name
 - **THEN** the call is refused and nothing is made
+
+#### Scenario: A superproject
+- **WHEN** a worktree is asked for ticket 12 of a superproject with two listed submodules
+- **THEN** one folder is returned, with the superproject's worktree and the two others in the submodules' folders
 
 ### Requirement: The branch of a new worktree
 A worktree that starts from the base branch SHALL get the branch `wozka/<key>-<title>`. The title is the ticket's title at that moment, reduced to lower-case letters, digits and single hyphens and cut to at most 50 characters, at the end of a word where possible. The branch SHALL keep its name when the title changes later.

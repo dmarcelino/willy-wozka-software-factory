@@ -54,7 +54,7 @@ The host step that moves the status at `started` SHALL move the ticket from `spe
 - **THEN** the ticket is in `build`
 
 ### Requirement: The stage moves to review with the pull request
-Opening the ticket's pull request, or finding the one that is open for its branch, SHALL move the ticket from `build` to `review` in the same transaction that records the pull request, unless the pull request is a draft.
+Opening the ticket's pull request, or finding the one that is open for its branch, SHALL move the ticket from `build` to `review` in the same transaction that records the pull request, unless the pull request is a draft. For a ticket with several repos, the last pull request of the step SHALL move it.
 
 #### Scenario: Ready for review
 - **WHEN** a `bugfix` run opens its pull request
@@ -63,6 +63,11 @@ Opening the ticket's pull request, or finding the one that is open for its branc
 #### Scenario: A draft
 - **WHEN** a workflow opens the ticket's pull request as a draft
 - **THEN** the ticket stays in `build`
+
+#### Scenario: Several pull requests
+- **WHEN** a `bugfix` run changed two repos, and the second pull request cannot be opened
+- **THEN** the step fails, the first is recorded, and the ticket stays in `build`
+- **AND** a comment from the developer starts the work again, which finds the first and opens the second
 
 ### Requirement: A failed run is told once
 When a run for work of a routed ticket fails, or reaches its time limit, and the run is not a fix run (`review-fix` or `spec-fix`) and the ticket is still in `spec`, `spec-approval` or `build`, the factory SHALL post one comment on the issue, or for a pull request ticket on its pull request, that the work did not finish and that a comment from someone who can start work starts it again. The reason SHALL be shown in `wozka watch` only. Nothing SHALL be tried again by itself.

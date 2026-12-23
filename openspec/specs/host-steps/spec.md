@@ -57,7 +57,7 @@ A commit SHALL hold a link as a link, and SHALL NOT hold content from outside th
 - **THEN** the commit holds the link and the deletion of the files, and nothing from the developer's folder
 
 ### Requirement: Some changes are never committed
-The factory SHALL refuse a commit, change nothing and name the files when the worktree has a change in `.github/workflows/`, a changed or deleted submodule, a changed `.gitmodules` file in a repo with submodules, a git repo in one of its folders, or a Git LFS pointer to a file that is not there.
+The factory SHALL refuse a commit, change nothing and name the files when the worktree has a change in `.github/workflows/`, a changed or deleted submodule that has no worktree of the ticket's, a changed `.gitmodules` file in a repo with submodules, a git repo in one of its folders that is no worktree of the ticket's own, or a Git LFS pointer to a file that is not there.
 
 #### Scenario: A workflow of CI
 - **WHEN** an agent changed `.github/workflows/test.yml` and other files
@@ -82,6 +82,10 @@ The factory SHALL refuse a commit, change nothing and name the files when the wo
 #### Scenario: The base branch changed a workflow
 - **WHEN** the base branch was merged into the ticket's branch and brought a changed workflow file along
 - **THEN** later commits of the ticket are not refused for that file
+
+#### Scenario: A submodule without a worktree
+- **WHEN** a superproject has a submodule that is not listed, and an agent put files into its folder
+- **THEN** nothing is committed, and the refusal names that folder
 
 ### Requirement: Only the ticket's branch is pushed
 The factory SHALL push the commits of a ticket only to the branch recorded for it, or, when the step asks for the spec, only to the ticket's spec branch. It SHALL push no other branch, tag or internal reference, and SHALL NOT use force. It SHALL refuse the ticket's base branch and the branch that is the default on GitHub at that moment.
@@ -136,7 +140,7 @@ On request the factory SHALL open a pull request from the ticket's branch to its
 - **THEN** the step fails with what GitHub says, and no pull request is opened
 
 ### Requirement: The factory marks its pull requests
-The factory SHALL add to each pull request it opens that it was made by the factory, and a link to its ticket. For a GitHub issue, the link SHALL close the issue when the pull request is merged into the default branch. Text of an agent SHALL NOT be able to leave this out.
+The factory SHALL add to each pull request it opens that it was made by the factory, and a link to its ticket. For a GitHub issue, the link SHALL close the issue when the pull request is merged into the default branch, unless the ticket works on several repos. Text of an agent SHALL NOT be able to leave this out.
 
 #### Scenario: A GitHub issue
 - **WHEN** a pull request is opened for issue 12 of the same repo
@@ -149,6 +153,11 @@ The factory SHALL add to each pull request it opens that it was made by the fact
 #### Scenario: A very long text
 - **WHEN** the text of the agent is longer than the factory allows
 - **THEN** it is cut and says so, and the mark and the link are still there
+
+#### Scenario: Escape: a ticket with several repos
+- **WHEN** the first of two pull requests for issue 12 of a superproject is merged
+- **THEN** the issue stays open, because no pull request of it holds a closing word
+- **AND** control: with `Closes acme/platform#12` in it, the merge closes the issue
 
 ### Requirement: Comments are recorded before they are posted
 On request the factory SHALL post a comment on the ticket's issue or pull request. It SHALL record the comment's fingerprint before and its id after posting, and SHALL withdraw the record only when GitHub clearly refused the comment. When a record with the same fingerprint for the same thread has neither been confirmed nor withdrawn, the factory SHALL first look in that thread for a comment from the developer's account with that fingerprint, created after that record, and SHALL take the one it finds as its own instead of posting again.
@@ -320,7 +329,7 @@ When the merge of `update`, with or without a conflict, brings `.archon/` conten
 - **AND** control: once the developer approved that `.archon/` content, `update` reports the conflict in `src/cart.ts` and the run goes on
 
 ### Requirement: The reply step
-A host step `reply` SHALL read `.wozka/out/replies.json` and post each reply in the thread of the review comment it names, on the ticket's open pull request, and the general answer, when there is one, as one comment on that pull request. It SHALL print the ids it posted and the review comments of the run that got no reply.
+A host step `reply` SHALL read `.wozka/out/replies.json` and post each reply in the thread of the review comment it names, on the ticket's open pull request, and the general answer, when there is one, as one comment on that pull request. For a ticket with several pull requests, each reply SHALL go to the one it names. It SHALL print the ids it posted and the review comments of the run that got no reply.
 
 #### Scenario: Three comments answered
 - **WHEN** a fix run was given a review with three comments, and the agent wrote a reply to each and a general answer

@@ -23,7 +23,7 @@ The machine configuration SHALL be the file `config.yaml` in the factory's folde
 - **AND** control: `wozka config set interval 60` changes it
 
 ### Requirement: What it holds so far
-The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, or with a Jira `tracker` and a list `repos` of that form, an optional `tracker` with `jira` and `project`, an optional list `people`, an optional list `inform`, an optional `tickets`, an optional `status` with `started` and `review`, and an optional `triage` with `rules` and `default`. It MAY hold `jira`, with the `email` of the account for each Jira site, `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, and `author` with `name` and `email`. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, no author, the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`, no triage rules, and the default workflow `story`.
+The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, or with a Jira `tracker` and a list `repos` of that form, with a `repo` an optional list `submodules` of that form, an optional `tracker` with `jira` and `project`, an optional list `people`, an optional list `inform`, an optional `tickets`, an optional `status` with `started` and `review`, and an optional `triage` with `rules` and `default`. It MAY hold `jira`, with the `email` of the account for each Jira site, `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, and `author` with `name` and `email`. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, no author, the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`, no triage rules, and the default workflow `story`.
 
 #### Scenario: Only a repo
 - **WHEN** the file names one project with `repo: github.com/acme/webshop` and nothing else
@@ -64,6 +64,10 @@ The file SHALL hold a list `projects`, each with one `repo` of the form `github.
 #### Scenario: A file of an earlier version
 - **WHEN** the file holds none of the keys for Jira
 - **THEN** it means what it meant before, and nothing is read from Jira
+
+#### Scenario: A superproject
+- **WHEN** a project holds `repo: github.com/acme/platform` and `submodules: [github.com/acme/platform-api, github.com/acme/platform-app]`
+- **THEN** tickets of `github.com/acme/platform` work on the three repos, by the one list `people` of that project
 
 ### Requirement: Mistakes are refused, not guessed
 A key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds or over one day (86,400 seconds), a mode other than `label+assignee` and `label`, a limit that is not a whole number of at least 1, an hourly limit above the daily one, a `parallel` that is not a whole number of at least 1, an `author` without both a name and an email address on one line each, a status name that is empty, longer than 100 characters or holds a line break, or a triage rule without exactly one `when` of the kind `label`, `jira_type` or `component`, or without a `workflow` or a `repo`, or a workflow name that is not a plain name SHALL be refused with the key and where it is, such as the project's repo. Nothing SHALL be watched then.
@@ -219,3 +223,22 @@ The factory SHALL refuse, naming the key and the project, a site that is not `<n
 #### Scenario: Labels by the back door
 - **WHEN** a project holds `tickets: { required: true, type: Task, fields: { labels: [wozka] } }`
 - **THEN** the file is refused, and the message names `tickets.fields.labels`
+
+### Requirement: Mistakes about submodules are refused
+The factory SHALL refuse, naming the project, `submodules` beside `repos`, a submodule that is not of the form `github.com/<owner>/<name>`, one that is the project's own `repo`, and one that is named twice or in another project, as its `repo`, in its `repos` or in its `submodules`. An empty list SHALL mean the same as none.
+
+#### Scenario: A repo with a project of its own
+- **WHEN** `github.com/acme/platform-api` is in the `submodules` of one project and the `repo` of another
+- **THEN** the file is refused, and the message names both
+
+#### Scenario: Beside a list of repos
+- **WHEN** a project holds `repos` and `submodules`
+- **THEN** the file is refused, because the factory could not know which repo has the submodules
+
+### Requirement: The list of submodules is a security setting
+A change of `submodules` through a command SHALL need the confirmation of a security setting, because it decides which code agents read and change.
+
+#### Scenario: Escape: a session adds a repo
+- **WHEN** a session asks through the MCP server to add `github.com/acme/secrets` to a project's `submodules`
+- **THEN** the file is unchanged, and a request waits for the developer
+- **AND** control: once the developer confirms it in a terminal, the repo is in the list

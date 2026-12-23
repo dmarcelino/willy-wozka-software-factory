@@ -22,7 +22,7 @@ A ticket SHALL have at most one sandbox for its work, made together with its wor
 - **THEN** a program in the sandbox of one cannot read the worktree of the other
 
 ### Requirement: Only the worktree is shared
-Of the host's files, a ticket's sandbox SHALL be able to reach only its worktree and one file of the factory for git, which it cannot write to. The clone with the git data SHALL NOT be reachable.
+Of the host's files, a ticket's sandbox SHALL be able to reach only its worktree, with those of its submodules in it, and the factory's files that hide their `.git` files, which it cannot write to. No clone with git data SHALL be reachable.
 
 #### Scenario: Git data of the host
 - **WHEN** a program in the sandbox, also one with root, opens the place of the factory's clone
@@ -66,7 +66,7 @@ In the sandbox, git SHALL work in the worktree on a repo that exists only in the
 - **THEN** the merged changes do not show as changes of the agent
 
 ### Requirement: The host's `.git` file is checked and restored
-After every agent step and every shell, and before every start, the factory SHALL check that the worktree's `.git` file on the host is what the factory wrote, and SHALL restore it when it is not.
+After every agent step and every shell, and before every start, the factory SHALL check that the `.git` file on the host of each of the ticket's worktrees is what the factory wrote, and SHALL restore it when it is not.
 
 #### Scenario: An agent with root changes it
 - **WHEN** a program with root in the sandbox gets past the hidden file and writes another address into the one on the host
