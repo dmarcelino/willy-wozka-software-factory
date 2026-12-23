@@ -230,6 +230,27 @@ export const STEPS: readonly string[] = [
   // Work started from the developer's machine: docs/state.md, "Started from this machine". For the count of what came by
   // the MCP server in the last hour. An older release refuses the store as a whole, and does not fail at one event.
   `CREATE INDEX event_by_via ON event (via, recorded_at);`,
+  // Superprojects: docs/state.md. A ticket has a worktree per repo, by the path of its folder within the ticket's. The first
+  // has an empty one, as every worktree until here. How a pull request ended is not known of those until here.
+  `CREATE TABLE worktree_of_part (
+     ticket_id INTEGER NOT NULL REFERENCES ticket (id),
+     path TEXT NOT NULL,
+     repo TEXT NOT NULL COLLATE NOCASE,
+     branch TEXT NOT NULL COLLATE NOCASE,
+     base TEXT NOT NULL,
+     folder TEXT NOT NULL,
+     state TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     own_branch INTEGER NOT NULL DEFAULT 1,
+     read_only INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (ticket_id, path),
+     UNIQUE (repo, branch)
+   ) STRICT;
+   INSERT INTO worktree_of_part (ticket_id, path, repo, branch, base, folder, state, created_at, own_branch)
+     SELECT ticket_id, '', repo, branch, base, folder, state, created_at, own_branch FROM worktree;
+   DROP TABLE worktree;
+   ALTER TABLE worktree_of_part RENAME TO worktree;
+   ALTER TABLE thread ADD COLUMN outcome TEXT;`,
 ];
 
 export interface StoreOptions {

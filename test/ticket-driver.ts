@@ -1,6 +1,6 @@
 // Runs one call for the sandbox of a ticket from source, and kills itself at the given step, as a crash would.
 // The sandbox suite compiles it, as a release is.
-// Usage: ticket-driver.ts <open|update|commit|end|triage|endTriage|sweep|use|script|run|spec> <step or -> <JSON with home, url, sbx, ticket, wanted>
+// Usage: ticket-driver.ts <open|update|commit|end|triage|endTriage|sweep|use|script|run|spec> <step or -> <JSON with home, url or urls by repo, sbx, ticket, wanted>
 import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { layoutOf } from '../src/layout.ts';
 import { SbxDriver } from '../src/sandbox/sbx-driver.ts';
@@ -15,7 +15,7 @@ import { specCommand } from '../src/cli/spec.ts';
 import { AUTHOR } from './git-repos.ts';
 
 const [call, killAt, json] = process.argv.slice(2) as [string, string, string];
-const { home, url, sbx, ticket, wanted, mise, folder, mark, holdMs = 0, script, realNames = false, secrets, approved = [], args = [] } = JSON.parse(json);
+const { home, url, urls, sbx, ticket, wanted, mise, folder, mark, holdMs = 0, script, realNames = false, secrets, approved = [], args = [] } = JSON.parse(json);
 const layout = layoutOf(home);
 const store = openStore(layout);
 recordTicket(store, ticket);
@@ -24,7 +24,7 @@ const options: SandboxOptions = {
   layout,
   store,
   driver: new SbxDriver({ program: sbx, ...(!realNames && { resolve: async () => ['203.0.113.1'] }) }),
-  remote: () => ({ url, lfsUrl: 'http://127.0.0.1:9/lfs', protocol: 'file' }),
+  remote: repo => ({ url: urls?.[repo] ?? url, lfsUrl: 'http://127.0.0.1:9/lfs', protocol: 'file' }),
   mise,
   keychain: async name => secrets[name],
   onStep: step => {

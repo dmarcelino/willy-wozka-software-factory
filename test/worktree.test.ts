@@ -1109,10 +1109,20 @@ describe('links and planted files', () => {
     expect(await at.update()).toEqual({ result: 'updated' });
     expect(await at.git().text(['ls-files', '--stage', 'lib'])).toStartWith('160000 ');
     expect(ran()).toBe(false);
-    // Control: without leaving submodules out, the settings of the factory do not stop the filter.
+    // As Archon looks, between the steps of a run: git takes a marked submodule for unchanged.
     reset();
-    await at.git().text(['status', '--porcelain']);
+    const look = () => carelessGit(at.folder(), ['status', '--porcelain=v2', '--untracked-files=all', '--ignore-submodules=none']);
+    await look();
+    expect(ran()).toBe(false);
+    // Control: without the mark in the index, git goes in and the filter runs.
+    await at.git().text(['update-index', '--no-skip-worktree', 'lib']);
+    await look();
     expect(ran()).toBe(true);
+    // A worktree of an earlier version has no mark. Opening it gives it one.
+    await at.ensure();
+    reset();
+    await look();
+    expect(ran()).toBe(false);
     reset();
     await at.remove();
     expect(ran()).toBe(false);

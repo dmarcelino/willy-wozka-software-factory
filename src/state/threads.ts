@@ -12,11 +12,16 @@ import { findTicketIn, type Ref, type Ticket, ticketId } from './tickets.ts';
 export const THREAD_KINDS = ['issue', 'pull-request'] as const;
 export type ThreadKind = (typeof THREAD_KINDS)[number];
 
+/** How a pull request ended: merged, or closed without a merge. */
+export type ThreadOutcome = 'merged' | 'closed';
+
 export interface Thread extends Ref {
   ticket: Ticket;
   kind: ThreadKind;
   /** Until the poller sees it merged or closed. */
   open: boolean;
+  /** How it ended. Unknown while it is open, for an issue, and for what ended before this was kept. Nothing may take it for merged then. */
+  outcome?: ThreadOutcome | undefined;
   /**
    * From when the factory knows it, by GitHub's clock where GitHub said its time. What happened there before starts
    * nothing. Unknown for a thread recorded before this was kept: it counts from its ticket's trigger.
@@ -51,14 +56,15 @@ export function findThread(store: Store, thread: Ref): Thread | undefined {
 
 export function findThreadIn(db: Database, { tracker, key }: Ref): Thread | undefined {
   const row = db
-    .query<{ tracker: string; key: string; kind: ThreadKind; open: number; recorded_at: string | null; ticket_tracker: string; ticket_key: string }, [string, string]>(
-      `SELECT thread.tracker, thread.key, thread.kind, thread.open, thread.recorded_at, ticket.tracker AS ticket_tracker, ticket.key AS ticket_key
+    .query<{ tracker: string; key: string; kind: ThreadKind; open: number; outcome: string | null; recorded_at: string | null; ticket_tracker: string; ticket_key: string }, [string, string]>(
+      `SELECT thread.tracker, thread.key, thread.kind, thread.open, thread.outcome, thread.recorded_at, ticket.tracker AS ticket_tracker, ticket.key AS ticket_key
        FROM thread JOIN ticket ON ticket.id = thread.ticket_id WHERE thread.tracker = ? AND thread.key = ?`
     )
     .get(tracker, key);
   if (row === null) return undefined;
   return {
     tracker: row.tracker, key: row.key, kind: row.kind, open: row.open === 1, ticket: findTicketIn(db, { tracker: row.ticket_tracker, key: row.ticket_key })!,
+    ...(row.open === 0 && (row.outcome === 'merged' || row.outcome === 'closed') && { outcome: row.outcome }),
     ...(row.recorded_at !== null && { recordedAt: row.recorded_at }),
   };
 }
@@ -84,9 +90,9 @@ export function openPullRequestsIn(store: Store, tracker: string): Thread[] {
   });
 }
 
-/** Marks a thread as merged or closed, or as open again. */
-export function setThreadOpen(db: Database, { tracker, key }: Ref, open: boolean): void {
-  db.run('UPDATE thread SET open = ? WHERE tracker = ? AND key = ?', [open ? 1 : 0, tracker, key]);
+/** Marks a thread as ended, with how when that is known, or as open again. */
+export function setThreadOpen(db: Database, { tracker, key }: Ref, open: boolean, outcome?: ThreadOutcome | undefined): void {
+  db.run('UPDATE thread SET open = ?, outcome = ? WHERE tracker = ? AND key = ?', [open ? 1 : 0, open ? null : (outcome ?? null), tracker, key]);
 }
 
 function assertThread({ tracker, key }: Ref, kind: ThreadKind): void {

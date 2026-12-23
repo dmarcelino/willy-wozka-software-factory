@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { MOMENTS, type Moment } from '../config/machine.ts';
-import { checkOpenSpec, closeSpec, commitWork, type HostStepOptions, moveStatus, openPullRequest, postComment, postReplies, postVerdict, pushWork, updateWork } from '../host-steps/host-steps.ts';
+import { checkOpenSpec, closeSpec, commitWork, type HostStepOptions, moveStatus, openMissing, openPullRequest, postComment, postReplies, postVerdict, pushWork, updateWork } from '../host-steps/host-steps.ts';
 import { OUT } from '../outgoing/agent-file.ts';
 import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { findPlace } from '../sandbox/ticket-sandbox.ts';
@@ -16,7 +16,7 @@ const STEPS: Record<string, { text: boolean; options: readonly string[] }> = {
   commit: { text: false, options: ['text', 'message'] },
   update: { text: false, options: ['if-asked'] },
   push: { text: false, options: ['spec'] },
-  'pull-request': { text: true, options: ['text', 'draft', 'spec', 'then'] },
+  'pull-request': { text: true, options: ['text', 'draft', 'spec', 'then', 'missing'] },
   comment: { text: true, options: ['text', 'pull-request'] },
   reply: { text: true, options: ['text', 'spec'] },
   status: { text: false, options: ['to'] },
@@ -38,6 +38,7 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
     spec: { type: 'boolean', help: "For push, pull-request and reply: the ticket's spec branch and its spec pull request, in the place of its branch and pull request" },
     then: { type: 'string', value: 'workflow', help: 'For pull-request --spec: the workflow that a valid approval of the spec starts' },
     draft: { type: 'boolean', help: 'Open the pull request as a draft' },
+    missing: { type: 'boolean', help: 'For pull-request in a fix run: only in the repos of the ticket that have a pushed change and no open pull request. The text may be missing' },
     'pull-request': { type: 'boolean', help: 'Comment on the pull request and not on the issue' },
     'if-asked': { type: 'boolean', help: `For update of a pull request handed to the factory: merge the base branch also when the agent asked for it in ${OUT}/update.json` },
     to: { type: 'string', value: 'moment', help: `For status: ${MOMENTS.join(' or ')}. The names of the statuses come from the machine configuration` },
@@ -51,6 +52,7 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
     if (step === 'commit' && (values.text === undefined) === (values.message === undefined)) throw new UsageError('The step commit needs either --text or --message', NAME);
     if (step === 'pull-request' && (values.spec === true) !== (values.then !== undefined)) throw new UsageError('The step pull-request takes --spec and --then together', NAME);
     if (step === 'pull-request' && values.spec === true && values.draft === true) throw new UsageError('A spec pull request is always a draft: leave out --draft', NAME);
+    if (step === 'pull-request' && values.missing === true && (values.spec === true || values.draft === true)) throw new UsageError('The step pull-request takes --missing without --spec and --draft', NAME);
     // A fixed word: nothing else names where a ticket goes.
     if (step === 'status' && !(MOMENTS as readonly string[]).includes(values.to ?? '')) throw new UsageError(`The step status needs --to ${MOMENTS.join(' or ')}`, NAME);
 
@@ -75,7 +77,9 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
       // A word a workflow's condition can test.
       out(step === 'openspec-check' ? (result as { result: string }).result : JSON.stringify(result));
       if (!('result' in result) || result.result !== 'moved') return 0;
-      throw new Error("The ticket's branch on GitHub has commits that are not in its worktree. Nothing was pushed.");
+      const repos = 'repos' in result ? (result.repos ?? []) : [];
+      if (repos.some(({ result }) => result === 'pushed')) throw new Error(`Somebody pushed to the ticket's branch while the factory did, so not every repo got its commits. Not pushed: ${repos.filter(({ result }) => result === 'moved').map(({ repo }) => repo).join(', ')}.`);
+      throw new Error(`The ticket's branch on GitHub has commits that are not in its worktree${repos.length === 0 ? '' : `, in ${repos.filter(({ result }) => result === 'moved').map(({ repo }) => repo).join(', ')}`}. Nothing was pushed.`);
     } finally {
       for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(name, stop);
       store.close();
@@ -85,7 +89,7 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
 
 export const hostStep = hostStepCommand();
 
-async function run(step: string, options: HostStepOptions, ticket: Ref, values: { text?: string; message?: string; draft?: boolean; spec?: boolean; then?: string; 'pull-request'?: boolean; 'if-asked'?: boolean; to?: string }, author: { name: string; email: string }) {
+async function run(step: string, options: HostStepOptions, ticket: Ref, values: { text?: string; message?: string; draft?: boolean; missing?: boolean; spec?: boolean; then?: string; 'pull-request'?: boolean; 'if-asked'?: boolean; to?: string }, author: { name: string; email: string }) {
   const text = values.text ?? '';
   if (step === 'commit') return await commitWork(options, ticket, { author, text: values.text, message: values.message });
   if (step === 'openspec-check') return await checkOpenSpec(options, ticket);
@@ -93,6 +97,7 @@ async function run(step: string, options: HostStepOptions, ticket: Ref, values: 
   if (step === 'close-spec') return await closeSpec(options, ticket);
   if (step === 'update') return await updateWork(options, ticket, { author, ifAsked: values['if-asked'] });
   if (step === 'verdict') return await postVerdict(options, ticket, { text });
+  if (step === 'pull-request' && values.missing) return await openMissing(options, ticket, { text });
   if (step === 'pull-request') return await openPullRequest(options, ticket, { text, draft: values.draft, spec: values.spec, then: values.then });
   if (step === 'status') return await moveStatus(options, ticket, values.to as Moment);
   if (step === 'reply') return await postReplies(options, ticket, { text, spec: values.spec });

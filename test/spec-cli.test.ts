@@ -15,13 +15,15 @@ import { claimOf, linkedIssueOf, recordJiraTicketIn } from '../src/state/jira.ts
 import { findSandbox } from '../src/state/sandboxes.ts';
 import { recordThread } from '../src/state/threads.ts';
 import { findTicket, moveTicket, recordTicket, recordTicketIn, type Ref } from '../src/state/tickets.ts';
-import { findWorktree } from '../src/state/worktrees.ts';
+import { findWorktree, worktreesOf } from '../src/state/worktrees.ts';
 import { Clone } from '../src/worktree/clone.ts';
 import { commitRaw } from './git-repos.ts';
 import { exampleManifest, tempDir } from './helpers.ts';
 import { standInGitHub, TOKEN } from './stand-in-github.ts';
 import { JIRA_TOKEN, standInJira, type StandInJira } from './stand-in-jira.ts';
 import type { SbxStandIn } from './stand-ins.ts';
+import { API, PLATFORM } from './superproject-at.ts';
+import { stopSuperproject, superprojectAtGitHub } from './superproject-at-github.ts';
 import { inTerminal } from './terminal.ts';
 import { jiraConfig, SITE, writeConfig } from './ticket-at-jira.ts';
 import { REPO, ticketFactory, writeFiles } from './ticket-factory.ts';
@@ -676,5 +678,102 @@ describe('a spec from the terminal and Jira', () => {
     expect(findWorktree(at.store, SPEC)?.state).toBe('ready');
     // And then its name is in use, as that of any spec.
     expect(await at.wozka('start', REPO, 'export-orders')).toMatchObject({ code: 1 });
+  });
+});
+
+describe('in a superproject', () => {
+  afterEach(stopSuperproject);
+  const EXPORT: Ref = { tracker: PLATFORM, key: 'spec-export-orders' };
+
+  /** `wozka spec` in this process for a superproject with two listed submodules. */
+  async function inSuperproject() {
+    const at = await superprojectAtGitHub({ opened: false });
+    at.config([API, 'github.com/acme/platform-app'], 'author:\n  name: Ana\n  email: ana@acme.example\n');
+    const { remote, tokens, address, driver } = at.options;
+    const command = specCommand({ remote, tokens, address, driver, engine: { forget: async () => [] } });
+    const wozka = async (...args: string[]) => {
+      const [out, err]: [string[], string[]] = [[], []];
+      const context = { manifest: exampleManifest(), env: { PATH: '', WOZKA_HOME: at.layout.home }, out: (line: string) => out.push(line), err: (line: string) => err.push(line) };
+      const code = await runCli(['spec', ...args], context, [command]);
+      return { code, out: out.join('\n'), err: err.join('\n') };
+    };
+    return { ...at, wozka, put: (files: Record<string, string>) => at.write(files, EXPORT) };
+  }
+  const start = async (at: Awaited<ReturnType<typeof inSuperproject>>) => expect(await at.wozka('start', PLATFORM, 'export-orders')).toMatchObject({ code: 0 });
+  const handedOver = (at: Awaited<ReturnType<typeof inSuperproject>>) => eventsOf(at.store, EXPORT).filter(({ kind }) => kind === 'handed-over');
+
+  test('started: the folder it prints holds the code of the listed submodules', async () => {
+    const at = await inSuperproject();
+    const { code, out } = await at.wozka('start', PLATFORM, 'export-orders');
+    expect(code).toBe(0);
+    const folder = out.split('\n')[0]!;
+    expect(readFileSync(join(folder, 'libs/api/src/api.ts'), 'utf8')).toBe('latest\n');
+    expect(existsSync(join(folder, 'services/app/app.ts'))).toBe(true);
+    expect(worktreesOf(at.store, EXPORT).map(({ path }) => path)).toEqual(['', 'libs/api', 'services/app']);
+  });
+
+  test("a submodule's repo: nothing is made, and its superproject is named", async () => {
+    const at = await inSuperproject();
+    const { code, err } = await at.wozka('start', API, 'export-orders');
+    expect(code).toBe(1);
+    expect(err).toContain(`wozka spec start ${PLATFORM} export-orders`);
+    expect(findTicket(at.store, { tracker: API, key: 'spec-export-orders' })).toBeUndefined();
+    expect(findTicket(at.store, EXPORT)).toBeUndefined();
+  });
+
+  test('a submodule without a token that is private: nothing is made, and it is named', async () => {
+    const at = await inSuperproject();
+    at.without.add(API);
+    const { code, err } = await at.wozka('start', PLATFORM, 'export-orders');
+    expect(code).toBe(1);
+    expect(err).toContain(API);
+    expect(findTicket(at.store, EXPORT)).toBeUndefined();
+  });
+
+  test('escape: a change in a submodule is named and nothing is handed over; control: without it the spec is handed over', async () => {
+    const at = await inSuperproject();
+    await start(at);
+    at.put({ ...COMPLETE, 'libs/api/orders.ts': 'mine\n' });
+    const refused = await at.wozka('hand-off', 'export-orders');
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain('libs/api/orders.ts');
+    expect(handedOver(at)).toEqual([]);
+    at.put({ 'libs/api/orders.ts': 'one\ntwo\nthree\n' });
+    expect(await at.wozka('hand-off', 'export-orders')).toMatchObject({ code: 0 });
+    expect(handedOver(at)).toHaveLength(1);
+  });
+
+  test('escape: a commit made by hand in a submodule is named, and nothing is handed over', async () => {
+    const at = await inSuperproject();
+    await start(at);
+    at.put({ ...COMPLETE, 'libs/api/orders.ts': 'mine\n' });
+    const git = at.git('libs/api', EXPORT);
+    await git.text(['commit', '--quiet', '-am', 'by hand'], { author: { name: 'Ana', email: 'ana@acme.example' } });
+    const refused = await at.wozka('hand-off', 'export-orders');
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain('libs/api/orders.ts');
+    expect(handedOver(at)).toEqual([]);
+  });
+
+  test('handed over again after a failed build: what the build left in a submodule stays there for the next one', async () => {
+    const at = await inSuperproject();
+    await start(at);
+    at.put(COMPLETE);
+    expect(await at.wozka('hand-off', 'export-orders')).toMatchObject({ code: 0 });
+    finishEvent(at.store, handedOver(at)[0]!.id);
+    at.put({ 'libs/api/orders.ts': 'half\n', [`${CHANGE}/proposal.md`]: '# Proposal\n\nExport the orders as CSV.\n' });
+    const again = await at.wozka('hand-off', 'export-orders');
+    expect(again).toMatchObject({ code: 0, out: expect.stringContaining('libs/api/orders.ts') });
+    expect(await at.git('libs/api', EXPORT).text(['status', '--porcelain'])).toBe(' M orders.ts\n');
+    expect(handedOver(at)).toHaveLength(2);
+  });
+
+  test('dropped: the worktree of each repo and its local branch are gone', async () => {
+    const at = await inSuperproject();
+    await start(at);
+    expect(await at.wozka('drop', 'export-orders')).toMatchObject({ code: 0 });
+    expect(worktreesOf(at.store, EXPORT)).toEqual([]);
+    expect(existsSync(at.folder('', EXPORT))).toBe(false);
+    for (const repo of [PLATFORM, API]) expect(await at.clone(repo).text(['for-each-ref', 'refs/heads/'])).toBe('');
   });
 });

@@ -48,6 +48,8 @@ export const SETTINGS: readonly Setting[] = [
   top('projects', 'yaml', 'start', { list: true }),
   ofProject('repo', 'text', 'start'),
   ofProject('repos', 'text-or-yaml', 'start', { list: true }),
+  // It decides which code agents read and change.
+  ofProject('submodules', 'text-or-yaml', 'start', { list: true }),
   ofProject('tracker', 'yaml', 'start'),
   ofProject('tracker.jira', 'text', 'start'),
   ofProject('tracker.project', 'text', 'start'),

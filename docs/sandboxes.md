@@ -36,7 +36,7 @@ A triage's sandbox reaches three folders of the factory, each at the same path a
 
 | Folder | In it | The sandbox |
 |---|---|---|
-| `code` | A copy of the base branch, without `.git`. With several repos to choose from, a folder `<owner>--<name>` with such a copy for each | Can only read it, also as root. The folder Archon runs in |
+| `code` | A copy of the base branch, without `.git`. With several repos to choose from, a folder `<owner>--<name>` with such a copy for each. In a superproject, the latest base commit of each listed submodule in its folder | Can only read it, also as root. The folder Archon runs in |
 | `input` | What the factory gives the triage, such as `triage.json` | Can only read it, also as root |
 | `answer` | What the agent answers | Can write to it. The factory empties it before each triage, with the sandbox stopped |
 
@@ -51,6 +51,8 @@ Archon reads the `.archon/` folder of a repo, and what is in it can start progra
 | Before a run | The base branch and the worktree, with files that are not committed or that git ignores. Also `.wozka/sandbox.yaml` on the base branch |
 | Before a triage | The base branch, of each repo when there are several |
 | After each agent step, after a merge of the base branch, and at the end of a run | The worktree |
+
+In a [superproject](superprojects.md#the-sandbox), only its own `.archon/` counts: Archon does not read that of a submodule, so it needs no approval. The `.wozka/sandbox.yaml` of each listed submodule does need one, for its own repo.
 
 A repo without `.archon/` needs no approval. The same files need only one, wherever they are, and an approval stays when you give another. Every file counts with its name, its content and whether it can be run. The code is in `src/guard/`.
 
@@ -80,7 +82,7 @@ The command needs a terminal, and no option skips the question. That makes it ha
 
 | | |
 |---|---|
-| Files of this Mac | The worktree, and nothing else. The `.git` file of the worktree is replaced by one for a git repo inside the sandbox, so `git status` and `git diff` work there. It has the files of the branch as one commit, and not the history |
+| Files of this Mac | The worktree, and nothing else. The `.git` file of the worktree is replaced by one for a git repo inside the sandbox, so `git status` and `git diff` work there. It has the files of the branch as one commit, and not the history. In a [superproject](superprojects.md#the-sandbox) the same holds for the `.git` file of each listed submodule |
 | Sites, for everything | `api.anthropic.com` |
 | Sites, for reading | The registries of the stacks the repo uses, see below, and what `.wozka/sandbox.yaml` adds |
 | During the installation of tools | The sites of their makers, for reading. No agent runs then |
@@ -103,7 +105,7 @@ A few attempts do not prove that nothing can get out. The other rules are read b
 - A method that sbx has no name for gets through to a registry that your own sbx rules allow for everything, as sbx's policy "Balanced" does.
 - Names can be looked up under a wildcard that your sbx rules allow: [README](../README.md#what-a-sandbox-can-reach).
 - An agent can use your Claude plan for anything, and the figures for its tokens come from inside the sandbox.
-- An agent has root in its sandbox, and can get past the replaced `.git` file. The factory therefore checks the real one after each step and before each start. When it was changed, it is restored, the step fails and the sandbox is removed.
+- An agent has root in its sandbox, and can get past the replaced `.git` file. The factory therefore checks the real one after each step and before each start. When it was changed, it is restored, the step fails and the sandbox is removed. For a submodule an agent needs no root, because it can move the folder: [superprojects.md](superprojects.md#the-sandbox).
 
 ## Agent steps
 
@@ -189,6 +191,8 @@ tools:
 
 It counts only when you approved exactly this content, with [`wozka approve github.com/acme/webshop`](#approve-it). Every change needs a new approval, and until then the repo gets no sandbox.
 
+The sandbox of a [superproject's](superprojects.md#the-sandbox) ticket has the sites and tools of all its repos. **So a site that you approved with `access: full` for one repo is open to the code of all of them:** an agent can send the code of any of these repos there.
+
 Only full names are possible, with a port when it is not 443 (`npm.acme.example:8443`). A site of Claude, this Mac, and a site for which your sbx has a credential of yours are refused. The last would let an agent act as you.
 
 ## Secrets
@@ -243,6 +247,7 @@ nodes:
 | `push` | `result`: `pushed`, `current` or `moved`, and `commit`. For a pull request from a fork it is refused before anything connects: the token reaches only the repo, and a branch of the same name there is not the fork's (`test/host-steps-review.test.ts` and `test/commit-push.test.ts`, "escape: … a fork's pull request …"). A developer's spec pull request is pushed only to the factory's own branch of its worktree, also when it comes from a fork, and a worktree on the spec's branch is refused before anything connects; a spec from the terminal pushes the ticket's own branch (`test/commit-push.test.ts`, "the push of a developer's spec") |
 | `push --spec` | The same to the ticket's spec branch, `<branch>-spec`, and `change`: the one OpenSpec change folder the ticket's commits add under `openspec/changes/`, from the factory's own git. No folder, two, or one whose name is not plain refuses the push before anything is sent. Records the spec branch, whether GitHub had it before the first push, and the commit (`test/commit-push.test.ts`, "the spec branch"). Refused for a developer's spec, which has no spec branch of the factory's |
 | `pull-request --text <file> [--draft]` | `number`, `url`, and `created`: false when there was an open one already. That one is not changed. One that is no draft on GitHub moves the ticket from `build` to `review`. For a ticket with an open spec pull request, the factory's footer links it. For a developer's spec it is opened from the factory's own branch, never from the spec's, and a pull request that is the spec pull request is never taken for the code pull request, whatever GitHub answers for the branch; the footer is the factory's mark and `Spec: #n` for a spec pull request, with no closing words, and the mark only from the terminal (`test/host-steps-pull-request.test.ts`, "a developer's spec", "the code pull request") |
+| `pull-request --missing --text <file>` | `result`: `opened` or `nothing`, and `pulls`. For fix runs, after `push`: opens a pull request in each repo of the ticket that has a change and none open, with the text of the file when there is one, or else the ticket's title. None is opened where everything was merged. One that a person closed during the run is not opened again; a later run that changes that repo again opens another. For a ticket with one repo it asks GitHub nothing and answers `nothing` (`test/superproject-review.test.ts`, "a fix run can open a missing pull request") |
 | `pull-request --spec --then <workflow> --text <file>` | The same for the spec pull request: a draft from the spec branch, with the factory's footer that names the ticket without closing it and says how to approve. Needs the spec pushed. Records the pull request and the workflow a valid approval starts, and moves the ticket from `spec` to `spec-approval`, in one transaction. In another stage it fails, unless it finds the one it recorded ("the spec pull request") |
 | `close-spec` | `result`: `closed` or `nothing`. Closes the open spec pull request without a merge, with one comment that links the code pull request, which has to be recorded. Nothing without a spec pull request, or when it was closed on GitHub already ("the spec pull request once the code pull request exists"). A developer's spec pull request is closed the same way, and its branch stays; a spec from the terminal answers `nothing` and sends nothing (`test/host-steps-pull-request.test.ts`, "a developer's spec") |
 | `comment --text <file> [--pull-request]` | `id`. On the issue of the ticket, or on its pull request. A pull request handed to the factory is its own ticket: both go on it ("comments of a pull request ticket go on its pull request") |
@@ -250,6 +255,7 @@ nodes:
 | `reply --text <file> [--spec]` | `posted`, the ids of the replies and the answer; `unanswered`, the review comments whose thread still waits for an answer; `nothing` when the file held none. The file is `replies.json` of a fix run, as JSON: [github.md](github.md#replies-to-review-comments) (`test/host-steps-review.test.ts`, "replies to review comments"). With `--spec`, on the spec pull request, and only to its own review comments (`test/host-steps-pull-request.test.ts`, "replies on the spec pull request") |
 | `status --to started\|review` | `moment`, `looked` (the status names), and per Project of the issue `title`, `url`, `result` and the statuses `from` and `to`; or `nothing` with why. Call it with `started` when the workflow starts executing the spec, and with `review` once it opened the code pull request: [github.md](github.md#ticket-statuses). `started` also moves the ticket from `spec` or `spec-approval` to `build`, when the moves on the Projects did not fail. For a pull request handed to the factory, its own items move, and `review` moves its ticket from `build` to `review`, since it opens no pull request (`test/ticket-status.test.ts`, `test/ticket-work.test.ts`, "after the verdict"). For a developer's spec pull request the items of the spec pull request move, never those of the code pull request or of an issue it names; a spec from the terminal sends nothing and answers `nothing: no-issue`. For both, `review` moves the ticket from `build` to `review` (`test/ticket-status.test.ts`, "a developer's spec") |
 
+- **For a ticket with several repos** ([superprojects.md](superprojects.md)), the same steps do all of them, and say more: `commit` prints `commits`, `push` prints `repos`, and `pull-request` prints `pulls`, one per repo. `push --spec` is refused when a submodule has a change. A `verdict` on a pull request of a superproject says that the submodules' code was not there (`test/superproject-host-steps.test.ts`).
 - A step that is refused ends with exit code 1 and says why, and so does a push with `moved`. Archon then does not run the steps that depend on it.
 - `.wozka/in/` is the factory's input to the agents. It is not committed, and no step reads it back.
 - A text has to be directly in `.wozka/out/`, as a plain file in UTF-8 of at most 10 MB. A link is refused. The file is removed once its step has succeeded, so that no later step posts it again.

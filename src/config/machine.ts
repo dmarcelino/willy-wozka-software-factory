@@ -15,6 +15,8 @@ export type TriggerMode = 'label+assignee' | 'label';
 export interface Project {
   /** At least one, such as `github.com/acme/webshop`. More than one only with a tracker. */
   repos: string[];
+  /** Repos that the one repo has as submodules and that its tickets work on too: docs/superprojects.md. Absent when there are none. */
+  submodules?: string[];
   /** The people who can start work, besides the developer. */
   people: ListedPerson[];
   /** The Jira project whose issues are read for these repos. Without it, only issues on GitHub are. */
@@ -205,9 +207,9 @@ export function readRunSettings(path: string): RunSettings {
   return { limits, parallel, author };
 }
 
-/** The entry that a repo or a Jira project belongs to. GitHub sees no difference of case in a repo, and nobody in a site. */
+/** The entry that a repo, also as a submodule, or a Jira project belongs to. GitHub sees no difference of case in a repo, and nobody in a site. */
 export function projectAt({ projects }: Pick<MachineConfig, 'projects'>, place: Place): Project | undefined {
-  if (typeof place === 'string') return projects.find(({ repos }) => repos.some(repo => sameName(repo, place)));
+  if (typeof place === 'string') return projects.find(project => reposIn(project).some(repo => sameName(repo, place)));
   return projects.find(({ tracker }) => tracker !== undefined && sameName(tracker.site, place.site) && tracker.project === place.project);
 }
 
@@ -229,6 +231,9 @@ export function readStatusNames(path: string, place: Place): StatusNames {
 export function readTriage(path: string, place: Place): TriageSettings {
   return readProject(path, place)?.triage ?? { rules: [], default: DEFAULT_WORKFLOW };
 }
+
+/** Every repo of an entry: its own, and then those it lists as submodules. */
+export const reposIn = ({ repos, submodules = [] }: Pick<Project, 'repos' | 'submodules'>): string[] => [...repos, ...submodules];
 
 const sameName = (one: string, other: string): boolean => one.toLowerCase() === other.toLowerCase();
 
@@ -275,18 +280,23 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
   top.projects.forEach((entry: unknown, index: number) => {
     const project = objectAt(entry, `Project ${index + 1}`, wrong);
     const where = nameOf(project, index);
-    onlyKeys(project, ['repo', 'repos', 'tracker', 'people', 'inform', 'tickets', 'status', 'triage'], where, wrong);
+    onlyKeys(project, ['repo', 'repos', 'submodules', 'tracker', 'people', 'inform', 'tickets', 'status', 'triage'], where, wrong);
     const tracker = trackerAt(project.tracker, where, jira, wrong);
     const repos = reposAt(project, where, tracker, wrong);
     for (const repo of repos) {
       if (projects.some(other => other.repos.some(theirs => sameName(theirs, repo)))) throw wrong(where, `${repos.length > 1 ? `names ${shown(repo)}, which ` : ''}is there twice`);
     }
+    const submodules = submodulesAt(project, where, wrong);
+    // Whose people would count is not clear for a repo that is in two entries, whichever way.
+    const taken = [...repos, ...submodules].flatMap(repo => projects.filter(other => reposIn(other).some(theirs => sameName(theirs, repo))).map(other => ({ repo, other })))[0];
+    if (taken !== undefined) throw wrong(where, `names ${shown(taken.repo)}, which the project ${visible(taken.other.repos[0]!)} names too. A repo belongs to one project, as its \`repo\`, in its \`repos\` or in its \`submodules\``);
     if (tracker !== undefined) {
       if (projectAt({ projects }, tracker) !== undefined) throw wrong(`${where}:`, `\`tracker.project\` is ${shown(tracker.project)} of ${tracker.site}, which another project names already. A Jira project belongs to one`);
       if (/\s/.test(label)) throw wrong('`trigger.label`', `is ${shown(label)}, and ${where.replace('The', 'the')} has a \`tracker\`. A label in Jira has no spaces: use one without`);
     }
     projects.push({
       repos,
+      ...(submodules.length > 0 && { submodules }),
       people: peopleAt(project.people, where, tracker, wrong),
       ...(tracker !== undefined && { tracker }),
       ...(project.inform !== undefined && { inform: informAt(project.inform, where, tracker, wrong) }),
@@ -358,6 +368,26 @@ function reposAt({ repo, repos }: Record<string, any>, where: string, tracker: J
       throw wrong(`${where}:`, (error as Error).message);
     }
     if (checked.some(other => sameName(other, given))) throw wrong(`${where}:`, `\`repos\` holds ${shown(given)} twice`);
+    checked.push(given);
+  }
+  return checked;
+}
+
+/** `submodules`: the repos that the project's one repo has as submodules and whose code its tickets can change. */
+function submodulesAt({ repo, repos, submodules }: Record<string, any>, where: string, wrong: Wrong): string[] {
+  if (submodules === undefined) return [];
+  if (repos !== undefined) throw wrong(where, 'has both `repos` and `submodules`. Which of the repos has the submodules would not be clear: give that one a project of its own, with `repo` and `submodules`');
+  if (!Array.isArray(submodules)) throw wrong(`${where}:`, '`submodules` has to be a list of repos, such as github.com/acme/platform-api');
+  const checked: string[] = [];
+  for (const given of submodules) {
+    if (typeof given !== 'string') throw wrong(`${where}:`, `\`submodules\` holds ${shown(given)}, which is not a repo like github.com/acme/platform-api`);
+    try {
+      checkedRepo(given);
+    } catch (error) {
+      throw wrong(`${where}:`, (error as Error).message);
+    }
+    if (sameName(given, repo)) throw wrong(`${where}:`, `\`submodules\` holds ${shown(given)}, which is the project's own \`repo\``);
+    if (checked.some(other => sameName(other, given))) throw wrong(`${where}:`, `\`submodules\` holds ${shown(given)} twice`);
     checked.push(given);
   }
   return checked;

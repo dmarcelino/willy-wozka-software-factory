@@ -21,7 +21,7 @@ export const REGISTRY_HOSTS: readonly string[] = [...new Set(Object.values(REGIS
 const STACK_OF = {
   node: 'node', pnpm: 'node', yarn: 'node', bun: 'bun', uv: 'python', python: 'python', java: 'java', maven: 'java', gradle: 'java',
 } as const satisfies Record<string, Preset>;
-type StackTool = keyof typeof STACK_OF;
+export type StackTool = keyof typeof STACK_OF;
 /** The tools of a repo's stack, which `.wozka/sandbox.yaml` can ask for. */
 export const TOOLS = Object.keys(STACK_OF) as StackTool[];
 /** The factory's own tools, in every sandbox for work in the version of its release: the OpenSpec CLI, for stories. */
@@ -49,7 +49,8 @@ export interface Needs {
   wrappers: GradleArchive[];
 }
 
-const DEFAULT_FROM = 'the version the factory uses by default';
+/** Where the version of a tool comes from when no file of the repo names one. */
+export const DEFAULT_FROM = 'the version the factory uses by default';
 const FILE_LIMIT = 1_000_000;
 
 /** What a repo needs, from the files of its base branch. `asked` comes from the approved `.wozka/sandbox.yaml` and wins. */
@@ -72,23 +73,20 @@ export async function needsOf(files: RepoFiles, asked: readonly ToolVersion[] = 
     tools.set(tool, { tool, ...(version ?? { version: fallback, from: DEFAULT_FROM }) });
 
   const manager = presets.has('node') ? await root.packageManager() : undefined;
-  const managed = (tool: 'pnpm' | 'yarn' | 'bun') => (manager?.tool === tool ? manager : undefined);
   if (presets.has('node')) {
-    add('node', await root.first([['.nvmrc', nodeVersion], ['.node-version', nodeVersion]], 'node', nodeVersion) ?? await root.nodeEngine());
-    if (managed('pnpm') || has('pnpm-lock.yaml')) add('pnpm', managed('pnpm') ?? await root.tool('pnpm', plainVersion));
-    if (managed('yarn') || has('yarn.lock')) {
-      add('yarn', managed('yarn') ?? await root.tool('yarn', plainVersion), has('.yarnrc.yml') ? pins.tools.yarnBerry : pins.tools.yarn);
-    }
+    add('node', await root.named('node'));
+    if (manager?.tool === 'pnpm' || has('pnpm-lock.yaml')) add('pnpm', await root.named('pnpm'));
+    if (manager?.tool === 'yarn' || has('yarn.lock')) add('yarn', await root.named('yarn'), has('.yarnrc.yml') ? pins.tools.yarnBerry : pins.tools.yarn);
   }
-  if (presets.has('bun')) add('bun', await root.first([['.bun-version', plainVersion]], 'bun', plainVersion) ?? managed('bun'));
+  if (presets.has('bun')) add('bun', await root.named('bun'));
   if (presets.has('python')) {
-    add('python', await root.first([['.python-version', pythonVersion]], 'python', pythonVersion) ?? await root.requiredPython());
-    add('uv', await root.tool('uv', plainVersion));
+    add('python', await root.named('python'));
+    add('uv', await root.named('uv'));
   }
   if (presets.has('java')) {
-    add('java', await root.first([['.java-version', javaVersion]], 'java', javaVersion) ?? await root.compilerRelease());
-    if (has('pom.xml') && !has('mvnw')) add('maven', await root.tool('maven', plainVersion));
-    if (gradle && !has('gradlew')) add('gradle', await root.tool('gradle', plainVersion));
+    add('java', await root.named('java'));
+    if (has('pom.xml') && !has('mvnw')) add('maven', await root.named('maven'));
+    if (gradle && !has('gradlew')) add('gradle', await root.named('gradle'));
   }
   for (const wish of asked) tools.set(wish.tool, wish);
 
@@ -97,6 +95,11 @@ export async function needsOf(files: RepoFiles, asked: readonly ToolVersion[] = 
     tools: TOOLS.flatMap(tool => tools.get(tool) ?? []),
     wrappers: presets.has('java') ? await wrappersOf(files, found) : [],
   };
+}
+
+/** The version of a tool that the files in the root of a repo name, also when the repo itself does not use that tool. */
+export async function namedVersion(files: RepoFiles, tool: StackTool): Promise<Omit<ToolVersion, 'tool'> | undefined> {
+  return await new Root(files).named(tool);
 }
 
 /**
@@ -164,6 +167,28 @@ class Root {
     if (kind === undefined) return undefined;
     if (kind !== 'file') throw new Error(`${name} on the base branch is a ${kind}, so the version in it was not read`);
     return await this.files.read(name, FILE_LIMIT);
+  }
+
+  async named(tool: StackTool): Promise<Found | undefined> {
+    const managed = async (): Promise<Found | undefined> => {
+      const manager = await this.packageManager();
+      return manager?.tool === tool ? { version: manager.version, from: manager.from } : undefined;
+    };
+    switch (tool) {
+      case 'node':
+        return (await this.first([['.nvmrc', nodeVersion], ['.node-version', nodeVersion]], 'node', nodeVersion)) ?? (await this.nodeEngine());
+      case 'pnpm':
+      case 'yarn':
+        return (await managed()) ?? (await this.tool(tool, plainVersion));
+      case 'bun':
+        return (await this.first([['.bun-version', plainVersion]], 'bun', plainVersion)) ?? (await managed());
+      case 'python':
+        return (await this.first([['.python-version', pythonVersion]], 'python', pythonVersion)) ?? (await this.requiredPython());
+      case 'java':
+        return (await this.first([['.java-version', javaVersion]], 'java', javaVersion)) ?? (await this.compilerRelease());
+      default:
+        return await this.tool(tool, plainVersion);
+    }
   }
 
   /** The version in the first of these files, and then in those that hold several tools. */

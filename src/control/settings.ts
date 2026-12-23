@@ -62,9 +62,10 @@ function topOf({ interval, trigger, labels, limits, parallel, author, jira }: Ma
   ];
 }
 
-function projectOf({ repos, tracker, people, inform, tickets, status, triage }: Project): [string, unknown][] {
+function projectOf({ repos, submodules, tracker, people, inform, tickets, status, triage }: Project): [string, unknown][] {
   return [
     [tracker === undefined || repos.length === 1 ? 'repo' : 'repos', repos.length === 1 ? repos[0] : repos],
+    ...(submodules === undefined ? [] : ([['submodules', submodules]] as [string, unknown][])),
     ...(tracker === undefined ? [] : ([['tracker.jira', tracker.site], ['tracker.project', tracker.project]] as [string, unknown][])),
     ['people', people.map(({ github, email, jira }) => (email === undefined && jira === undefined ? github : { github, ...(email !== undefined ? { email } : { jira }) }))],
     ...(tracker === undefined ? [] : ([['inform', inform]] as [string, unknown][])),

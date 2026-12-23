@@ -9,12 +9,15 @@ A review that counts, a review comment, or a comment on the issue or the pull re
 - **One run for several.** All that waited starts one run, for the newest; the agent reads all of them in `.wozka/in/review.json`, from the [vouched record](poller.md#the-vouched-thread). A review or a comment written during a fix run waits for the next one.
 - **Who counts.** A review counts when its author can start work, as for an approval. A review of someone else starts nothing, and its text is not shown to the agent, only that something is held back (`test/review-loop.test.ts`, "escape: a review comment of someone with read access is not in it"). Approvals start nothing.
 - **Replies.** Each answer to a review comment goes into that comment's thread, and one answer on the pull request says what was done. A `reply` step counts once for the [circuit breaker](poller.md#the-circuit-breaker), however many replies it posts ([github.md](github.md#replies-to-review-comments)).
+- **Several pull requests.** A ticket of a superproject has one per changed repo. One run answers what waits on all of them, and each reply goes to its own ([superprojects.md](superprojects.md#reviews-and-comments-in-the-submodules-repos)).
 - **No cap on rounds.** You decide when it is good enough. The run limits of the circuit breaker stop a loop: more runs in an hour than the limit pause the ticket (`test/dispatch-review-and-stories.test.ts`, "no cap on rounds").
 - **A draft.** A pull request opened as a draft keeps the ticket in `build`. Marking it ready moves the ticket to `review`, with no run. Converting it back to a draft changes nothing: the ticket stays in `review`.
 - **A failed fix run** is said in `wozka watch`, and the pull request gets one comment that a review or a comment starts it again. Nothing is tried again by itself.
 - **Comments during the work.** A comment written while the ticket was in `spec` or `build` waits, and the first fix run answers it once the pull request is open.
 
 ## The end of a ticket
+
+For a ticket with several pull requests, each merge and close is settled on its own until none is open: [superprojects.md](superprojects.md#when-a-pull-request-is-merged-or-closed). What follows is about a ticket with one repo.
 
 A merge of the ticket's code pull request, or a close of its issue, ends the ticket, in any stage from `spec` to `review`. A merge of a story's spec pull request ends nothing: in `spec-approval` the spec still waits for an approval, and later it is done and changes nothing. It comes before anything else: a fix run that is running is cancelled, with no failure notice, and a run that waited is not continued. `wozka watch` says what happened and what was removed.
 

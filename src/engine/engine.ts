@@ -77,7 +77,7 @@ export type StartResult =
   | { started: false; why: 'full'; event: RecordedEvent; parallel: number };
 
 /** Which check before the admission refused. */
-export type Check = 'event' | 'stopping' | 'config' | 'update' | 'active' | 'token' | 'workflow';
+export type Check = 'event' | 'stopping' | 'config' | 'update' | 'active' | 'token' | 'submodules' | 'workflow';
 
 /** A check before the admission refused the start. Nothing was admitted or counted, and the event is still new. */
 export class EngineRefused extends Error {

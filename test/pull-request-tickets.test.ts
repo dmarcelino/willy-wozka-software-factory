@@ -6,14 +6,14 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { latestRun } from '../src/state/runs.ts';
 import { moveTicket } from '../src/state/tickets.ts';
 import { eventsOf, recordEvent } from '../src/state/events.ts';
-import { findWorktree } from '../src/state/worktrees.ts';
+import { findWorktree, worktreesOf } from '../src/state/worktrees.ts';
 import { CI_UNREADABLE_COMMENT, FORK_COMMENT } from '../src/pull/notices.ts';
 import { WORK_FAILED_COMMENT } from '../src/work/notices.ts';
 import { REVIEW_FIX_FAILED_COMMENT } from '../src/review/notices.ts';
 import { pullAt } from './pull-at.ts';
 import { until } from './triage-at.ts';
 import { commitWork, moveStatus, postComment, postVerdict, pushWork } from '../src/host-steps/host-steps.ts';
-import { VERDICTS } from '../src/pull/notices.ts';
+import { SUBMODULES_COMMENT, VERDICTS } from '../src/pull/notices.ts';
 import { AUTHOR } from './git-repos.ts';
 import { writeFiles } from './ticket-factory.ts';
 import { REPO, TICKET } from './ticket-factory.ts';
@@ -401,8 +401,9 @@ describe('from spec on', () => {
 
 describe('what a fix and a check leave on the pull request', () => {
   /** A handed-over pull request whose run ran, with its worktree, and what its agent leaves in `.wozka/out/`. */
-  async function ran(red: boolean, fork?: string) {
+  async function ran(red: boolean, fork?: string, configure: (at: Awaited<ReturnType<typeof pullAt>>) => void = () => {}) {
     const at = await pullAt();
+    configure(at);
     const made = await at.pull(fork === undefined ? {} : { head: 'patch-1', fork, by: 'bob' });
     if (red) at.gitHub.ci.check(made.sha, { name: 'test', conclusion: 'failure' });
     at.trigger(made.number);
@@ -450,6 +451,15 @@ describe('what a fix and a check leave on the pull request', () => {
     expect(at.gitHub.reviews).toEqual([]);
     expect(await at.headOf('deps/lodash')).toBe(at.sha);
     expect(at.stage(at.ref)).toBe('review');
+  });
+
+  test("in a superproject: the one worktree of its branch, and the comment says that the submodules' code was not there", async () => {
+    const listed = 'github.com/acme/webshop-api';
+    const at = await ran(false, undefined, ({ layout }) => writeFileSync(layout.config, `projects:\n  - repo: ${REPO}\n    submodules: [${listed}]\n`));
+    expect(worktreesOf(at.store, at.ref)).toMatchObject([{ repo: REPO, branch: 'deps/lodash', path: '' }]);
+    at.out({ 'verdict.json': '{"verdict": "ready", "tested": "The tests of the cart.", "findings": "None."}' });
+    await postVerdict(at.options, at.ref, { text: '.wozka/out/verdict.json' });
+    expect(at.commentsOn(at.number)).toEqual([expect.stringContaining(SUBMODULES_COMMENT)]);
   });
 
   test('points to look at: the line, and the findings after it', async () => {

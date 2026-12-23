@@ -260,8 +260,14 @@ async function run(given: string[]): Promise<never> {
     console.error(`executable file \`${words[0]}\` not found`);
     process.exit(127);
   }
-  // The file mounted over `.git` is not there. This has the same effect for git.
-  const mounted = box.workspaces.find(mount => mount.endsWith(`:${box.folder}/.git:ro`))?.slice(0, -`:${box.folder}/.git:ro`.length);
+  // A file mounted over `.git` is not there. This has the same effect for git: that of the folder it starts in, or of the
+  // nearest one above. Unlike in the real sandbox, a program that then goes to another folder keeps it.
+  const start = values['-w'] ?? box.folder;
+  const hiding = box.workspaces.flatMap(mount => {
+    const [, file = '', folder] = /^([^:]+):(.+)\/\.git:ro$/.exec(mount) ?? [];
+    return folder !== undefined && (start === folder || start.startsWith(`${folder}/`)) ? [{ file, folder }] : [];
+  });
+  const mounted = hiding.sort((one, other) => other.folder.length - one.folder.length)[0]?.file;
   const hidden = mounted === undefined ? {} : { GIT_DIR: atHome(readFileSync(mounted, 'utf8').replace(/^gitdir: /, '').trim()) };
   const variables = (all['-e'] ?? []).map(entry => {
     const [name, ...value] = entry.split('=');
@@ -269,7 +275,7 @@ async function run(given: string[]): Promise<never> {
   });
   const terminal = values['-t'] !== undefined;
   const child = spawn(words[0]!, words.slice(1), {
-    cwd: atHome(values['-w'] ?? box.folder),
+    cwd: atHome(start),
     env: { PATH, HOME: home, STAND_IN_BOX: box.name, ...hidden, GH_TOKEN: 'gho_sbxproxymanaged000000000000000000000', HTTPS_PROXY: 'http://proxy.example.invalid:3128', PROXY_CA_CERT_B64: 'ZXhhbXBsZQ==', ...Object.fromEntries(variables) },
     stdio: terminal ? 'inherit' : [values['-i'] === undefined ? 'ignore' : 'inherit', 'pipe', 'pipe'],
     // What runs in a sandbox goes on when the sbx that started it is killed, and ends when the sandbox is stopped.

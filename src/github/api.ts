@@ -198,9 +198,10 @@ export class GitHub {
 
   /**
    * Throws unless the token is one the factory may write with. Call it before the first write. It cannot see whether the
-   * token reaches other repos or may change workflow files: GitHub has no call that says so.
+   * token reaches other repos or may change workflow files: GitHub has no call that says so. Returns who can see the repo:
+   * anything that GitHub does not call public counts as not public.
    */
-  async checkToken(): Promise<void> {
+  async checkToken(): Promise<{ visibility: 'public' | 'private' }> {
     const { repo } = this.options;
     const found = await this.call('GET', '', { what: `Reading ${repo}`, right: 'Contents: read', accept: [404] });
     if (found.status === 404) throw new Error(`The GitHub token for ${repo} does not reach that repo, so nothing was sent. Choose the repo in the settings of the token, or put another in its place: ${replaceCommand(repo)}`);
@@ -209,6 +210,7 @@ export class GitHub {
     if (settings.status === 200) {
       throw new Error(`The GitHub token for ${repo} can read the administration settings of the repo, so it was not used. Remove "Administration" from the rights of the token on GitHub.`);
     }
+    return { visibility: (found.answer as { visibility?: unknown } | undefined)?.visibility === 'public' ? 'public' : 'private' };
   }
 
   /** GitHub's time now, in the form of its own times: of its answer to a read of the repo. */
@@ -270,6 +272,20 @@ export class GitHub {
     const { state } = objectOf(answer, what);
     if (typeof state !== 'string') throw unreadable(what);
     return state;
+  }
+
+  /**
+   * Closes an issue as completed. One that is closed already is left as it is, with the reason it was closed for. Returns
+   * which of the two it was. Refuses a pull request, which GitHub takes for an issue too.
+   */
+  async closeIssue(number: number): Promise<'closed' | 'already'> {
+    const what = `Closing issue #${positive(number)} of ${this.options.repo}`;
+    const known = await this.issue(number);
+    if (known.pull_request !== undefined) throw new Error(`#${number} of ${this.options.repo} is a pull request and no issue, so it was not closed`);
+    if (known.state === 'closed') return 'already';
+    const { answer } = await this.call('PATCH', `/issues/${number}`, { what, right: 'Issues: write', body: { state: 'closed', state_reason: 'completed' } });
+    if (objectOf(answer, what).state !== 'closed') throw unreadable(what);
+    return 'closed';
   }
 
   /**

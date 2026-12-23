@@ -27,7 +27,7 @@ const tamper = (at: TicketFactory, ticket = TICKET) => writeFileSync(join(at.fol
 test('nothing else in the factory calls the functions for worktrees', () => {
   const src = join(import.meta.dir, '..', 'src');
   const files = (readdirSync(src, { recursive: true }) as string[]).filter(file => file.endsWith('.ts'));
-  const callers = files.filter(file => /\b(ensure|update|remove)Worktree\(/.test(readFileSync(join(src, file), 'utf8').replace(/export async function \w+\(/g, '')));
+  const callers = files.filter(file => file !== 'worktree/worktrees.ts' && /\b(?:(?:ensure|update|remove)Worktree|resetPart)\(/.test(readFileSync(join(src, file), 'utf8').replace(/export async function \w+\(/g, '')));
   // The second one tests the git of this machine, without a sandbox.
   expect(callers.sort()).toEqual(['sandbox/ticket-sandbox.ts', 'worktree/smoke-checks.ts']);
   // These two only inside `withWork`, or, for `wozka spec hand-off`, while it holds the sandbox's locks with `tryIdle`, the

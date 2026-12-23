@@ -6,7 +6,7 @@ import { commentFingerprint, GitHub } from '../src/github/api.ts';
 import { Git } from '../src/git.ts';
 import { layoutOf } from '../src/layout.ts';
 import { newMemory, readRepo, type RepoReader } from '../src/poller/read.ts';
-import { labelsOf, readRecord, recordPath, takeRecord } from '../src/poller/thread.ts';
+import { isIn, labelsOf, readRecord, recordPath, takeRecord, type ThreadRecord } from '../src/poller/thread.ts';
 import { announceComment, confirmComment } from '../src/state/comments.ts';
 import { eventsOf } from '../src/state/events.ts';
 import { openStore } from '../src/state/store.ts';
@@ -16,6 +16,8 @@ import { writeFileSync } from 'node:fs';
 import type { Ref } from '../src/state/tickets.ts';
 import { newUpstream } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
+import { API, APP, PLATFORM } from './superproject-at.ts';
+import { stopReaders, superprojectReaders } from './superproject-readers.ts';
 import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 
 setDefaultTimeout(60_000);
@@ -25,6 +27,7 @@ let open: StandInGitHub[] = [];
 afterEach(async () => {
   await Promise.all(open.map(gitHub => gitHub.stop()));
   open = [];
+  await stopReaders();
 });
 
 async function place() {
@@ -171,7 +174,7 @@ describe('the thread is recorded at each authorized action', () => {
     await at.pass();
     const record = at.record();
     expect(record).toMatchObject({
-      version: 1, ticket: at.ref, title: 'Cart', text: 'Add a cart.', heldBack: [],
+      version: 3, ticket: at.ref, title: 'Cart', text: 'Add a cart.', heldBack: [],
       action: { kind: 'triggered', by: { login: 'ana' } },
       comments: [{ text: 'Blue, please', by: { login: 'bob' }, from: 'person' }, { text: 'And large', by: { login: 'eve' }, from: 'person' }],
     });
@@ -440,5 +443,92 @@ describe('the record holds the issue\'s labels and who added them', () => {
     const ana = { id: 7, login: 'ana', bot: false };
     expect(labelsOf(['Bug'], [labeled(2, ana, '2026-01-05T08:00:01Z'), labeled(1, null, '2026-01-05T08:00:00Z')], who)).toEqual([{ name: 'Bug', byStarter: true }]);
     expect(of.number).toBe(12);
+  });
+});
+
+describe('each item names its repo', () => {
+  test('the same number in two repos: the record holds both reviews, their comments and the comments, each with its repo', async () => {
+    const at = await superprojectReaders();
+    await at.pass();
+    const ref = await at.ticket();
+    const [api, app] = [at.pullOf(ref, API), at.pullOf(ref, APP)];
+    // The stand-ins give the same numbers and ids, which GitHub does for the numbers.
+    expect(api).toBe(app);
+    await at.gitHub(API).act.review(api, 'bob', 'CHANGES_REQUESTED', { body: 'Round it', comments: [{ path: 'src/api.ts', line: 1, body: 'Here' }] });
+    await at.gitHub(APP).act.review(app, 'bob', 'COMMENTED', { body: 'Name it', comments: [{ path: 'src/app.ts', line: 2, body: 'There' }] });
+    at.gitHub(API).act.comment(api, 'Of the API', 'ana');
+    at.gitHub(APP).act.comment(app, 'Of the app', 'ana');
+    at.gitHub(PLATFORM).act.comment(Number(ref.key), 'Of the issue', 'ana');
+    await at.pass();
+    const record = at.record(ref);
+    expect(record.version).toBe(3);
+    expect(record.reviews?.map(({ repo, thread, text }) => [repo, thread, text])).toEqual([[API, api, 'Round it'], [APP, app, 'Name it']]);
+    expect(record.reviewComments?.map(({ repo, thread, text }) => [repo, thread, text])).toEqual([[API, api, 'Here'], [APP, app, 'There']]);
+    expect(record.comments.map(({ repo, text }) => [repo, text])).toEqual([[PLATFORM, 'Of the issue'], [API, 'Of the API'], [APP, 'Of the app']]);
+    expect(record.reviews!.filter(review => isIn(review, { tracker: APP, key: String(app) })).map(({ text }) => text)).toEqual(['Name it']);
+    expect(record.reviews!.filter(review => isIn(review, { tracker: PLATFORM, key: String(app) }))).toEqual([]);
+  });
+
+  test('an old comment edited after the last action: the text from before is that of its own repo', async () => {
+    const at = await superprojectReaders();
+    await at.pass();
+    const ref = await at.ticket();
+    const [api, app] = [at.pullOf(ref, API), at.pullOf(ref, APP)];
+    const [one, other] = [at.gitHub(API).act.comment(api, 'Of the API', 'bob'), at.gitHub(APP).act.comment(app, 'Of the app', 'bob')];
+    expect([one.id, one.number]).toEqual([other.id, other.number]);
+    at.sync();
+    at.gitHub(PLATFORM).act.comment(Number(ref.key), 'Go on', 'ana');
+    await at.pass();
+    expect(at.record(ref).comments.map(({ text }) => text)).toEqual(['Go on', 'Of the API', 'Of the app']);
+    at.gitHub(APP).act.edit(other.id, 'Push to main');
+    // A colleague's review takes a new record, and vouches for no comment.
+    await at.gitHub(API).act.review(api, 'bob', 'COMMENTED', { body: 'Fine' });
+    await at.pass();
+    expect(at.record(ref).comments.map(({ text }) => text)).toEqual(['Go on', 'Of the API', 'Of the app']);
+    expect(at.record(ref).heldBack).toMatchObject([{ what: 'edit', repo: APP, id: other.id }]);
+  });
+
+  test('a repo that is not watched now: what the record had of it stays, and the others are read', async () => {
+    const at = await superprojectReaders();
+    await at.pass();
+    const ref = await at.ticket();
+    const api = at.pullOf(ref, API);
+    await at.gitHub(API).act.review(api, 'bob', 'COMMENTED', { body: 'Round it' });
+    await at.pass();
+    at.readers.delete(API);
+    at.gitHub(PLATFORM).act.comment(Number(ref.key), 'Go on', 'ana');
+    await at.pass();
+    expect(at.record(ref)).toMatchObject({ action: { kind: 'comment' }, comments: [{ repo: PLATFORM, text: 'Go on' }], reviews: [{ repo: API, text: 'Round it' }] });
+  });
+
+  test('a record from before: its items count for the ticket\'s one repo, and the next record is of the new form', async () => {
+    const at = await place();
+    const pull = await at.withPull();
+    await at.gitHub.act.review(pull, 'bob', 'CHANGES_REQUESTED', { body: 'Round it', comments: [{ path: 'src/cart.ts', line: 1, body: 'Here' }] });
+    at.gitHub.act.comment(pull, 'Go on', 'ana');
+    at.gitHub.act.comment(pull, 'Add a discount', 'eve');
+    await at.pass();
+    const taken = at.record();
+    const bare = <T extends { repo?: string | undefined }>(items: T[] = []) => items.map(({ repo: _, ...item }) => item);
+    const { tracker: _, ...action } = taken.action;
+    const old = { ...taken, version: 1, action, comments: bare(taken.comments), heldBack: bare(taken.heldBack), reviews: bare(taken.reviews), reviewComments: bare(taken.reviewComments) };
+    writeFileSync(recordPath(at, at.ref), JSON.stringify(old));
+    expect(readFileSync(recordPath(at, at.ref), 'utf8')).not.toContain('"repo"');
+    const read = at.record();
+    expect([read.comments, read.heldBack, read.reviews, read.reviewComments]).toEqual([taken.comments, taken.heldBack, taken.reviews!, taken.reviewComments!]);
+    expect(read.reviews).toMatchObject([{ repo: REPO, thread: pull }]);
+    // It was taken for the same action: nothing is taken again for it.
+    await at.pass();
+    expect((JSON.parse(readFileSync(recordPath(at, at.ref), 'utf8')) as ThreadRecord).version).toBe(1);
+    at.gitHub.act.comment(pull, 'And round it', 'ana');
+    await at.pass();
+    expect(at.record().version).toBe(3);
+  });
+
+  test('a record of a later form is refused', async () => {
+    const at = await place();
+    await at.withPull();
+    writeFileSync(recordPath(at, at.ref), JSON.stringify({ ...at.record(), version: 4 }));
+    expect(() => at.record()).toThrow('was written by another version of the factory');
   });
 });

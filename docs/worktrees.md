@@ -70,6 +70,15 @@ A call waits up to 30 minutes for another ticket that uses the same clone, and t
 
 Tests: `test/worktree.test.ts`, "a conflict left for an agent"; `test/commit-push.test.ts`, "a merge that waits".
 
+## A ticket with several repos
+
+A ticket of a [superproject](superprojects.md) has one worktree per repo. That of the superproject is the ticket's folder, and that of each listed submodule is in the submodule's own folder in it, as `libs/api`. Each comes from the factory's clone of its repo, on the same branch name, at the latest commit of its own base branch, and not at the commit that the superproject points to.
+
+- **All or nothing.** Every repo is looked at before anything is recorded or made. When the branch name is taken in one, or the factory refuses the place of a submodule in `.gitmodules`, nothing is made (`test/gitmodules.test.ts`). All worktrees are recorded together, so that a kill in between is finished by the next call (`test/superproject-interrupted.test.ts`).
+- **Its own state per repo.** `ensureWorktree`, `updateWorktree` and `removeWorktree` do all of them, and each part can be repeated. An update checks all first. A conflict in one repo does not stop the merge in another, and `files` names each file as from the ticket's folder.
+- **A replaced folder.** Without root, an agent cannot write to the hidden `.git` file of a submodule, but it can move the folder above it away and make another. The factory's git never runs in a folder that is not as the factory made it, or behind a link. A commit or an update is refused then, and the next `ensureWorktree` makes the folder again from the branch's last commit. What was not committed there is lost (`test/superproject-worktree.test.ts`).
+- **What stays recorded.** Which submodules a ticket has is fixed when its worktrees are made. A submodule that is listed later counts for new tickets.
+
 ## Commit and push
 
 Both are in `src/worktree/`, and no other code of the factory calls them than the steps in [github.md](github.md). Those stop the sandbox first and look for secrets.
@@ -79,10 +88,15 @@ Both are in `src/worktree/`, and no other code of the factory calls them than th
 It refuses, names the files and changes nothing when the worktree has
 
 - a change in `.github/workflows/`. Those files decide what CI runs with the secrets of the repo, so a person has to change them. What came along with a merge of the base branch is no change
-- a git repo in one of its folders, or anything in the folder of a submodule. Git would start programs that its settings name
+- a git repo in one of its folders, or anything in the folder of a submodule that has no worktree of the ticket. Git would start programs that its settings name
 - a submodule whose folder is gone or has another name, or a change to `.gitmodules` in a repo with submodules
 - a pointer of Git LFS to a file that is not there, under a name that the repo keeps in LFS
 - one of the secrets that were passed into the ticket's sandbox
+- a change in a submodule that is only for reading ([superprojects.md](superprojects.md#which-submodules-can-change))
+
+With several repos, one refusal stops the commit in all of them.
+
+Git itself stays out of a submodule's folder too. The factory marks each submodule in the index of the worktree (`skip-worktree`), each time it writes that index and each time it opens the worktree. Git then takes the folder for unchanged and does not look into it. This matters for Archon, which runs `git status --ignore-submodules=none` on the host between the steps of a run, and before it tries a step again also while a parallel step works. Without the mark, git would start the programs that a repo in such a folder names, and an agent can make one there without root. The index is in the factory's clone, where no agent can write (`test/worktree.test.ts`, "a repo an agent makes in the folder of a submodule runs nothing"). For you it means that `git status` in the worktree shows no change of a submodule.
 
 `pushWorktree` pushes the commits to the branch that is recorded for the ticket, and nothing else: no tag, no other branch, never by force. It refuses while a merge waits for its commit. The files in Git LFS are uploaded first. When one is missing, nothing is pushed. A file that only looks like a pointer to one, and that the repo does not keep in LFS, is an ordinary file.
 
@@ -174,6 +188,6 @@ git --git-dir="$HOME/.wozka/repos/github.com/acme/webshop.git" log wozka/12-work
 
 - Repos with two names that differ only in upper and lower case, such as `README.md` and `readme.md`, on a disk that cannot keep them apart. That is the usual kind on a Mac. No worktree is made, and an update that would bring in such a name is refused.
 - The repo's own merge rules (`merge=` in `.gitattributes`) with a git older than 2.41. An update can then report a conflict where there is none. `/usr/bin/git --version` shows yours.
-- Submodules: their folders are empty, and have to stay so. A commit is refused when there is something in one, or when one is gone.
+- Submodules that the machine configuration does not list: their folders are empty, and have to stay so. A commit is refused when there is something in one, or when one is gone. The factory never changes which commit of a submodule a repo points to.
 - LFS files on another server than GitHub.
 - Clones are never removed, and neither are LFS files in them.

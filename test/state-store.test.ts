@@ -11,8 +11,9 @@ import { DEFAULT_LIMITS, type Limits } from '../src/config/machine.ts';
 import { announceComment, confirmComment, isOwnComment, openAnnouncements, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../src/state/comments.ts';
 import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox } from '../src/state/sandboxes.ts';
 import { copyStore, openStore, STEPS, type Store } from '../src/state/store.ts';
-import { findTicket, moveTicket, openTickets, recordTicket } from '../src/state/tickets.ts';
+import { findTicket, moveTicket, openTickets, recordTicket, type Ref } from '../src/state/tickets.ts';
 import { recordUsage, usageOf } from '../src/state/usage.ts';
+import { findWorktree, forgetWorktree, recordWorktree, setWorktreeState, ticketIn, worktreesOf } from '../src/state/worktrees.ts';
 import { askCancel, endRun, latestRun, recordRunIn, runOf, runningRuns, setEngineId } from '../src/state/runs.ts';
 import { claimTicketNotice, forgetTicketNotice, isTicketNoticeSaid, routeTicketIn } from '../src/state/notices.ts';
 import { countViaIn, eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn, setAsideIn } from '../src/state/events.ts';
@@ -825,6 +826,80 @@ describe('threads', () => {
     const thread = findThread(store, { tracker: TICKET.tracker, key: '101' })!;
     expect(thread.kind).toBe('pull-request');
     expect(thread.recordedAt).toBeUndefined();
+  });
+});
+
+describe('several worktrees of a ticket', () => {
+  const FIRST = { repo: TICKET.tracker, branch: 'wozka/12-example', base: 'main', folder: `${TICKET.tracker}/12`, ownBranch: true };
+  const API = { ...FIRST, repo: 'github.com/acme/platform-api', folder: `${FIRST.folder}/libs/api`, path: 'libs/api' };
+
+  test('a store of the previous version keeps its worktree as the first, and its work goes on', () => {
+    const layout = place();
+    const before = openStore(layout, { steps: STEPS.slice(0, -1) });
+    recordTicket(before, TICKET);
+    moveTicket(before, TICKET, 'triage', 'review');
+    before.transaction(db => {
+      db.run("INSERT INTO worktree (ticket_id, repo, branch, base, folder, state, created_at, own_branch) VALUES (1, ?, ?, 'main', ?, 'ready', '', 0)", [FIRST.repo, FIRST.branch, FIRST.folder]);
+      db.run("INSERT INTO thread (tracker, key, ticket_id, kind, open) VALUES (?, '101', 1, 'pull-request', 0)", [TICKET.tracker]);
+    });
+    before.close();
+    const store = openStore(layout);
+    const known = { ...FIRST, ownBranch: false, state: 'ready' as const, ticket: 1 };
+    expect(worktreesOf(store, TICKET)).toEqual([{ ...known, path: '', readOnly: false }]);
+    expect(findWorktree(store, TICKET)).toEqual(known);
+    expect(ticketIn(store, FIRST.folder)).toEqual(TICKET);
+    expect(findTicket(store, TICKET)?.stage).toBe('review');
+    // How it ended is not known, and nothing says that it was merged.
+    expect(findThread(store, { tracker: TICKET.tracker, key: '101' })).toMatchObject({ open: false });
+    expect(findThread(store, { tracker: TICKET.tracker, key: '101' })!.outcome).toBeUndefined();
+    recordWorktree(store, TICKET, API);
+    expect(worktreesOf(store, TICKET).map(({ path }) => path)).toEqual(['', 'libs/api']);
+  });
+
+  test('each has its own state, and the first comes first', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    recordWorktree(store, TICKET, FIRST);
+    recordWorktree(store, TICKET, { ...API, repo: 'github.com/acme/platform-app', path: 'services/app', readOnly: true });
+    recordWorktree(store, TICKET, API);
+    expect(worktreesOf(store, TICKET).map(({ path, readOnly }) => [path, readOnly])).toEqual([['', false], ['services/app', true], ['libs/api', false]]);
+    setWorktreeState(store, TICKET, 'ready');
+    setWorktreeState(store, TICKET, 'broken', 'libs/api');
+    expect(worktreesOf(store, TICKET).map(({ state }) => state)).toEqual(['ready', 'creating', 'broken']);
+    expect(() => recordWorktree(store, TICKET, { ...API, repo: 'github.com/acme/third' })).toThrow();
+    forgetWorktree(store, TICKET, 'services/app');
+    expect(worktreesOf(store, TICKET).map(({ path }) => path)).toEqual(['', 'libs/api']);
+    forgetWorktree(store, TICKET);
+    expect(findWorktree(store, TICKET)).toBeUndefined();
+    expect(worktreesOf(store, TICKET).map(({ path }) => path)).toEqual(['libs/api']);
+  });
+
+  test("a branch that a submodule's worktree of another ticket is on is refused, and the other ticket is named", () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    recordTicket(store, PR);
+    recordWorktree(store, TICKET, FIRST);
+    recordWorktree(store, TICKET, API);
+    expect(() => recordWorktree(store, PR, { ...FIRST, repo: API.repo, folder: 'x' })).toThrow(`in use by ticket ${TICKET.key} of ${TICKET.tracker}`);
+    expect(worktreesOf(store, PR)).toEqual([]);
+  });
+
+  test('how a pull request ended is kept, and one that is opened again counts as open', () => {
+    const layout = place();
+    const first = openStore(layout);
+    recordTicket(first, TICKET);
+    const [merged, closed] = ['101', '102'].map(key => ({ tracker: TICKET.tracker, key })) as [Ref, Ref];
+    for (const thread of [merged, closed]) recordThread(first, thread, TICKET, 'pull-request', AT);
+    first.transaction(db => {
+      setThreadOpen(db, merged, false, 'merged');
+      setThreadOpen(db, closed, false, 'closed');
+    });
+    first.close();
+    const store = openStore(layout);
+    expect([merged, closed].map(thread => findThread(store, thread)!.outcome)).toEqual(['merged', 'closed']);
+    store.transaction(db => setThreadOpen(db, closed, true));
+    expect(findThread(store, closed)).toMatchObject({ open: true });
+    expect(findThread(store, closed)!.outcome).toBeUndefined();
   });
 });
 

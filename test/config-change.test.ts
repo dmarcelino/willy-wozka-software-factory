@@ -7,6 +7,7 @@ import { checkConfig, readMachineConfig } from '../src/config/machine.ts';
 import { applyPlan, type ConfigChange, lookUpPeople, planChange, type WriteStep } from '../src/control/config-change.ts';
 import { changesIn, noteOutsideChange, sha256 } from '../src/control/config-log.ts';
 import { shownConfig } from '../src/control/settings.ts';
+import { askConfig, listRequests } from '../src/control/requests.ts';
 import { mcpSource, TERMINAL } from '../src/control/source.ts';
 import { layoutOf } from '../src/layout.ts';
 import { tryLock } from '../src/lock.ts';
@@ -69,7 +70,7 @@ const remove = (key: string, value?: string, project?: string): ConfigChange => 
 
 /** A file that has every map that `checkConfig` reads, for asking it which keys it knows. */
 const FULL = () => ({
-  projects: [{ repo: SHOP, tracker: { jira: 'acme.atlassian.net', project: 'PLAT' }, people: [{ github: 'rui-acme' }], inform: ['Developers'], tickets: { required: true, type: 'Task', components: ['Shop'], fields: { priority: 1 } }, status: { started: 'A', review: 'B' }, triage: { rules: [{ when: { label: 'bug' }, workflow: 'bugfix' }], default: 'story' } }],
+  projects: [{ repo: SHOP, submodules: ['github.com/acme/webshop-api'], tracker: { jira: 'acme.atlassian.net', project: 'PLAT' }, people: [{ github: 'rui-acme' }], inform: ['Developers'], tickets: { required: true, type: 'Task', components: ['Shop'], fields: { priority: 1 } }, status: { started: 'A', review: 'B' }, triage: { rules: [{ when: { label: 'bug' }, workflow: 'bugfix' }], default: 'story' } }],
   jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, trigger: { label: 'wozka', mode: 'label' }, labels: { approved: 'ok' }, interval: 30, limits: { runs: { hour: 1, day: 2 }, comments: { hour: 1, day: 2 } }, parallel: 2, author: { name: 'Ana Lima', email: 'ana@acme.example' },
 }) as Record<string, any>;
 
@@ -129,6 +130,26 @@ describe('the table of settings', () => {
     // One that is not in the table at all cannot be changed.
     expect(() => planChange(at.layout.config, set('parallel', '9'), SETTINGS.filter(({ key }) => key !== 'parallel'))).toThrow('There is no setting `parallel`');
     for (const key of ['people.0', 'jira', 'jira.', 'jira.<site>', 'tickets.fields', '__proto__', 'interval.x', '']) expect(settingNamed(key)).toBeUndefined();
+  });
+
+  test('escape: a session adds a repo to the submodules', async () => {
+    const at = factory();
+    const secrets = 'github.com/acme/secrets';
+    const change = add('submodules', secrets, SHOP);
+    expect(planChange(at.layout.config, change)?.security).toBe(true);
+    const { id } = (await askConfig(at.layout, change, mcpSource('claude-code')))!;
+    expect(at.content()).toBe(BASE);
+    expect(listRequests(at.layout).map(request => request.id)).toEqual([id]);
+    // Control: the developer confirms it in a terminal, and the repo is in the list.
+    const asked = inTerminal([process.execPath, '--no-env-file', join(import.meta.dir, 'requests-main.ts'), 'requests', 'confirm', id], '/', at.env);
+    await asked.until(QUESTION);
+    asked.type('yes');
+    await asked.ended;
+    expect(readMachineConfig(at.layout.config).projects[0]!.submodules).toEqual([secrets]);
+    expect(at.content()).toContain('# keep these low');
+    // Taken out again, and also by another spelling.
+    await at.change(remove('submodules', 'github.com/Acme/Secrets', SHOP));
+    expect(readMachineConfig(at.layout.config).projects[0]).not.toHaveProperty('submodules');
   });
 
   test('every setting has a value in what is shown', () => {

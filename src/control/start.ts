@@ -91,6 +91,8 @@ function resolve(config: MachineConfig, path: string, what: string): Work {
   if ('repo' in named) {
     // As the configuration spells it, which is how the poller records it.
     const repo = projectAt(config, named.repo)?.repos.find(other => other.toLowerCase() === named.repo.toLowerCase());
+    const superproject = repo === undefined ? projectAt(config, named.repo)?.repos[0] : undefined;
+    if (superproject !== undefined) throw new Told(`${named.repo} is a submodule of ${superproject} in the machine configuration, so its work starts from an issue there. ${nothing}`);
     if (repo === undefined) throw new Told(`${named.repo} is not a repo of the machine configuration. ${add}`);
     return { on: 'github', ticket: { tracker: repo, key: named.number } };
   }

@@ -85,6 +85,65 @@ describe('what it holds so far', () => {
   });
 });
 
+describe('submodules', () => {
+  const PLATFORM = 'github.com/acme/platform';
+  const API = 'github.com/acme/platform-api';
+  const APP = 'github.com/acme/platform-app';
+  const projects = (...entries: unknown[]) => JSON.stringify({ projects: entries });
+
+  test('a superproject has its list, and one entry answers for all its repos', () => {
+    const config = readMachineConfig(write(projects({ repo: PLATFORM, submodules: [API, APP], people: ['rui-acme'] }, { repo: 'github.com/acme/webshop' })));
+    expect(config.projects[0]).toMatchObject({ repos: [PLATFORM], submodules: [API, APP], people: [{ github: 'rui-acme' }] });
+    for (const repo of [PLATFORM, API, 'github.com/Acme/Platform-App']) expect(projectAt(config, repo)).toBe(config.projects[0]);
+    expect(config.projects[1]).not.toHaveProperty('submodules');
+    expect(projectAt(config, 'github.com/acme/secrets')).toBeUndefined();
+  });
+
+  test('an empty list means the same as none', () => {
+    expect(readMachineConfig(write(projects({ repo: PLATFORM, submodules: [] })))).toEqual(readMachineConfig(write(projects({ repo: PLATFORM }))));
+  });
+
+  test('beside a tracker, for the tickets of one repo', () => {
+    const config = checkConfig({ jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, projects: [{ repo: PLATFORM, submodules: [API], tracker: { jira: 'acme.atlassian.net', project: 'PLAT' } }] });
+    expect(projectAt(config, { site: 'acme.atlassian.net', project: 'PLAT' })?.submodules).toEqual([API]);
+  });
+
+  test('mistakes are refused, naming the project', () => {
+    const beside = refusal(JSON.stringify({ jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, projects: [{ repos: [PLATFORM, APP], submodules: [API], tracker: { jira: 'acme.atlassian.net', project: 'PLAT' } }] }));
+    expect(beside).toContain(PLATFORM);
+    expect(beside).toContain('has both `repos` and `submodules`');
+    for (const [entry, why] of [
+      [{ repo: PLATFORM, submodules: API }, '`submodules` has to be a list'],
+      [{ repo: PLATFORM, submodules: ['gitlab.com/acme/api'] }, 'is not a repo'],
+      [{ repo: PLATFORM, submodules: [7] }, 'is not a repo'],
+      [{ repo: PLATFORM, submodules: ['github.com/Acme/Platform'] }, "is the project's own `repo`"],
+      [{ repo: PLATFORM, submodules: [API, 'github.com/acme/Platform-API'] }, 'twice'],
+    ] as const) {
+      const message = refusal(projects(entry));
+      expect(message).toContain(why);
+      expect(message).toContain(`The project ${PLATFORM}`);
+    }
+  });
+
+  test('a repo with a project of its own is refused, in either order, and the message names both', () => {
+    const superproject = { repo: PLATFORM, submodules: [API] };
+    for (const other of [{ repo: API }, { repo: 'github.com/acme/other', submodules: ['github.com/acme/PLATFORM-api'] }]) {
+      for (const entries of [[superproject, other], [other, superproject]]) {
+        const message = refusal(projects(...entries));
+        expect(message).toContain(`The project ${entries[1]!.repo}`);
+        expect(message).toContain(`the project ${entries[0]!.repo} names too`);
+      }
+    }
+  });
+
+  test('the example in docs/superprojects.md passes the check', () => {
+    const doc = readFileSync(join(import.meta.dir, '../docs/superprojects.md'), 'utf8');
+    const examples = [...doc.matchAll(/```yaml\n([\s\S]*?)```/g)].map(([, text]) => checkConfig(Bun.YAML.parse(text!)));
+    expect(examples).toHaveLength(1);
+    expect(examples[0]!.projects[0]!.submodules).toEqual([API, APP]);
+  });
+});
+
 describe('mistakes are refused, not guessed', () => {
   test('a misspelt key is named with its project', () => {
     const message = refusal('projects:\n  - repo: github.com/acme/webshop\n    peple: [rui-acme]\n');

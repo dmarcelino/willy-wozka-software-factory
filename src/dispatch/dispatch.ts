@@ -2,7 +2,8 @@ import { readRunSettings } from '../config/machine.ts';
 import { EngineRefused, type StartResult, TRIAGE_WORKFLOW } from '../engine/engine.ts';
 import { NotApproved } from '../guard/guard.ts';
 import { readRecord, waitsForRecord } from '../poller/thread.ts';
-import { closedWithoutMerge, closeTicket, type Closed, ENDING, endsTicket, startOver, STARTING_OVER } from '../close/close.ts';
+import { closedWithoutMerge, closeTicket, type Closed, type CloseOptions, dropClosed, ENDING, endsTicket, settleMerged, startOver, STARTING_OVER } from '../close/close.ts';
+import { codePulls, currentPulls, hasSeveralRepos, isOn, openCodePulls, outcomeOf, type PullOutcome } from '../close/pulls.ts';
 import { canStart, type Who } from '../poller/rules.ts';
 import { decidePull, type PullDecision, type SpecMemory } from '../pull/decide.ts';
 import { askedForFork, type ForRun, isPullTicket, preparePull, pullWish, readForRun, tellCiUnreadable, tellFork } from '../pull/tickets.ts';
@@ -15,20 +16,20 @@ import { isTicketNoticeSaid } from '../state/notices.ts';
 import { repoIfChosen, repoOf } from '../state/repo.ts';
 import { failedWorkRuns, latestRun, type RunRecord, runningRuns, waitingRuns } from '../state/runs.ts';
 import type { Store } from '../state/store.ts';
-import { type Thread, threadsOf } from '../state/threads.ts';
 import { findTicket, lineName, moveTicket, moveTicketIn, type Ref, type Stage, ticketId } from '../state/tickets.ts';
 import { ensureIssue, needsTicket, type WorkToTicket } from '../jira/required.ts';
-import { prepareReviewFix } from '../review/input.ts';
+import { coveredBy, prepareReviewFix } from '../review/input.ts';
 import { REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
 import { endClosed, tellHeldBack, triage, type Triaged, type TriageOptions } from '../triage/triage.ts';
 import { judgeApproval, tellStaleApproval } from '../spec/approval.ts';
 import { prepareSpec, readsSpec, SPEC_FIX_WORKFLOW, STORY_BUILD_WORKFLOW } from '../spec/input.ts';
 import { beginDeveloperSpecIn, isDeveloperSpec, isTerminalTicket } from '../spec/developer.ts';
 import { tellSpecCheck, tellSpecStart } from '../spec/developer-notices.ts';
-import { findWorktree } from '../state/worktrees.ts';
+import { findWorktree, worktreesOf } from '../state/worktrees.ts';
 import { findSpec, isOfSpec, type SpecRecord } from '../spec/records.ts';
 import { takeSpecCommits } from '../spec/take.ts';
-import { branchCommit } from '../worktree/push.ts';
+import { Clone } from '../worktree/clone.ts';
+import { branchCommit, hasOwnChange } from '../worktree/push.ts';
 import { prepareWork } from '../work/input.ts';
 import { isWorkFailedTold, tellWorkFailed, workFailed, workRefused, workStopped } from '../work/notices.ts';
 
@@ -64,6 +65,11 @@ type Step =
   | { kind: 'end'; events: RecordedEvent[]; pull?: boolean | undefined; developer?: boolean | undefined }
   /** A pull request closed without a merge: the ticket starts over. */
   | { kind: 'over'; event: RecordedEvent }
+  /**
+   * With several repos, a merge or a close of some of the pull requests while another is open: each merged one is settled and
+   * each closed one dropped, and its event is then done.
+   */
+  | { kind: 'parts'; merged: RecordedEvent[]; closed: RecordedEvent[] }
   /** Events that start nothing and are done: a draft marked ready moves the ticket from `build` to `review`. `line` is said. */
   | { kind: 'done'; events: RecordedEvent[]; ready: boolean; line?: string | undefined }
   /** A fix run: `review-fix` in `review`, `spec-fix` in `spec-approval`. */
@@ -140,7 +146,11 @@ export class Dispatcher {
     }
     for (const [ticket, events] of tickets) {
       if (this.running.has(keyOf(ticket))) {
-        this.cancelOnClose(ticket, events);
+        try {
+          this.cancelOnClose(ticket, events, await this.unopened(ticket, events));
+        } catch (error) {
+          this.sayOnce(`${keyOf(ticket)} ${(error as Error).message}`, `${lineName(ticket)}: what a merge or a close means for its run could not be found out. ${(error as Error).message}`);
+        }
         continue;
       }
       let step: Step | undefined;
@@ -153,7 +163,7 @@ export class Dispatcher {
         // A person's commits on the factory's spec branch, taken or told first: design decision 9 of developer-spec.
         const kept = await this.takeSpec(ticket, events);
         if (kept === undefined) continue;
-        step = this.stepFor(ticket, kept, decided);
+        step = this.stepFor(ticket, kept, decided, await this.unopened(ticket, kept));
       } catch (error) {
         // One ticket whose records cannot be read stops no other.
         const message = (error as Error).message.replace(/\.$/, '');
@@ -230,7 +240,7 @@ export class Dispatcher {
   }
 
   /** The table of design decision 3 of triage-and-routing, and for a pull request ticket design decision 2 of existing-pull-requests. */
-  private stepFor(ticket: Ref, events: RecordedEvent[], decided?: PullDecision): Step | undefined {
+  private stepFor(ticket: Ref, events: RecordedEvent[], decided: PullDecision | undefined, unopened: readonly string[]): Step | undefined {
     const { store } = this.options;
     const stage = findTicket(store, ticket)?.stage;
     const record = readRecord(this.options, ticket);
@@ -258,12 +268,12 @@ export class Dispatcher {
     // A close comes first: before a run that waits is continued, a fix run starts or the work starts again.
     const spec = findSpec(store, ticket);
     if (isDeveloperSpec(spec) || isTerminalTicket(ticket)) {
-      const developer = this.developerStep(ticket, events, stage, latest, waiting, spec);
+      const developer = this.developerStep(ticket, events, stage, latest, waiting, spec, unopened);
       if (developer !== undefined) return developer;
     }
-    const { current, stale } = ofLatestPull(store, ticket, events, stage, spec);
-    const closing = closingStep(stage, current, spec);
-    if (closing !== undefined) return closing;
+    const { closing, current, stale } = closingOf(store, ticket, events, stage, spec, unopened);
+    // What was merged is taken back only once a run that waits has ended: its work is in the same worktree.
+    if (closing !== undefined && !(isOnlyMerged(closing) && waiting !== undefined && waiting.workflow !== TRIAGE_WORKFLOW)) return closing;
     const old = ofAnotherRepo(store, ticket, current);
     if (old !== undefined) return { kind: 'done', ...old, ready: false };
     if (stage === 'spec-approval') return this.specStep(ticket, current, latest, waiting, spec);
@@ -357,8 +367,8 @@ export class Dispatcher {
    * are done, and a merge or a close of the code pull request ends it, with no start over. A handoff from the terminal
    * starts `story-build`, the first time and after a failed build. Anything else: the rows of a story.
    */
-  private developerStep(ticket: Ref, events: RecordedEvent[], stage: Stage, latest: RunRecord | undefined, waiting: { run: RunRecord; workflow: string } | undefined, spec: SpecRecord | undefined): Step | undefined {
-    const { ends, done } = developerEnds(this.options.store, ticket, events, spec);
+  private developerStep(ticket: Ref, events: RecordedEvent[], stage: Stage, latest: RunRecord | undefined, waiting: { run: RunRecord; workflow: string } | undefined, spec: SpecRecord | undefined, unopened: readonly string[]): Step | undefined {
+    const { ends, done } = developerEnds(this.options.store, ticket, events, spec, unopened);
     if (ends.length > 0) return { kind: 'end', events: ends, developer: true };
     if (done.length > 0) return { kind: 'done', events: done, ready: false, line: 'events of its spec pull request started nothing: its code pull request is open' };
     const handOvers = events.filter(({ kind }) => kind === 'handed-over');
@@ -423,7 +433,7 @@ export class Dispatcher {
     // Of the spec pull request, and comments on it or on the issue. An approval of another thread, a review or comment on
     // another pull request, and a trigger again are done with them, and start nothing.
     const counts = (event: RecordedEvent) =>
-      (event.kind === 'approval' && ofSpec(event)) || (event.kind === 'review' && ofSpec(event)) || (event.kind === 'comment' && (ofSpec(event) || event.thread === ticket.key));
+      (event.kind === 'approval' && ofSpec(event)) || (event.kind === 'review' && ofSpec(event)) || (event.kind === 'comment' && (ofSpec(event) || isOn(ticket, event)));
     // By GitHub's time: the poller reads labels and comments from lists of their own, so the order it records them in
     // is not the order they happened in.
     const asked = events.filter(counts).sort((a, b) => Date.parse(a.happenedAt) - Date.parse(b.happenedAt) || a.id - b.id);
@@ -473,10 +483,15 @@ export class Dispatcher {
       return;
     }
     if (step.kind === 'end' || step.kind === 'over') {
-      const close = { ...this.options, say: (line: string) => this.options.err(line) };
+      const close = this.closing;
       const closed = step.kind === 'end' ? await closeTicket(close, ticket, step.events, { pull: step.pull === true, developer: step.developer === true }) : await startOver(close, ticket, step.event);
       const line = closedLine(step, closed);
       if (line !== undefined) out(`${at}: ${line}`);
+      this.cancelled.delete(keyOf(ticket));
+      return;
+    }
+    if (step.kind === 'parts') {
+      await this.takeBack(ticket, step);
       this.cancelled.delete(keyOf(ticket));
       return;
     }
@@ -581,7 +596,7 @@ export class Dispatcher {
     const startedBy =
       step.kind === 'fix' ? [step.event, ...step.covers.map(id => store.transaction(db => eventIn(db, id)))] : fixing && step.kind === 'continue' ? coveredBy(store, ticket, step.run) : [];
     // Only reviews and comments are answered: an approval or a trigger it covers is not.
-    const started = startedBy.flatMap(event => (event?.comment === undefined || (event.kind !== 'review' && event.kind !== 'comment') ? [] : [event.comment]));
+    const started = startedBy.flatMap(event => (event?.comment === undefined || (event.kind !== 'review' && event.kind !== 'comment') ? [] : [{ id: event.comment, repo: event.tracker }]));
     // A terminal spec's branch is `wozka/spec-<name>`: no title.
     const title = isTerminalTicket(ticket) ? '' : (record?.title ?? `Ticket ${ticket.key}`);
     // In a project that requires tickets, before anything of the run is admitted: without an issue the event stays new.
@@ -617,8 +632,11 @@ export class Dispatcher {
       await this.tellFailed(run);
     } else if (workRefused(run)) {
       const { error } = start;
-      const how = error instanceof NotApproved && error.command !== undefined ? `See it, and approve it, with: ${error.command}` : (error?.message.split('\n')[0] ?? '');
-      err(`${at}: ${workflow} refused: files wait for your approval. ${how}`.trimEnd());
+      // With several repos, each that waits, as a triage says them.
+      for (const refusal of error instanceof NotApproved ? [error, ...(error.others ?? [])] : [error]) {
+        const how = refusal instanceof NotApproved && refusal.command !== undefined ? `See it, and approve it, with: ${refusal.command}` : (refusal?.message.split('\n')[0] ?? '');
+        err(`${at}: ${workflow} refused: files wait for your approval. ${how}`.trimEnd());
+      }
       await this.tellFailed(run);
     } else if (start.error !== undefined) {
       err(`${at}: ${workflow} ${run.state}. ${start.error.message.split('\n')[0]}`);
@@ -629,22 +647,116 @@ export class Dispatcher {
     } else if (run.state === 'succeeded' && stage !== 'review') {
       err(`${at}: ${workflow} succeeded, but the ticket did not reach review: no pull request that is ready for review was opened.`);
     }
+    if (run.state === 'succeeded' && stage === 'review' && workflow === REVIEW_FIX_WORKFLOW) await this.tellWithoutPull(ticket);
+  }
+
+  /** What the close stage gets: what it says is for the developer. */
+  private get closing(): CloseOptions {
+    return { ...this.options, say: line => this.options.err(line) };
+  }
+
+  /**
+   * With several repos: settles each merged pull request and drops each closed one, while another is open. Each event is
+   * done once its part is, so that a repeat after a kill goes on where it stopped.
+   */
+  private async takeBack(ticket: Ref, { merged, closed }: Extract<Step, { kind: 'parts' }>): Promise<void> {
+    const { store, out, err } = this.options;
+    const at = lineName(ticket);
+    const spec = findSpec(store, ticket);
+    const finish = (event: RecordedEvent) => store.transaction(db => finishEventIn(db, event.id));
+    // Before a part is taken back: that changes no other.
+    const unopened = await this.unopened(ticket, merged);
+    const stillOpen = () => {
+      const open = openCodePulls(store, ticket, spec).map(({ tracker, key }) => `#${key} of ${tracker}`);
+      if (open.length > 0 || unopened.length === 0) return `Still open: ${open.join(', ')}.`;
+      const latest = latestRun(store, ticket);
+      const next = latest === undefined || !workStopped(latest) ? 'Nothing starts its work again by itself. Close the issue to end the ticket without it.'
+        : isTerminalTicket(ticket) ? 'Hand the spec over again to go on.' : 'A comment starts its work again.';
+      return `The ticket goes on, because its change in ${unopened.join(', ')} has no pull request yet. ${next}`;
+    };
+    let stopped = false;
+    for (const event of closed) {
+      await dropClosed(this.closing, ticket, { tracker: event.tracker, key: event.thread });
+      // Before the event is done: whether a run ended for it, or waited and is not continued any more.
+      const latest = latestRun(store, ticket);
+      stopped ||= latest !== undefined && latest.endedAt !== null && ((latest.state === 'cancelled' && latest.reason === null && latest.endedAt >= event.recordedAt) || (waitingOf(store, ticket) !== undefined && latest.startedAt <= event.recordedAt));
+      finish(event);
+      out(`${at}: pull request #${event.thread} of ${event.tracker} was closed without a merge, so what the ticket changed there is gone. ${stillOpen()}`);
+    }
+    if (stopped && findTicket(store, ticket)?.stage === 'review') err(`${at}: its run does not go on, because it worked on that repo too. A review or a comment starts the fix again.`);
+    else if (stopped) err(`${at}: its run does not go on, because it worked on that repo too, and no comment starts it again. What becomes of the pull requests that are still open decides how the ticket goes on.`);
+    for (const event of merged) {
+      const settled = await settleMerged(this.closing, ticket, { tracker: event.tracker, key: event.thread });
+      finish(event);
+      const what = settled.result === 'settled' ? 'so its branch was deleted and its worktree is at the latest base commit again'
+        : settled.result === 'nothing' ? 'and the ticket has no worktree of that repo'
+          : settled.reason === 'commits' ? "and the ticket's branch there has other commits, so it stays for the next pull request"
+            : settled.reason === 'pull-request' ? 'and its branch stays, because another pull request comes from it' : 'and its worktree stays as it is, because GitHub still has its branch';
+      out(`${at}: pull request #${event.thread} of ${event.tracker} was merged, ${what}. ${stillOpen()}`);
+    }
+  }
+
+  /**
+   * With a merge among the events of a ticket in `build` with several repos: those with a change that never had a pull
+   * request in this attempt, as when GitHub refused to open the second one. From the clones alone; it asks GitHub nothing.
+   */
+  private async unopened(ticket: Ref, events: readonly RecordedEvent[]): Promise<string[]> {
+    const { store, layout } = this.options;
+    if (!events.some(({ kind }) => kind === 'merged') || findTicket(store, ticket)?.stage !== 'build') return [];
+    const parts = worktreesOf(store, ticket).filter(({ readOnly }) => !readOnly);
+    if (parts.length < 2) return [];
+    const pulls = currentPulls(store, ticket, findSpec(store, ticket));
+    const found: string[] = [];
+    for (const part of parts) {
+      if (pulls.some(({ tracker }) => tracker.toLowerCase() === part.repo.toLowerCase())) continue;
+      if (await hasOwnChange(Clone.reader(layout, part.repo, this.options), part)) found.push(part.repo);
+    }
+    return found;
+  }
+
+  /**
+   * After a fix run of a ticket with several repos: a repo whose change was pushed and that has no open pull request, by the
+   * factory's records alone. A workflow of the developer's own can lack the step that opens it.
+   */
+  private async tellWithoutPull(ticket: Ref): Promise<void> {
+    const { store, layout } = this.options;
+    const parts = worktreesOf(store, ticket).filter(({ readOnly }) => !readOnly);
+    if (parts.length < 2) return;
+    const isIn = (repo: string, { tracker }: { tracker: string }) => tracker.toLowerCase() === repo.toLowerCase();
+    const open = openCodePulls(store, ticket, findSpec(store, ticket));
+    // One that was just merged or closed is taken back at the next pass.
+    const ended = eventsOf(store, ticket).filter(({ kind, state }) => state === 'new' && (kind === 'merged' || kind === 'closed'));
+    for (const part of parts.filter(({ repo }) => ![...open, ...ended].some(one => isIn(repo, one)))) {
+      const clone = Clone.reader(layout, part.repo, this.options);
+      const ours = await clone.commitOf(`refs/heads/${part.branch}`);
+      // Where the clone keeps what it last pushed. Never pushed: nothing is there.
+      const pushed = await clone.fetched(part.branch).catch(() => undefined);
+      if (pushed !== ours || !(await hasOwnChange(clone, part))) continue;
+      this.sayOnce(
+        // Not with the ticket first: the next run of it would forget that, and say it again.
+        `without-pull ${keyOf(ticket)} ${part.repo}`,
+        `${lineName(ticket)}: its change in ${part.repo} was pushed, but no pull request is open there. The factory's own ${REVIEW_FIX_WORKFLOW} opens it with the step \`pull-request --missing\`, after \`push\`: a workflow of your own needs that step too.`
+      );
+    }
   }
 
   /**
    * A ticket that this dispatcher runs something for, with a new merge or close: its run is cancelled, once, and the next
    * pass after it ended closes the ticket or starts it over.
    */
-  private cancelOnClose(ticket: Ref, events: RecordedEvent[]): void {
+  private cancelOnClose(ticket: Ref, events: RecordedEvent[], unopened: readonly string[]): void {
     const key = keyOf(ticket);
     const stage = findTicket(this.options.store, ticket)?.stage;
     const spec = findSpec(this.options.store, ticket);
-    const { current } = ofLatestPull(this.options.store, ticket, events, stage, spec);
+    const step = closingOf(this.options.store, ticket, events, stage, spec, unopened).closing;
+    // One of several merged while another is open: the run goes on. A part that is being taken back is no run.
+    const cancels = step !== undefined && !isOnlyMerged(step) && !(step.kind === 'parts' && this.running.get(key)?.run !== true);
     const closing = isPullTicket(this.options, ticket)
       ? closingOfPull(ticket, events).length > 0
       : isDeveloperSpec(spec) || isTerminalTicket(ticket)
-        ? developerEnds(this.options.store, ticket, events, spec).ends.length > 0
-        : closingStep(stage, current, spec) !== undefined;
+        ? developerEnds(this.options.store, ticket, events, spec, unopened).ends.length > 0
+          || (step?.kind === 'parts' && cancels)
+        : cancels;
     if (this.cancelled.has(key) || !closing) return;
     this.cancelled.add(key);
     this.options.err(`${lineName(ticket)}: closed${isJiraTicket(ticket) ? '' : ' on GitHub'}, so its run is cancelled`);
@@ -726,10 +838,11 @@ export class Dispatcher {
 
 const keyOf = ({ tracker, key }: Ref): string => `${tracker}#${key}`;
 
-/** The run of the ticket that waits to be continued, when its latest run is one. */
+/** The run of the ticket that waits to be continued, when its latest run is one, and no pull request was dropped since it began. */
 function waitingOf(store: Store, ticket: Ref): { run: RunRecord; workflow: string } | undefined {
   const latest = latestRun(store, ticket);
-  return latest === undefined ? undefined : waitingRuns(store).find(({ run }) => run.id === latest.id);
+  const waiting = latest === undefined ? undefined : waitingRuns(store).find(({ run }) => run.id === latest.id);
+  return waiting !== undefined && droppedDuring(store, ticket, waiting.run) ? undefined : waiting;
 }
 
 /** The commits that following a pull request's branch dropped, in words: by their short ids, newest first. */
@@ -748,12 +861,14 @@ function buildCommitOf(events: readonly RecordedEvent[]): string | undefined {
  * Of a developer's spec: the events that end it (`ends`), and the events of its spec pull request that are done once its
  * code pull request exists (`done`). A merge or a close of the spec pull request ends it only before that.
  */
-function developerEnds(store: Store, ticket: Ref, events: readonly RecordedEvent[], spec: SpecRecord | undefined): { ends: RecordedEvent[]; done: RecordedEvent[] } {
-  const code = latestCodePull(store, ticket, spec);
+function developerEnds(store: Store, ticket: Ref, events: readonly RecordedEvent[], spec: SpecRecord | undefined, unopened: readonly string[]): { ends: RecordedEvent[]; done: RecordedEvent[] } {
+  const code = codePulls(store, ticket, spec).at(-1);
   const closes = (event: RecordedEvent) => event.kind === 'merged' || event.kind === 'closed' || event.kind === 'ticket-closed';
   const ofSpec = (event: RecordedEvent) => isOfSpec(spec, event);
   if (code === undefined) return { ends: events.filter(event => ofSpec(event) && closes(event)), done: [] };
-  const ends = events.filter(event => isOn(code, event) && closes(event));
+  const several = hasSeveralRepos(store, ticket, spec);
+  const pulls = several ? currentPulls(store, ticket, spec) : [];
+  const ends = events.filter(event => (several ? ['end', 'over'].includes(outcomeOf(pulls, event, unopened)) : isOn(code, event) && closes(event)));
   return { ends, done: ends.length > 0 ? [] : events.filter(ofSpec) };
 }
 
@@ -785,53 +900,65 @@ function finishCovered(store: Store, covers: readonly number[]): void {
 }
 
 /**
- * What a fix run that is continued was started for: its event, and the reviews and comments it covered then, which are
- * those done after the event of the fix run before it. The store does not link covered events to their run.
- */
-function coveredBy(store: Store, ticket: Ref, run: RunRecord): RecordedEvent[] {
-  const event = run.event!;
-  const earlier = store.transaction(db =>
-    db
-      .query<{ event: number | null }, [string, string, string, number]>(
-        'SELECT max(event_id) AS event FROM run WHERE ticket_id = (SELECT id FROM ticket WHERE tracker = ? AND key = ?) AND workflow = ? AND event_id < ?'
-      )
-      .get(ticket.tracker, ticket.key, run.workflow, event)?.event ?? 0
-  );
-  return eventsOf(store, ticket).filter(
-    ({ id, kind, state }) => id === event || (id > earlier && id < event && state === 'done' && (kind === 'review' || kind === 'comment'))
-  );
-}
-
-/** Whether an event is of this thread: by its repo too, as pull requests in two repos can have the same number. */
-const isOn = ({ tracker, key }: Pick<Thread, 'tracker' | 'key'>, event: RecordedEvent): boolean => event.thread === key && event.tracker.toLowerCase() === tracker.toLowerCase();
-
-/** The ticket's latest pull request that is not its spec's. */
-function latestCodePull(store: Store, ticket: Ref, spec: SpecRecord | undefined): Thread | undefined {
-  const isSpec = ({ tracker, key }: Thread) => key === spec?.thread && tracker.toLowerCase() === spec.repo.toLowerCase();
-  return threadsOf(store, ticket).filter(thread => thread.kind === 'pull-request' && !isSpec(thread)).at(-1);
-}
-
-/**
  * The comments, reviews and approvals on pull requests in a repo that a Jira ticket had before it started over in another
  * one. They start nothing: the record that a run reads has only the pull requests of the repo the work is in now.
  */
 function ofAnotherRepo(store: Store, ticket: Ref, events: readonly RecordedEvent[]): { events: RecordedEvent[]; line: string } | undefined {
   const repo = isJiraTicket(ticket) ? repoIfChosen(store, ticket) : undefined;
   if (repo === undefined) return undefined;
-  const old = events.filter(({ kind, tracker }) => (kind === 'comment' || kind === 'review' || kind === 'approval') && tracker !== ticket.tracker && tracker.toLowerCase() !== repo.toLowerCase());
+  // The repos of a superproject's submodules are the ticket's too.
+  const now = [repo, ...worktreesOf(store, ticket).map(part => part.repo)].map(name => name.toLowerCase());
+  const old = events.filter(({ kind, tracker }) => (kind === 'comment' || kind === 'review' || kind === 'approval') && tracker !== ticket.tracker && !now.includes(tracker.toLowerCase()));
   if (old.length === 0) return undefined;
   const pulls = [...new Set(old.map(({ thread, tracker }) => `#${thread} of ${tracker}`))].join(', ');
   return { events: old, line: `what was written on ${pulls} started nothing: its work is in ${repo} now` };
 }
 
+/** Merges alone, with another pull request open or still to be opened: no run is cancelled for them. */
+const isOnlyMerged = (step: Step): boolean => step.kind === 'parts' && step.closed.length === 0;
+
 /**
- * The closes without a merge and the drafts marked ready of the ticket's latest code pull request, or in `spec-approval`
+ * Whether a pull request of the ticket was dropped after this run began, so that a run that waits is not continued: it
+ * would work on what the person rejected. Its close is done by then.
+ */
+function droppedDuring(store: Store, ticket: Ref, run: RunRecord): boolean {
+  const spec = findSpec(store, ticket);
+  if (!hasSeveralRepos(store, ticket, spec)) return false;
+  const pulls = currentPulls(store, ticket, spec);
+  return eventsOf(store, ticket).some(event => event.kind === 'closed' && event.state === 'done' && event.recordedAt >= run.startedAt && pulls.some(pull => !pull.open && isOn(pull, event)));
+}
+
+/** What the merges, closes and `ready` among the events lead to, with the other events and those that are stale. */
+function closingOf(store: Store, ticket: Ref, events: RecordedEvent[], stage: Stage | undefined, spec: SpecRecord | undefined, unopened: readonly string[]): { closing: Step | undefined; current: RecordedEvent[]; stale: RecordedEvent[] } {
+  // Before the code of a story, its spec pull request is the only one, in the first repo.
+  if (stage === undefined || stage === 'spec-approval' || !hasSeveralRepos(store, ticket, spec)) {
+    const { current, stale } = ofLatestPull(store, ticket, events, stage, spec);
+    return { closing: closingStep(stage, current, spec), current, stale };
+  }
+  const pulls = currentPulls(store, ticket, spec);
+  const about = events.filter(({ kind }) => kind === 'merged' || kind === 'closed' || kind === 'ready');
+  const of = (outcome: PullOutcome) => about.filter(event => outcomeOf(pulls, event, unopened) === outcome);
+  // Of the spec pull request, which the factory closed, of an earlier one, or of one that was opened again.
+  const stale = events.filter(event => (event.kind === 'approval' && isOfSpec(spec, event)) || (about.includes(event) && outcomeOf(pulls, event) === 'nothing'));
+  const current = events.filter(event => !stale.includes(event));
+  const ends = events.filter(event => event.kind === 'ticket-closed' || of('end').includes(event));
+  const [over, merged, closed] = [of('over'), of('settle'), of('drop')];
+  let closing: Step | undefined;
+  if (ENDING.includes(stage) && ends.length > 0) closing = { kind: 'end', events: ends };
+  else if (STARTING_OVER.includes(stage) && over.length > 0) closing = { kind: 'over', event: over.at(-1)! };
+  else if (ENDING.includes(stage) && merged.length + closed.length > 0) closing = { kind: 'parts', merged, closed };
+  return { closing, current, stale };
+}
+
+/**
+ * For a ticket with one repo: the closes without a merge and the drafts marked ready of its latest code pull request, or in
+ * `spec-approval`
  * of its spec pull request, with every other event (`current`), apart from those of an earlier pull request (`stale`),
  * which must not start a ticket over that has a new one. In `build` and `review` the merge, close, `ready` and
  * approvals of the spec pull request are stale too: it was closed for the code pull request, and says nothing of it.
  */
 function ofLatestPull(store: Store, ticket: Ref, events: RecordedEvent[], stage: Stage | undefined, spec: SpecRecord | undefined): { current: RecordedEvent[]; stale: RecordedEvent[] } {
-  const pull = latestCodePull(store, ticket, spec);
+  const pull = codePulls(store, ticket, spec).at(-1);
   const isLatest = (event: RecordedEvent) => (stage === 'spec-approval' ? isOfSpec(spec, event) : pull !== undefined && isOn(pull, event));
   const isStale = (event: RecordedEvent) =>
     isOfSpec(spec, event) && stage !== 'spec-approval'
@@ -857,9 +984,14 @@ function closingStep(stage: Stage | undefined, events: RecordedEvent[], spec: Sp
 /** The end of a ticket, or its start over, in words. */
 function closedLine(step: { kind: 'end'; events: RecordedEvent[]; pull?: boolean | undefined; developer?: boolean | undefined } | { kind: 'over'; pull?: undefined; developer?: undefined }, closed: Closed): string | undefined {
   if (closed.result === 'nothing') return undefined;
-  const removed = 'its sandbox, worktree and Archon\'s folders were removed';
-  if (step.kind === 'over') return `its pull request was closed without a merge, so ${removed}, and the ticket starts over in questions`;
+  const several = closed.pulls;
+  const removed = `its sandbox, ${several === undefined ? 'worktree' : 'worktrees'} and Archon's folders were removed`;
+  if (step.kind === 'over') return `${several === undefined || several.others === 1 ? 'its pull request was' : 'its pull requests were'} closed without a merge, so ${removed}, and the ticket starts over in questions`;
   const merged = step.events.some(({ kind }) => kind === 'merged');
+  if (several !== undefined && step.events.some(({ kind }) => kind !== 'ticket-closed')) {
+    const how = several.others === 0 ? 'each of its pull requests was merged' : several.merged === 0 ? 'its pull requests were closed without a merge' : `none of its pull requests is open any more (${several.merged} merged, ${several.others} closed without a merge)`;
+    return `${how}, so the ticket ended: ${removed}${step.developer === true ? ", and the developer's spec branch was left as it is" : ''}`;
+  }
   if (step.developer === true) {
     const what = closed.branch === 'none' ? 'nothing had started for it' : `${removed}, and the developer's spec branch was left as it is`;
     const after = !merged && closed.codeClosed === true ? '. The spec stays in the closed pull requests' : '';
@@ -870,7 +1002,7 @@ function closedLine(step: { kind: 'end'; events: RecordedEvent[]; pull?: boolean
     return `${merged ? 'its pull request was merged' : 'its pull request was closed without a merge'}, so the ticket ended: ${what}`;
   }
   const why = merged ? 'merged' : 'its issue was closed';
-  const pulls = closed.closedPullRequests.length === 0 ? '' : `, pull request ${closed.closedPullRequests.map(n => `#${n}`).join(', ')} closed`;
+  const pulls = closed.closedPullRequests.length === 0 ? '' : several !== undefined && closed.closedPullRequests.length > 1 ? `, its ${closed.closedPullRequests.length} open pull requests closed` : `, pull request ${closed.closedPullRequests.map(n => `#${n}`).join(', ')} closed`;
   return `${why}, so the ticket ended${pulls}: ${removed}`;
 }
 

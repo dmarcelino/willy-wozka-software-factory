@@ -398,6 +398,17 @@ describe('a story', () => {
     expect([commented.runs('story-build'), commented.runs('spec-fix')]).toEqual([[], ['succeeded']]);
   });
 
+  test('escape: a comment on the same number in another repo is no comment on the issue: it starts no revision, and is done; control: one on the issue starts it', async () => {
+    const at = await inSpecApproval();
+    recordEvent(at.store, { tracker: 'github.com/acme/platform-api', key: 'comment-9501', ticket: at.ref, thread: at.ref.key, kind: 'comment', actor: at.gitHub.people.get('ana')!.id, happenedAt: at.gitHub.now(), via: 'comment', comment: 'comment-9501' });
+    await at.pass();
+    expect(at.runs('spec-fix')).toEqual([]);
+    expect(eventsOf(at.store, at.ref).find(({ key }) => key === 'comment-9501')).toMatchObject({ state: 'done' });
+    at.gitHub.act.comment(Number(at.ref.key), 'Add a date filter', 'ana');
+    await at.pass();
+    expect(at.runs('spec-fix')).toEqual(['succeeded']);
+  });
+
   test('a failed build that did not reach build: the issue told once, and a comment starts story-build, not spec-fix', async () => {
     const at = await inSpecApproval();
     at.step('story-build', 'exit 1');

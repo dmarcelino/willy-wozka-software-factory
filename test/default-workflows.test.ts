@@ -30,14 +30,29 @@ describe('the steps', () => {
   });
 });
 
-test('review-fix: update, the agent, commit, push and reply, each after the one before, with no status step', () => {
+test('review-fix: update, the agent, commit, push, a missing pull request and reply, each after the one before, with no status step', () => {
   const nodes = steps('review-fix');
-  expect(nodes.map(node => node.bash?.replace(/^"\$WOZKA_BIN\/wozka" host-step /, '').split(' ')[0] ?? node.command)).toEqual(['update', 'review-fix', 'commit', 'push', 'reply']);
+  expect(nodes.map(node => node.bash?.replace(/^"\$WOZKA_BIN\/wozka" host-step /, '').split(' ')[0] ?? node.command)).toEqual(['update', 'review-fix', 'commit', 'push', 'pull-request', 'reply']);
+  expect(nodes.at(-2)!.bash).toContain('host-step pull-request --missing --text .wozka/out/pull-request.md');
   nodes.slice(1).forEach((node, index) => expect(node.depends_on).toEqual([nodes[index]!.id]));
   expect(nodes.at(-1)!.bash).toContain('--text .wozka/out/replies.json');
 });
 
 describe('what each command asks', () => {
+  test.each(['bugfix', 'trivial', 'review-change', 'review-fix', 'story-propose', 'spec-fix', 'story-apply', 'story-review'])('%s: which repos there are, and which may not change', name => {
+    const text = command(name);
+    expect(text).toContain('When `.wozka/in/repos.json` is there');
+    expect(text).toContain('Change nothing in its folder: the factory refuses the whole commit');
+    expect(text).toContain('Run the tests of a repo in its own folder');
+    expect(text).toContain('change neither `.gitmodules` nor which commit of a\nsubmodule the first repo points to');
+  });
+
+  test('review-fix: with several repos each reply names its repo, and a new repo gets the text of its pull request', () => {
+    const text = command('review-fix');
+    expect(text).toContain('each reply also needs `repo`');
+    expect(text).toContain('Then also write\n`.wozka/out/pull-request.md`');
+  });
+
   test('review-fix: an answer to every comment, a reasoned decline allowed, in replies.json', () => {
     const text = command('review-fix');
     expect(text).toContain('Answer every comment you were given');

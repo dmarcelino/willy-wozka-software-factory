@@ -181,6 +181,26 @@ export function describeGitHub(place: () => GitHubPlace): void {
     expect(await gitHub().deleteBranch(`${branch}-never-made`)).toEqual({ result: 'gone' });
   }));
 
+  test('PATCH /issues: an issue is closed as completed, one that is closed already stays as it is, and a pull request is refused', async () => {
+    const number = await place().acts.issue('Contract: closed as completed');
+    expect(await gitHub().issue(number)).toMatchObject({ state: 'open' });
+    expect(await gitHub().closeIssue(number)).toBe('closed');
+    const closed = await gitHub().issue(number);
+    expect(closed).toMatchObject({ state: 'closed', state_reason: 'completed' });
+    expect(await gitHub().closeIssue(number)).toBe('already');
+    expect((await gitHub().issue(number)).updated_at).toBe(closed.updated_at);
+    // The poller reads it as a close of the issue.
+    const events = await waitForList(gitHub(), '/issues/events?per_page=100', items => items.some(item => item.issue?.number === number && item.event === 'closed'));
+    expect(events.filter(item => item.issue?.number === number && item.event === 'closed')).toHaveLength(1);
+    await withBranch(async branch => {
+      const { main, withFile, push } = await cloned(place());
+      await push(await withFile('start', 'contract.txt', 'one\n'), branch);
+      const made = await gitHub().createPullRequest({ branch, base: main, title: Outgoing.title('Contract: no issue'), text: Outgoing.comment('For a test.', place().repo), draft: true });
+      expect((await refusal(gitHub().closeIssue(made.number)))!.message).toContain('is a pull request and no issue');
+      expect(await gitHub().pullRequest(made.number)).toMatchObject({ state: 'open' });
+    });
+  });
+
   // A story's spec pull request: change story-and-spec-pr, design decisions 3 to 5.
   test('a draft from a second branch of commits the first never had: found by that branch, labelled and commented as approved with the head the poller reads, then closed', async () => {
     const branch = `wozka/contract-${randomBytes(4).toString('hex')}`;

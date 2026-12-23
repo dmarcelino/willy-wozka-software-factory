@@ -2,7 +2,7 @@
 // revision, with the poller, the engine on the stand-ins and the dispatcher, as `wozka watch` runs them, against the
 // stand-in for GitHub. People: ana is the developer, bob has write access but cannot start work. Escape tests are
 // marked: each has its control.
-import { describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { closeSpec, commitWork, moveStatus, openPullRequest, pushWork } from '../src/host-steps/host-steps.ts';
@@ -14,11 +14,15 @@ import type { SpecInput } from '../src/spec/input.ts';
 import { eventsOf } from '../src/state/events.ts';
 import { branchCommit } from '../src/worktree/push.ts';
 import { AUTHOR } from './git-repos.ts';
+import { moveTicket } from '../src/state/tickets.ts';
 import { tempDir } from './helpers.ts';
+import { API, TICKET } from './superproject-at.ts';
+import { stopSuperproject, superprojectAtGitHub } from './superproject-at-github.ts';
 import { inSpecApproval } from './spec-at.ts';
 import { REPO, writeFiles } from './ticket-factory.ts';
 
 setDefaultTimeout(120_000);
+afterEach(stopSuperproject);
 
 describe('a valid approval starts the build', () => {
   test('approved: the label of the developer on the spec pull request starts story-build for it, which reads its spec', async () => {
@@ -460,5 +464,32 @@ describe('commits that cannot be taken are told', () => {
     expect(text).toContain('`src/orders.ts`, 3 files whose names are not shown.');
     expect(text).not.toContain('eve');
     expect(text).not.toContain('evil');
+  });
+});
+
+describe('the spec is in the superproject', () => {
+  const spec = { 'openspec/changes/export-orders/proposal.md': '## Why\n' };
+  /** Ticket 12 of a superproject in `spec`, with what the proposing agent wrote. */
+  const proposed = async (files: Record<string, string>) => {
+    const at = await superprojectAtGitHub();
+    moveTicket(at.store, TICKET, 'triage', 'spec');
+    at.write(files);
+    return at;
+  };
+  const branches = async (at: Awaited<ReturnType<typeof proposed>>) =>
+    (await Promise.all(Object.values(at.gitHubs).map(async gitHub => (await gitHub.git.text(['for-each-ref', '--format=%(refname)'])).trim().split('\n')))).flat().filter(ref => ref !== 'refs/heads/main');
+
+  test.each([true, false])('escape: code beside the spec, committed: %p, is not pushed, and the step names its repo; control: without it the spec is pushed', async committed => {
+    const at = await proposed({ ...spec, ...(committed && { 'libs/api/src/orders.ts': 'export\n' }) });
+    await commitWork(at.options, TICKET, { author: AUTHOR, message: 'docs: propose the export' });
+    if (!committed) at.write({ 'libs/api/src/orders.ts': 'export\n' });
+    await expect(pushWork(at.options, TICKET, { spec: true })).rejects.toThrow(API);
+    expect(await branches(at)).toEqual([]);
+
+    const control = await proposed(spec);
+    await commitWork(control.options, TICKET, { author: AUTHOR, message: 'docs: propose the export' });
+    expect(await pushWork(control.options, TICKET, { spec: true })).toMatchObject({ result: 'pushed', change: 'export-orders' });
+    expect(await branches(control)).toHaveLength(1);
+    expect((await control.platform.git.text(['for-each-ref', '--format=%(refname)'])).trim().split('\n')).toHaveLength(2);
   });
 });

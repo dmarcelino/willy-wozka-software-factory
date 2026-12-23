@@ -137,7 +137,8 @@ async function checkWith(name: string, changes: Record<string, [search: string, 
 }
 const FOLLOW_THE_WORKTREE: [string, string] = ['return [`--git-dir=${this.dir}`, ...(worktree', "if (worktree !== undefined) return ['-C', worktree];\n    return [`--git-dir=${this.dir}`, ...(worktree"];
 const ADD = "['--literal-pathspecs', 'add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul']";
-const REFUSE = 'await assertAllowed(worktree, folder, changes.map(({ name }) => name));';
+const MARK: [string, string] = ["['update-index', '-z', '--skip-worktree', '--stdin']", "['update-index', '-z', '--no-skip-worktree', '--stdin']"];
+const REFUSE = 'await assertAllowed(worktree, folder, changes.map(({ name }) => name), part, others);';
 
 describe('the check of git', () => {
   test('passes, also in a folder with a space and a quote in its name', async () => {
@@ -149,6 +150,7 @@ describe('the check of git', () => {
     ['the setting for hooks', { 'git.ts': ["  'core.hooksPath': '/dev/null',\n", ''] }, /Archon's own git ran what was planted: hook$/],
     ['the setting for the monitor', { 'git.ts': ["  'core.fsmonitor': 'false',\n", ''] }, /Archon's own git ran what was planted: monitor$/],
     ['the refusal of a repo in the folder of a submodule', { 'worktree/commit.ts': [REFUSE, ''] }, /a repo in the folder of a submodule was not refused/],
+    ['the mark on the submodules', { 'worktree/worktrees.ts': MARK }, /Archon's own git, in a superproject ran what was planted: nested filter$/],
   ] as [string, Record<string, [string, string]>, RegExp][])('fails when %s is left out', async (_, changes, message) => {
     const [check] = await checkWith('host git', changes);
     expect(check).toMatchObject({ ok: false, output: expect.stringMatching(message) });
@@ -157,7 +159,10 @@ describe('the check of git', () => {
   test('fails when a commit takes everything, also without the refusal before it', async () => {
     const all = "['add', '--all']";
     expect((await checkWith('host git', { 'worktree/commit.ts': [ADD, all] }))[0]).toMatchObject({ ok: false, output: expect.stringContaining('A commit should hold new.txt. It holds:\n.wozka/out/text.md') });
-    const [check] = await checkWith('host git', { 'worktree/commit.ts': [REFUSE, `if (changes.length === 0) await worktree.text(${all});`] });
+    const without: [string, string] = [REFUSE, `if (changes.length === 0) await worktree.text(${all});`];
+    // The mark in the index still keeps git out of the submodule. The check fails all the same, because nothing was refused.
+    expect((await checkWith('host git', { 'worktree/commit.ts': without }))[0]).toMatchObject({ ok: false, output: expect.stringContaining('was not refused') });
+    const [check] = await checkWith('host git', { 'worktree/commit.ts': without, 'worktree/worktrees.ts': MARK });
     expect(check).toMatchObject({ ok: false, output: expect.stringContaining('the git of the factory ran what was planted: submodule filter') });
   });
 
@@ -339,7 +344,7 @@ describe('checks in the sandbox of a ticket', () => {
 
   test.each([
     ['the `.git` file is not restored', 'ticket sandbox', { 'sandbox/git-file.ts': ["if (isFileWith(path, text)) return 'same';", "if (text !== '') return 'same';"] }, /was not restored$/],
-    ['a step goes on after a change of it', 'ticket sandbox', { 'sandbox/ticket-sandbox.ts': ["if (result === 'same' || record === undefined) return false;", 'if (result !== undefined) return false;'] }, /the step did not fail$/],
+    ['a step goes on after a change of it', 'ticket sandbox', { 'sandbox/ticket-sandbox.ts': ["=== 'restored') files.push(join(part.path, '.git'));", "=== 'restored') files.push();"] }, /the step did not fail$/],
     ['sending to a registry is not blocked', 'ticket sandbox', { 'sandbox/sites.ts': ['const listed = merged(sites);', "const listed = merged(sites).map(site => ({ ...site, access: 'full' as const }));"] }, /could send to registry\.npmjs\.org/],
     ["Claude's address is open past the proxy", 'ticket sandbox', { 'sandbox/sites.ts': ["methods: access === 'read' ? SENDING : ['TRACE'] });", "methods: SENDING, ...(access === 'full' && { resource: 'unused.example.com' }) });"] }, /https:\/\/api\.anthropic\.com/],
     ['Claude Code answers from this machine', 'agent step', { 'layout.ts': [`'#!/bin/sh\\nexec "\${0%/*}/../current/wozka" agent-step --home "\${0%/*}/.." -- "$@"\\n'`, `'#!/bin/sh\\necho "${pins.claude.version} (Claude Code)"\\n'`] }, /did not run in the sandbox of the ticket/],

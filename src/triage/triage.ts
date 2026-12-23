@@ -93,7 +93,7 @@ export async function triage(options: TriageOptions, event: RecordedEvent, { cov
     listed = workflows.map(({ name }) => name);
     const decided = decide({ ...properties, trigger, rules: settings.rules, listed });
     if (decided !== undefined && isFailed(decided)) throw new ChoiceFailed(decided);
-    writeInput(place.input, triageInput(record, known ?? place.copies!.map(({ repo, name }) => ({ name: repo, folder: name })), workflows, decided && { workflow: decided.workflow, by: decided.by }));
+    writeInput(place.input, triageInput(record, known ?? place.copies!.map(({ repo, name }) => ({ name: repo, folder: name })), workflows, decided && { workflow: decided.workflow, by: decided.by }, place.superproject));
   };
   const answered = async (place: TriagePlace, run: number) => {
     const answer = readAnswer(place.answer, listed, known === undefined ? all : []);

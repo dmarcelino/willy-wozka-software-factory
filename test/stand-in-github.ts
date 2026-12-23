@@ -58,6 +58,8 @@ export interface Issue {
   title: string;
   body: string;
   state: 'open' | 'closed';
+  /** Why it was closed, or that it was opened again. Closed on GitHub's page without a choice: `completed`. */
+  state_reason?: 'completed' | 'not_planned' | 'reopened' | undefined;
   labels: string[];
   assignees: Person[];
   user: Person;
@@ -216,6 +218,8 @@ export interface StandInGitHub {
   reviewComments: ReviewComment[];
   /** Deletes the branch of a pull request when it is merged, as a repo with "Automatically delete head branches" does. */
   deleteMerged: boolean;
+  /** Whether everybody can read the repo, also without a token. */
+  isPublic: boolean;
   /** Branches that GitHub refuses to delete, as for a rule that protects them. */
   protectedBranches: Set<string>;
   /** By login. `ana` holds `TOKEN`, `bob` is a colleague with write access, `eve` someone with read access, `ci-bot[bot]` a bot. */
@@ -318,7 +322,8 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     events.push({ id: ++eventId, event, actor, number: n, created_at: at, ...more });
     thread(n).updated_at = at;
   };
-  const headOf = (pull: Pull) => commitOf(pull.fork === undefined ? `refs/heads/${pull.head}` : `refs/pull/${pull.number}/head`);
+  // A merged one keeps the commit that was merged, also when its branch goes on or is gone.
+  const headOf = async (pull: Pull) => (pull.merged ? await commitOf(`refs/pull/${pull.number}/head`) : '') || (await commitOf(pull.fork === undefined ? `refs/heads/${pull.head}` : `refs/pull/${pull.number}/head`));
   const setRef = (ref: string, commit: string) => {
     const done = Bun.spawnSync(['/usr/bin/git', '--git-dir', dir, 'update-ref', ref, commit], { env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
     if (done.exitCode !== 0) throw new Error(`The stand-in for GitHub could not set ${ref}: ${done.stderr.toString()}`);
@@ -326,6 +331,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   const shownIssue = (item: Issue | Pull) => ({
     id: item.id, number: item.number, title: item.title, body: item.body, state: item.state, user: userOf(item.user),
     labels: item.labels.map(name => ({ name })), assignees: item.assignees.map(userOf), created_at: item.created_at, updated_at: item.updated_at,
+    ...(!('head' in item) && { state_reason: item.state_reason ?? null }),
     ...('head' in item && { pull_request: { merged_at: item.merged ? item.updated_at : null } }),
   });
   // As on GitHub, an event in the list of one issue does not name its issue; one in the repo's list does.
@@ -422,16 +428,22 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     merge(n, by) {
       const pull = pulls.find(pull => pull.number === n)!;
       Object.assign(pull, { state: 'closed', merged: true });
+      const head = Bun.spawnSync(['/usr/bin/git', '--git-dir', dir, 'rev-parse', '--verify', '--quiet', `refs/heads/${pull.head}`], { env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).stdout.toString().trim();
+      if (pull.fork === undefined && head !== '') setRef(`refs/pull/${n}/head`, head);
       happen(n, 'merged', who(by));
       happen(n, 'closed', who(by));
       if (deleteMerged) Bun.spawnSync(['/usr/bin/git', '--git-dir', dir, 'update-ref', '-d', `refs/heads/${pull.head}`], { env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
     },
     close(n, by) {
-      thread(n).state = 'closed';
+      const item = thread(n);
+      item.state = 'closed';
+      if (!('head' in item)) item.state_reason = 'completed';
       happen(n, 'closed', who(by));
     },
     reopen(n, by) {
-      thread(n).state = 'open';
+      const item = thread(n);
+      item.state = 'open';
+      if (!('head' in item)) item.state_reason = 'reopened';
       happen(n, 'reopened', who(by));
     },
     pull({ head, base = 'main', by = 'ana', title = 'A pull request', draft = false, fork, commit, number: wanted }) {
@@ -622,7 +634,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     if (ciAnswer !== undefined) return ciAnswer;
     const reading = await read(request, path, call, query);
     if (reading !== undefined) return reading;
-    if (call === 'GET ') return Response.json({ id: repoId, full_name: name, default_branch: (await git.text(['symbolic-ref', '--short', 'HEAD'])).trim() });
+    if (call === 'GET ') return Response.json({ id: repoId, full_name: name, default_branch: (await git.text(['symbolic-ref', '--short', 'HEAD'])).trim(), private: !isPublic, visibility: isPublic ? 'public' : 'private' });
     if (call === 'GET /actions/permissions') return isAdmin ? Response.json({ enabled: true }) : refusal(403, 'Resource not accessible by personal access token');
     if (call === 'GET /pulls') {
       const [owner, head] = (query.get('head') ?? '').split(/:(.*)/);
@@ -658,6 +670,15 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       // Closing one that is closed already changes nothing, and is answered as any other change.
       if (body.state === 'closed' && pull.state === 'open') act.close(pull.number, developer.login);
       return Response.json(shown(pull, await headOf(pull)));
+    }
+    const closing = /^PATCH \/issues\/(\d+)$/.exec(call);
+    if (closing !== null) {
+      const issue = issues.find(other => other.number === Number(closing[1]));
+      if (issue === undefined || body.state !== 'closed') throw new Error(`The stand-in for GitHub only closes issues it has, and not ${call}`);
+      // Closing one that is closed already is answered as any other change, and can change why it was closed.
+      if (issue.state === 'open') act.close(issue.number, developer.login);
+      issue.state_reason = body.state_reason ?? issue.state_reason;
+      return Response.json(shownIssue(issue));
     }
     const deleting = /^DELETE \/git\/refs\/heads\/(.+)$/.exec(call);
     if (deleting !== null) {
@@ -809,6 +830,12 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   const made: StandInGitHub = {
     dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, issues, comments, events, reviews, reviewComments, people, person, act, boards, board, addToBoard,
     protectedBranches,
+    get isPublic() {
+      return isPublic;
+    },
+    set isPublic(value) {
+      isPublic = value;
+    },
     get deleteMerged() {
       return deleteMerged;
     },

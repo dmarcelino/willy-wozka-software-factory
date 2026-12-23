@@ -1,5 +1,5 @@
 // `wozka update` as it goes, with the checks it makes and what it refuses. An update that is killed or stopped on its way
-// is in test/install-and-interrupted-update.test.ts.
+// is in test/interrupted-update.test.ts.
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

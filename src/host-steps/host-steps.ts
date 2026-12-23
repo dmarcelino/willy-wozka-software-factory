@@ -1,6 +1,6 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { type Moment, placeOf, readApprovedLabel, readLimits, readStatusNames } from '../config/machine.ts';
+import { type Moment, placeOf, readApprovedLabel, readLimits, readProject, readStatusNames } from '../config/machine.ts';
 import { commentFingerprint, GitHub, GitHubError, type PullRequest, secondOf } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import type { Author } from '../git.ts';
@@ -16,7 +16,7 @@ import { Outgoing } from '../outgoing/text.ts';
 import { type SandboxOptions, updateWithin, type Work, withWork } from '../sandbox/ticket-sandbox.ts';
 import { commentOf, reviewCommentOf } from '../poller/items.ts';
 import { isApprovalText, ownCommentId, ownReviewCommentId, ownReviewId, UNSURE_AFTER_MS, UNSURE_BEFORE_MS } from '../poller/rules.ts';
-import { readRecord, type VouchedReviewComment } from '../poller/thread.ts';
+import { isIn, readRecord, type VouchedReviewComment } from '../poller/thread.ts';
 import { claimNotice, Paused, pauseOf } from '../state/breaker.ts';
 import { isJiraTicket, issueOf, type JiraIssueRef } from '../state/jira.ts';
 import { claimTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
@@ -24,19 +24,21 @@ import { repoOf } from '../state/repo.ts';
 import { type Announcement, announceComment, confirmComment, countRepliesStep, isOwnIn, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../state/comments.ts';
 import { isDeveloperSpec, isTerminalTicket } from '../spec/developer.ts';
 import { closeSpecIn, findSpec, recordSpecPullIn, recordSpecPushedAtIn } from '../spec/records.ts';
+import { coveredBy } from '../review/input.ts';
 import { isWorkflowName, latestRun } from '../state/runs.ts';
-import { findThread, recordThreadIn, threadsOf } from '../state/threads.ts';
+import { eventsOf } from '../state/events.ts';
+import { findThread, recordThreadIn, type Thread, threadsOf } from '../state/threads.ts';
 import { findTicket, moveTicketIn, type Ref } from '../state/tickets.ts';
 import { CHANGE_FILE, CONFLICT_FILE, writeInputFile } from '../work/input.ts';
 import { Clone } from '../worktree/clone.ts';
 import { type CommitResult, commitWorktree, hasChanges, mergeIsWaiting } from '../worktree/commit.ts';
-import { assertNotSpecBranch, type PushResult, pushWorktree } from '../worktree/push.ts';
+import { addsNothing, assertNotSpecBranch, hasOwnChange, type PushResult, pushWorktree } from '../worktree/push.ts';
 import { changesIn } from '../worktree/worktrees.ts';
-import { findWorktree } from '../state/worktrees.ts';
+import { findWorktree, type PartRecord, worktreesOf } from '../state/worktrees.ts';
 import { findPull } from '../pull/records.ts';
-import { FORK_COMMENT, isVerdict, VERDICTS, type Verdict } from '../pull/notices.ts';
+import { FORK_COMMENT, isVerdict, SUBMODULES_COMMENT, VERDICTS, type Verdict } from '../pull/notices.ts';
 import type { CloneOptions } from '../worktree/clone.ts';
-import { visible } from '../visible.ts';
+import { visible, visibleName } from '../visible.ts';
 import { decide, type ProjectResult, type StatusResult } from './status.ts';
 
 // The only ways in which the work of an agent leaves this machine: docs/github.md. Each step is for a ticket. Where it
@@ -129,13 +131,13 @@ export async function updateWork(options: HostStepOptions, ticket: Ref, { author
   return await step(options, ticket, async ({ folder, repo, branch, base }) => {
     const pull = findPull(options.store, ticket);
     if (ifAsked && pull === undefined) throw new Error(`update --if-asked is for a pull request handed to the factory, and ticket ${ticket.key} of ${ticket.tracker} is none. Nothing was merged.`);
-    await gitHubFor(options, repo).checkToken();
+    await checkTokens(options, ticket);
     // Read before anything is merged: a file that is not of the form fails the step, and changes nothing.
     const asked = ifAsked ? askedForBase(folder) : undefined;
     const merge = pull === undefined || (await mergesBase(options, ticket, { folder, repo, branch, base, asked: asked !== undefined }));
     const update = merge ? await updateWithin(options, ticket, author, { leaveConflict: true }) : { result: 'current' as const };
     asked?.remove();
-    await writeChange(options, { repo, branch, base, folder });
+    await writeChange(options, { repo, branch, base, folder, submodules: worktreesOf(options.store, ticket).filter(({ path }) => path !== '') });
     if (update.result !== 'conflict') return { result: update.result };
     writeInputFile(folder, CONFLICT_FILE, `${JSON.stringify({ files: update.files }, null, 2)}\n`);
     return { result: 'conflict', files: update.files };
@@ -145,13 +147,21 @@ export async function updateWork(options: HostStepOptions, ticket: Ref, { author
 /**
  * Writes `.wozka/in/change.diff` into a ticket's worktree: the ticket's branch against its merge base with the latest
  * base branch the clone has fetched, cut at `CHANGE_BYTES`. From the factory's own git, in its clone: no program of the
- * repo's runs for a diff. Nothing may run in the ticket's sandbox meanwhile.
+ * repo's runs for a diff. Then the change in each of the `submodules`, with their files named from the superproject's
+ * folder. Nothing may run in the ticket's sandbox meanwhile.
  */
-export async function writeChange(options: Pick<HostStepOptions, 'layout'> & CloneOptions, { repo, branch, base, folder }: { repo: string; branch: string; base: string; folder: string }): Promise<void> {
-  const change = await Clone.use(options.layout, repo, options, async clone => {
-    const [theirs, ours] = [await clone.fetched(base), await clone.commitOf(`refs/heads/${branch}`)];
-    return await clone.git.text(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', `${theirs}...${ours}`]);
-  });
+export async function writeChange(
+  options: Pick<HostStepOptions, 'layout'> & CloneOptions,
+  { folder, submodules = [], ...first }: { repo: string; branch: string; base: string; folder: string; submodules?: readonly Pick<PartRecord, 'repo' | 'path' | 'branch' | 'base'>[] | undefined }
+): Promise<void> {
+  let change = '';
+  for (const { repo, path, branch, base } of [{ ...first, path: '' }, ...submodules]) {
+    change += await Clone.use(options.layout, repo, options, async clone => {
+      const [theirs, ours] = [await clone.fetched(base), await clone.commitOf(`refs/heads/${branch}`)];
+      const names = path === '' ? [] : [`--src-prefix=a/${path}/`, `--dst-prefix=b/${path}/`];
+      return await clone.git.text(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', ...names, `${theirs}...${ours}`]);
+    });
+  }
   const cut = Buffer.byteLength(change) > CHANGE_BYTES;
   writeInputFile(folder, CHANGE_FILE, cut ? `${Buffer.from(change).subarray(0, CHANGE_BYTES).toString('utf8')}\n\n[The change was cut at ${CHANGE_BYTES} bytes.]\n` : change);
 }
@@ -211,8 +221,12 @@ export async function pushWork(options: HostStepOptions, ticket: Ref, { spec = f
     // Before it connects too: a developer's spec branch is the developer's, also when the spec comes from a fork.
     assertNotSpecBranch(options.store, ticket, { spec });
     const gitHub = gitHubFor(options, repo);
-    await gitHub.checkToken();
-    const pushed = await pushWorktree(options, ticket, secrets, { spec });
+    await checkTokens(options, ticket);
+    // GitHub can have deleted a merged branch already. With nothing more on it, it is not made again.
+    const except: string[] = [];
+    const parts = spec ? [] : worktreesOf(options.store, ticket).filter(({ readOnly }) => !readOnly);
+    if (parts.length > 1) for (const part of parts) if ((await lastPullOf(options, ticket, part)) === 'merged') except.push(part.repo);
+    const pushed = await pushWorktree(options, ticket, secrets, { spec, except });
     // GitHub's time after the push, so that an approval from before it does not count for this commit: docs/stories.md.
     // Asked again when the step is repeated after a kill here; until then no approval counts.
     if (spec && pushed.result !== 'moved' && findSpec(options.store, ticket)?.pushedAt === undefined) {
@@ -223,11 +237,33 @@ export async function pushWork(options: HostStepOptions, ticket: Ref, { spec = f
   });
 }
 
+/**
+ * Checks the token of each of the ticket's repos that it may change. A submodule that became public since the run began gets
+ * nothing of a superproject that is not.
+ */
+async function checkTokens(options: HostStepOptions, ticket: Ref): Promise<void> {
+  let first: string | undefined;
+  for (const { repo, path, readOnly } of worktreesOf(options.store, ticket)) {
+    if (readOnly) continue;
+    const { visibility } = await gitHubFor(options, repo).checkToken();
+    first ??= visibility;
+    if (path !== '' && visibility === 'public' && first !== 'public') {
+      throw new Error(`The submodule ${repo} is public now, and the superproject of ticket ${ticket.key} of ${ticket.tracker} is not, so its work may not go there. Nothing was sent.`);
+    }
+  }
+}
+
 export interface Opened extends PullRequest {
   /** False when there was one already. That one is as it was. */
   created: boolean;
   /** Why the ticket's issue in Jira has no link to it: Jira did not take one. Absent when it has, or there is no issue. */
   notLinked?: string | undefined;
+  /** For a ticket with several repos: one for each that has a change, the superproject's last. The rest is then that of the last. */
+  pulls?: OpenedIn[] | undefined;
+}
+
+export interface OpenedIn extends Omit<Opened, 'pulls'> {
+  repo: string;
 }
 
 /**
@@ -258,6 +294,7 @@ export async function openPullRequest(
   if (spec !== (then !== undefined)) throw new Error('The spec pull request needs the workflow its approval starts, and only it takes one. No pull request was opened.');
   if (then !== undefined && !isWorkflowName(then)) throw new Error(`"${visible(then.slice(0, 100))}" is no workflow. No pull request was opened.`);
   if (spec) return await openSpecPullRequest(options, ticket, { text: name, then: then! });
+  if (worktreesOf(options.store, ticket).length > 1) return await openPullRequests(options, ticket, { text: name, draft });
   return await step(options, ticket, async ({ folder, repo, branch, base }, secrets) => {
     // A developer's spec: the code pull request comes from the factory's own branch, and is never the spec pull request.
     const specRecord = findSpec(options.store, ticket);
@@ -299,6 +336,167 @@ export async function openPullRequest(
     file.remove();
     return { ...opened, created: true, ...linked };
   });
+}
+
+/** The pull requests that a ticket opened for its code, in the order in which they are recorded: never its spec pull request. */
+function codePullsOf(options: HostStepOptions, ticket: Ref): Thread[] {
+  const spec = findSpec(options.store, ticket);
+  return threadsOf(options.store, ticket).filter(
+    ({ kind, tracker, key }) => kind === 'pull-request' && !(spec?.thread !== undefined && tracker.toLowerCase() === spec.repo.toLowerCase() && key === spec.thread)
+  );
+}
+
+/**
+ * How the ticket's last code pull request in one of its repos is on GitHub now. `merged`: and the ticket's branch has
+ * nothing more; `more`: it was merged, and there is more. `closing`: a person closed it, and the factory has not handled
+ * that yet, so the run began before it; `closed`: it has. Undefined when there was none.
+ */
+async function lastPullOf(options: HostStepOptions, ticket: Ref, part: PartRecord): Promise<'open' | 'merged' | 'more' | 'closing' | 'closed' | undefined> {
+  const last = codePullsOf(options, ticket).filter(({ tracker }) => tracker.toLowerCase() === part.repo.toLowerCase()).at(-1);
+  if (last === undefined) return undefined;
+  const pull = await gitHubFor(options, part.repo).pullRequest(Number(last.key));
+  if (pull.merged === true) return (await Clone.use(options.layout, part.repo, options, clone => addsNothing(clone, part))) ? 'merged' : 'more';
+  if (pull.state === 'open') return 'open';
+  return endedMeanwhile(options, ticket, last) ? 'closing' : 'closed';
+}
+
+/** Of a pull request that is not open on GitHub: whether the poller has not seen that yet, or the dispatcher has not handled it. */
+const endedMeanwhile = ({ store }: HostStepOptions, ticket: Ref, { tracker, key, open }: Thread): boolean =>
+  open || eventsOf(store, ticket).some(event => event.state === 'new' && (event.kind === 'merged' || event.kind === 'closed') && event.thread === key && event.tracker.toLowerCase() === tracker.toLowerCase());
+
+/** Those of the ticket's repos whose branch has a change against the base branch, the submodules first and the superproject last. */
+async function changedParts(options: HostStepOptions, ticket: Ref): Promise<PartRecord[]> {
+  const parts = worktreesOf(options.store, ticket);
+  const changed: PartRecord[] = [];
+  for (const part of [...parts.filter(({ path }) => path !== ''), ...parts.filter(({ path }) => path === '')]) {
+    if (!part.readOnly && (await Clone.use(options.layout, part.repo, options, clone => hasOwnChange(clone, part)))) changed.push(part);
+  }
+  return changed;
+}
+
+/**
+ * Opens the pull requests of a ticket with several repos, one in each repo with a change, with one title and text: design
+ * decision 8 of superprojects. One that is open already is found and stays as it is. Each is recorded at once, so that a
+ * repeated step finds it. With the last, the ticket moves to `review`.
+ */
+async function openPullRequests(options: HostStepOptions, ticket: Ref, { text: name, draft }: { text: string; draft: boolean }): Promise<Opened> {
+  return await step(options, ticket, async ({ folder }, secrets) => {
+    const parts = await changedParts(options, ticket);
+    if (parts.length === 0) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no change in any of its repos. No pull request was opened.`);
+    await checkTokens(options, ticket);
+    const found: (PullRequest | undefined)[] = [];
+    for (const { repo, branch, base } of parts) found.push(await openPullOf(options, ticket, { repo, branch, base }));
+    // Its text is gone when the step was killed at its very end and is repeated.
+    const file = found.includes(undefined) ? readAgentFile(folder, name) : undefined;
+    const written = file && titleAndText(file, name);
+    const pulls = await openEach(options, ticket, { parts, found, written, what: name, secrets, draft, moves: true });
+    if (file === undefined) removeAgentFile(folder, name);
+    else file.remove();
+    const { repo: _, ...last } = pulls.at(-1)!;
+    return { ...last, pulls };
+  });
+}
+
+/** What a fix run says when its agent wrote no text for a pull request in another repo. */
+export const MISSING_TEXT = 'This change belongs to the pull requests below. It was made while their reviews were worked on.';
+
+/**
+ * After the push of a fix run: opens a pull request in each of the ticket's repos that has a change and none that is open,
+ * with the agent's text when there is one, or else with the ticket's vouched title. For a ticket with one repo it asks
+ * GitHub nothing. None is opened where all was merged. One that a person closed during the run is not opened again: the
+ * factory takes that repo back once it sees the close. A later run that changes that repo again opens another.
+ */
+export async function openMissing(options: HostStepOptions, ticket: Ref, { text: name }: { text: string }): Promise<{ result: 'opened' | 'nothing'; pulls: OpenedIn[] }> {
+  if (worktreesOf(options.store, ticket).length < 2) return { result: 'nothing', pulls: [] };
+  return await step(options, ticket, async ({ folder }, secrets) => {
+    const missing: PartRecord[] = [];
+    for (const part of await changedParts(options, ticket)) {
+      const { repo, branch, base } = part;
+      const gitHub = gitHubFor(options, repo);
+      await gitHub.checkToken();
+      if ((await openPullOf(options, ticket, { repo, branch, base })) !== undefined) continue;
+      // Open, and not found above: a person gave it another base branch.
+      if (['open', 'merged', 'closing'].includes((await lastPullOf(options, ticket, part)) ?? '')) continue;
+      missing.push(part);
+    }
+    let file: AgentFile | undefined;
+    try {
+      file = readAgentFile(folder, name);
+    } catch (error) {
+      if (!(error instanceof MissingFile)) throw error;
+    }
+    if (missing.length === 0) {
+      file?.remove();
+      return { result: 'nothing', pulls: [] };
+    }
+    await checkTokens(options, ticket);
+    const written = file === undefined
+      ? { title: Outgoing.title(readRecord(options, ticket)?.title || `Ticket ${ticket.key}`), body: MISSING_TEXT }
+      : titleAndText(file, name);
+    const pulls = await openEach(options, ticket, { parts: missing, found: missing.map(() => undefined), written, what: file === undefined ? "The ticket's title" : name, secrets, draft: false, moves: false });
+    file?.remove();
+    return { result: 'opened', pulls };
+  });
+}
+
+/** The open pull request from the ticket's branch in one of its repos, and never its spec pull request. */
+async function openPullOf(options: HostStepOptions, ticket: Ref, { repo, branch, base }: Pick<PartRecord, 'repo' | 'branch' | 'base'>): Promise<PullRequest | undefined> {
+  const spec = findSpec(options.store, ticket);
+  const isSpecs = spec?.thread !== undefined && spec.repo.toLowerCase() === repo.toLowerCase();
+  if (isSpecs && spec.branch.toLowerCase() === branch.toLowerCase()) {
+    throw new Error(`${branch} is the branch of the spec, and the code pull request of ticket ${ticket.key} of ${ticket.tracker} is opened only from the factory's own branch. None was opened.`);
+  }
+  const found = await gitHubFor(options, repo).openPullRequest(branch, base);
+  return isSpecs && found !== undefined && String(found.number) === spec.thread ? undefined : found;
+}
+
+function titleAndText(file: AgentFile, name: string): { title: Outgoing<'title'>; body: string } {
+  const [first = '', ...rest] = file.text.trimStart().split('\n');
+  const title = Outgoing.title(first);
+  if (title.text === '') throw new Error(`The first line of ${name} has to be the title of the pull request. None was opened.`);
+  return { title, body: rest.join('\n') };
+}
+
+async function openEach(
+  options: HostStepOptions,
+  ticket: Ref,
+  { parts, found, written, what, secrets, draft, moves }: {
+    parts: readonly PartRecord[];
+    found: readonly (PullRequest | undefined)[];
+    /** Undefined only when all were found. */
+    written: { title: Outgoing<'title'>; body: string } | undefined;
+    what: string;
+    secrets: KnownSecrets;
+    draft: boolean;
+    /** Whether the last of them moves the ticket from `build` to `review`. */
+    moves: boolean;
+  }
+): Promise<OpenedIn[]> {
+  const spec = findSpec(options.store, ticket);
+  const developer = isDeveloperSpec(spec) || isTerminalTicket(ticket);
+  const jiraKey = isJiraTicket(ticket) ? undefined : jiraKeyOf(options, ticket);
+  const textFor = ({ repo, path }: PartRecord) =>
+    Outgoing.pullRequestOfSeveral(written!.body, repo, {
+      ticket: developer ? undefined : ticket,
+      jiraKey,
+      spec: spec?.thread !== undefined && (developer || !spec.closed) ? { tracker: spec.repo, key: spec.thread } : undefined,
+      earlier: codePullsOf(options, ticket),
+      pointers: path === '',
+    });
+  // Before the first is opened: what one text may not hold, none may.
+  if (written !== undefined) for (const part of parts) for (const text of [written.title, textFor(part)]) assertNoSecret(secrets, text, what);
+  const pulls: OpenedIn[] = [];
+  let drafts = false;
+  for (const [i, part] of parts.entries()) {
+    const { repo, branch, base } = part;
+    const open = found[i] ?? (await gitHubFor(options, repo).createPullRequest({ branch, base, title: written!.title, text: textFor(part), draft }));
+    const { answeredAt, draft: isDraft, ...opened } = open;
+    drafts ||= found[i] === undefined ? draft : isDraft === true;
+    // The last one moves the ticket. A draft among them waits until somebody marks it ready.
+    recordPullRequest(options, ticket, { repo, number: open.number, at: answeredAt, draft: !moves || i < parts.length - 1 || drafts });
+    pulls.push({ repo, ...opened, created: found[i] === undefined, ...(await linkOnIssue(options, ticket, repo, open.number)) });
+  }
+  return pulls;
 }
 
 /**
@@ -363,9 +561,9 @@ function recordPullRequest({ store }: HostStepOptions, ticket: Ref, { repo, numb
   });
 }
 
-/** The comment on a spec pull request that the factory closes because the code pull request `link` is open. */
-export const specClosedComment = (link: string): string =>
-  `The build is in ${link}. This spec pull request is closed without a merge, as the factory does with every spec it has built.`;
+/** The comment on a spec pull request that the factory closes because the code pull requests `links` are open. */
+export const specClosedComment = (...links: string[]): string =>
+  `The build is in ${links.join(' and ')}. This spec pull request is closed without a merge, as the factory does with every spec it has built.`;
 
 /**
  * Closes the ticket's spec pull request without a merge once its code pull request is recorded, with one comment that
@@ -378,9 +576,11 @@ export async function closeSpec(options: HostStepOptions, ticket: Ref): Promise<
     const record = findSpec(options.store, ticket);
     if (isTerminalTicket(ticket) || record?.thread === undefined) return { result: 'nothing' };
     const spec = { tracker: record.repo, key: record.thread };
-    const isSpec = (thread: { tracker: string; key: string }) => thread.tracker.toLowerCase() === spec.tracker.toLowerCase() && thread.key === spec.key;
-    const code = threadsOf(options.store, ticket).filter(thread => thread.kind === 'pull-request' && !isSpec(thread)).at(-1);
-    if (code === undefined) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no code pull request recorded, so its spec pull request #${spec.key} stays open.`);
+    const all = codePullsOf(options, ticket);
+    // Of several repos each that is open. Those of a build that was rejected are closed.
+    const several = worktreesOf(options.store, ticket).length > 1 ? all.filter(({ open }) => open) : [];
+    const code = several.length > 0 ? several : all.slice(-1);
+    if (code.length === 0) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no code pull request recorded, so its spec pull request #${spec.key} stays open.`);
     if (record.closed) return { result: 'nothing' };
     const gitHub = gitHubFor(options, spec.tracker);
     await gitHub.checkToken();
@@ -389,7 +589,7 @@ export async function closeSpec(options: HostStepOptions, ticket: Ref): Promise<
       const fingerprint = new Bun.CryptoHasher('sha256').update(`${spec.tracker} ${spec.key}`).digest('hex');
       // Posted and then claimed: a repeated step finds the comment an earlier try posted without recording it.
       if (!isTicketNoticeSaid(options.store, ticket, 'spec-closed', fingerprint)) {
-        await postOnThread(options, ticket, spec, specClosedComment(`https://${code.tracker}/pull/${code.key}`), 'the comment that closes the spec pull request');
+        await postOnThread(options, ticket, spec, specClosedComment(...code.map(({ tracker, key }) => `https://${tracker}/pull/${key}`)), 'the comment that closes the spec pull request');
         claimTicketNotice(options.store, ticket, 'spec-closed', fingerprint);
       }
       await gitHub.closePullRequest(Number(spec.key));
@@ -411,12 +611,14 @@ export async function postComment(options: HostStepOptions, ticket: Ref, { text:
       file.remove();
       return { id };
     }
-    const place = on === 'issue' ? repoOf(options.store, ticket) : repo;
+    // Of several repos, the oldest pull request that is open.
+    const oldest = on === 'pull request' && worktreesOf(options.store, ticket).length > 1 ? codePullsOf(options, ticket).find(({ open }) => open) : undefined;
+    const place = on === 'issue' ? repoOf(options.store, ticket) : (oldest?.tracker ?? repo);
     const gitHub = gitHubFor(options, place);
     await gitHub.checkToken();
     // A pull request handed to the factory is its own ticket: its comments go on it, whatever its branch.
     const pull = findPull(options.store, ticket);
-    const number = on === 'issue' || pull !== undefined ? Number(ticket.key) : (await gitHub.openPullRequest(branch, base))?.number;
+    const number = on === 'issue' || pull !== undefined ? Number(ticket.key) : oldest !== undefined ? Number(oldest.key) : (await gitHub.openPullRequest(branch, base))?.number;
     if (number === undefined) throw new Error(`There is no open pull request from ${branch} to ${base} in ${repo}. Nothing was posted.`);
     const file = readAgentFile(folder, name);
     const id = await postText(options, ticket, { gitHub, place, number, text: file.text, what: name, secrets });
@@ -443,20 +645,24 @@ export async function postVerdict(options: HostStepOptions, ticket: Ref, { text:
     if (pull === undefined) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is no pull request handed to the factory, so it gets no verdict. Nothing was posted.`);
     const file = readAgentFile(folder, name);
     const wanted = verdictOf(file.text, name);
+    const submodules = (readProject(options.layout.config, repo)?.submodules ?? []).length > 0;
     // The commit the agent saw: the worktree's, from the factory's own git.
     const commit = await Clone.use(options.layout, repo, options, clone => clone.commitOf(`refs/heads/${branch}`));
     const gitHub = gitHubFor(options, repo);
     await gitHub.checkToken();
-    const id = await postText(options, ticket, { gitHub, place: repo, number: pull.number, text: verdictText(wanted, commit, pull.fork), what: name, secrets });
+    const id = await postText(options, ticket, { gitHub, place: repo, number: pull.number, text: verdictText(wanted, commit, pull.fork, submodules), what: name, secrets });
     file.remove();
     return { id, verdict: wanted.verdict, commit };
   });
 }
 
 /** The comment of a verdict. The factory's line comes first, so no agent's text can stand in its place. */
-/** For a pull request from a fork, the factory's sentence that it cannot push there follows the commit, whatever the verdict. */
-export const verdictText = ({ verdict, tested, findings }: VerdictFile, commit: string, fork = false): string =>
-  `${VERDICTS[verdict]}\n\nJudged at ${commit.slice(0, 12)}.\n\n${fork ? `${FORK_COMMENT}\n\n` : ''}### What was tested\n\n${tested.trim() === '' ? 'Nothing was said.' : tested.trim()}\n\n### Findings\n\n${findings.trim() === '' ? 'None.' : findings.trim()}\n`;
+/**
+ * For a pull request from a fork, the factory's sentence that it cannot push there follows the commit, whatever the verdict.
+ * For one of a superproject, the one that its submodules' code was not there.
+ */
+export const verdictText = ({ verdict, tested, findings }: VerdictFile, commit: string, fork = false, submodules = false): string =>
+  `${VERDICTS[verdict]}\n\nJudged at ${commit.slice(0, 12)}.\n\n${submodules ? `${SUBMODULES_COMMENT}\n\n` : ''}${fork ? `${FORK_COMMENT}\n\n` : ''}### What was tested\n\n${tested.trim() === '' ? 'Nothing was said.' : tested.trim()}\n\n### Findings\n\n${findings.trim() === '' ? 'None.' : findings.trim()}\n`;
 
 /** `verdict.json`, checked: data, with a verdict from the list and nothing else. Says nothing of its content when refused. */
 function verdictOf(raw: string, name: string): VerdictFile {
@@ -676,85 +882,148 @@ async function firstReply(options: HostStepOptions, gitHub: GitHub, { thread, fi
 
 /** What the agent of a fix run writes for the step `reply`: docs/workflows.md. */
 export interface Replies {
-  replies: { to: number; text: string }[];
+  /** `repo` for a ticket with several, and only then: the repo of the review comment. */
+  replies: { to: number; repo?: string; text: string }[];
   answer?: string | undefined;
 }
 
 export interface RepliesResult {
   /** The ids of what was posted, or found posted by an earlier try: replies, then the answer. */
   posted: string[];
-  /** Review comments of the pull request whose thread waits for an answer and got none. */
+  /** Review comments of the pull request whose thread waits for an answer and got none; also those whose pull request ended during the run. */
   unanswered: number[];
+  /** The same with their repos, for a ticket with several. */
+  unansweredIn?: { repo: string; id: number }[];
   /** Nothing to post was in the file. */
   nothing?: true;
+}
+
+/** An open pull request that a `reply` step may post on, with the review comments of the vouched record in it. */
+interface Answerable {
+  repo: string;
+  number: number;
+  gitHub: GitHub;
+  all: VouchedReviewComment[];
+  /** Those that are not the factory's own, by id. */
+  allowed: Map<number, VouchedReviewComment>;
 }
 
 /**
  * Posts the agent's replies in the threads of review comments of the ticket's open pull request, or with `spec` of its
  * open spec pull request, and its answer as one comment there. Only to review comments of that pull request in the
  * ticket's vouched record that are not the factory's own; every text is checked before any is posted; the step counts
- * once for the circuit breaker; a repeated step posts nothing twice.
+ * once for the circuit breaker; a repeated step posts nothing twice. For a ticket with several repos each reply names the
+ * repo of its comment, and the answer goes to each open pull request with a review or comment that started the run.
  */
 export async function postReplies(options: HostStepOptions, ticket: Ref, { text: name, spec = false }: { text: string; spec?: boolean | undefined }): Promise<RepliesResult> {
   return await step(options, ticket, async ({ folder, repo, branch: own, base }, secrets) => {
     const record = spec ? findSpec(options.store, ticket) : undefined;
     if (spec && (record?.thread === undefined || record.closed)) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no open spec pull request. Nothing was posted.`);
-    // From the factory's records: the spec branch, never a branch an agent names.
-    const branch = record?.branch ?? own;
-    const gitHub = gitHubFor(options, repo);
+    const several = !spec && worktreesOf(options.store, ticket).length > 1;
     const file = readAgentFile(folder, name);
-    const wanted = repliesOf(file.text, name);
-    await gitHub.checkToken();
-    const open = await gitHub.openPullRequest(branch, base);
-    if (open === undefined) throw new Error(`There is no open pull request from ${branch} to ${base} in ${repo}. Nothing was posted.`);
-    const number = open.number;
+    const wanted = repliesOf(file.text, name, several);
+    // From the factory's records: the spec branch, never a branch an agent names.
+    const pulls = several ? await openPullsOf(options, ticket) : [await openPullFrom(options, { repo, branch: record?.branch ?? own, base })];
     // From the factory's records, never from a file of the worktree.
-    const all = (readRecord(options, ticket)?.reviewComments ?? []).filter(comment => comment.thread === number);
-    const allowed = new Map(all.filter(({ from }) => from === 'person' || from === 'bot').map(comment => [comment.id, comment]));
-    const refused = wanted.replies.map(({ to }) => to).filter(to => !allowed.has(to));
+    const vouched = readRecord(options, ticket)?.reviewComments ?? [];
+    const answerable = pulls.map(({ repo, number, gitHub }): Answerable => {
+      const all = vouched.filter(comment => (several ? isIn(comment, { tracker: repo, key: String(number) }) : comment.thread === number));
+      return { repo, number, gitHub, all, allowed: new Map(all.filter(({ from }) => from === 'person' || from === 'bot').map(comment => [comment.id, comment])) };
+    });
+    // One can be merged while the run works, which cancels no run: what the agent answered there is not posted, but named.
+    const skipped = several ? wanted.replies.filter(({ to, repo }) => isInEnded(options, ticket, vouched, { id: to, repo: repo! }, pulls)) : [];
+    wanted.replies = wanted.replies.filter(reply => !skipped.includes(reply));
+    const placeOf = (reply: Replies['replies'][number]) => answerable.find(({ repo, allowed }) => allowed.has(reply.to) && (!several || repo.toLowerCase() === reply.repo!.toLowerCase()));
+    const refused = wanted.replies.filter(reply => placeOf(reply) === undefined).map(({ to, repo }) => (several ? `${to} in ${visibleName(repo!)}` : String(to)));
     if (refused.length > 0) {
-      throw new Error(`${name} names ${refused.length === 1 ? 'a review comment' : 'review comments'} that the factory may not reply to: ${[...new Set(refused)].join(', ')}. Only those of the vouched record on pull request #${number} that are not the factory's own are allowed. Nothing was posted.`);
+      const where = answerable.map(({ repo, number }) => (several ? `#${number} of ${repo}` : `#${number}`)).join(', ');
+      throw new Error(`${name} names ${refused.length === 1 ? 'a review comment' : 'review comments'} that the factory may not reply to: ${[...new Set(refused)].join(', ')}. Only those of the vouched record on pull request ${where} that are not the factory's own are allowed. Nothing was posted.`);
     }
     // Every text before anything is posted: one refusal posts nothing.
-    const at = gitHubDesk(options, { gitHub, place: repo, number });
-    for (const { to, text } of wanted.replies) checkedText(text, at, `The reply to review comment ${to} in ${name}`, secrets);
-    const texts = wanted.replies;
+    for (const reply of wanted.replies) checkedText(reply.text, deskOf(options, placeOf(reply)!), `The reply to review comment ${reply.to} in ${name}`, secrets);
     const answer = wanted.answer === undefined || wanted.answer.trim() === '' ? undefined : wanted.answer;
-    if (answer !== undefined) checkedText(answer, at, `The answer in ${name}`, secrets);
-    const unanswered = (posted: Set<number>) => waiting(all).filter(root => !posted.has(root));
-    if (texts.length === 0 && answer === undefined) {
+    const answerOn = answer === undefined ? [] : several ? askedOn(options, ticket, answerable) : answerable;
+    for (const at of answerOn) checkedText(answer!, deskOf(options, at), `The answer in ${name}`, secrets);
+    const roots = new Map(answerable.map(at => [at, new Set<number>()]));
+    const unanswered = (): Pick<RepliesResult, 'unanswered' | 'unansweredIn'> => {
+      const left = answerable.flatMap(at => waiting(at.all).filter(root => !roots.get(at)!.has(root)).map(id => ({ repo: at.repo, id })));
+      left.push(...skipped.map(({ to, repo }) => ({ repo: repo!, id: to })));
+      return { unanswered: left.map(({ id }) => id), ...(several && { unansweredIn: left }) };
+    };
+    if (wanted.replies.length === 0 && answer === undefined) {
       file.remove();
-      return { posted: [], unanswered: unanswered(new Set()), nothing: true };
+      return { posted: [], ...unanswered(), nothing: true };
     }
     // Once per run and content of the file, which stays until the step succeeds: a repeated step is not counted again,
     // and a later run that writes the same file is a new step.
     const run = latestRun(options.store, ticket)?.id ?? 0;
     const counted = countRepliesStep(options.store, ticket, commentFingerprint(`run ${run}\n${file.text}`), readLimits(options.layout.config));
     if (counted instanceof Paused) {
-      const failed = await noticePause(options, ticket, { tracker: repo, key: String(number) });
+      const failed = await noticePause(options, ticket, { tracker: answerable[0]!.repo, key: String(answerable[0]!.number) });
       throw new Paused(counted.ticket, counted.reason, counted.justNow, failed);
     }
     // Counted before, by a try that was killed: a pause since then still holds.
     const pause = counted ? undefined : pauseOf(options.store, ticket);
     if (pause !== undefined) throw new Paused(ticket, pause.reason, false);
     // A repeated step: what the earlier try posted and recorded is not posted again.
-    const before = counted ? undefined : await postedBefore(options, gitHub, repo, number);
+    const before = new Map<Answerable, Awaited<ReturnType<typeof postedBefore>>>();
+    if (!counted) for (const at of answerable) before.set(at, await postedBefore(options, at.gitHub, at.repo, at.number));
     const ids: string[] = [];
-    const roots = new Set<number>();
-    for (const { to, text } of texts) {
+    const post = async (at: Answerable, text: string, what: string, reply?: number) => {
+      const found = before.get(at)?.take(reply, Outgoing.comment(text, at.repo).text);
+      ids.push(found ?? (await postText(options, ticket, { gitHub: at.gitHub, place: at.repo, number: at.number, text, what, secrets, uncounted: true, reply })));
+    };
+    for (const reply of wanted.replies) {
+      const at = placeOf(reply)!;
       // GitHub takes replies to the first comment of a thread only.
-      const root = allowed.get(to)!.inReplyTo ?? to;
-      roots.add(root);
-      const found = before?.take(root, Outgoing.comment(text, repo).text);
-      ids.push(found ?? (await postText(options, ticket, { gitHub, place: repo, number, text, what: `The reply to review comment ${to} in ${name}`, secrets, uncounted: true, reply: root })));
+      const root = at.allowed.get(reply.to)!.inReplyTo ?? reply.to;
+      roots.get(at)!.add(root);
+      await post(at, reply.text, `The reply to review comment ${reply.to} in ${name}`, root);
     }
-    if (answer !== undefined) {
-      const found = before?.take(undefined, Outgoing.comment(answer, repo).text);
-      ids.push(found ?? (await postText(options, ticket, { gitHub, place: repo, number, text: answer, what: `The answer in ${name}`, secrets, uncounted: true })));
-    }
+    for (const at of answerOn) await post(at, answer!, `The answer in ${name}`);
     file.remove();
-    return { posted: ids, unanswered: unanswered(roots) };
+    return { posted: ids, ...unanswered() };
   });
+}
+
+const deskOf = (options: HostStepOptions, { gitHub, repo, number }: Answerable): Desk => gitHubDesk(options, { gitHub, place: repo, number });
+
+type OpenPull = Pick<Answerable, 'repo' | 'number' | 'gitHub'>;
+
+async function openPullFrom(options: HostStepOptions, { repo, branch, base }: { repo: string; branch: string; base: string }): Promise<OpenPull> {
+  const gitHub = gitHubFor(options, repo);
+  await gitHub.checkToken();
+  const open = await gitHub.openPullRequest(branch, base);
+  if (open === undefined) throw new Error(`There is no open pull request from ${branch} to ${base} in ${repo}. Nothing was posted.`);
+  return { repo, number: open.number, gitHub };
+}
+
+/** The recorded pull requests of a ticket with several repos that are open on GitHub now, the oldest first. */
+async function openPullsOf(options: HostStepOptions, ticket: Ref): Promise<OpenPull[]> {
+  const found: OpenPull[] = [];
+  for (const { tracker: repo, key } of codePullsOf(options, ticket).filter(({ open }) => open)) {
+    const gitHub = gitHubFor(options, repo);
+    await gitHub.checkToken();
+    if ((await gitHub.pullRequest(Number(key))).state === 'open') found.push({ repo, number: Number(key), gitHub });
+  }
+  if (found.length === 0) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} has no open pull request. Nothing was posted.`);
+  return found;
+}
+
+/** Whether a review comment that may be answered is in a code pull request of the ticket that ended during the run. `open`: those that did not. */
+function isInEnded(options: HostStepOptions, ticket: Ref, vouched: readonly VouchedReviewComment[], { id, repo }: { id: number; repo: string }, open: readonly OpenPull[]): boolean {
+  const comment = vouched.find(one => one.id === id && (one.from === 'person' || one.from === 'bot') && one.repo?.toLowerCase() === repo.toLowerCase());
+  if (comment === undefined || open.some(pull => isIn(comment, { tracker: pull.repo, key: String(pull.number) }))) return false;
+  const pull = codePullsOf(options, ticket).find(one => isIn(comment, one));
+  return pull !== undefined && endedMeanwhile(options, ticket, pull);
+}
+
+/** Those with a review or comment that the ticket's latest run was started for, or else the oldest. */
+function askedOn(options: HostStepOptions, ticket: Ref, pulls: readonly Answerable[]): Answerable[] {
+  const run = latestRun(options.store, ticket);
+  const events = run === undefined ? [] : coveredBy(options.store, ticket, run).filter(({ kind }) => kind === 'review' || kind === 'comment');
+  const asked = pulls.filter(({ repo, number }) => events.some(({ tracker, thread }) => thread === String(number) && tracker.toLowerCase() === repo.toLowerCase()));
+  return asked.length > 0 ? asked : pulls.slice(0, 1);
 }
 
 /**
@@ -795,8 +1064,8 @@ function waiting(comments: readonly VouchedReviewComment[]): number[] {
 }
 
 /** `replies.json`, checked: data, never an argument, an address or a path. Says nothing of its content when refused. */
-function repliesOf(raw: string, name: string): Replies {
-  const wrong = (why: string) => new Error(`${name} ${why}. It has to be {"replies": [{"to": <id of a review comment>, "text": "..."}], "answer": "..."}. Nothing was posted.`);
+function repliesOf(raw: string, name: string, several: boolean): Replies {
+  const wrong = (why: string) => new Error(`${name} ${why}. It has to be {"replies": [{"to": <id of a review comment>, ${several ? '"repo": "<its repo>", ' : ''}"text": "..."}], "answer": "..."}. Nothing was posted.`);
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -810,11 +1079,13 @@ function repliesOf(raw: string, name: string): Replies {
   if (answer !== undefined && typeof answer !== 'string') throw wrong('has an answer that is not a text');
   const checked = replies.map((reply: unknown) => {
     if (typeof reply !== 'object' || reply === null || Array.isArray(reply)) throw wrong('has a reply that is not an object');
-    const { to, text, ...more } = reply as Record<string, unknown>;
-    if (Object.keys(more).length > 0) throw wrong('has a reply with a key other than to and text');
+    const { to, text, repo, ...more } = reply as Record<string, unknown>;
+    if (Object.keys(more).length > 0 || (!several && repo !== undefined)) throw wrong(`has a reply with a key other than ${several ? 'to, repo' : 'to'} and text`);
     if (typeof to !== 'number' || !Number.isSafeInteger(to) || to < 1) throw wrong('has a reply whose "to" is not the id of a review comment');
     if (typeof text !== 'string') throw wrong('has a reply whose text is not a text');
-    return { to, text };
+    if (!several) return { to, text };
+    if (typeof repo !== 'string' || repo.trim() === '') throw wrong(`has a reply to ${to} that names no repo, and the ticket has several`);
+    return { to, repo: repo.trim(), text };
   });
   return { replies: checked, ...(answer !== undefined && { answer }) };
 }

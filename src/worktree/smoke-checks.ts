@@ -44,7 +44,7 @@ export const hostGit: SmokeCheck = {
     const inside = await traps.repo({ 'filter.planted.clean': traps.program('submodule filter') }, { '.gitattributes': '*.txt filter=planted\n', 'file.txt': 'one\n' }, 'submodule');
     await upstream.addSubmodule('lib', inside);
 
-    const { options, close } = factoryIn(place, { url: upstream.url, lfsUrl: `${upstream.url}/lfs`, protocol: 'file' }, signal);
+    const { options, close } = factoryIn(place, () => ({ url: upstream.url, lfsUrl: `${upstream.url}/lfs`, protocol: 'file' }), signal);
     try {
       const { folder } = await ensureWorktree(options, TICKET, { repo: REPO, title: TITLE });
       writeFileSync(join(folder, '.git'), `gitdir: ${planted}\n`);
@@ -85,8 +85,69 @@ export const hostGit: SmokeCheck = {
     } finally {
       close();
     }
+    await superproject(join(scratch, 'superproject'), signal);
   },
 };
+
+const PART = 'github.com/example/part';
+const OTHER = 'github.com/example/other';
+
+/** The same for a ticket with a worktree in the folder of a submodule, and with a submodule that is not listed. */
+async function superproject(place: string, signal: AbortSignal): Promise<void> {
+  const traps = new Traps(join(place, 'traps'));
+  const files = { '.gitattributes': '*.txt filter=planted\n', 'file.txt': 'one\n' };
+  // At the commit that is recorded for both submodules, or git does not look into it.
+  const planted = await traps.repo({ 'filter.planted.clean': traps.program('nested filter'), 'core.fsmonitor': traps.program('nested monitor') }, files);
+  const part = await Upstream.make(join(place, 'part'), files);
+  const upstream = await Upstream.make(join(place, 'upstream'), {
+    'file.txt': 'one\n', '.gitmodules': ['lib', 'other'].map((name, i) => `[submodule "${name}"]\n\tpath = ${name}\n\turl = https://${[PART, OTHER][i]}.git\n`).join(''),
+  });
+  for (const name of ['lib', 'other']) await upstream.addSubmodule(name, planted);
+  const plant = (folder: string) => {
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, '.git'), `gitdir: ${planted}\n`);
+    writeFileSync(join(folder, '.gitattributes'), files['.gitattributes']);
+    writeFileSync(join(folder, 'file.txt'), 'two\n');
+  };
+  const look = ['status', '--porcelain', '--ignore-submodules=none'];
+
+  // First, that git runs them when nothing keeps it from looking into the folder.
+  for (const name of ['lib', 'other']) {
+    traps.reset();
+    plant(join(place, 'upstream', name));
+    await carelessGit(join(place, 'upstream'), look);
+    traps.assertAllRan(['nested filter', 'nested monitor']);
+    rmSync(join(place, 'upstream', name), { recursive: true });
+  }
+
+  const remote = (repo: string): Remote => {
+    const { url } = repo === PART ? part : upstream;
+    return { url, lfsUrl: `${url}/lfs`, protocol: 'file' };
+  };
+  const { options, close } = factoryIn(place, remote, signal);
+  try {
+    const { folder } = await ensureWorktree(options, TICKET, { repo: REPO, title: TITLE, submodules: [{ repo: PART, readOnly: false }] });
+    traps.reset();
+    for (const name of ['lib', 'other']) plant(join(folder, name));
+    await carelessGit(folder, look, gitEnvironment());
+    traps.assertNoneRan("Archon's own git, in a superproject");
+
+    const use = async () => {
+      const refusal = await commitAll(options).then(({ result }) => result, (error: Error) => error.message);
+      if (!refusal.includes('other')) throw new Error(`A commit with a repo in the folder of a submodule that is not listed was not refused: ${refusal}`);
+      rmSync(join(folder, 'other'), { recursive: true });
+      mkdirSync(join(folder, 'other'));
+      const { commits = [] } = { commits: undefined, ...(await commitAll(options)) };
+      if (commits.map(({ repo }) => repo).join() !== PART) throw new Error(`A commit of a change in a submodule should be in ${PART} alone. It is in: ${commits.map(({ repo }) => repo).join(', ') || 'none'}`);
+      await remove(options, folder);
+    };
+    const failure = await use().then(() => undefined, (error: Error) => error);
+    traps.assertNoneRan('the git of the factory, in a superproject');
+    if (failure !== undefined) throw failure;
+  } finally {
+    close();
+  }
+}
 
 export const gitLfs: SmokeCheck = {
   name: 'Git LFS',
@@ -110,7 +171,7 @@ export const gitLfs: SmokeCheck = {
         'lfs.url': server.planted,
       });
 
-      const { options, close } = factoryIn(place, { url: upstream.url, lfsUrl: server.own, protocol: 'file' }, signal, gitLfs);
+      const { options, close } = factoryIn(place, () => ({ url: upstream.url, lfsUrl: server.own, protocol: 'file' }), signal, gitLfs);
       try {
         const { folder } = await ensureWorktree(options, TICKET, { repo: REPO, title: TITLE });
         assertContent(folder, 'file.bin', 'real one');
@@ -176,12 +237,12 @@ function assertContent(folder: string, name: string, expected: string): void {
 }
 
 /** A factory of its own for the check, with one ticket. */
-function factoryIn(place: string, remote: Remote, signal: AbortSignal, gitLfs?: string) {
+function factoryIn(place: string, remote: (repo: string) => Remote, signal: AbortSignal, gitLfs?: string) {
   const layout = layoutOf(join(place, 'factory'));
   mkdirSync(layout.home, { recursive: true });
   const store = openStore(layout);
   recordTicket(store, TICKET);
-  const options: CommitOptions & WorktreeOptions = { layout, store, signal, gitLfs, remote: () => remote, onStep: undefined };
+  const options: CommitOptions & WorktreeOptions = { layout, store, signal, gitLfs, remote, onStep: undefined };
   return { options, close: () => store.close() };
 }
 

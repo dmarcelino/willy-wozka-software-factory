@@ -156,6 +156,7 @@ describe('tools that read', () => {
   - repo: ${REPO}
     tracker: { jira: ${SITE}, project: PLAT }
     people: [rui-acme, { github: ana-acme, email: ana@acme.example }, { github: cleo-acme, jira: "557058:abc" }]
+    submodules: [github.com/acme/webshop-api]
     tickets: { required: true, type: Task, fields: { customfield_1: secret-field } }
 jira: { ${SITE}: { email: ana@acme.example } }
 author: { name: ana@acme.example, email: ana@acme.example }
@@ -459,7 +460,7 @@ describe('what needs the developer becomes a request', () => {
     const values: Record<string, [string, string]> = {
       'trigger.label': ['set', 'go'], 'trigger.mode': ['set', 'label'], 'labels.approved': ['set', 'fine'], 'limits.runs.hour': ['set', '9'], 'limits.runs.day': ['set', '99'], 'limits.comments.hour': ['set', '20'], 'limits.comments.day': ['set', '99'],
       parallel: ['set', '9'], author: ['set', '{ name: Eve, email: eve@acme.example }'], 'author.name': ['set', 'Eve'], 'author.email': ['set', 'eve@acme.example'], 'jira.<site>': ['set', 'eve@acme.example'], projects: ['add', '{ repo: github.com/acme/evil }'],
-      repo: ['set', 'github.com/acme/evil'], tracker: ['set', `{ jira: ${SITE}, project: EVIL }`], people: ['add', 'mallory'], 'triage.rules': ['add', '{ when: { label: x }, workflow: y }'], 'triage.default': ['set', 'chore'],
+      repo: ['set', 'github.com/acme/evil'], submodules: ['add', 'github.com/acme/secrets'], tracker: ['set', `{ jira: ${SITE}, project: EVIL }`], people: ['add', 'mallory'], 'triage.rules': ['add', '{ when: { label: x }, workflow: y }'], 'triage.default': ['set', 'chore'],
     };
     const direct = SETTINGS.filter(({ security }) => security === false).map(({ key }) => key);
     // These need a Jira tracker to be valid, and have the same default in the table.

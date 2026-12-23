@@ -49,7 +49,7 @@ async function place() {
   const folder = tempDir();
   /** Writes the input of a fix run started for `started`, and reads it as the agent does. */
   const prepare = (started: string[]): ReviewInput => {
-    prepareReviewFix({ store, layout }, ticket, folder, 'review-fix', started);
+    prepareReviewFix({ store, layout }, ticket, folder, 'review-fix', started.map(id => ({ id, repo: REPO })));
     return JSON.parse(readFileSync(join(folder, '.wozka/in', REVIEW_FILE), 'utf8')) as ReviewInput;
   };
   return { gitHub, store, layout, ticket, pull: pull.number, folder, pass: () => readRepo(reader), prepare };

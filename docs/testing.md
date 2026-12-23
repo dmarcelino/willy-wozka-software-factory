@@ -50,6 +50,7 @@ bun --no-env-file test --preload ./test/cleanup.ts ./sandbox/ticket.test.ts
 | `agent-step.test.ts` | Claude Code in a sandbox, started as Archon does it |
 | `shell.test.ts` | `wozka shell` with an application |
 | `jira.test.ts` | A triage with copies of two repos, and that the token of Jira is not in its sandbox |
+| `superproject.test.ts` | Several repos in one folder: the hidden `.git` file and the git of each, and what an agent can do to them |
 
 The suite uses your own sbx, with someone signed in to Claude there (`sbx run claude`, once). It makes sandboxes named `wozka-check-...` and ones of factories in temporary folders, removes only those, and changes no settings or rules that hold for other sandboxes. It connects to a few public sites, so it needs the internet. The image sbx downloads for them stays. When a sandbox could not be removed, the error shows the command that does it.
 
@@ -195,6 +196,8 @@ For the poller it also keeps made-up people (`ana` holds the token and is the de
 `test/stand-in-jira.ts` is a server in the place of one Jira site and of `api.atlassian.com`. Its first lines say what it does not show and what in it is a guess. It keeps people (`ana` holds the token, `rui` is on the project's list, `bob` can edit issues, `eve` can only comment, `robot` is an app, `cleo` a customer of a service desk), the projects `PLAT` and `SHOP`, issues with their history, comments and transitions. A test acts with `jira.act`, for example `jira.act.label('PLAT-7', 'wozka', 'ana')`, lets the search be behind with `jira.lag = true`, and reads what was changed from `jira.writes()`. When the factory starts to use another call, add it to `test/jira-contract.ts` first, and run the Jira suite.
 
 For a ticket in Jira, take `test/ticket-at-jira.ts` (one ticket with its worktree), `test/jira-at.ts` (the poller alone), `test/jira-triage-at.ts` (with triage and two repos) or `test/jira-dispatch-at.ts` (all of it, with the dispatcher). `e2e/jira.test.ts` takes a ticket from its trigger to the merge with the real Archon.
+
+For a [superproject](superprojects.md), take `test/superproject-at.ts` (three repos and a ticket's worktrees), `test/superproject-at-github.ts` (with a stand-in for GitHub per repo, the steps and the engine), `test/superproject-readers.ts` (the pollers) or `test/superproject-close-at.ts` (all of it, with the dispatcher and pull requests in review). `e2e/superproject.test.ts` takes a ticket from its trigger to the last of three merges with the real Archon, and `e2e/superproject-archon.test.ts` tries what the factory relies on in Archon when a worktree has others in it.
 
 When the factory starts to use something new of sbx:
 

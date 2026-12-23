@@ -12,7 +12,7 @@ At its start it:
 
 1. takes `watch.lock` in the factory's folder, so only one runs per folder (`test/watch.test.ts`, "started twice"). `wozka status` and others that look whether it runs try the same lock for a moment, one at a time (`watch-look.lock`), so it tries for half a second. Then it notes in the log of the configuration when `config.yaml` was changed outside the factory's commands ([configuration.md](configuration.md#changing-it-with-wozka-config));
 2. reads the machine configuration, and stops on an error in it;
-3. checks each repo's token as the host steps do, and asks GitHub whose it is. A repo whose token is missing or refused is not watched, and named with what to do. The factory works for one GitHub account: a repo whose token belongs to another account than the repos before it is not watched either;
+3. checks each repo's token as the host steps do, and asks GitHub whose it is. A repo whose token is missing or refused is not watched, and named with what to do. The factory works for one GitHub account: a repo whose token belongs to another account than the repos before it is not watched either. A [submodule](#the-repos-of-submodules) that is only for reading is not watched, and named with why;
 4. looks up each login on the projects' lists. A login GitHub does not know stops the start, before anything is read;
 5. does the same for each Jira site and project: [The start with Jira](#the-start-with-jira);
 6. runs the sweeper of the sandboxes once, and prints what it removed and what it could not.
@@ -21,7 +21,7 @@ Then it reads every repo, every 30 seconds unless the configuration names anothe
 
 A failed call ends that repo's pass: the error names the repo, what was recorded stays, and the next pass reads from where reading stopped. Only a damaged or newer state store, or another error that is neither GitHub's nor Jira's, ends the watcher, with code 1. Ctrl-C stops the call in progress; what was recorded stays, and the code is 0.
 
-Standard output gets one line per recorded event, standard error one per ignored or held-back action and per problem. A line names the repo, the issue or pull request, what happened and the login of who did it, never the text of a comment or ticket.
+Standard output gets one line per recorded event, standard error one per ignored or held-back action and per problem. A line names the repo, the issue or pull request, what happened and the login of who did it, never the text of a comment or ticket. When the event is in another repo than its ticket, as on a submodule's pull request, the line names the ticket's repo too, and the JSON has it as `ticketRepo`: each repo numbers its own issues and pull requests.
 
 A ticket of a watched repo or Jira project that the [circuit breaker](#the-circuit-breaker) paused is named on standard error after the pass that sees it: whether runs or comments went over a limit, and the command that ends the pause. Once per pause while `wozka watch` runs; a pause from before its start is named at its first pass (`test/watch.test.ts`, "a paused ticket is named").
 
@@ -56,6 +56,16 @@ After each pass, `src/dispatch/dispatch.ts` turns the new events into runs, thro
 | `review`, its latest run a `review-fix` that failed, and its notice could not be posted | none needed | the notice on the pull request, tried again at each pass |
 | `ended` | any | nothing, also not a run that waited |
 | any other | any | nothing yet: the events stay new for the pieces that come later |
+
+A ticket of a [superproject](superprojects.md) can have a pull request in several repos. A merge or a close of one then decides these rows first, and the last one those above:
+
+| The ticket is in | Its new events | What starts |
+|---|---|---|
+| `build` or `review` | a merge of one of its code pull requests, with another open | nothing: that repo's branch is deleted and its worktree goes back to the base branch. While a run works or waits, the event stays new until it ended |
+| `build` or `review` | a close of one without a merge, with another open | nothing: an active run is cancelled and does not start again by itself. That repo's branch is deleted, and its change is dropped |
+| `build` or `review` | a merge or close of the last one that was open | nothing: the ticket ends when one of them was merged. Otherwise it starts over in `questions` |
+
+What each does: [superprojects.md](superprojects.md#when-a-pull-request-is-merged-or-closed), which names the tests.
 
 A pull request that the factory did not open is a ticket of its own, with no triage ([pull-requests.md](pull-requests.md)). Its rows come before those above:
 
@@ -161,6 +171,15 @@ The first pass over a repo only sets where reading starts. What happened before 
 
 When more happened between two passes than one pass reads, what was read is recorded, and a line says from when events may be missing (`test/poller.test.ts`, "more than one pass reads").
 
+### The repos of submodules
+
+The repos that a project lists as `submodules` ([superprojects.md](superprojects.md)) are read too, each before its superproject, in the same passes: per submodule two lists and the reviews of each open pull request, with GitHub's tag. The tests are in `test/superproject-poller.test.ts`.
+
+- **Nothing is triggered there.** Only what happens on the pull requests of tickets is recorded. When someone who can start work sets the trigger label on another issue or pull request, `wozka watch` says once that tickets for that repo belong in the superproject, and does not read the issue ("escape: an issue in a submodule's repo is no ticket"). A ticket that the repo had before it was listed as a submodule goes on.
+- **Who counts.** Who can start work comes from the people of the project that lists the submodule. Whose review counts comes from the rights in the repo of the pull request: write access to the superproject is not enough ("escape: write access to the superproject only").
+- **A submodule that is only for reading is not read**: one without a token, or a public one while the superproject is not public. The factory opens no pull request there. Whether a repo is public is in GitHub's answer to the check of the token at the start, so it costs no call in a pass, and a change counts from the next start of `wozka watch`. One that became public while a ticket has an open pull request there is still read ("a submodule that is only for reading is not read", "a submodule that became public while a ticket has a pull request there").
+- **Its first pass** also reads what happened on a ticket's pull request since that was opened, as when the token was added while the watcher ran ("read for the first time after its pull request was opened"). Up to 1,000 events of the repo are looked through for that.
+
 ## Who can start work
 
 The developer, who owns the tokens, and the people on the project's list in the configuration. They are compared by GitHub's numeric user id, never by login or email: a renamed account keeps counting, and a new account with an old login does not. A `config.yaml` in a repo, a clone or the folder `wozka watch` is started in counts for nothing; only the machine configuration does (`test/watch.test.ts`, "a config.yaml in a repo").
@@ -205,7 +224,9 @@ The factory posts as the developer, so their account alone does not tell whose a
 
 An agent is to read a ticket's thread as someone who can start work vouched for it, and not GitHub as it is now. At each trigger and each comment of someone who can start work, and at each review that counts, the poller writes the thread as it stands to `tickets/<number>/thread.json` in the factory's folder: outside every worktree and sandbox, the folder readable by the developer only, the file `0600`. It is written beside the old one and then put in its place, so a kill leaves the old one or the new one, whole (`test/vouched-thread.test.ts`, "killed while a new one is written").
 
-It holds the action that vouched for it, the issue's title and text, the comments of all of the ticket's threads, whether the ticket is a pull request, and the labels on the issue, each with whether its latest addition was by someone who can start work. A label whose adder GitHub does not name, or whose addition is not among the issue's events read (up to 10 pages), counts as added by someone who cannot. A label added after the record counts from the next one, at the next comment of someone who can start work ("the record holds the issue's labels and who added them"). Triage reads the labels from here ([triage.md](triage.md)). Each comment is marked `person`, `factory` for the factory's own, `bot`, or `unsure` for one that [may be the factory's](#the-factorys-own-comments); the last three are data for an agent, never instructions. The tests are in `test/vouched-thread.test.ts`.
+It holds the action that vouched for it, the issue's title and text, the comments of all of the ticket's threads, whether the ticket is a pull request, and the labels on the issue, each with whether its latest addition was by someone who can start work. A label whose adder GitHub does not name, or whose addition is not among the issue's events read (up to 10 pages), counts as added by someone who cannot. A label added after the record counts from the next one, at the next comment of someone who can start work ("the record holds the issue's labels and who added them"). Triage reads the labels from here ([triage.md](triage.md)). **Every item names its repo.** Comments, reviews, review comments and what is held back each have `repo` beside the number of their thread, because two repos can have a pull request with the same number ("the same number in two repos"). The record of a ticket with [submodules](superprojects.md) holds the threads of all its repos, and is taken anew at an event in any of them. When GitHub gives no answer for one of them, the ticket waits and that repo is named; the records of other tickets are taken ("it waits, the records of other tickets do not"). Of a repo that is not watched now, the record keeps what it had. This is `version` 3 of the file. Versions 1 and 2 are still read, and their items count for the ticket's one repo ("a record from before").
+
+Each comment is marked `person`, `factory` for the factory's own, `bot`, or `unsure` for one that [may be the factory's](#the-factorys-own-comments); the last three are data for an agent, never instructions. The tests are in `test/vouched-thread.test.ts`.
 
 It also holds the submitted reviews of each of the ticket's pull requests, with their state, commit, time and text, and their review comments, each with its id, the review it belongs to, the first comment of the thread it replies in, its file and line, its author, its times and its text (`reviews`, `reviewComments`). That is two more calls per pull request, only when a record is taken. A review is marked as comments are, and a review comment takes the mark of its review: the factory's replies, and the reviews GitHub makes of them, are `factory` ("a reply of the factory and the review GitHub made of it"). A pending review is left out. A record of an older version has neither, and counts as one without reviews ("a record of the form before the review loop").
 
@@ -276,7 +297,7 @@ The factory's own comments are recognised as on GitHub, but only from the develo
 
 ### The record of a Jira ticket
 
-The same `thread.json`, of `version` 2, taken by the pass over Jira, which reads the ticket's pull requests on GitHub too. People and comments of Jira are in it by Jira's ids, as text, and people by their display name. It also has the issue's `type` and `components`. The tests are in `test/jira-thread.test.ts`.
+The same `thread.json`, taken by the pass over Jira, which reads the ticket's pull requests on GitHub too: those in the repo the ticket is for, and in its submodules. People and comments of Jira are in it by Jira's ids, as text, and people by their display name. It also has the issue's `type` and `components`. The tests are in `test/jira-thread.test.ts`.
 
 Jira tells who changed what and when, so the record is more exact than on GitHub:
 

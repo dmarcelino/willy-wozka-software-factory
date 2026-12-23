@@ -5,11 +5,11 @@ import type { Layout } from '../layout.ts';
 import { isOwnComment, isOwnIn, openAnnouncements } from '../state/comments.ts';
 import { eventsOf, feedIn, feedOf, isKnownEvent, keepFeedIn, type NewEvent, recordEventIn } from '../state/events.ts';
 import type { Store } from '../state/store.ts';
-import { findThread, findThreadIn, openPullRequestsIn, recordThreadIn, setThreadOpen, type Thread } from '../state/threads.ts';
+import { findThread, findThreadIn, openPullRequestsIn, recordThreadIn, setThreadOpen, type Thread, type ThreadOutcome, threadsOf } from '../state/threads.ts';
 import { openTickets, type Ref, recordTicketIn } from '../state/tickets.ts';
-import { type CommentItem, commentOf, headOf, issueEventOf, type IssueItem, issueOf, pullAsIssueOf, type ReviewItem, reviewOf } from './items.ts';
-import { commentDecision, type Decision, type Labels, mayBeOwn, ownCommentId, ownReviewId, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from './rules.ts';
-import { holdBack, lastVouching, takeRecord, waitsForRecord } from './thread.ts';
+import { type CommentItem, commentOf, headOf, type IssueEventItem, issueEventOf, type IssueItem, issueOf, pullAsIssueOf, type ReviewItem, reviewOf } from './items.ts';
+import { canStart, commentDecision, type Decision, type Labels, mayBeOwn, ownCommentId, ownReviewId, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from './rules.ts';
+import { holdBack, lastVouching, OtherRepoFailed, type RepoSide, takeRecord, waitsForRecord } from './thread.ts';
 
 // One pass over one repo: docs/poller.md. It reads GitHub's lists, records what counts as events, and keeps where it
 // stopped in the same transaction. It never writes to GitHub.
@@ -36,6 +36,14 @@ export interface RepoReader {
   who: Who;
   labels: Labels;
   memory: ReaderMemory;
+  /**
+   * For a repo that is listed as a submodule: the repo that lists it. Only the pull requests of tickets are read there then,
+   * and nothing is triggered: docs/superprojects.md.
+   */
+  superproject?: string | undefined;
+  /** For the record of a ticket with pull requests in other repos too: as in `RecordOptions`. */
+  gitHubOf?: ((repo: string) => RepoSide | undefined) | undefined;
+  gitHubFailed?: ((repo: string, error: GitHubError) => void) | undefined;
   /** A line for standard error, about what was ignored or held back. Never text of GitHub. */
   say: (line: string) => void;
   /** Asked before each call. Throws when the watcher is stopped. */
@@ -58,12 +66,14 @@ export interface Recorded {
 interface Found {
   events: { event: NewEvent; by: Account | null; ticket: { thread: Ref; kind: Thread['kind'] } | undefined }[];
   /** Threads that were merged, closed or opened again. */
-  open: { thread: Ref; open: boolean }[];
+  open: { thread: Ref; open: boolean; outcome?: ThreadOutcome }[];
 }
 
-/** Reads the repo once. Returns the events it recorded. A failed call throws; what was recorded before it stays. */
-export async function readRepo(reader: RepoReader): Promise<Recorded[]> {
-  const recorded: Recorded[] = [];
+/**
+ * Reads the repo once. Returns the events it recorded, which are added to `recorded`, also those before a failure. A failed
+ * call throws; what was recorded before it stays.
+ */
+export async function readRepo(reader: RepoReader, recorded: Recorded[] = []): Promise<Recorded[]> {
   const vouch = new Map<string, { by: Account | null }>();
   const pass: Pass = { reader, recorded, vouch, heads: new Map(), rights: new Map(), date: undefined };
   await readEvents(pass);
@@ -75,17 +85,26 @@ export async function readRepo(reader: RepoReader): Promise<Recorded[]> {
 
 /**
  * Takes the record of each open ticket of the repo whose last trigger, comment or review is not the action its record names:
- * the thread as it stands. Also catches up after a kill between recording the event and writing the record. The record of a
+ * the thread as it stands, in all of its repos. An event in a submodule's repo is taken here too, so that repo is read first. Also catches up after a kill between recording the event and writing the record. The record of a
  * Jira ticket, also for an event on its pull request here, is taken by the pass over Jira, which reads both.
  */
 async function vouchFor(pass: Pass): Promise<void> {
   const { reader } = pass;
+  let failed: OtherRepoFailed | undefined;
   for (const ticket of openTickets(reader.store).filter(({ tracker }) => tracker.toLowerCase() === reader.repo.toLowerCase())) {
     const last = lastVouching(reader.store, ticket);
     if (last === undefined || !waitsForRecord(reader, ticket)) continue;
-    const by = pass.vouch.get(last.key)?.by ?? (last.actor === null ? null : { id: last.actor, login: undefined });
-    await takeRecord(reader, ticket, { key: last.key, kind: last.kind === 'triggered' ? 'triggered' : last.kind === 'review' ? 'review' : 'comment', by, at: last.happenedAt });
+    const known = last.tracker === reader.repo ? pass.vouch.get(last.key)?.by : undefined;
+    const by = known ?? (last.actor === null ? null : { id: last.actor, login: undefined });
+    try {
+      await takeRecord(reader, ticket, { key: last.key, kind: last.kind === 'triggered' ? 'triggered' : last.kind === 'review' ? 'review' : 'comment', by, at: last.happenedAt, tracker: last.tracker });
+    } catch (error) {
+      // One submodule that gives no answer must not keep the records of the other tickets waiting.
+      if (!(error instanceof OtherRepoFailed)) throw error;
+      failed ??= error;
+    }
   }
+  if (failed !== undefined) throw failed;
 }
 
 interface Pass {
@@ -176,7 +195,7 @@ function record(pass: Pass, found: Found, keep: (db: Database) => void): void {
   const { reader } = pass;
   const fresh: Recorded[] = [];
   reader.store.transaction(db => {
-    for (const { thread, open } of found.open) setThreadOpen(db, thread, open);
+    for (const { thread, open, outcome } of found.open) setThreadOpen(db, thread, open, outcome);
     for (const { event, by, ticket } of found.events) {
       if (ticket !== undefined) {
         // A ticket is triggered once, also one that has ended.
@@ -212,14 +231,17 @@ async function readEvents(pass: Pass): Promise<void> {
   if (!answer.modified) return;
   const items = answer.items.map(item => issueEventOf(item));
   const highest = Math.max(position, ...items.map(({ id }) => id));
-  if (feed === undefined) {
+  const missed = feed === undefined ? pullsBefore(reader) : [];
+  if (feed === undefined && missed.length === 0) {
     // The first pass over a repo: nothing from before.
     store.transaction(db => keepFeedIn(db, repo, 'events', { position: String(highest), etag: newestFirst(answer.items) ? answer.etag : undefined }));
     return;
   }
   const seen = new Set<number>();
-  const fresh = items.filter(({ id }) => id > position && !seen.has(id) && (seen.add(id), true)).sort((a, b) => a.id - b.id);
-  if (answer.more && fresh.length > 0) {
+  const ofMissed = (event: IssueEventItem) => missed.some(({ key, since }) => key === String(event.number) && event.at > since);
+  const fresh = items.filter(event => event.id > position && (feed !== undefined || ofMissed(event)) && !seen.has(event.id) && (seen.add(event.id), true)).sort((a, b) => a.id - b.id);
+  const reachesMissed = missed.length > 0 && missed.every(({ since }) => items.some(({ at }) => at <= since));
+  if (answer.more && fresh.length > 0 && !reachesMissed) {
     const times = fresh.map(({ at }) => at).sort();
     const reached = items.some(({ id }) => id <= position);
     // Newest first, what is missing is older than what was read. In another order it may be anywhere.
@@ -235,7 +257,12 @@ async function readEvents(pass: Pass): Promise<void> {
     const ref = { tracker: repo, key: String(event.number) };
     const thread = findThread(store, ref);
     if (thread === undefined) {
-      if (wantsTriggerLook(event, who, labels)) looks.set(event.number, { issueId: event.issueId, isPull: event.isPull });
+      if (!wantsTriggerLook(event, who, labels)) continue;
+      if (reader.superproject === undefined) looks.set(event.number, { issueId: event.issueId, isPull: event.isPull });
+      // By the label alone: whoever can start work and sets it means the factory.
+      else if (event.event === 'labeled' && canStart(who, event.actor)) {
+        sayOnce(pass, `${repo} submodule ${event.number}`, `${repo} #${event.number}: the trigger label starts nothing, because this repo is a submodule. Tickets for it belong in ${reader.superproject}`);
+      }
       continue;
     }
     if (event.event === 'reopened') found.open.push({ thread: ref, open: true });
@@ -246,7 +273,7 @@ async function readEvents(pass: Pass): Promise<void> {
     const decision = threadEventOf(event, thread.kind, who, labels);
     tell(pass, decision, `${repo} event ${event.id}`);
     if (decision.result !== 'event') continue;
-    if (decision.kind === 'merged' || decision.kind === 'closed' || decision.kind === 'ticket-closed') found.open.push({ thread: ref, open: false });
+    if (decision.kind === 'merged' || decision.kind === 'closed' || decision.kind === 'ticket-closed') found.open.push({ thread: ref, open: false, ...(decision.kind !== 'ticket-closed' && { outcome: decision.kind }) });
     const commit = decision.kind === 'approval' ? await headOfPull(pass, event.number) : undefined;
     found.events.push({ event: toEvent(pass, decision, thread.ticket, commit), by: decision.actor, ticket: undefined });
   }
@@ -268,6 +295,17 @@ async function readEvents(pass: Pass): Promise<void> {
   record(pass, found, db => keepFeedIn(db, repo, 'events', { position: String(highest), etag }));
 }
 
+/**
+ * The pull requests that tickets have in a submodule's repo before it is read for the first time, as when its token was
+ * added while a watcher ran: what happened there since is not lost. Also one that this first pass saw end, for its
+ * comments. In any other repo a ticket starts with the poller.
+ */
+function pullsBefore({ store, repo, superproject }: RepoReader): { key: string; since: string }[] {
+  if (superproject === undefined) return [];
+  const threads = openTickets(store).flatMap(ticket => threadsOf(store, ticket)).filter(({ tracker, kind }) => tracker === repo && kind === 'pull-request');
+  return threads.map(thread => ({ key: thread.key, since: threadSince(store, thread) }));
+}
+
 const idOf = (item: unknown): number => Number((item as { id?: unknown }).id);
 
 /** Whether the ids go down, as GitHub lists the repo's events today. */
@@ -282,7 +320,7 @@ async function readComments(pass: Pass): Promise<void> {
   const feed = feedOf(store, repo, 'comments');
   if (feed === undefined) {
     // The first pass over a repo: from now on, by GitHub's clock where it has said its time.
-    const start = new Date(pass.date ?? now()).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const start = [new Date(pass.date ?? now()).toISOString().replace(/\.\d{3}Z$/, 'Z'), ...pullsBefore(reader).map(({ since }) => since)].sort()[0]!;
     store.transaction(db => keepFeedIn(db, repo, 'comments', { position: start }));
     return;
   }
@@ -312,7 +350,7 @@ async function readComments(pass: Pass): Promise<void> {
     });
     for (const { ticket, comment, edit } of held) {
       const by = comment.author && { id: comment.author.id, login: comment.author.login };
-      holdBack(reader, ticket, { what: edit ? 'edit' : 'comment', thread: comment.number, id: comment.id, by, at: edit ? comment.updatedAt : comment.createdAt });
+      holdBack(reader, ticket, { what: edit ? 'edit' : 'comment', repo, thread: comment.number, id: comment.id, by, at: edit ? comment.updatedAt : comment.createdAt });
     }
     if (comments.length < PAGE || latest === position) return;
     [position, etag] = [latest, undefined];
@@ -371,7 +409,7 @@ async function readReviews(pass: Pass): Promise<void> {
     record(pass, found, db => keepFeedIn(db, repo, list, { position: String(stop), etag: pending.length === 0 ? answer.etag : undefined }));
     for (const { ticket, review } of held) {
       const by = review.author === null ? null : { id: review.author.id, login: review.author.login };
-      holdBack(reader, ticket, { what: 'review', thread: number, id: review.id, by, at: review.submittedAt! });
+      holdBack(reader, ticket, { what: 'review', repo, thread: number, id: review.id, by, at: review.submittedAt! });
     }
   }
 }

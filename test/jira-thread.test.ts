@@ -1,6 +1,6 @@
 // The vouched record of a Jira ticket, taken in a pass of the poller. People: test/jira-at.ts. Escape tests are marked: each has its control.
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { statSync } from 'node:fs';
+import { statSync, writeFileSync } from 'node:fs';
 import { GitHubError } from '../src/github/api.ts';
 import { recordPath, waitsForRecord } from '../src/poller/thread.ts';
 import { confirmComment } from '../src/state/comments.ts';
@@ -47,7 +47,7 @@ describe('the record of a Jira ticket', () => {
     const { issue, ref } = await at.ticket({ summary: 'Wrong VAT', description, type: 'Bug', components: ['Billing'] });
     const record = at.record(ref);
     expect(record).toMatchObject({
-      version: 2, ticket: ref, title: 'Wrong VAT', type: 'Bug', components: ['Billing'], pullRequest: false, comments: [], heldBack: [], reviews: [], reviewComments: [],
+      version: 3, ticket: ref, title: 'Wrong VAT', type: 'Bug', components: ['Billing'], pullRequest: false, comments: [], heldBack: [], reviews: [], reviewComments: [],
       labels: [{ name: 'wozka', byStarter: true }], vouchedAt: new Date(issue.updated).toISOString(),
       action: { key: `trigger-${issue.id}`, kind: 'triggered', tracker: ref.tracker, by: { id: at.reader.who.developer, login: 'Ana Lima' } },
     });
@@ -316,6 +316,40 @@ describe('the pull requests of a Jira ticket', () => {
     expect(texts(at, ref)).toEqual(['Rename it']);
     expect(at.record(ref).action.tracker).toBe(API);
     expect(at.gitHub.requests.some(call => call.includes(`/issues/${pull}`))).toBe(false);
+  });
+
+  test('the submodules of its repo belong to it: the same number in two repos, each review with its repo', async () => {
+    const at = await jiraAt({ repos: [REPO, API] });
+    // As the entry of a superproject: one repo of its own, and the other as its submodule.
+    Object.assign(at.reader, { repos: [REPO], submodules: [API] });
+    const { issue, ref } = await at.ticket();
+    const [here, there] = [at.pullOf(ref), at.pullOf(ref, API)];
+    expect(here).toBe(there);
+    at.gitHub.act.comment(here, 'Of the shop', 'ana');
+    at.gitHubs.get(API)!.act.comment(there, 'Of the API', 'ana');
+    await at.pass();
+    const shown = () => at.record(ref).comments.map(({ repo, text }) => [repo, text]);
+    expect(at.record(ref).version).toBe(3);
+    expect(shown()).toEqual([[REPO, 'Of the shop'], [API, 'Of the API']]);
+    // One of them is not watched any more: what it said stays, and a comment on the issue names no repo.
+    const all = at.reader.gitHubOf;
+    at.reader.gitHubOf = repo => (repo === API ? undefined : all(repo));
+    at.jira.act.comment(issue.id, 'Go on', 'ana');
+    await at.pass();
+    expect(shown()).toEqual([[undefined, 'Go on'], [REPO, 'Of the shop'], [API, 'Of the API']]);
+  });
+
+  test('a record from before its items named a repo: they count for the repo that has the pull request', async () => {
+    const at = await jiraAt({ repos: [REPO, API] });
+    const { ref } = await at.ticket();
+    at.store.transaction(db => chooseRepoIn(db, ref, API));
+    const pull = at.pullOf(ref, API);
+    at.gitHubs.get(API)!.act.comment(pull, 'Rename it', 'ana');
+    await at.pass();
+    const taken = at.record(ref);
+    writeFileSync(recordPath(at, ref), JSON.stringify({ ...taken, version: 2, comments: taken.comments.map(({ repo: _, ...comment }) => comment) }));
+    expect(at.record(ref).comments).toEqual(taken.comments);
+    expect(at.record(ref).comments).toMatchObject([{ repo: API, thread: pull }]);
   });
 });
 

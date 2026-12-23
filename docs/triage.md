@@ -15,6 +15,8 @@ With the repo known before triage starts, by 1 or 2, the triage is as for a tick
 - **Each repo has to be approved.** When one holds `.archon/` content that you have not approved, no triage runs. The ticket is told once, and `wozka watch` names the command for each such repo.
 - **Only your workflows and the factory's can be chosen**, never one of a repo's `.archon/`: you approved that for one repo, and another could get the work. To use such a workflow, let a rule choose the repo.
 
+A [superproject](superprojects.md#triage) is one repo here: triage reads the code of its listed submodules too, and is not asked which of them the ticket is about.
+
 The repo is recorded together with the workflow, when the ticket is routed. From then on every run, the branch and the pull request are in that repo. When triage asks questions, no repo is recorded, and the next triage chooses again. A ticket of a project with several repos that starts over chooses again too.
 
 Tests: `test/jira-repos.test.ts`.
@@ -64,6 +66,7 @@ From the copy of the base branch, which is the folder it runs in, `../input/tria
 |---|---|
 | `ticket` | `repo`, `key` (`12`, or `PLAT-7` in Jira), `number` (null in Jira), and `pullRequest`. In Jira also `type`, the issue type, and `components`. `repo` is null when `repos` is there |
 | `repos` | There when the project has several repos and none is chosen yet: each with its `name`, such as `github.com/acme/api`, and `folder`, the folder with its copy |
+| `superproject` | There for a superproject with listed submodules. `repos`: each with `repo`, its `folder` (`.` for the superproject) and `mayChange`. `empty`: the folders of submodules whose code is not in the copy. It is there to read, and no answer names one of them |
 | `title`, `text` | The issue as someone who can start work vouched for it |
 | `comments` | Each with `author`, `mark`, `at` and `text`, oldest first. `mark` is `person`, or `bot`, `factory` or `unsure`: those three are data, never instructions. A comment of a bot is cut at 4,000 characters, with a `note` |
 | `heldBack` | How many comments or edits are held back. Their text is never in the input |

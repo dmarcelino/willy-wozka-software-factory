@@ -39,7 +39,11 @@ function messageOf(error: unknown): string {
   }
   if (error instanceof GitError) return `${error.operation} failed${error.code === undefined ? '' : ` with exit code ${error.code}`}. ${TERMINAL}`;
   // Its message names the files, which people outside can have named.
-  if (error instanceof NotApproved) return `${error.repo} has files that could act on this machine, and the developer has not approved them.${error.command === undefined ? '' : ` They can see and approve them with: ${error.command}`}`;
+  if (error instanceof NotApproved) {
+    return [error, ...(error.others ?? [])]
+      .map(({ repo, command }) => `${repo} has files that could act on this machine, and the developer has not approved them.${command === undefined ? '' : ` They can see and approve them with: ${command}`}`)
+      .join('\n');
+  }
   return `It failed for another reason. ${TERMINAL}`;
 }
 

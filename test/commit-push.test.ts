@@ -436,6 +436,8 @@ describe('what is never committed', () => {
     at.write({ 'b.txt': 'b' });
     expect(await messageOf(at.commit())).toContain('\n  vendor/lib');
     expect(trap.ran()).toBe(false);
+    // Control: the mark in the index keeps even plain git out, so it is taken away first.
+    await careless(at, ['update-index', '--no-skip-worktree', 'vendor/lib']);
     await careless(at, ['add', '--all']);
     expect(trap.ran()).toBe(true);
   });

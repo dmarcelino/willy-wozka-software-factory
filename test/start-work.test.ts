@@ -151,6 +151,15 @@ describe('how the work is named', () => {
 });
 
 describe('what cannot be started', () => {
+  test('an issue in the repo of a submodule names the superproject, where the control starts', async () => {
+    const at = await factory(`projects:\n  - repo: ${REPO}\n    submodules: [github.com/acme/webshop-api]\n`);
+    await expect(at.start('github.com/acme/webshop-api/1')).rejects.toThrow(`github.com/acme/webshop-api is a submodule of ${REPO} in the machine configuration, so its work starts from an issue there`);
+    expect(at.gitHub.requests).toEqual([]);
+    expect(at.recorded()).toBe(0);
+    const { number } = at.gitHub.act.issue({ title: 'Cart', by: 'bob' });
+    expect(await at.start(`${REPO}/${number}`)).toMatchObject({ result: 'started' });
+  });
+
   test('escape: a repo that is not configured gets no call, and the control in a configured one', async () => {
     const at = await factory();
     for (const trap of ['github.com/mallory/trap/1', 'https://github.com/mallory/trap/issues/1']) await expect(at.start(trap)).rejects.toThrow('github.com/mallory/trap is not a repo of the machine configuration');

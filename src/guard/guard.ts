@@ -38,7 +38,7 @@ export class NotApproved extends Error {
   readonly ticket: Ref | undefined;
   /** What the developer can run to see and approve all of it. Undefined when nothing of it can be approved. */
   readonly command: string | undefined;
-  /** The same of the other repos, when a triage reads several and more than one has such files. */
+  /** The same of the other repos, when a ticket or a triage reads several and more than one has such files. */
   readonly others?: readonly NotApproved[];
 
   constructor(subject: Subject, readonly missing: readonly Missing[], consequence: string) {
@@ -52,8 +52,8 @@ export class NotApproved extends Error {
 
   /** For another program. */
   toJSON() {
-    const { repo, base, ticket, command, missing, message } = this;
-    return { repo, base, ticket, command, missing, message };
+    const { repo, base, ticket, command, missing, message, others } = this;
+    return { repo, base, ticket, command, missing, message, ...(others !== undefined && { others }) };
   }
 }
 

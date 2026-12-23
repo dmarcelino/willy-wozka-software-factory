@@ -8,8 +8,12 @@ export interface BoxSpec {
   folder: string;
   /** More folders, each at the same path inside. Nobody in the sandbox can write to them, also not with root. */
   readOnly?: readonly string[];
-  /** A file of the host that is shown in the place of `.git` in the folder. Nobody can write to it without root. */
-  gitFile?: string;
+  /**
+   * Files of the host that are each shown in the place of `.git` in the folder, or in the folder `path` within it, which
+   * has to be reached through folders only. Nobody can write to one without root. But a program without root can move a
+   * folder on the way to an inner one, and make another in its place.
+   */
+  gitFiles?: readonly { path: string; file: string }[];
 }
 
 export interface RunOptions {

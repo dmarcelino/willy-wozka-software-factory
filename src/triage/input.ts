@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { ThreadRecord, VouchedComment } from '../poller/thread.ts';
 import { isJiraTicket } from '../state/jira.ts';
 import type { RoutedBy } from '../state/runs.ts';
+import type { ReposInput } from '../work/input.ts';
 
 // What the factory gives a triage: docs/triage.md. Only the vouched part of the ticket's record; what is held back is
 // counted, never quoted.
@@ -53,6 +54,8 @@ export interface TriageInput {
   };
   /** There when the project has several repos and none is chosen yet: the triage answers with one of them. */
   repos?: InputRepo[] | undefined;
+  /** There for a superproject with listed submodules: the repos whose code is in the copy. Nothing of it is answered. */
+  superproject?: ReposInput | undefined;
   title: string;
   text: string;
   comments: InputComment[];
@@ -65,8 +68,8 @@ export interface TriageInput {
   notes: string[];
 }
 
-/** The input for a triage of `record`, with its caps. `repo` is the one of its code, or those to choose from. */
-export function triageInput(record: ThreadRecord, repo: string | readonly InputRepo[], workflows: readonly ListedWorkflow[], decided?: TriageInput['decided']): TriageInput {
+/** The input for a triage of `record`, with its caps. `repo` is the one of its code, or those to choose from. `superproject` says what else is in the copy. */
+export function triageInput(record: ThreadRecord, repo: string | readonly InputRepo[], workflows: readonly ListedWorkflow[], decided?: TriageInput['decided'], superproject?: ReposInput): TriageInput {
   const comments = record.comments.map(commentOf);
   const input: TriageInput = {
     ticket: {
@@ -74,6 +77,7 @@ export function triageInput(record: ThreadRecord, repo: string | readonly InputR
       ...(record.type !== undefined && { type: record.type }), ...(record.components !== undefined && { components: [...record.components] }),
     },
     ...(typeof repo !== 'string' && { repos: repo.map(({ name, folder }) => ({ name, folder })) }),
+    ...(superproject !== undefined && { superproject }),
     title: record.title,
     text: record.text,
     comments,

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { Git, GitError, initRepo, type Lfs, NETWORK_LIMIT_MS } from '../git.ts';
 import { keychainTokens, notValid, type Tokens } from '../github/token.ts';
 import type { Layout } from '../layout.ts';
@@ -329,8 +329,10 @@ export class Clone {
     const all = join(this.dir, 'worktrees');
     if (!existsSync(all)) return undefined;
     // Git writes the folder without links in it.
-    const parent = dirname(folder);
-    const pointers = [folder, ...(existsSync(parent) ? [join(realpathSync(parent), basename(folder))] : [])].map(path => join(path, '.git'));
+    // Of what is there of it: an agent can have deleted the folders above a submodule's.
+    let parent = dirname(folder);
+    while (!existsSync(parent)) parent = dirname(parent);
+    const pointers = [folder, join(realpathSync(parent), relative(parent, folder))].map(path => join(path, '.git'));
     return readdirSync(all)
       .map(name => join(all, name))
       .find(data => {
@@ -351,6 +353,9 @@ export class Clone {
     return this.git.at(data, folder);
   }
 }
+
+/** What the `.git` file of a worktree holds. `data` is where the clone keeps its data on that worktree. */
+export const gitFileFor = (data: string): string => `gitdir: ${realpathSync(data)}\n`;
 
 /** Gets the latest commit of a branch, or of the default one when none is named. Makes the clone when there is none. */
 export async function fetchBase(layout: Pick<Layout, 'repos'>, repo: string, options: CloneOptions, named?: string): Promise<{ base: string; commit: string }> {

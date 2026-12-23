@@ -34,12 +34,13 @@ import { latestRun } from '../state/runs.ts';
 import { findSandbox } from '../state/sandboxes.ts';
 import { openStore, type Store } from '../state/store.ts';
 import { findTicket, forgetTicketIn, moveTicketIn, recordTicketIn, type Ref } from '../state/tickets.ts';
-import { findWorktree, type WorktreeRecord } from '../state/worktrees.ts';
+import { findWorktree, type PartRecord, type WorktreeRecord, worktreesOf } from '../state/worktrees.ts';
 import { Told } from '../told.ts';
 import { visibleName } from '../visible.ts';
 import { Clone } from '../worktree/clone.ts';
 import { commitWorktree } from '../worktree/commit.ts';
-import { assertOnBranch, changesIn, WrongBranch } from '../worktree/worktrees.ts';
+import { checkRepos, superprojectOf } from '../work/submodules.ts';
+import { assertOnBranch, changesIn, submodulesOf, within, WrongBranch } from '../worktree/worktrees.ts';
 import { factoryIn, repoNamed } from './approvals.ts';
 import { type CliContext, type Command, type Description, UsageError } from './command.ts';
 
@@ -207,11 +208,20 @@ async function start(run: Run, repoText: string, name: string, key?: string): Pr
   const layout = factoryIn(env);
   const project = projectAt(readMachineConfig(layout.config), repoText);
   const repo = project?.repos.find(other => other.toLowerCase() === repoText.toLowerCase());
+  const superproject = superprojectOf(layout, repoText);
+  if (superproject !== undefined) throw new Told(`${repoText} is a submodule of ${superproject} in the machine configuration, so a spec for it belongs there: wozka spec start ${superproject} ${name}. Nothing was made.`);
   if (project === undefined || repo === undefined) throw new Told(`${repoText} is not a project of the machine configuration, ${layout.config}. Add it there first: docs/configuration.md. Nothing was made.`);
   const ticket: Ref = { tracker: repo, key: terminalKey(name) };
   const store = openStore(layout);
   try {
     const given = key === undefined ? undefined : await stoppable(signal => existingIssue(optionsFor(run, layout, store, signal), project, repo, key));
+    const submodules = project.submodules === undefined ? undefined : await stoppable(async signal => {
+      try {
+        return await checkRepos(optionsFor(run, layout, store, signal), undefined, repo);
+      } catch (error) {
+        throw new Told(`The spec ${name} was not started: ${said(run, error)}\nNothing was made.`);
+      }
+    });
     // Before an issue is created for it: a start that cannot succeed would leave one behind each time.
     if (given === undefined && project.tickets?.required === true) await stoppable(async signal => {
       await optionsFor(run, layout, store, signal).driver.assertReady();
@@ -233,7 +243,7 @@ async function start(run: Run, repoText: string, name: string, key?: string): Pr
       const options = optionsFor(run, layout, store, signal);
       try {
         // It leaves the sandbox stopped.
-        return await openTicket(options, ticket, { repo, title: '', secrets: [] });
+        return await openTicket(options, ticket, { repo, title: '', secrets: [], ...(submodules !== undefined && { submodules }) });
       } catch (error) {
         let after = `Its worktree and sandbox were removed, and ticket ${ticket.key} of ${ticket.tracker} ended, so start again with another name.${issue === undefined ? '' : ` The issue ${issue.key} stays in Jira: name it with --ticket.`}`;
         try {
@@ -290,8 +300,10 @@ async function handOff(run: Run, layout: Layout, store: Store, ticket: Ref): Pro
       const box = findSandbox(store, ticket, 'work');
       if (box !== undefined) await options.driver.stop(box.name);
       const folder = join(layout.worktrees, known.folder);
-      assertGitFile(layout, known, folder, name);
-      const names = await changedNames(layout, options, known, folder);
+      const parts = worktreesOf(store, ticket);
+      // Of each repo first: git of the superproject may meet what is in a submodule's folder.
+      for (const part of parts) assertGitFile(layout, part, join(folder, part.path), name);
+      const names = await changedInAll(layout, options, parts, folder);
       // After a failed build, its files outside openspec/ are the build's own: they stay for the next one.
       const again = openDeveloperSpec(store, ticket) !== undefined;
       const taken = again ? names.filter(file => file.startsWith(SPEC_FOLDER)) : names;
@@ -340,6 +352,18 @@ async function changedNames(layout: Layout, options: HostStepOptions, known: Wor
     // The names a commit takes: not a file that only looks changed, and also one that only the disk spells otherwise.
     return [...new Set((await changesIn(git, folder)).map(line => line.slice(3)))].sort();
   });
+}
+
+/** The same for each repo of the ticket, with the names as from the superproject. */
+async function changedInAll(layout: Layout, options: HostStepOptions, parts: readonly PartRecord[], folder: string): Promise<string[]> {
+  const names: string[] = [];
+  for (const part of parts) names.push(...(await changedNames(layout, options, part, join(folder, part.path))).map(name => within(part.path, name)));
+  return names;
+}
+
+/** What the commits of a repo's branch changed since the base branch. */
+async function committedNames(clone: Clone, base: string, commit: string): Promise<string[]> {
+  return (await clone.git.text(['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', `${base}...${commit}`])).split('\0').filter(Boolean);
 }
 
 const SPEC_FOLDER = 'openspec/';
@@ -406,6 +430,12 @@ async function record({ source }: Run, options: HostStepOptions, ticket: Ref, kn
   const name = specNameOf(ticket);
   const spec = openDeveloperSpec(store, ticket);
   const again = spec !== undefined;
+  // Commits made by hand in a submodule: a spec holds none.
+  const inSubmodules: string[] = [];
+  for (const part of again ? [] : submodulesOf(store, ticket)) {
+    const names = await Clone.use(layout, part.repo, options, async clone => await committedNames(clone, await clone.fetched(part.base), `refs/heads/${part.branch}`));
+    inSubmodules.push(...names.map(name => within(part.path, name)));
+  }
   const { commit, problems, change } = await Clone.use(layout, known.repo, options, async clone => {
     const commit = again ? (committed ?? spec.pushedCommit!) : await clone.commitOf(`refs/heads/${known.branch}`);
     await clone.fetch(known.base);
@@ -417,8 +447,8 @@ async function record({ source }: Run, options: HostStepOptions, ticket: Ref, kn
       return { commit, ...check };
     }
     // Commits made in the worktree by hand: a spec holds nothing else.
-    const changed = (await clone.git.text(['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', `${base}...${commit}`])).split('\0').filter(Boolean);
-    const outside = changed.filter(file => !file.startsWith('openspec/'));
+    const changed = await committedNames(clone, base, commit);
+    const outside = [...changed.filter(file => !file.startsWith('openspec/')), ...inSubmodules];
     if (outside.length > 0) check.problems.push(`The branch also changes files outside openspec/: ${outside.map(visibleName).join(', ')}. A spec changes only files under openspec/.`);
     return { commit, ...check };
   });
@@ -457,12 +487,13 @@ export async function removedByDrop(run: Run, layout: Layout, store: Store, tick
   return await stoppable(async signal => {
     const options = optionsFor(run, layout, store, signal);
     const folder = join(layout.worktrees, known.folder);
-    const changed = !isAsMade(layout, known, folder) ? undefined : await changedNames(layout, options, known, folder).catch(error => {
+    const parts = worktreesOf(store, ticket);
+    const changed = !parts.every(part => isAsMade(layout, part, join(folder, part.path))) ? undefined : await changedInAll(layout, options, parts, folder).catch(error => {
       signal.throwIfAborted();
       if (error instanceof WrongBranch) return undefined;
       throw error;
     });
-    return { folder, branch: known.branch, commit: await Clone.reader(layout, known.repo).commitOf(`refs/heads/${known.branch}`), pushed: await wasPushed(layout, known), changed };
+    return { folder, branch: known.branch, commit: await Clone.reader(layout, known.repo).commitOf(`refs/heads/${known.branch}`), pushed: await wasPushed(layout, parts), changed };
   });
 }
 
@@ -479,8 +510,7 @@ export async function drop(run: Run, layout: Layout, store: Store, ticket: Ref):
 
   return await stoppable(async signal => {
     const options = optionsFor(run, layout, store, signal);
-    const known = findWorktree(store, ticket);
-    const pushed = known !== undefined && (await wasPushed(layout, known));
+    const pushed = await wasPushed(layout, worktreesOf(store, ticket));
     // Archon has folders of the ticket only once a run used it.
     const engine = latestRun(store, ticket) === undefined ? { forget: async () => [] } : (elsewhere.engine ?? engineFor(layout, store, env, err));
     const said: string[] = [];
@@ -494,14 +524,17 @@ export async function drop(run: Run, layout: Layout, store: Store, ticket: Ref):
   });
 }
 
-/** Whether the factory pushed the ticket's branch: its clone keeps where it last pushed or fetched each branch. */
-async function wasPushed(layout: Layout, known: WorktreeRecord): Promise<boolean> {
-  try {
-    await Clone.reader(layout, known.repo).fetched(known.branch);
-    return true;
-  } catch {
-    return false;
+/** Whether the factory pushed the ticket's branch in one of its repos: each clone keeps where it last pushed or fetched each branch. */
+async function wasPushed(layout: Layout, parts: readonly WorktreeRecord[]): Promise<boolean> {
+  for (const { repo, branch } of parts) {
+    try {
+      await Clone.reader(layout, repo).fetched(branch);
+      return true;
+    } catch {
+      // Not in this one.
+    }
   }
+  return false;
 }
 
 /** Archon of the active release, as `wozka watch` has it, for its folders of the ticket. */

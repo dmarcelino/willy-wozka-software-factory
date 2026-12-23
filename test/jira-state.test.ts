@@ -262,10 +262,12 @@ test('no part of the factory takes the tracker of a ticket for its repo', () => 
     'control/start.ts': 3,
     // The same, and the web address of a ticket, which it makes from the tracker by what it is.
     'control/status.ts': 2,
-    // Finds the ticket's own row, twice, and compares the tracker of an event, twice.
-    'dispatch/dispatch.ts': 4,
+    // Finds the ticket's own row, and compares the tracker of an event, twice.
+    'dispatch/dispatch.ts': 3,
     // Whether a thread is of this ticket, twice.
     'host-steps/host-steps.ts': 4,
+    // Whether the pull request of a ticket with several repos links an issue on GitHub or names one in Jira.
+    'outgoing/text.ts': 1,
     // `readPull` reads a pull request that is the ticket itself, so it is on GitHub. The others find the ticket's own row or compare it.
     'pull/decide.ts': 4,
     'pull/records.ts': 1,
@@ -273,6 +275,10 @@ test('no part of the factory takes the tracker of a ticket for its repo', () => 
     'poller/jira/read.ts': 3,
     'poller/jira/thread.ts': 1,
     'poller/thread.ts': 2,
+    // Whether an event was in another repo than its ticket's, and the name of that one.
+    'poller/watch.ts': 2,
+    // Finds the ticket's own row, and compares where a comment without a repo is with the site of its event.
+    'review/input.ts': 2,
     // The smoke test's own example ticket, on GitHub.
     'smoke-test.ts': 2,
     // Compares the tracker of a terminal spec, which is a repo.

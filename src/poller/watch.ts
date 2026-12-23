@@ -1,7 +1,8 @@
-import { ConfigError, type MachineConfig, placeOf, type Project, readMachineConfig } from '../config/machine.ts';
+import { ConfigError, type MachineConfig, placeOf, type Project, readMachineConfig, reposIn } from '../config/machine.ts';
 import { lookForOutsideChange } from '../control/config-log.ts';
 import { newRequestLines } from '../control/requests.ts';
 import { type Account, type GitHub, GitHubError } from '../github/api.ts';
+import { noToken } from '../github/token.ts';
 import { Jira, JiraError } from '../jira/api.ts';
 import { type InformPlace, jiraStart, resolvePeople, UnknownPerson } from '../jira/people.ts';
 import { keychainJiraTokens } from '../jira/token.ts';
@@ -12,11 +13,13 @@ import type { Swept } from '../sandbox/ticket-sandbox.ts';
 import type { Store } from '../state/store.ts';
 import { pausedTickets } from '../state/breaker.ts';
 import { isJiraTicket } from '../state/jira.ts';
+import { openPullRequestsIn } from '../state/threads.ts';
 import { lineName, type Ref } from '../state/tickets.ts';
 import { type JiraMemory, type JiraRecorded, newJiraMemory, readJira } from './jira/read.ts';
 import { nameOf } from './jira/rules.ts';
 import { newMemory, type ReaderMemory, type Recorded, readRepo } from './read.ts';
 import type { Labels, Who } from './rules.ts';
+import { OtherRepoFailed } from './thread.ts';
 
 // `wozka watch`: docs/poller.md. In the foreground, one pass over every repo at the interval, until it is stopped.
 
@@ -55,6 +58,8 @@ export interface Dispatch {
 /** A repo that is watched, with whom it counts. */
 interface Watched {
   repo: string;
+  /** For a submodule: the repo that lists it. */
+  superproject?: string | undefined;
   gitHub: GitHub;
   who: Who;
   memory: ReaderMemory;
@@ -69,6 +74,7 @@ interface WatchedJira {
   jira: Jira;
   /** Those of its entry, also one that is not watched. */
   repos: string[];
+  submodules: string[];
   who: JiraWho;
   informs: Pick<InformPlace, 'inform' | 'roleMembers'>;
   memory: JiraMemory;
@@ -110,7 +116,7 @@ export async function watch(options: WatchOptions): Promise<number> {
       return 1;
     }
     store = options.openStore();
-    const watched = await start(options, config);
+    const watched = await start(options, config, store);
     if (watched === undefined) return signal.aborted ? 0 : 1;
     try {
       for (const line of await swept(options, store)) err(line);
@@ -126,21 +132,33 @@ export async function watch(options: WatchOptions): Promise<number> {
 }
 
 /** The checks at the start: the tokens, whose they are, and the people. Undefined when it is not to go on. */
-async function start(options: WatchOptions, config: MachineConfig): Promise<Sources | undefined> {
+async function start(options: WatchOptions, config: MachineConfig, store: Store): Promise<Sources | undefined> {
   const { gitHubFor, err, signal } = options;
-  const ready: { repo: string; gitHub: GitHub; project: Project }[] = [];
+  const ready: { repo: string; superproject?: string | undefined; gitHub: GitHub; project: Project }[] = [];
   let owner: Account | undefined;
   for (const project of config.projects) {
-    for (const repo of project.repos) {
+    const [own, submodules]: [typeof ready, typeof ready] = [[], []];
+    let visibility: 'public' | 'private' | undefined;
+    for (const repo of reposIn(project)) {
       if (signal.aborted) return undefined;
+      const superproject = project.repos.includes(repo) ? undefined : project.repos[0]!;
       const gitHub = gitHubFor(repo, signal);
       let theirs: Account;
       try {
-        await gitHub.checkToken();
+        const found = await gitHub.checkToken();
+        if (superproject === undefined) visibility = found.visibility;
+        // Tickets only read the code of such a repo. One that still has a pull request there got it before that.
+        else if (found.visibility === 'public' && visibility !== 'public' && openPullRequestsIn(store, repo).length === 0) {
+          err(`${repo} is not watched: it is public and ${superproject} ${visibility === undefined ? 'could not be read' : 'is not, so tickets there only read its code'}.`);
+          continue;
+        }
         theirs = await gitHub.tokenOwner();
       } catch (error) {
         if (signal.aborted) return undefined;
-        err(`${repo} is not watched: ${(error as Error).message}`);
+        const { message } = error as Error;
+        // For a submodule that is no mistake: without a token, tickets only read its code.
+        if (superproject !== undefined && message === noToken(repo).message) err(`${repo} is not watched: it has no token, so tickets of ${superproject} only read its code.`);
+        else err(`${repo} is not watched: ${message}`);
         continue;
       }
       if (owner !== undefined && theirs.id !== owner.id) {
@@ -148,8 +166,10 @@ async function start(options: WatchOptions, config: MachineConfig): Promise<Sour
         continue;
       }
       owner = theirs;
-      ready.push({ repo, gitHub, project });
+      (superproject === undefined ? own : submodules).push({ repo, superproject, gitHub, project });
     }
+    // The submodules first: the record of a ticket is taken in the pass over its own repo.
+    ready.push(...submodules, ...own);
   }
   if (owner === undefined) {
     err('No repo can be watched. Nothing was read.');
@@ -158,7 +178,7 @@ async function start(options: WatchOptions, config: MachineConfig): Promise<Sour
   const repos: Watched[] = [];
   /** The people of a project, looked up once for all its repos. */
   const people = new Map<Project, Set<number>>();
-  for (const { repo, gitHub, project } of ready) {
+  for (const { repo, superproject, gitHub, project } of ready) {
     const ids = people.get(project) ?? new Set<number>();
     for (const { github: login } of people.has(project) ? [] : project.people) {
       if (signal.aborted) return undefined;
@@ -177,7 +197,7 @@ async function start(options: WatchOptions, config: MachineConfig): Promise<Sour
       ids.add(account.id);
     }
     people.set(project, ids);
-    repos.push({ repo, gitHub, who: { developer: owner.id, people: ids }, memory: newMemory() });
+    repos.push({ repo, superproject, gitHub, who: { developer: owner.id, people: ids }, memory: newMemory() });
   }
   const jira = await startJira(options, config, repos);
   return jira && { repos, jira };
@@ -191,7 +211,7 @@ async function startJira({ layout, jiraFor = jiraWithKeychain, err, signal }: Wa
   const watched: WatchedJira[] = [];
   /** Each site is asked once whose its token is. Undefined for one that cannot be used. */
   const sites = new Map<string, { jira: Jira; developer: string } | undefined>();
-  for (const { tracker, repos: theirs, people, inform, tickets } of config.projects) {
+  for (const { tracker, repos: theirs, submodules = [], people, inform, tickets } of config.projects) {
     if (tracker === undefined) continue;
     const { site, project } = tracker;
     const place = `${site} ${project}`;
@@ -224,7 +244,7 @@ async function startJira({ layout, jiraFor = jiraWithKeychain, err, signal }: Wa
       if (found.without.length > 0) err(`${place}: ${found.without.join(', ')} can start work on GitHub only, because the list names no \`email\` and no \`jira\` account id for them.`);
       const { lines, roleMembers } = await jiraStart(jira, { project, developer, inform, tickets });
       for (const line of lines) err(line);
-      watched.push({ site, project, jira, repos: theirs, who: { developer, people: found.people }, informs: { inform, roleMembers }, memory: newJiraMemory() });
+      watched.push({ site, project, jira, repos: theirs, submodules, who: { developer, people: found.people }, informs: { inform, roleMembers }, memory: newJiraMemory() });
     } catch (error) {
       if (signal.aborted) return undefined;
       if (error instanceof UnknownPerson) {
@@ -281,7 +301,7 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
     if (!waiting(name)) err(`${name}: ${error instanceof JiraError ? 'Jira' : 'GitHub'} asks to wait until ${new Date(error.waitUntil).toISOString()}. It is read again then.`);
     waits.set(name, error.waitUntil);
   };
-  /** A repo as the record of a Jira ticket reads it. */
+  /** A repo as the record of a ticket reads it: for a Jira ticket, or one whose own repo is another. */
   const gitHubOf = (repo: string) => {
     const found = repos.find(other => other.repo.toLowerCase() === repo.toLowerCase());
     if (found !== undefined && waiting(found.repo)) throw new RepoWaits(found.repo, waits.get(found.repo)!);
@@ -289,13 +309,15 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
     if (error !== undefined) throw error;
     return found;
   };
-  /** The repos for which GitHub gave no answer in this pass, for the record of a Jira ticket. Not asked again for the next ticket: each try can take a minute. */
+  /** The repos for which GitHub gave no answer in this pass, for the record of a ticket. Not asked again for the next ticket: each try can take a minute. */
   const silent = new Map<string, GitHubError>();
   const gitHubFailed = (repo: string, error: GitHubError) => {
     const name = repos.find(other => other.repo.toLowerCase() === repo.toLowerCase())?.repo ?? repo;
     if (error.waitUntil !== undefined) failed(error, name, name);
     else if (error.status === undefined || error.status >= 500) silent.set(repo.toLowerCase(), error);
   };
+  /** The repos whose failure was said in this pass. */
+  const told = new Set<string>();
   let requestsProblem: string | undefined;
   try {
     while (!signal.aborted) {
@@ -311,14 +333,22 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
         requestsProblem = message;
       }
       silent.clear();
-      for (const { repo, gitHub, who, memory } of repos) {
+      told.clear();
+      for (const { repo, superproject, gitHub, who, memory } of repos) {
         if (signal.aborted) break;
         if (waiting(repo)) continue;
+        const events: Recorded[] = [];
         try {
-          print(await readRepo({ repo, gitHub, store, layout: options.layout, who, labels, memory, say: err, checkStop, now }));
+          print(await readRepo({ repo, superproject, gitHub, store, layout: options.layout, who, labels, memory, gitHubOf, gitHubFailed, say: err, checkStop, now }, events));
         } catch (error) {
           if (error instanceof Stopped || signal.aborted) break;
-          failed(error, repo, repo);
+          // The record of a ticket needed another repo. That GitHub asks to wait for that one was said, and it alone waits.
+          // This repo was read to its end.
+          if (error instanceof OtherRepoFailed) print(events);
+          const [cause, place] = error instanceof OtherRepoFailed ? [error.failure, error.repo] : [error, repo];
+          if (place !== repo && ((cause as GitHubError).waitUntil !== undefined || told.has(place))) continue;
+          told.add(place);
+          failed(cause, place, place);
         }
       }
       // After GitHub: the record of a Jira ticket holds what happened on its pull requests too.
@@ -376,20 +406,23 @@ function pausedLines(store: Store, { repos: watched, jira }: Sources, said: Set<
 /** What a pass recorded, from GitHub or from Jira. */
 export type AnyRecorded = Recorded | JiraRecorded;
 
+/** Whether an event was in another repo than its ticket, as on the pull request of a submodule. A number says nothing then. */
+const isElsewhere = ({ repo, ticket }: Recorded): boolean => ticket.tracker.toLowerCase() !== repo.toLowerCase();
+
 /** One line per event: never a text of GitHub or Jira but the login or the display name. */
 export function lineOf(event: AnyRecorded): string {
   const { kind, key, ticket } = event;
   if ('site' in event) return `${event.site} ${event.thread}: ${kind} by ${event.by === null ? 'nobody Jira names' : nameOf(event.by)} [${key}]`;
   const { repo, thread, by } = event;
-  const of = isJiraTicket(ticket) ? ` (ticket ${lineName(ticket)})` : ticket.key === String(thread) ? '' : ` (ticket #${ticket.key})`;
+  const of = isElsewhere(event) ? ` (ticket ${lineName(ticket)})` : ticket.key === String(thread) ? '' : ` (ticket #${ticket.key})`;
   return `${repo} #${thread}${of}: ${kind} by ${by?.login ?? 'nobody GitHub names'} [${key}]`;
 }
 
-/** A Jira ticket is its key, as text. A ticket on GitHub is its number. */
+/** A Jira ticket is its key, as text. A ticket on GitHub is its number, with its repo when the event was in another. */
 const jsonOf = (event: AnyRecorded) => {
   const { thread, ticket, kind, key } = event;
   const shown = { thread, ticket: isJiraTicket(ticket) ? ticket.key : Number(ticket.key), kind, key };
-  return 'site' in event ? { site: event.site, ...shown, by: event.by?.name ?? null } : { repo: event.repo, ...shown, by: event.by?.login ?? null };
+  return 'site' in event ? { site: event.site, ...shown, by: event.by?.name ?? null } : { repo: event.repo, ...shown, ...(!isJiraTicket(ticket) && isElsewhere(event) && { ticketRepo: ticket.tracker }), by: event.by?.login ?? null };
 };
 
 /** A repo that the record of a Jira ticket needs, while GitHub asked to wait for it. */

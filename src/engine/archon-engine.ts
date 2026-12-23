@@ -18,6 +18,10 @@ import type { Ref } from '../state/tickets.ts';
 import { findWorktree } from '../state/worktrees.ts';
 import { visibleName } from '../visible.ts';
 import { Clone, fetchBase } from '../worktree/clone.ts';
+import { PlaceRefused, placesOf } from '../worktree/gitmodules.ts';
+import type { Submodule } from '../worktree/worktrees.ts';
+import { writeRepos } from '../work/input.ts';
+import { checkRepos, SubmodulesRefused } from '../work/submodules.ts';
 import { type CancelResult, type Engine, EngineRefused, type StartRequest, type StartResult, TRIAGE_WORKFLOW, type TriagePlace } from './engine.ts';
 import { checkWorkflow, type RepoFile, WorkflowRefused, writeSource } from './workflows.ts';
 
@@ -103,15 +107,24 @@ export class ArchonEngine implements Engine {
     await this.cleanUp();
     await this.assertNoUpdate();
     if (await isActive(layout, ticket)) throw new EngineRefused('active', new TicketBusy(ticket).message);
+    // A pull request that was handed over is worked on alone, in the one worktree of its branch.
+    const alone = repos.length !== 1 || request.wish?.follow !== undefined || request.wish?.branch !== undefined;
+    let submodules: Submodule[] = [];
     try {
-      for (const repo of repos) await new GitHub({ repo, tokens: this.options.tokens ?? keychainTokens(), signal: this.options.signal, address: this.options.address }).checkToken();
+      if (!alone) submodules = await checkRepos(this.options, request.triage === undefined ? ticket : undefined, repos[0]!);
+      else for (const repo of repos) await new GitHub({ repo, tokens: this.options.tokens ?? keychainTokens(), signal: this.options.signal, address: this.options.address }).checkToken();
     } catch (error) {
-      throw new EngineRefused('token', (error as Error).message);
+      throw new EngineRefused(error instanceof SubmodulesRefused ? 'submodules' : 'token', (error as Error).message);
     }
     // A triage reads the base branch it names, or the default one: it has no worktree.
     const base = request.triage !== undefined ? request.triage.base : (findWorktree(store, ticket)?.base ?? request.wish.base);
     const files: RepoFile[][] = [];
-    for (const repo of repos) files.push(await this.repoFiles(ticket, repo, base));
+    for (const repo of repos) {
+      const found = await this.repoFiles(ticket, repo, base);
+      files.push(found.files);
+      // A ticket with a worktree has its places recorded.
+      if (submodules.length > 0 && (request.triage !== undefined || findWorktree(store, ticket) === undefined)) await this.assertPlaces(repo, found.commit, submodules);
+    }
     // Of several repos, none's workflows: what one repo's `.archon/` holds is approved for that repo only.
     const source = this.writeSource(workflow, files.length === 1 ? files[0] : []);
 
@@ -145,14 +158,15 @@ export class ArchonEngine implements Engine {
     try {
       if (request.triage === undefined) {
         const { prepare } = request;
-        await duringRun(this.options, ticket, request.wish, async worktree => {
+        await duringRun(this.options, ticket, { ...request.wish, ...(submodules.length > 0 && { submodules }) }, async worktree => {
           // The sandbox is stopped here: `openTicket` leaves it so.
           await prepare?.(worktree);
+          await writeRepos(this.options, ticket, worktree.folder);
           ended = await this.runIn(run!, worktree.folder, workflow, settings.author);
         }, hooks);
       } else {
         const { prepare, answered } = request.triage;
-        const read: TriageWish = request.triage.repo === undefined ? { repos } : { repo: request.triage.repo, base };
+        const read: TriageWish = request.triage.repo === undefined ? { repos } : { repo: request.triage.repo, base, submodules };
         const placeOf = (triage: Triage): TriagePlace => ({ ...triage, source: this.folderOf(run!) });
         // A copy for an older base commit is replaced by one in another folder: Archon's project of the old one goes.
         const earlier = triageCopyOf(this.options, ticket);
@@ -346,13 +360,24 @@ export class ArchonEngine implements Engine {
    * The workflows and commands of the repo's `.archon/` folder on the latest base branch, when the developer approved
    * exactly that content. Content that is not approved gives none here, and the guard refuses it after the admission.
    */
-  private async repoFiles(ticket: Ref, repo: string, base: string | undefined): Promise<RepoFile[]> {
+  private async repoFiles(ticket: Ref, repo: string, base: string | undefined): Promise<{ files: RepoFile[]; commit: string }> {
     const { layout, store } = this.options;
     try {
       const { commit } = await fetchBase(layout, repo, this.options, base);
-      return await approvedOnBase({ layout, store, clone: Clone.reader(layout, repo, this.options) }, commit);
+      return { files: await approvedOnBase({ layout, store, clone: Clone.reader(layout, repo, this.options) }, commit), commit };
     } catch (error) {
       throw new EngineRefused('workflow', `The workflows of ${repo} for ticket ${ticket.key} could not be read, so nothing was started: ${(error as Error).message}`);
+    }
+  }
+
+  /** Refuses the start when a listed submodule has no folder that can be used, and names those that nobody listed. */
+  private async assertPlaces(repo: string, commit: string, submodules: readonly Submodule[]): Promise<void> {
+    try {
+      const { empty } = await placesOf(Clone.reader(this.options.layout, repo, this.options), commit, submodules.map(({ repo }) => repo));
+      if (empty.length > 0) this.options.warn?.(`${repo} has submodules that the machine configuration does not list, so their folders stay empty: ${empty.map(visibleName).join(', ')}`);
+    } catch (error) {
+      if (error instanceof PlaceRefused) throw new EngineRefused('submodules', error.message);
+      throw error;
     }
   }
 

@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deleteFolder } from '../worktree/worktrees.ts';
 
-/** What the `.git` file of a worktree holds. `data` is where the clone keeps its data on that worktree. */
-export const gitFileFor = (data: string): string => `gitdir: ${realpathSync(data)}\n`;
+export { gitFileFor } from '../worktree/clone.ts';
 
 /**
  * Makes sure that `.git` in the folder is a file with exactly this text, and returns whether it was. Looks at

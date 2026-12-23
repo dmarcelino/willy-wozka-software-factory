@@ -51,6 +51,7 @@ Before each run for work the factory writes the ticket into `.wozka/in/ticket.js
 - Only what someone who can start work vouched for, as for triage: a comment or an edit after the last vouched record is not in it, only how many are held back (`heldBack`). The marks and the caps on size are those of [triage.md](triage.md).
 - `workflow.by` says what chose the workflow: `triage`, `label`, `rule`, or `default` when none fitted and the project's default was taken. It is `null` when the run was not routed by triage, such as a run continued after a stop.
 - `update` adds `change.diff`, the ticket's change against the base commit it merged, as the factory's own git computes it from its clone, without a program of the repo's; it is cut at 1 MB with a note. On a conflict it adds `conflict.json`, `{"files": [...]}`.
+- For a ticket with several repos ([superprojects.md](superprojects.md)) there is also `repos.json`: `repos`, each with its `repo`, `folder` and `mayChange`, and `empty`, the folders of submodules whose code is not there. `change.diff` and `conflict.json` name every file from the ticket's folder.
 - `.wozka/in/` is never committed, and no step reads it back.
 - The factory writes `.wozka/in/` and its files without following a link. A link that an agent put in the place of `.wozka`, `.wozka/in` or a file there is removed, never what it points to (`test/ticket-work.test.ts`, "the factory writes its input only inside the worktree").
 
@@ -65,7 +66,7 @@ The review step writes the title and the description. The description has:
 3. the tests that ran, and their results;
 4. a check of the change against what the ticket asked.
 
-The factory adds its mark and the link to the ticket below it, `Closes #12` for an issue, as for every pull request ([github.md](github.md#what-happens-to-a-text)).
+With several repos the same title and description go on each pull request. The factory adds its mark and the link to the ticket below it, `Closes #12` for an issue of a ticket with one repo, as for every pull request ([github.md](github.md#what-happens-to-a-text)).
 
 ## The stage
 
@@ -122,6 +123,7 @@ While a ticket is in `review`, a review that counts, or a comment from someone w
 | `fix` | agent, command `review-fix` | Resolves a conflict first. Answers each review comment and comment: changes the code, or says why not, which it may. Runs the relevant tests on the merged files, also when it changed nothing. Writes `.wozka/out/replies.json`, and `commit.md` when it changed anything |
 | `commit` | host step `commit` | Commits the changes, or the merge. With nothing to commit it succeeds with `nothing` |
 | `push` | host step `push` | Pushes the branch |
+| `pull-request` | host step `pull-request --missing` | For a ticket with several repos: opens the pull request in a repo that this run changed for the first time. Otherwise it does nothing |
 | `reply` | host step `reply` | Posts each reply in its review comment's thread, and the answer on the pull request ([github.md](github.md#replies-to-review-comments)) |
 
 There is no status step: the ticket is in `review` already. Nothing merges the base branch between fix runs.
@@ -141,12 +143,13 @@ There is no status step: the ticket is in `review` already. Nothing merges the b
 ```
 
 - Only the reviews and review comments of the ticket's latest pull request are in it: those of a pull request closed before are not.
+- For a ticket with several repos, `pullRequests` takes the place of `pullRequest`: each open one with its `repo` and `number`. Every item has its `repo`, and `started` names them as `review-5001 in github.com/acme/platform-api` (`test/superproject-review.test.ts`, "one fix run for all pull requests").
 - `started` names what started the run and what it answers with it, as `review-<id>` and `comment-<id>`. Earlier rounds are there too, with the factory's own replies marked `factory`, so the agent sees the conversation.
 - A review that does not count, and anything of someone who cannot start work after the last vouched action, is not in it, only how many (`heldBack`) (`test/review-loop.test.ts`, "escape: a review comment of someone with read access is not in it").
 - The caps are those of triage: a bot's text is cut at 4,000 characters, and the whole at 200,000, leaving out the oldest first, but never what started the run. What was cut is in `notes`.
 - The factory never reads it back: the step `reply` takes the ids it may answer from the record.
 
-**What the agent writes.** `.wozka/out/replies.json`: `{"replies": [{"to": <id of a review comment>, "text": "..."}], "answer": "..."}`. Only review comments of the file marked `person` or `bot`; the step refuses the whole file otherwise.
+**What the agent writes.** `.wozka/out/replies.json`: `{"replies": [{"to": <id of a review comment>, "text": "..."}], "answer": "..."}`. Only review comments of the file marked `person` or `bot`; the step refuses the whole file otherwise. With several repos each reply needs its `repo` too. `pull-request.md`, when the change reached a repo that has no pull request yet.
 
 **When a fix run fails** or reaches its time limit while the ticket is in `review`, `wozka watch` says why, and the pull request gets one comment: "The changes asked for in the review did not finish. A review or a comment from someone who can start work starts them again." (`src/review/notices.ts`). It is posted once per run, and tried again at each pass until GitHub takes it. Nothing is tried again by itself: the next review or comment starts the next fix run (`test/dispatch-review-and-stories.test.ts`, "a failed fix run").
 
@@ -171,8 +174,11 @@ nodes:
   - id: push
     depends_on: [commit]
     bash: '"$WOZKA_BIN/wozka" host-step push'
-  - id: reply
+  - id: pull-request
     depends_on: [push]
+    bash: '"$WOZKA_BIN/wozka" host-step pull-request --missing --text .wozka/out/pull-request.md'
+  - id: reply
+    depends_on: [pull-request]
     bash: '"$WOZKA_BIN/wozka" host-step reply --text .wozka/out/replies.json'
 ```
 
@@ -286,5 +292,11 @@ nodes:
     depends_on: [push]
     bash: '"$WOZKA_BIN/wozka" host-step pull-request --text .wozka/out/pull-request.md'
 ```
+
+**When your project has submodules listed** ([superprojects.md](superprojects.md)), your own workflows go on working, because the steps and their files are the same. Three things change:
+
+- Tell your agent to read `.wozka/in/repos.json` when it is there: a change can be needed in several folders, each is a repo of its own, and one with `mayChange` false stays as it is. The factory's commands have a paragraph for this (`test/default-workflows.test.ts`, "which repos there are").
+- A `review-fix` of your own needs the step `pull-request --missing` between `push` and `reply`. Without it, a change in a repo that had none stays without a pull request, and `wozka watch` says so after the run.
+- Its `replies.json` needs `repo` in each reply.
 
 To change only what an agent is asked, replace the command: `~/.wozka/commands/review-change.md` replaces the review of both workflows.

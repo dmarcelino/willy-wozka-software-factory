@@ -257,6 +257,22 @@ describe('what the factory adds to a pull request', () => {
     expect(Outgoing.pullRequest('Text', REPO, ticket).text).toBe(`Text\n\n---\n\n${MARK}\n\n${link}`);
   });
 
+  test.each<[string, Parameters<typeof Outgoing.pullRequestOfSeveral>[2], string]>([
+    ['the first of a submodule', { ticket: ISSUE, earlier: [], pointers: false }, 'Part of acme/webshop#12'],
+    ['a later one', { ticket: ISSUE, earlier: [{ tracker: 'github.com/acme/api', key: '7' }, { tracker: 'github.com/acme/app', key: '7' }], pointers: false }, 'Part of acme/webshop#12\n\nTogether with acme/api#7, acme/app#7'],
+    ["a story's", { ticket: ISSUE, spec: { tracker: REPO, key: '40' }, earlier: [], pointers: false }, 'Part of acme/webshop#12\n\nSpec: acme/webshop#40'],
+    ['a ticket in Jira', { ticket: { tracker: 'acme.atlassian.net', key: 'PLAT-7' }, earlier: [], pointers: false }, 'Ticket: PLAT-7'],
+    ["the superproject's", { ticket: ISSUE, earlier: [], pointers: true }, 'Part of acme/webshop#12\n\nThis pull request does not change which commits of the submodules this repo points to. Move them once the pull requests in the submodules are merged.'],
+  ])('one of several, %s: it names the ticket without closing it', (_, how, end) => {
+    const { text } = Outgoing.pullRequestOfSeveral('Text\n\nCloses #12', 'github.com/acme/api', how);
+    expect(text).toEndWith(`\n\n---\n\n${MARK}\n\n${end}`);
+    expect(text).not.toMatch(/closes #/i);
+    // Also below a text that is cut.
+    const long = Outgoing.pullRequestOfSeveral('x\n'.repeat(50_000), 'github.com/acme/api', how).text;
+    expect(long.length).toBeLessThanOrEqual(60_000);
+    expect(long).toEndWith(`\n\n---\n\n${MARK}\n\n${end}`);
+  });
+
   test('it is there after a text that is cut, and after one that says the same', () => {
     const long = Outgoing.pullRequest(`\`\`\`\n${'x\n'.repeat(50_000)}`, REPO, ISSUE).text;
     expect(long.length).toBeLessThanOrEqual(60_000);

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { networkInterfaces } from 'node:os';
+import { join } from 'node:path';
 import pins from '../../pins.json';
 import { shorten } from '../archon.ts';
 import { removeSandbox, sbxProblem } from '../check-sandbox.ts';
@@ -66,8 +67,8 @@ export class SbxDriver implements SandboxDriver {
     });
   }
 
-  async make({ name, folder, readOnly, gitFile }: BoxSpec, signal?: AbortSignal): Promise<void> {
-    const mounts = [folder, ...(readOnly ?? []).map(path => `${path}:${path}:ro`), ...(gitFile === undefined ? [] : [`${gitFile}:${folder}/.git:ro`])];
+  async make({ name, folder, readOnly = [], gitFiles = [] }: BoxSpec, signal?: AbortSignal): Promise<void> {
+    const mounts = [folder, ...readOnly.map(path => `${path}:${path}:ro`), ...gitFiles.map(({ path, file }) => `${file}:${join(folder, path, '.git')}:ro`)];
     const options = ['--name', name, ...SANDBOX_DEFAULTS, '--no-input', '--no-progress'];
     const result = await runSbx(this.program, ['create', CLAUDE_IMAGE, ...mounts, ...options], MAKING_LIMIT_MS, signal);
     try {

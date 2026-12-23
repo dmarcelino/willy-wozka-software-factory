@@ -22,7 +22,7 @@ import type { Source } from './source.ts';
 export const ACTIONS = ['set', 'add', 'remove'] as const;
 export type ConfigAction = (typeof ACTIONS)[number];
 
-/** A change as it was asked for. `value` is text as on a command line. `project` is one of its repos, or the key of its Jira project. */
+/** A change as it was asked for. `value` is text as on a command line. `project` is one of its repos, but no submodule, or the key of its Jira project. */
 export interface ConfigChange {
   action: ConfigAction;
   key: string;
@@ -245,7 +245,7 @@ const loginOf = (person: unknown): string => String(isMap(person) ? person.githu
 
 /** Where a value that is to be added is already, or -1. */
 function positionOf(list: readonly unknown[], { key }: Setting, value: unknown): number {
-  if (key === 'repos') return list.findIndex(repo => String(repo).toLowerCase() === String(value).toLowerCase());
+  if (key === 'repos' || key === 'submodules') return list.findIndex(repo => String(repo).toLowerCase() === String(value).toLowerCase());
   return list.findIndex(other => Bun.deepEquals(other, value));
 }
 

@@ -8,6 +8,8 @@ import { isJiraTicket } from '../state/jira.ts';
 import { repoOf } from '../state/repo.ts';
 import type { Store } from '../state/store.ts';
 import type { Ref } from '../state/tickets.ts';
+import { type PartRecord, worktreesOf } from '../state/worktrees.ts';
+import { Clone } from '../worktree/clone.ts';
 import { capped, commentOf, type InputComment } from '../triage/input.ts';
 
 // What the factory gives the agents of a run for work: docs/workflows.md. Files in `.wozka/in/` of the ticket's
@@ -18,6 +20,7 @@ export const IN = '.wozka/in';
 export const TICKET_FILE = 'ticket.json';
 export const CHANGE_FILE = 'change.diff';
 export const CONFLICT_FILE = 'conflict.json';
+export const REPOS_FILE = 'repos.json';
 
 export interface WorkInput {
   /** `number` for an issue or a pull request on GitHub, `key` for an issue in Jira, such as `PLAT-7`. The other one is null. */
@@ -63,6 +66,29 @@ export function prepareWork(options: { store: Store; layout: Pick<Layout, 'ticke
   const input = workInput(record, repoOf(options.store, ticket), { name: workflow, by: routed?.routedTo === workflow ? routed.routedBy : null });
   clearInput(folder);
   writeInputFile(folder, TICKET_FILE, `${JSON.stringify(input, null, 2)}\n`);
+}
+
+/** What the agent of a ticket with several repos is told of them: design decision 8 of superprojects. */
+export interface ReposInput {
+  /** The superproject first, in the folder `.`. */
+  repos: { repo: string; folder: string; mayChange: boolean }[];
+  /** The folders of submodules whose code is not there. */
+  empty: string[];
+}
+
+export const reposInput = (parts: readonly Pick<PartRecord, 'repo' | 'path' | 'readOnly'>[], empty: readonly string[]): ReposInput => ({
+  repos: parts.map(({ repo, path, readOnly }) => ({ repo, folder: path === '' ? '.' : path, mayChange: !readOnly })),
+  empty: [...empty],
+});
+
+/** Writes `.wozka/in/repos.json` before a run of a ticket with several repos, after what `prepareWork` wrote. For another it writes nothing. */
+export async function writeRepos(options: { store: Store; layout: Layout }, ticket: Ref, folder: string): Promise<void> {
+  const parts = worktreesOf(options.store, ticket);
+  if (parts.length < 2) return;
+  // From the index of the worktree, which is in the factory's clone.
+  const index = await Clone.reader(options.layout, parts[0]!.repo).worktree(folder).text(['ls-files', '--stage', '-z']);
+  const all = index.split('\0').filter(line => line.startsWith('160000 ')).map(line => line.slice(line.indexOf('\t') + 1));
+  writeInputFile(folder, REPOS_FILE, `${JSON.stringify(reposInput(parts, all.filter(path => !parts.some(part => part.path === path))), null, 2)}\n`);
 }
 
 /** Makes `.wozka/in/` a real and empty folder of the worktree. A link or a file in the place of a folder is removed, never followed. */

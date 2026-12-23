@@ -66,6 +66,24 @@ export class Outgoing<Kind extends 'text' | 'title' | 'message' | 'jira' = 'text
   }
 
   /**
+   * The description of one of the pull requests of a ticket with several repos. Below it the factory names the ticket, unless
+   * it is a developer's spec, without a closing word: the first merge would close an issue whose work is half done. Then it
+   * links the `earlier` pull requests and the spec's. `pointers` for the superproject's own, which says what it leaves alone.
+   */
+  static pullRequestOfSeveral(text: string, repo: string, { ticket, jiraKey, spec, earlier, pointers }: { ticket?: Ref | undefined; jiraKey?: string | undefined; spec?: Ref | undefined; earlier: readonly Ref[]; pointers: boolean }): Outgoing<'text'> {
+    const own = [
+      `\n\n---\n\n${MARK}`,
+      ticket === undefined ? '' : `\n\n${ticket.tracker.includes('/') ? `Part of ${referTo(ticket)}` : `Ticket: ${keyOf(ticket.key)}`}`,
+      ticket === undefined || ticket.tracker.includes('/') ? issueLine(jiraKey) : '',
+      earlier.length === 0 ? '' : `\n\nTogether with ${earlier.map(referTo).join(', ')}`,
+      spec === undefined ? '' : `\n\nSpec: ${referTo(spec)}`,
+      pointers ? '\n\nThis pull request does not change which commits of the submodules this repo points to. Move them once the pull requests in the submodules are merged.' : '',
+    ].join('');
+    const { written, shown } = rewrite(text, repo, TEXT_LIMIT - own.length);
+    return new Outgoing('text', written + own, [text, shown, written]);
+  }
+
+  /**
    * The description of the code pull request of a developer's spec: below it the factory's mark and, for a spec pull
    * request, `Spec: #n`, which links it without closing it. No closing words: the ticket is no issue, and the agent's are
    * broken as in every text. `jiraKey` is the Jira issue that is linked to the work, when there is one.
@@ -127,6 +145,13 @@ function issueLine(key: string | undefined): string {
 
 /** Jira would not find a key with a `\` in it. A `_` between letters has no meaning in Markdown. */
 const keyOf = (key: string): string => (ISSUE_KEY.test(key) ? key : escaped(key));
+
+/** An issue or a pull request on GitHub, as any repo there links it. */
+function referTo({ tracker, key }: Ref): string {
+  const [, owner, name] = checkedRepo(tracker).split('/');
+  if (!/^[1-9]\d*$/.test(key)) throw new Error(`"${visible(key)}" is not the number of an issue or a pull request`);
+  return `${owner}/${name}#${key}`;
+}
 
 /** For an issue on GitHub, this closes it when the pull request is merged into the default branch. */
 function linkTo({ tracker, key }: Ref, repo: string): string {

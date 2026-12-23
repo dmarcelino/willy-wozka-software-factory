@@ -1,4 +1,4 @@
-import { type GitHub, GitHubError } from '../../github/api.ts';
+import { GitHubError } from '../../github/api.ts';
 import { adfFingerprint, markdownOf } from '../../jira/adf.ts';
 import type { Jira } from '../../jira/api.ts';
 import { canStartInJira, type JiraAccount, type JiraChange, type JiraComment, type JiraIssue, type JiraWho } from '../../jira/types.ts';
@@ -9,19 +9,14 @@ import { repoIfChosen } from '../../state/repo.ts';
 import type { Store } from '../../state/store.ts';
 import { threadsOf } from '../../state/threads.ts';
 import type { Ref } from '../../state/tickets.ts';
-import { canStart, ownCommentId, type Who } from '../rules.ts';
-import { commentsOf, type HeldBack, isTakenFor, type Person, type RecordedLabel, readRecord, recordPath, reviewsOf, type ThreadRecord, vouches, type VouchedComment, writeRecord } from '../thread.ts';
+import { worktreesOf } from '../../state/worktrees.ts';
+import { canStart, ownCommentId } from '../rules.ts';
+import { byRepo, type HeldBack, isTakenFor, keptOf, type OnGitHub, type Person, type RecordedLabel, readOnGitHub, readRecord, recordPath, type RepoSide, type ThreadRecord, vouches, type VouchedComment, writeRecord } from '../thread.ts';
 import { type Act, changesOf, componentChanges, type FieldChange, mayBeOwnInJira, setterOf, valueAfter, vouchedProperty, vouchedText } from './rules.ts';
 
 // The record of a Jira ticket: docs/poller.md, "Jira". The same file as for a ticket on GitHub, with the issue from Jira and
 // the pull requests from GitHub. Jira tells who changed what and when, so the record is worked out anew each time from the
 // issue, its history and the ticket's events; from the record before it takes only texts that Jira no longer has.
-
-/** A repo as the record reads it on GitHub. */
-export interface RepoSide {
-  gitHub: GitHub;
-  who: Who;
-}
 
 export interface JiraRecordOptions {
   site: string;
@@ -29,6 +24,8 @@ export interface JiraRecordOptions {
   store: Store;
   layout: Pick<Layout, 'tickets'>;
   who: JiraWho;
+  /** The repos that the one repo of its entry has as submodules. A ticket can have pull requests there too. */
+  submodules?: readonly string[] | undefined;
   /** What reads a repo on GitHub, or undefined for one that is not watched now. Throws while GitHub asked to wait. */
   gitHubOf: (repo: string) => RepoSide | undefined;
   /** Told why reading a repo failed, before the error is thrown on: which repo it was is not in the error. */
@@ -91,24 +88,30 @@ export async function takeJiraRecord(options: JiraRecordOptions, ticket: Ref, { 
 
   // The pull requests, on GitHub. For the action of the record before, nothing new of them is vouched.
   const pulls = threadsOf(store, ticket).filter(({ kind }) => kind === 'pull-request');
-  // While no repo is chosen, as after a start over, those of the last one: numbers of two repos would mix.
+  // While no repo is chosen, as after a start over, those of the last one. Not those of a repo that the ticket was in
+  // before: no work is done there now. The submodules of its repo belong to it.
   const repo = repoIfChosen(store, ticket) ?? pulls.at(-1)?.tracker;
-  const numbers = pulls.filter(({ tracker }) => tracker.toLowerCase() === repo?.toLowerCase()).map(({ key }) => Number(key));
-  const side = repo === undefined || numbers.length === 0 || (previous !== undefined && isTakenFor(previous, last)) ? undefined : gitHubOf(repo);
-  let { reviews = [], reviewComments = [] } = previous ?? {};
-  if (side === undefined) {
-    comments.push(...(previous?.comments ?? []).filter(({ thread }) => typeof thread === 'number'));
-    heldBack.push(...(previous?.heldBack ?? []).filter(({ thread }) => typeof thread === 'number'));
-  } else {
-    const there = { ...side, store, layout: options.layout, repo: repo!, checkStop: options.checkStop };
+  const theirs = new Set([...(repo === undefined ? [] : [repo]), ...worktreesOf(store, ticket).map(part => part.repo), ...(options.submodules ?? [])].map(name => name.toLowerCase()));
+  const repos = byRepo(pulls.filter(({ tracker }) => theirs.has(tracker.toLowerCase())));
+  const found: OnGitHub[] = [];
+  if (repos.size === 0 || (previous !== undefined && isTakenFor(previous, last))) found.push(keptOf(previous));
+  else for (const [name, numbers] of repos) {
+    const side = gitHubOf(name);
+    if (side === undefined) {
+      found.push(keptOf(previous, name));
+      continue;
+    }
+    const there = { gitHub: side.gitHub, who: side.who, store, layout: options.layout, repo: name, checkStop: options.checkStop };
     try {
-      comments.push(...(await commentsOf(there, numbers, vouchedAt.replace('.000Z', 'Z'), previous, heldBack)));
-      ({ reviews, reviewComments } = await reviewsOf(there, ticket, heldBack));
+      found.push(await readOnGitHub(there, ticket, numbers, vouchedAt.replace('.000Z', 'Z'), previous));
     } catch (error) {
-      if (error instanceof GitHubError) options.gitHubFailed?.(repo!, error);
+      if (error instanceof GitHubError) options.gitHubFailed?.(name, error);
       throw error;
     }
   }
+  comments.push(...found.flatMap(one => one.comments));
+  heldBack.push(...found.flatMap(one => one.heldBack));
+  const [reviews, reviewComments] = [found.flatMap(one => one.reviews), found.flatMap(one => one.reviewComments)];
 
   const titles = changesOf(history, 'summary');
   const texts = changesOf(history, 'description');
@@ -119,7 +122,7 @@ export async function takeJiraRecord(options: JiraRecordOptions, ticket: Ref, { 
   const components = componentChanges(issue.components, history);
 
   const record: ThreadRecord = {
-    version: 2, ticket: { tracker: ticket.tracker, key: ticket.key }, takenAt: new Date().toISOString(),
+    version: 3, ticket: { tracker: ticket.tracker, key: ticket.key }, takenAt: new Date().toISOString(),
     action: { key: last.key, kind: last.kind === 'triggered' ? 'triggered' : last.kind === 'review' ? 'review' : 'comment', by: actorOf(last, { issue, history, comments: posted }, [...comments, ...reviews]), at: last.happenedAt, tracker: last.tracker },
     vouchedAt, title: valueAfter(titles, title, issue.summary), ...textAfter(texts, text, issue.description, previous), comments, heldBack,
     labels: stands && previous.labels !== undefined && previous.vouchedAt === vouchedAt ? previous.labels : jiraLabels(issue, history, who),
