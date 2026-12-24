@@ -342,3 +342,14 @@ The fixed list of reasons for the end of a run SHALL hold `usage-limit`, only fo
 #### Scenario: Recorded
 - **WHEN** a run ended at a limit that resets at 15:00
 - **THEN** its record says interrupted, `usage-limit` and 15:00
+
+### Requirement: Whether a sandbox has Codex is kept
+The state SHALL keep with the work sandbox of a ticket whether it was made with Codex. It SHALL keep nothing of the OpenAI account: no key, no name and no amount of money.
+
+#### Scenario: After a restart
+- **WHEN** the factory is restarted, and a ticket whose sandbox has Codex gets a run without a step for it
+- **THEN** the sandbox is kept
+
+#### Scenario: A sandbox from before
+- **WHEN** a store of an earlier version is opened
+- **THEN** its sandboxes are said to have no Codex, and are otherwise as they were

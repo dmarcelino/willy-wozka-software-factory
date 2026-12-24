@@ -23,7 +23,7 @@ The machine configuration SHALL be the file `config.yaml` in the factory's folde
 - **AND** control: `wozka config set interval 60` changes it
 
 ### Requirement: What it holds so far
-The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, or with a Jira `tracker` and a list `repos` of that form, with a `repo` an optional list `submodules` of that form, an optional `tracker` with `jira` and `project`, an optional list `people`, an optional list `inform`, an optional `tickets`, an optional `status` with `started` and `review`, and an optional `triage` with `rules` and `default`. It MAY hold `jira`, with the `email` of the account for each Jira site, `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, `budget` with `five_hour`, `weekly` and `runs`, `author` with `name` and `email`, and `apps`, with the `id` and an optional `spec_pull_requests` of the GitHub App for each owner. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, a budget of 80 percent of the five-hour limit, 80 percent of the weekly limit and 100 runs in 24 hours, no author, no app, the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`, no triage rules, and the default workflow `story`.
+The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, or with a Jira `tracker` and a list `repos` of that form, with a `repo` an optional list `submodules` of that form, an optional `tracker` with `jira` and `project`, an optional list `people`, an optional list `inform`, an optional `tickets`, an optional `status` with `started` and `review`, and an optional `triage` with `rules` and `default`. It MAY hold `jira`, with the `email` of the account for each Jira site, `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, `budget` with `five_hour`, `weekly` and `runs`, `author` with `name` and `email`, `codex`, and `apps`, with the `id` and an optional `spec_pull_requests` of the GitHub App for each owner. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, a budget of 80 percent of the five-hour limit, 80 percent of the weekly limit and 100 runs in 24 hours, no author, no app, no Codex, the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`, no triage rules, and the default workflow `story`.
 
 #### Scenario: Only a repo
 - **WHEN** the file names one project with `repo: github.com/acme/webshop` and nothing else
@@ -80,6 +80,14 @@ The file SHALL hold a list `projects`, each with one `repo` of the form `github.
 #### Scenario: A file without an app
 - **WHEN** the file does not hold `apps`
 - **THEN** it means what it meant before, and the factory posts under the developer's account
+
+#### Scenario: Codex
+- **WHEN** the file holds `codex: chatgpt`
+- **THEN** workflows can have steps for Codex, which use the ChatGPT plan that the developer signed in to in sbx
+
+#### Scenario: A file without Codex
+- **WHEN** the file does not hold `codex`
+- **THEN** it means what it meant before, and nothing is sent to OpenAI
 
 ### Requirement: Mistakes are refused, not guessed
 A key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds or over one day (86,400 seconds), a mode other than `label+assignee` and `label`, a limit that is not a whole number of at least 1, an hourly limit above the daily one, a `parallel` that is not a whole number of at least 1, an `author` without both a name and an email address on one line each, a status name that is empty, longer than 100 characters or holds a line break, or a triage rule without exactly one `when` of the kind `label`, `jira_type` or `component`, or without a `workflow` or a `repo`, or a workflow name that is not a plain name SHALL be refused with the key and where it is, such as the project's repo. Nothing SHALL be watched then.
@@ -349,3 +357,26 @@ A change of `budget` SHALL wait for the developer's `yes`. It SHALL be read agai
 - **WHEN** a session asks through the MCP server to set `budget.weekly` to 100
 - **THEN** the file is unchanged, and a request waits
 - **AND** control: after the developer confirms it in a terminal, the file holds 100
+
+### Requirement: Mistakes about Codex are refused
+A `codex` other than `chatgpt` and `api-key` SHALL be refused, and the message SHALL name the key and both values. There SHALL be no default sign-in: without the key, Codex is off.
+
+#### Scenario: Another value
+- **WHEN** the file holds `codex: true`
+- **THEN** the file is refused, and the message names `codex`, `chatgpt` and `api-key`
+
+### Requirement: Codex is a security setting
+A change of `codex` SHALL wait for the developer's `yes`, because it lets the code of the repos go to OpenAI and uses the developer's plan or money. It SHALL be read again at each start of a run and each step of Codex, so that a change counts without a restart.
+
+#### Scenario: Escape: a session switches Codex on
+- **WHEN** a session asks through the MCP server to set `codex` to `chatgpt`
+- **THEN** the file is unchanged, and a request waits
+- **AND** control: after the developer confirms it in a terminal, the file holds `codex: chatgpt`
+
+#### Scenario: From the plan to the key
+- **WHEN** a session asks to change `codex` from `chatgpt` to `api-key`
+- **THEN** the file is unchanged, and a request waits
+
+#### Scenario: Switched off during a run
+- **WHEN** the developer removes `codex` while a run is at work, and its next step is for Codex
+- **THEN** that step fails and names the key, and nothing is sent to OpenAI

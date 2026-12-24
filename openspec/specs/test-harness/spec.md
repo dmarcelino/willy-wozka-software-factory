@@ -65,7 +65,7 @@ Whether something inside a sandbox can reach something outside it SHALL be teste
 - **THEN** it runs on a real sandbox, in the sandbox suite or in the smoke test
 
 ### Requirement: No model without asking
-A test that uses a model SHALL run only when the developer asks for it, because it uses their Claude plan. Otherwise it SHALL be reported as skipped.
+A test that uses a model SHALL run only when the developer asks for it, because it uses their Claude plan or their ChatGPT plan, or costs money on their OpenAI account. The developer SHALL be able to ask for each of the two alone. Otherwise it SHALL be reported as skipped.
 
 #### Scenario: The sandbox suite runs as usual
 - **WHEN** the sandbox suite runs and the developer did not ask for the tests with a model
@@ -74,6 +74,10 @@ A test that uses a model SHALL run only when the developer asks for it, because 
 #### Scenario: The developer asks for them
 - **WHEN** the developer asks for the tests with a model and nobody is signed in to Claude in sbx
 - **THEN** they fail and say so
+
+#### Scenario: Only those of Codex
+- **WHEN** the developer asks for the tests with a model of OpenAI and sbx has no OpenAI credential
+- **THEN** they fail and say so, and the tests with Claude's model are reported as skipped
 
 ### Requirement: GitHub is not called without asking
 The tests SHALL use a stand-in for GitHub on the same machine. A test that uses the real GitHub SHALL run only when the developer asks for it and names a repo made for tests. Otherwise it SHALL be reported as skipped.
