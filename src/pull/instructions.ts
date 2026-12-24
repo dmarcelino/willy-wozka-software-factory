@@ -15,12 +15,18 @@ import { findPull } from './records.ts';
 // branch cannot tell the agent what to do. The host swaps them while the sandbox is stopped, and puts the branch's
 // versions back from its own git afterwards. Nothing here follows a link or runs a program of the repo.
 
-/** The files that tell an agent what to do: these names in any folder, and these at the root only. Of any spelling. */
-export const INSTRUCTION_FILES = { anyFolder: ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'WOZKA.md'], root: ['.claude/', '.mcp.json'] } as const;
+/**
+ * The files that tell an agent what to do, Claude Code or Codex: these names in any folder, and these at the root only. Of
+ * any spelling. All of them for both agents: a link in `.claude/skills/` can lead into `.agents/`.
+ */
+export const INSTRUCTION_FILES = {
+  anyFolder: ['AGENTS.md', 'AGENTS.override.md', 'CLAUDE.md', 'CLAUDE.local.md', 'WOZKA.md'],
+  root: ['.claude/', '.codex/', '.agents/', '.mcp.json'],
+} as const;
 
 const ANY_FOLDER = INSTRUCTION_FILES.anyFolder.map(name => name.toLowerCase());
 const ROOT_FILES = ['.mcp.json'];
-const ROOT_FOLDERS = ['.claude'];
+const ROOT_FOLDERS = ['.claude', '.codex', '.agents'];
 
 /** Whether a path of the worktree is, or is in, an instruction file of agents. Of any spelling, as the disk of a Mac takes them. */
 export function isInstructionPath(name: string): boolean {

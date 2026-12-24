@@ -266,6 +266,8 @@ export const STEPS: readonly string[] = [
    ALTER TABLE run ADD COLUMN waits_until TEXT;
    ALTER TABLE usage ADD COLUMN run_id INTEGER REFERENCES run (id);
    CREATE INDEX run_by_start ON run (started_at);`,
+  // Codex: docs/state.md. Whether a sandbox was made with it. None until here was. A 0 or a 1, nothing of an OpenAI account.
+  `ALTER TABLE sandbox ADD COLUMN codex INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 export interface StoreOptions {

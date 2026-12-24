@@ -244,7 +244,8 @@ export class Lines {
   private size = 0;
   constructor(
     private readonly handle: (line: string) => void | Promise<void>,
-    private readonly limit = 64 * 1024 * 1024
+    private readonly limit = 64 * 1024 * 1024,
+    private readonly who = 'Claude Code'
   ) {}
 
   async push(chunk: Uint8Array): Promise<void> {
@@ -257,7 +258,7 @@ export class Lines {
     }
     if (rest.length === 0) return;
     this.size += rest.length;
-    if (this.size > this.limit) throw new Error(`Claude Code wrote a line of more than ${this.limit} bytes`);
+    if (this.size > this.limit) throw new Error(`${this.who} wrote a line of more than ${this.limit} bytes`);
     this.parts.push(Buffer.from(rest));
   }
 

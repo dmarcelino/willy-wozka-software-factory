@@ -79,7 +79,7 @@ export type TicketFactory = Awaited<ReturnType<typeof ticketFactory>>;
 
 /** The sites that a program in a sandbox can use, out of those it could be about. */
 export async function openSites({ sbx, name }: Pick<TicketFactory, 'sbx' | 'name'>, ticket: Ref = TICKET): Promise<string[]> {
-  const candidates = ['api.anthropic.com', ...registriesOf(['node', 'python', 'java']).map(({ host }) => host), ...INSTALL_HOSTS, 'example.com', 'npm.acme.example', 'other.acme.example'];
+  const candidates = ['api.anthropic.com', 'api.openai.com', 'chatgpt.com', ...registriesOf(['node', 'python', 'java']).map(({ host }) => host), ...INSTALL_HOSTS, 'example.com', 'npm.acme.example', 'other.acme.example'];
   const open: string[] = [];
   for (const site of new Set(candidates)) {
     const { stdout } = await exec(sbx.program, ['policy', 'check', 'network', '--sandbox', name(ticket), '--json', site], { cwd: '/', env: { PATH: '/usr/bin:/bin' }, timeoutMs: 20_000 });

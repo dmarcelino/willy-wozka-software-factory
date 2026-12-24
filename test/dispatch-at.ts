@@ -1,5 +1,5 @@
 // A factory with the poller, the engine on the stand-ins, triage and a dispatcher as `wozka watch` makes it: for
-// test/dispatch-events.test.ts and test/dispatch-review-and-stories.test.ts. People as in triage-at.ts.
+// the test files whose name starts with `dispatch-`. People as in triage-at.ts.
 import { existsSync } from 'node:fs';
 import { Dispatcher } from '../src/dispatch/dispatch.ts';
 import type { Ref } from '../src/state/tickets.ts';

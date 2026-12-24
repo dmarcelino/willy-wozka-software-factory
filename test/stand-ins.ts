@@ -32,12 +32,16 @@ export interface SbxStandIn {
   version?: { answer: string; exit?: number };
   /** Whether a Claude sign-in is stored. By default it is. */
   claudeSignIn?: boolean;
+  /** What is stored for OpenAI: a key, or a sign-in to a plan. By default nothing. */
+  openai?: 'none' | 'key' | 'plan' | 'both';
   /** Other services with a stored credential, such as `github`. */
   stored?: string[];
   /** Secrets of the developer's own, as sbx lists them. */
   custom?: Record<string, unknown>[];
   /** The program in the place of Claude Code. By default `stand-in-claude.py`. */
   claude?: string;
+  /** The program that a sandbox gets when Codex is installed. By default `stand-in-codex.py`. */
+  codex?: string;
   /** The files that sites answer with, by URL. Anything else on an open site is not found. Without it, every open site answers. */
   web?: Record<string, string>;
 }
@@ -85,7 +89,7 @@ export function standInSbx(options: SbxStandIn = {}): Sbx {
     writeFileSync(join(state, 'rules.json'), JSON.stringify(rules));
     const settings = { 'telemetry.disabled': true, 'ssh.agentForwardingEnabled': true, 'ssh.agentSocketPath': '', ...current.settings };
     writeFileSync(join(state, 'settings.json'), JSON.stringify(Object.entries(settings).map(([key, value]) => ({ key, value }))));
-    writeFileSync(config, JSON.stringify({ claude: join(import.meta.dir, 'stand-in-claude.py'), ...current, state, programs }));
+    writeFileSync(config, JSON.stringify({ claude: join(import.meta.dir, 'stand-in-claude.py'), codex: join(import.meta.dir, 'stand-in-codex.py'), ...current, state, programs }));
   };
   change(options);
   const start = `exec '${process.execPath}' --no-env-file '${join(import.meta.dir, 'stand-in-sbx.ts')}' '${config}'`;

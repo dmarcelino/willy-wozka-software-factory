@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
-import { checkConfig, ConfigError, appAt, DEFAULT_BUDGET, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readApp, parseConfig, readLimits, readMachineConfig, readRunSettings, placeOf, projectAt, readProject, readStatusNames, readTriage } from '../src/config/machine.ts';
+import { checkConfig, ConfigError, appAt, DEFAULT_BUDGET, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readApp, parseConfig, readLimits, readMachineConfig, readRunSettings, placeOf, projectAt, readCodex, readProject, readStatusNames, readTriage } from '../src/config/machine.ts';
 import { tempDir } from './helpers.ts';
 
 const write = (text: string, mode = 0o600) => {
@@ -53,16 +53,16 @@ describe('what it holds so far', () => {
     expect(readMachineConfig(write('projects:\n  - repo: github.com/acme/webshop\n'))).toEqual({
       projects: [{ repos: ['github.com/acme/webshop'], people: [], status: STATUS, triage: TRIAGE }], jira: {},
       trigger: { label: 'wozka', mode: 'label+assignee' }, labels: { approved: 'approved' }, interval: 30,
-      limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } }, parallel: 5, budget: { fiveHour: 80, weekly: 80, runs: 100 }, author: undefined, apps: {},
+      limits: { runs: { hour: 5, day: 20 }, comments: { hour: 10, day: 40 } }, parallel: 5, budget: { fiveHour: 80, weekly: 80, runs: 100 }, codex: undefined, author: undefined, apps: {},
     });
   });
 
   test('every key', () => {
-    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\n    status: { started: Doing, review: [Code Review] }\n    triage: { rules: [{ when: { label: bug }, workflow: bugfix }], default: trivial }\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nbudget: { five_hour: 60, weekly: 50, runs: 30 }\nauthor: { name: Ana Lima, email: ana@acme.example }\napps: { acme: { id: 123456, spec_pull_requests: true } }\n';
+    const text = 'projects:\n  - repo: github.com/acme/webshop\n    people: [rui-acme, Rui-Acme, ana-acme]\n    status: { started: Doing, review: [Code Review] }\n    triage: { rules: [{ when: { label: bug }, workflow: bugfix }], default: trivial }\ntrigger: { label: factory, mode: label }\nlabels: { approved: ok }\ninterval: 60\nlimits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }\nparallel: 2\nbudget: { five_hour: 60, weekly: 50, runs: 30 }\ncodex: api-key\nauthor: { name: Ana Lima, email: ana@acme.example }\napps: { acme: { id: 123456, spec_pull_requests: true } }\n';
     expect(readMachineConfig(write(text))).toEqual({
       projects: [{ repos: ['github.com/acme/webshop'], people: [{ github: 'rui-acme' }, { github: 'ana-acme' }], status: { started: ['Doing'], review: ['Code Review'] }, triage: { rules: [{ label: 'bug', workflow: 'bugfix' }], default: 'trivial' } }], jira: {},
       trigger: { label: 'factory', mode: 'label' }, labels: { approved: 'ok' }, interval: 60,
-      limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }, parallel: 2, budget: { fiveHour: 60, weekly: 50, runs: 30 }, author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, specPullRequests: true } },
+      limits: { runs: { hour: 2, day: 8 }, comments: { hour: 4, day: 30 } }, parallel: 2, budget: { fiveHour: 60, weekly: 50, runs: 30 }, codex: 'api-key', author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, specPullRequests: true } },
     });
   });
 
@@ -80,6 +80,9 @@ describe('what it holds so far', () => {
     // And the budget, with its defaults.
     expect(Bun.YAML.parse(examples[1]!)).toHaveProperty('budget', { five_hour: 80, weekly: 80, runs: 100 });
     expect(checkConfig(Bun.YAML.parse(examples[1]!)).budget).toEqual(DEFAULT_BUDGET);
+    // Codex is there as a comment only: who copies the example does not switch it on. Without the `#` it is valid.
+    expect(checkConfig(Bun.YAML.parse(examples[1]!)).codex).toBeUndefined();
+    expect(checkConfig(Bun.YAML.parse(examples[1]!.replace('# codex:', 'codex:'))).codex).toBe('chatgpt');
     // And a project's statuses, which are the defaults.
     expect((Bun.YAML.parse(examples[1]!) as { projects: unknown[] }).projects[0]).toHaveProperty('status');
     expect(checkConfig(Bun.YAML.parse(examples[1]!)).projects[0]!.status).toEqual(STATUS);
@@ -397,7 +400,7 @@ describe('parallel and author', () => {
 
   test('readRunSettings: the defaults without a file, and no author', () => {
     const path = join(tempDir(), 'config.yaml');
-    expect(readRunSettings(path)).toEqual({ limits: DEFAULT_LIMITS, parallel: 5, budget: DEFAULT_BUDGET, author: undefined });
+    expect(readRunSettings(path)).toEqual({ limits: DEFAULT_LIMITS, parallel: 5, budget: DEFAULT_BUDGET, codex: undefined, author: undefined });
     // A copy: changing it changes no default.
     readRunSettings(path).budget.weekly = 99;
     expect(DEFAULT_BUDGET.weekly).toBe(80);
@@ -465,6 +468,48 @@ describe('the budget', () => {
     expect(readRunSettings(path).budget).toEqual({ fiveHour: 80, weekly: 60, runs: 10 });
     writeFileSync(path, `${repo}budget: { weekly: 0 }\n`);
     expect(() => readRunSettings(path)).toThrow('`budget.weekly`');
+  });
+});
+
+// Spec machine-configuration, "Mistakes about Codex are refused" and the scenarios "Codex" and "A file without Codex".
+describe('the sign-in for Codex', () => {
+  const repo = 'projects: [{ repo: github.com/acme/webshop }]\n';
+
+  test('either sign-in, and off without the key: there is no default', () => {
+    for (const signIn of ['chatgpt', 'api-key'] as const) expect(readMachineConfig(write(`${repo}codex: ${signIn}\n`)).codex).toBe(signIn);
+    expect(readMachineConfig(write(repo)).codex).toBeUndefined();
+  });
+
+  test('another value is refused, and the message names the key and both values', () => {
+    for (const value of ['true', 'false', 'on', 'null', '', '""', '1', 'ChatGPT', 'api_key', 'apikey', '" chatgpt"', '[chatgpt]', '{ sign_in: chatgpt }', 'constructor']) {
+      const message = refusal(`${repo}codex: ${value}\n`);
+      for (const part of ['`codex`', '`chatgpt`', '`api-key`']) expect(message).toContain(part);
+    }
+  });
+
+  test('a key of OpenAI in its place is refused without showing it', () => {
+    for (const value of ['sk-made-up-key', '{ api-key: sk-made-up-key }']) {
+      const message = refusal(`${repo}codex: ${value}\n`);
+      expect(message).toContain('never in this file');
+      expect(message).not.toContain('made-up');
+    }
+  });
+
+  test('readRunSettings and readCodex read it again at each call', () => {
+    const path = write(`${repo}codex: chatgpt\n`);
+    const read = () => [readRunSettings(path).codex, readCodex(path)];
+    expect(read()).toEqual(['chatgpt', 'chatgpt']);
+    writeFileSync(path, `${repo}codex: api-key\n`);
+    expect(read()).toEqual(['api-key', 'api-key']);
+    writeFileSync(path, repo);
+    expect(read()).toEqual([undefined, undefined]);
+  });
+
+  test('readCodex: off without a file, and it throws for a file with a mistake or one that others can change', () => {
+    expect(readCodex(join(tempDir(), 'config.yaml'))).toBeUndefined();
+    expect(() => readCodex(write(`${repo}codex: true\n`))).toThrow('`codex`');
+    expect(() => readCodex(write(`${repo}codex: chatgpt\nparallel: 0\n`))).toThrow('`parallel`');
+    expect(() => readCodex(write(`${repo}codex: chatgpt\n`, 0o666))).toThrow('can be changed by other accounts');
   });
 });
 

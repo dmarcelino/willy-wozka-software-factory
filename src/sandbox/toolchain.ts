@@ -11,6 +11,9 @@ export const BOX_HOME = '/home/agent';
 /** Claude Code in a sandbox. By its full path: an agent can put another `claude` in front of it in the `PATH`. */
 export const CLAUDE = `${BOX_HOME}/.local/bin/claude`;
 
+/** Codex in a sandbox that was made with it, by its full path for the same reason. Not in the `PATH`: nobody else starts it. */
+export const CODEX = `${BOX_HOME}/.wozka/codex/bin/codex`;
+
 /** Part of the fingerprint of a sandbox. Raise the number when sandboxes have to be made again for a change in this file. */
 export const RECIPE = { number: 2, image: pins.claude.image, mise: pins.mise.version };
 
@@ -29,6 +32,11 @@ const SOURCES: Readonly<Record<Tool, readonly string[]>> = {
   gradle: [],
   openspec: NPM,
 };
+
+/** Part of the fingerprint of a sandbox with Codex only, so that the others stay when its version changes. */
+export const codexRecipe = () => ['codex', pins.codex.version] as const;
+/** Where Codex comes from: a package that holds the whole program. */
+export const CODEX_INSTALL_SITES: readonly Site[] = NPM.map(host => ({ host, port: 443, access: 'read' }));
 
 /** Every site that is ever open for installing. */
 export const INSTALL_HOSTS: readonly string[] = [...new Set(Object.values(SOURCES).flat())];
@@ -60,6 +68,15 @@ export interface ToolchainOptions {
 }
 
 const LIMIT_MS = 10 * 60_000;
+
+/** Installs Codex in a sandbox in which nothing of an agent has run, when it is the one that the factory's release names. */
+export async function installCodex(box: string, { driver, codex = pins.codex, signal }: Pick<ToolchainOptions, 'driver' | 'signal'> & { codex?: typeof pins.codex | undefined }): Promise<void> {
+  const { version, sha512 } = codex;
+  const { code, stdout, stderr, timedOut } = await driver.exec(box, ['/usr/bin/python3', '-I', '-c', script, 'codex', version, `sha512-${sha512.arm64}`, `sha512-${sha512.x64}`], { folder: BOX_HOME, timeoutMs: LIMIT_MS, signal });
+  if (code === 0 && !timedOut) return;
+  const why = !timedOut ? shorten(stderr || stdout, 1500) : signal?.aborted ? 'It was stopped.' : `It took longer than ${LIMIT_MS / 60_000} minutes.`;
+  throw new Error(`Codex ${version} (the version of the factory's release) could not be installed in the sandbox. ${why}`);
+}
 
 /** Installs the tools in a sandbox in which nothing of an agent has run. Throws with the tool, its version and where that came from. */
 export async function installTools(box: string, { tools, wrappers }: Pick<Needs, 'tools' | 'wrappers'>, options: ToolchainOptions): Promise<void> {

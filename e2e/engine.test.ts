@@ -240,7 +240,10 @@ describe('the factory names the workflows of every run', () => {
     // Without its settings, Archon finds it, and refuses it only for what it needs. No step of it runs.
     const control = await at.control('own', (folder, source) => {
       writeFileSync(join(source, '.archon', 'config.yaml'), '');
-      return ['--cwd', folder, '--no-worktree', '--workflow-source', source];
+      // With two agents packed, Archon wants one named.
+      const settings = join(source, 'control.yaml');
+      writeFileSync(settings, 'assistant: claude\n');
+      return ['--cwd', folder, '--no-worktree', '--workflow-source', source, '--config', settings];
     });
     expect(control.said).toContain("Workflow 'archon-build' cannot start");
   });

@@ -1,6 +1,6 @@
 # The review loop and the end of a ticket
 
-Once a ticket's pull request is open and ready for review, the ticket is in `review`. From there the factory answers reviews, and ends the ticket when its work is done or given up. The rows that start each part are in [poller.md](poller.md#runs); the code is in `src/review/`, `src/close/close.ts` and `src/dispatch/dispatch.ts`. A story's spec pull request and spec branch have their own rows here ([stories.md](stories.md)). The tests are in `test/dispatch-review-and-stories.test.ts` ("the review loop and the close", "a story"), `test/dispatch-events.test.ts` ("a pull request ticket"), `test/review-loop.test.ts`, `test/ticket-close.test.ts`, `test/pull-request-tickets.test.ts` and, with the real Archon, `e2e/engine.test.ts` ("Archon's project folders").
+Once a ticket's pull request is open and ready for review, the ticket is in `review`. From there the factory answers reviews, and ends the ticket when its work is done or given up. The rows that start each part are in [poller.md](poller.md#runs); the code is in `src/review/`, `src/close/close.ts` and `src/dispatch/dispatch.ts`. A story's spec pull request and spec branch have their own rows here ([stories.md](stories.md)). The tests are in `test/dispatch-review-and-stories.test.ts` ("the review loop and the close"), `test/dispatch-stories.test.ts` ("a story"), `test/dispatch-events.test.ts` ("a pull request ticket"), `test/review-loop.test.ts`, `test/ticket-close.test.ts`, `test/ticket-close-story.test.ts`, `test/pull-request-tickets.test.ts` and, with the real Archon, `e2e/engine.test.ts` ("Archon's project folders").
 
 ## The review loop
 
@@ -30,9 +30,9 @@ A merge of the ticket's code pull request, or a close of its issue, ends the tic
 | Any end, with a spec pull request still open, as when `close-spec` failed during the build | The spec pull request gets one comment, "This spec pull request is closed because the ticket ended.", and is closed without a merge, before the branches are deleted | The same |
 
 - **Only the factory's own branches are deleted.** The worktree record says whether the factory created the branch; one it did not, such as a branch you named, stays on GitHub, and `wozka watch` says so (`test/ticket-close.test.ts`, "escape: a branch the factory did not create is not deleted"). Nor is the base branch ever deleted.
-- **The spec branch** of a story is deleted after the ticket's branch, by the name in the spec record, with the same rules: only when the factory's first push made it. A spec branch GitHub had before that push stays (`test/ticket-close.test.ts`, "escape: a spec branch the factory did not push stays on GitHub").
+- **The spec branch** of a story is deleted after the ticket's branch, by the name in the spec record, with the same rules: only when the factory's first push made it. A spec branch GitHub had before that push stays (`test/ticket-close-story.test.ts`, "escape: a spec branch the factory did not push stays on GitHub").
 - **A branch GitHub keeps.** When GitHub refuses the deletion, as for a protected branch, the ticket ends anyway, the branch stays, and `wozka watch` says GitHub's reason. A branch GitHub deleted already, as when the repo deletes merged branches by itself, is said to be gone.
-- **The closing comments** are posted also when the ticket is paused, and do not count (`test/circuit-breaker.test.ts`, "the comments of the close stage"). Each is posted once, also when the end is repeated after a kill (`test/ticket-close.test.ts`, "killed after the comment on the spec pull request and before its close").
+- **The closing comments** are posted also when the ticket is paused, and do not count (`test/circuit-breaker.test.ts`, "the comments of the close stage"). Each is posted once, also when the end is repeated after a kill (`test/ticket-close-story.test.ts`, "killed after the comment on the spec pull request and before its close").
 - **It can be repeated.** Each part is done again only when it is not done yet, so the next pass after a kill or a refusal finishes it. The ticket ends only after all of it: a branch that GitHub did not answer for leaves the ticket where it is, and the next pass tries again (`test/ticket-close.test.ts`, "the end can be repeated").
 - **Unpushed work is lost.** The worktree is removed with what was not pushed, also when you have it open in an editor.
 
@@ -44,7 +44,7 @@ Closing the ticket's code pull request without a merge, with its issue still ope
 2. The branch, and a story's spec branch, are deleted on GitHub, if the factory made them, and the sandbox, the worktree and Archon's folders are removed, as at the end. The comment of a rejected spec links the spec pull request, and says what became of the spec branch. The spec record is kept, marked closed: the next spec push replaces it.
 3. The ticket is in `questions`. Your next comment is triaged again, with the whole conversation, and the work starts from the latest base branch, on a branch of the same name.
 
-The comment is posted also when the ticket is paused, and does not count (`test/ticket-close.test.ts`, "a pull request closed without a merge starts the ticket over", and for a story "the spec rejected" and "built on a story whose code is rejected").
+The comment is posted also when the ticket is paused, and does not count (`test/ticket-close.test.ts`, "a pull request closed without a merge starts the ticket over", and for a story `test/ticket-close-story.test.ts`, "the spec rejected" and "built on a story whose code is rejected").
 
 The factory's own close of a spec pull request, by `close-spec` after the code pull request opened, starts nothing: read in `build` or `review`, it is done, and so is a late approval of that spec pull request.
 
@@ -63,7 +63,7 @@ A pull request that you handed to the factory, such as one from Dependabot, is a
 - **A fork gets a comment, not a run.** The factory cannot push to a fork. A review or a comment on a fork's pull request in `review` gets one comment that says so, and starts nothing (`test/pull-request-tickets.test.ts`, "a fork's pull request asked for a change").
 - **A failed run** is told on the pull request itself, which is the ticket's issue (`test/pull-request-tickets.test.ts`, "a run of review-fix that failed is told on the pull request itself, once").
 
-**The end.** A merge of the pull request, or a close without a merge, ends a pull request ticket in any stage from `triage` to `review`, also while the factory waits for its CI. There is no start over: the pull request was its only thread. Nothing is posted, closed or deleted on GitHub: the branch is its author's, and stays. The sandbox, the worktree with its local branch, and Archon's folders are removed, as at any end (`test/ticket-close.test.ts`, "a pull request ticket ends without a start over": "closed after a verdict", the escape "the pull request's branch stays on GitHub after its merge" with its control, "merged during a pr-fix run", "closed while CI waits" and "killed during the end").
+**The end.** A merge of the pull request, or a close without a merge, ends a pull request ticket in any stage from `triage` to `review`, also while the factory waits for its CI. There is no start over: the pull request was its only thread. Nothing is posted, closed or deleted on GitHub: the branch is its author's, and stays. The sandbox, the worktree with its local branch, and Archon's folders are removed, as at any end (`test/ticket-close-story.test.ts`, "a pull request ticket ends without a start over": "closed after a verdict", the escape "the pull request's branch stays on GitHub after its merge" with its control, "merged during a pr-fix run", "closed while CI waits" and "killed during the end").
 
 ## A developer's spec
 
@@ -76,13 +76,13 @@ A spec you wrote yourself ([stories.md](stories.md#a-spec-you-wrote-yourself)) e
 | The code pull request was closed without a merge | The factory's branch is deleted. Nothing is posted | The same. `wozka watch` says that the spec stays in the closed pull requests |
 | The spec pull request was closed by `close-spec`, or got a comment, once the code pull request exists | Nothing | Nothing: the events are done |
 
-- **Your spec branch is never deleted.** It is yours: the factory never pushes to it, and it stays at the end (`test/ticket-close.test.ts`, "a developer's spec ends without a start over": "escape: the developer's spec branch" is in "code pull request merged", with the factory's branch deleted as its control).
+- **Your spec branch is never deleted.** It is yours: the factory never pushes to it, and it stays at the end (`test/ticket-close-story.test.ts`, "a developer's spec ends without a start over": "escape: the developer's spec branch" is in "code pull request merged", with the factory's branch deleted as its control).
 - **The end can be repeated**, as any end ("killed during the end, after the worktree was removed").
 - The other tests: "the spec pull request closed during the build", "code pull request closed without a merge", "the spec pull request's events after the code".
 
 ## A spec branch with commits of others
 
-The factory deletes a story's spec branch at the end or at a start over only while the branch's head on GitHub is a commit that the factory pushed, or one of a person's that it took ([stories.md](stories.md)). When someone pushed commits there that the factory did not take, the branch stays, and `wozka watch` says that it holds commits the factory did not take (`test/ticket-close.test.ts`, "a spec branch with commits of others is kept": the escape with its control, "the same at a start over", and "a taken commit").
+The factory deletes a story's spec branch at the end or at a start over only while the branch's head on GitHub is a commit that the factory pushed, or one of a person's that it took ([stories.md](stories.md)). When someone pushed commits there that the factory did not take, the branch stays, and `wozka watch` says that it holds commits the factory did not take (`test/ticket-close-story.test.ts`, "a spec branch with commits of others is kept": the escape with its control, "the same at a start over", and "a taken commit").
 
 ## What is kept
 

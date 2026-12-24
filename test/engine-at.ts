@@ -1,5 +1,5 @@
 // An engine on the stand-ins: Archon of test/stand-in-archon.sh, sbx and GitHub, with a ticket that has its worktree.
-// For test/engine.test.ts and test/triage.test.ts.
+// For test/triage.test.ts and the test files whose name starts with `engine`.
 import { afterEach } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -43,6 +43,7 @@ export async function engineAt(more: Partial<ArchonEngineOptions> = {}) {
   return {
     ...made, layout, store, engine, options, archon, event, workflow, marks,
     /** What the stand-in Archon runs as the workflow: a script in the worktree. */
+    archonHome: archon.home,
     step: (name: string, script: string) => writeFileSync(join(archon.home, 'steps', name), script),
     start: (id: number, workflow = 'build', ticket: Ref = TICKET) => engine.start({ event: id, workflow, wish: { repo: REPO, title: ticket === TICKET ? 'Cart' : 'Other' } }),
     config: (text: string) => writeFileSync(layout.config, `projects:\n  - repo: ${REPO}\n${text}`, { mode: 0o600 }),

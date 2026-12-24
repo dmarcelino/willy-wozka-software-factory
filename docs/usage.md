@@ -1,6 +1,6 @@
 # The usage budget
 
-The factory works on your own Claude plan. The budget keeps a part of that plan for your own work. When a limit of the plan is reached, the factory waits, and goes on by itself after the reset.
+The factory works on your own Claude plan. The budget keeps a part of that plan for your own work. When a limit of the plan is reached, the factory waits, and goes on by itself after the reset. Steps of Codex use your OpenAI account and are outside this budget: [below](#steps-of-codex).
 
 **First, if your account allows paid extra usage: switch it off in the settings of your Claude account.** The factory stops a step when Claude Code says that it began to use extra usage. What the step used until then is paid. Only the switch in the account prevents that. The factory cannot see or change that switch.
 
@@ -72,9 +72,34 @@ The factory then forgets the figures, and runs that met a limit no longer wait. 
 
 An API key has no limits of a plan, so there are no figures, and the two shares do nothing. Only `budget.runs` holds. It counts runs and not money, so set a spending limit in the account of the key. Tried only with a stand-in that gives no figures, not with a real API key.
 
+## Steps of Codex
+
+A step of [Codex](codex.md) uses your ChatGPT plan or your OpenAI API key. **The budget is about the Claude plan only.** No share of your ChatGPT plan is kept free, and there is no cap in money for a key. Of the budget, this holds for Codex:
+
+- **New runs are held as always**, whichever agents their workflow uses, and a run with steps of Codex counts for `budget.runs`. The check before a run does not look at the agents (`test/engine-limit.test.ts`, "a run with only steps for Codex…").
+- **Before a step of Codex the factory does not ask** how much of the Claude plan is used, and the shares do not stop the step.
+- **One side effect.** When the first step of a run is Codex's, a step of Claude Code after it belongs to a run that has begun its work. So your share does not stop it, only the limit itself (`test/codex-step.test.ts`, "over the developer's share of the Claude plan").
+
+With the Claude plan used up, a step of Codex ran and asked nothing about the plan, and a step of Claude Code after it waited for the reset (`test/codex-step.test.ts`, "the Claude plan is used up: a step of Codex still runs…").
+
+**A limit of OpenAI fails the step.** When the plan is used up, the credit is gone or requests are refused for another reason, the step fails, and with it the run. Nothing waits for the reset, no other run is held, and nothing goes on by itself: a comment starts the work again, as after every failed run ([workflows.md](workflows.md#when-a-run-fails)). `wozka watch` shows the reason in the factory's words, not OpenAI's own message. For a used up plan it says when the limit resets, if Codex reported that (`test/codex-step.test.ts`, "a used up plan: Archon gets the reason with the reset, and nothing waits" and "no credit left…"; with the real Archon `e2e/codex.test.ts`, "…the run fails and does not wait…"). A script played Codex in these tests. A limit of a real account was never reached.
+
+**The tokens are recorded** per ticket, run and model, beside those of Claude's models, also when the step failed after Codex reported them. `wozka status 12` shows them. The model is the one Codex names for the conversation.
+
+| What Codex reports | What is recorded |
+|---|---|
+| Input tokens, with those from a cache among them | What was read from a cache or written to it apart, as for Claude's models, and the rest as input |
+| The total of a conversation that an earlier step began | Only what this step added |
+| Conversations of subagents | Each counted on its own, all under the model of the step |
+| A total that begins again, as after a long conversation was shortened | Both parts together |
+| Figures that are no whole numbers from 0 | Nothing, and the step goes on |
+
+Tests: `test/codex-talk.test.ts` and `test/codex-step.test.ts`, "the tokens of a step". The figures come from the sandbox, so an agent could make them up. What a step really cost is in your OpenAI account.
+
 ## What was not tried
 
 - **A limit that was really reached.** What Claude Code says then is taken from its types and from how Archon reads it. If it says something else, a limit ends the run as a failure, and the ticket is told. A file that every run gets keeps Archon from sleeping until the reset (`e2e/usage-limit.test.ts`, the test of Archon itself).
 - **Paid extra usage**, for the same reason.
 - **A real model that goes on with work that was cut off**, except once: a small `story-build` that was stopped after the archive ([stories.md](stories.md#a-story-that-is-continued)). Not work that was cut off half done, nor any other workflow. The tests have a script in the place of the model.
 - **An API key**, as above.
+- **Codex with a real OpenAI account**: neither its tokens nor a limit was seen there ([codex.md](codex.md#what-was-not-tried)).

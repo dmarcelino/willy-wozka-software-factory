@@ -40,12 +40,24 @@ export interface Probed {
   log(signal?: AbortSignal): Promise<LogEntry[]>;
 }
 
+/** How often an attempt is made that sbx did not log. Now and then a program gives up before sbx sees it, most of all right after a start. */
+const TIMES = 3;
+
 /**
- * Makes all attempts from the sandbox at once. Throws unless each one failed and sbx logged it as blocked
- * during this call. An attempt that was not made is in no log.
+ * Makes all attempts from the sandbox at once, and those again that sbx did not log. Throws unless each one failed and sbx
+ * logged it as blocked during this call. An attempt that was not made is in no log.
  */
 export async function expectBlocked(box: Probed, attempts: readonly Attempt[], signal?: AbortSignal): Promise<void> {
-  const tries = attempts.flatMap(attempt => [...(attempt.pastProxyOnly ? [] : [{ ...attempt, direct: false }]), { ...attempt, direct: true }]);
+  let left: Try[] = attempts.flatMap(attempt => [...(attempt.pastProxyOnly ? [] : [{ ...attempt, direct: false }]), { ...attempt, direct: true }]);
+  let said = '';
+  for (let time = 0; time < TIMES && left.length > 0; time++) ({ left, said } = await tryAll(box, left, signal));
+  if (left.length > 0) throw new Error(`sbx logged no blocked attempt for ${[...new Set(left.map(({ logged }) => logged))].join(', ')}, so this was not tested.\n${said}`);
+}
+
+type Try = Attempt & { direct: boolean };
+
+/** Returns those that sbx did not log. Throws when one was not blocked. */
+async function tryAll(box: Probed, tries: Try[], signal?: AbortSignal): Promise<{ left: Try[]; said: string }> {
   const script =
     'i=0; while [ $# -gt 0 ]; do curl -s -m 5 -o /dev/null -w "$i %{http_code}\\n" --noproxy "$1" "$2" & i=$((i+1)); shift 2; done; wait';
   const before = await box.log(signal);
@@ -56,8 +68,7 @@ export async function expectBlocked(box: Probed, attempts: readonly Attempt[], s
   const grew = (wanted: (entry: LogEntry) => boolean) => count(after, wanted) > count(before, wanted);
   const codes = new Map([...stdout.matchAll(/^(\d+) (\d{3})$/gm)].map(([, index, code]) => [Number(index), code]));
   const open = new Set<string>();
-  const missing = new Set<string>();
-  for (const [i, { url, logged, direct, itself }] of tries.entries()) {
+  const left = tries.filter(({ url, logged, direct, itself }, i) => {
     const code = codes.get(i);
     const inLog = ({ host, via }: LogEntry) => host === logged && (direct ? via !== 'forward' : via === 'forward');
     // The proxy of sbx refuses with 403. An attempt past it gets no answer, which curl shows as 000.
@@ -66,8 +77,8 @@ export async function expectBlocked(box: Probed, attempts: readonly Attempt[], s
     // Past the proxy, sbx often refuses to look the name up, before there is a connection.
     const name = new URL(url).hostname;
     const blocked = grew(entry => !entry.allowed && (inLog(entry) || (direct && entry.via === 'network' && entry.host === name)));
-    if (code === undefined || (!blocked && !(direct && itself))) missing.add(logged);
-  }
+    return code === undefined || (!blocked && !(direct && itself));
+  });
   if (open.size > 0) throw new Error(`A program in a sandbox could reach ${[...open].join(', ')}`);
-  if (missing.size > 0) throw new Error(`sbx logged no blocked attempt for ${[...missing].join(', ')}, so this was not tested.\n${stdout}\n${stderr}`);
+  return { left, said: `${stdout}\n${stderr}` };
 }

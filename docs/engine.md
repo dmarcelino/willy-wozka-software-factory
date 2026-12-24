@@ -39,19 +39,19 @@ What a caller does with each answer:
 | `paused` | Still new | The ticket waits for the developer. `notice` says why its notice was not posted, when it was not |
 | `full` | Still new | Try again later: as many runs as `parallel` are active on the machine |
 | `held` | Still new | Try again after `hold.until`: the [budget](usage.md) holds all runs, or the run to continue waits for a limit. `hold.for` says which |
-| `EngineRefused` | Still new, nothing counted | Show the message. `check` says which check refused: `event`, `stopping`, `config`, `update`, `active`, `token` (also for the GitHub App that posts) or `workflow` |
+| `EngineRefused` | Still new, nothing counted | Show the message. `check` says which check refused: `event`, `stopping`, `config` (also for a step for Codex that cannot run), `update`, `active`, `token` (also for the GitHub App that posts) or `workflow` |
 
-Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paused ticket is told", "checks before the admission", "the parallel limit".
+Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paused ticket is told", "checks before the admission", `test/engine-end.test.ts`, "the parallel limit".
 
 ## The order of a start
 
 1. Read the event. A start is always for a recorded event, which gives the ticket. Refuse when the process is stopping after a signal.
-2. Read `parallel`, `budget` and `author` from `~/.wozka/config.yaml`, at each start: a change counts from the next run ([configuration.md](configuration.md)).
+2. Read `parallel`, `budget`, `author` and `codex` from `~/.wozka/config.yaml`, at each start: a change counts from the next run ([configuration.md](configuration.md)).
 3. End the runs left behind by a process that was killed (see [After a crash](#after-a-crash)).
 4. Refuse during an update: its journal, or Archon's hold.
 5. Refuse when a run of the ticket is active, for work or a triage.
 6. Check the GitHub token of each repo of the ticket. Where the configuration names [a GitHub App](github-app.md) for the owner of a repo that the run may change, look the app up there too: its key, whether it is installed on that repo and not suspended, and its rights. When it cannot be used, the start is refused as `token`, with what to do (`test/engine.test.ts`, "the app of the owner"; for a submodule `test/superproject-start.test.ts`, "the app of the owner").
-7. Write the folder of the run and check the workflow (see [The workflows of a run](#the-workflows-of-a-run)).
+7. Write the folder of the run and check the workflow (see [The workflows of a run](#the-workflows-of-a-run)). When it or a child workflow has a step for Codex, refuse as `config` unless the configuration has [`codex`](codex.md), with the step and the key named, and unless sbx has the sign-in to OpenAI that `codex` names, with the command that stores it. The folder is removed again (`test/engine-codex.test.ts`, "not switched on" and "no sign-in stored"; "wozka watch says each reason once…").
 8. Take the ticket's lock, refuse when an update began or a signal came meanwhile, and admit the run. The admission checks the event, the pause, the budget and `parallel`, and records the run, all in one transaction of the [state](state.md).
 9. Open the ticket's sandbox and worktree, call the request's `prepare` when it has one ([below](#what-a-run-for-work-is-given)), and run Archon in the foreground: `workflow run <name> --cwd <worktree> --no-worktree --workflow-source <folder of the run> --config <a file there>`. A triage opens its triage sandbox in their place, and adds `--folder`: its copy has no `.git`, and Archon runs in a folder that is no git repository only as a project of the kind `folder`. [A triage start](#a-triage-start).
 10. Check the worktree after the run, record the outcome while the lock is still held, and remove the folder of the run.
@@ -59,6 +59,8 @@ Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paus
 Steps 1 to 7 refuse with an `EngineRefused`, and nothing is counted. From step 8 on, every start has a record.
 
 Archon gets only the factory's own environment, [a `git` for this run](worktrees.md#the-git-of-a-run), the place of `git-lfs` and `sbx`, and the `author` of `config.yaml` for a host step that commits. Nothing else of yours reaches it. Without an `author`, a run starts, and a step that commits fails with a message that names the key. Tests: "what every run gets".
+
+Only for a workflow with a step for Codex does the ticket's sandbox get Codex, and is Archon given `WOZKA_CODEX=yes`, without which no step of Codex runs. A sandbox made without Codex is made again, and one that has it keeps it (`test/engine-codex.test.ts`, "switched on").
 
 ## What a run for work is given
 
@@ -84,7 +86,7 @@ The same order as any start up to the admission, with these differences:
 - When Archon's run succeeded, the triage sandbox is stopped, and then `answered` reads the answer. What it throws makes the run `failed` with that error. What it returns is written in the transaction that records the end, so a route and the run's end are written together or not at all.
 - A ticket never has a triage and a run for work at once: each takes its own lock and then checks the other's, and a start while either is active is refused with `active`.
 
-Tests: `test/engine.test.ts`, "a triage start".
+Tests: `test/engine-end.test.ts`, "a triage start".
 
 ## Outcomes and reasons
 
@@ -113,7 +115,12 @@ A run belongs to the process that started it: Archon runs in the foreground, as 
 - **The time limit** ends a run the same way, and records it as `interrupted` with `time-limit`.
 - **A limit of the Claude plan** ends a run the same way. The agent step records until when the run waits, and the holder sees that at its next look, within about 2 seconds. A cancel, a stop or the time limit that came first keeps its own outcome. No run of Archon's is left waiting: a waiting run is a row in the [state](state.md), and holds no process, sandbox or place. `test/engine-limit.test.ts`, "a run that met a limit of the plan".
 
-By default Archon itself sleeps within a run until a limit of the plan resets. Each run is given a file, `run-config.yaml` in its folder, that switches this off (`--config`). So when Claude Code says a limit in a way that the agent step does not know, the run fails in place of sleeping ("every run is given the file that switches off Archon's own waiting for a limit", and with the real Archon `e2e/usage-limit.test.ts`).
+Each run is given a file with settings, `run-config.yaml` in its folder (`--config`), which count before those of the repo. They count before those in Archon's data too (read in Archon's source, not tried). It holds two:
+
+- `assistant: claude`: a step that names no `provider` runs Claude Code, also when the repo's approved `.archon/config.yaml` says `assistant: codex` (`e2e/codex.test.ts`, "a step that names no provider").
+- `workflows.autoResumeOnQuotaReset: false`: by default Archon itself sleeps within a run until a limit of the plan resets. So when Claude Code says a limit in a way that the agent step does not know, the run fails in place of sleeping ("every run is given the file that switches off Archon's own waiting for a limit", and with the real Archon `e2e/usage-limit.test.ts`).
+
+A used up plan of OpenAI holds nothing: the run fails. The first line of its `error` then says why in a fixed sentence of the factory, and `wozka watch` shows that line: a used up plan, with the time of the reset when Codex reported one, no credit left, a refused sign-in, or why the step did not start. It holds only the factory's words: the lines after it are Archon's output, which can hold an agent's text (`test/engine-codex.test.ts`, "a failed step of Codex…"; `e2e/codex.test.ts`, "…the run fails and does not wait…"). An agent that prints one of these sentences can make the line name a wrong reason.
 
 Tests: "cancelling a run", "a run ends with the factory", and in `e2e/engine.test.ts` "one run, end to end".
 
@@ -151,6 +158,7 @@ Before every run, the engine checks the workflow and every child workflow it sta
 - **No child workflow after a failed step.** A child workflow runs only with the default `trigger_rule: all_success`, and only when no step before it has another rule: such a step passes a failure on as a success.
 - **No output of a step in a host step's script.** Archon puts the text of `$<step>.output` into the script, and in quotes or a heredoc an agent's text could run as a command on your Mac. Let the agent write a file in `.wozka/out/` and read that.
 - **No MCP file from the run's folder.** An agent step that names an `mcp` file is refused.
+- **Two agents.** `provider` is `claude` or `codex`. A step for Codex has none of the keys that Archon does not apply to Codex, and is not in a triage. Beside one, no step has a `model` that Archon looks up in its settings, and those settings have no such default model (`assistants`; `test/engine-codex.test.ts`, "a default model that Archon looks up…"): [workflows.md](workflows.md#your-own-workflow-or-command), "Which agent a step runs".
 - **Only what is on the list.** Steps: `prompt`, `command`, `bash`, `workflow` and `cancel`. The keys of a workflow and of a step are listed in `src/engine/workflows.ts`. A child workflow with `isolation` or `fan_out`, and Archon's own waits, loops, includes, hooks and settings of a worktree or sandbox are refused.
 - **Fail closed.** A key that a later Archon added, a missing workflow or command, a file that cannot be read, and steps that depend on each other in a circle are refused, with what is wrong named.
 - **Every workflow file names itself.** Archon finds a workflow by the `name` in its file, not by the file's name, and takes the first it finds. So every file in the folder of a run, also one the run does not use, has to name the workflow after its file, or no run starts.

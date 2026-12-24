@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Archon, type ArchonPlace, type RunningArchon } from '../archon.ts';
 import { readRunSettings, type RunSettings } from '../config/machine.ts';
@@ -7,9 +7,11 @@ import type { Author } from '../git.ts';
 import { GitHub } from '../github/api.ts';
 import { keychainTokens } from '../github/token.ts';
 import { approvedOnBase, NotApproved } from '../guard/guard.ts';
+import { codexProgram, writeAgents } from '../layout.ts';
 import { reposOf, type RunRepo, writeRunGit } from '../run-git.ts';
 import { checkAppOf, type HostStepOptions, noticePause } from '../host-steps/host-steps.ts';
 import { removeProjects } from './projects.ts';
+import { codexReasonIn } from '../sandbox/codex-talk.ts';
 import { SandboxLocks } from '../sandbox/locks.ts';
 import { duringRun, duringTriage, TicketBusy, triageCopyOf, type Triage, type TriageWish } from '../sandbox/ticket-sandbox.ts';
 import { admitRun } from '../state/admission.ts';
@@ -25,7 +27,7 @@ import { writeRepos } from '../work/input.ts';
 import { instructionsFor } from '../wozka-md/files.ts';
 import { checkRepos, SubmodulesRefused } from '../work/submodules.ts';
 import { type CancelResult, type Engine, EngineRefused, type StartRequest, type StartResult, TRIAGE_WORKFLOW, type TriagePlace } from './engine.ts';
-import { checkWorkflow, type RepoFile, WorkflowRefused, writeSource } from './workflows.ts';
+import { checkWorkflow, lookedUpDefault, type RepoFile, WorkflowRefused, writeSource } from './workflows.ts';
 
 // The engine on Archon: docs/engine.md. The only file that starts, cancels and reads Archon's runs of tickets. A run
 // is held in the foreground by the process that started it, with the ticket's `active` lock, from its admission until
@@ -42,9 +44,10 @@ const UNUSED_SOURCE_MS = 60 * 60_000;
 
 /**
  * What each run changes in Archon's own settings. By default Archon sleeps within a run until a limit of the Claude plan
- * resets. An agent step ends the run before that; where it does not know what Claude Code said, the run then fails.
+ * resets. An agent step ends the run before that; where it does not know what Claude Code said, the run then fails. A step
+ * without a `provider` runs Claude Code, as `checkWorkflow` takes it: with two agents packed, Archon has no default.
  */
-export const RUN_CONFIG = 'workflows:\n  autoResumeOnQuotaReset: false\n';
+export const RUN_CONFIG = 'assistant: claude\nworkflows:\n  autoResumeOnQuotaReset: false\n';
 
 /** The statuses of a run that the pinned Archon has. Any other makes the run failed: docs/engine.md. */
 export const ARCHON_STATUSES = ['pending', 'running', 'completed', 'failed', 'cancelled', 'paused'] as const;
@@ -136,7 +139,20 @@ export class ArchonEngine implements Engine {
       if (submodules.length > 0 && (request.triage !== undefined || findWorktree(store, ticket) === undefined)) await this.assertPlaces(repo, found.commit, submodules);
     }
     // Of several repos, none's workflows: what one repo's `.archon/` holds is approved for that repo only.
-    const source = this.writeSource(workflow, files.length === 1 ? files[0] : []);
+    const { source, codexStep } = this.writeSource(workflow, files.length === 1 ? files[0] : []);
+    const runsCodex = codexStep !== undefined;
+    if (runsCodex) {
+      try {
+        if (settings.codex === undefined) throw new Error(`${codexStep} is for Codex, and your machine configuration has no key \`codex\`. Nothing was started. To let Codex work, with what your ChatGPT plan or your API key pays: wozka config set codex chatgpt, or api-key`);
+        this.assertModels(codexStep, files.flat());
+        // An update is carried out by the release before it, which can be one that did not know Codex.
+        if (!existsSync(codexProgram(layout))) writeAgents(layout);
+        await this.options.driver.assertReady(settings.codex);
+      } catch (error) {
+        rmSync(source, { recursive: true, force: true });
+        throw new EngineRefused('config', (error as Error).message);
+      }
+    }
 
     let run: number | undefined;
     let ended: Ended | undefined;
@@ -168,13 +184,13 @@ export class ArchonEngine implements Engine {
     try {
       if (request.triage === undefined) {
         const { prepare } = request;
-        await duringRun(this.options, ticket, { ...request.wish, ...(submodules.length > 0 && { submodules }) }, async worktree => {
+        await duringRun(this.options, ticket, { ...request.wish, codex: runsCodex, ...(submodules.length > 0 && { submodules }) }, async worktree => {
           // The sandbox is stopped here: `openTicket` leaves it so.
           await prepare?.(worktree);
           await writeRepos(this.options, ticket, worktree.folder);
           // Each agent step writes them again. Here they are read to say what was left out, once per run.
           this.sayLeftOut(ticket, (await instructionsFor(this.options, ticket)).notes);
-          ended = await this.runIn(run!, worktree.folder, workflow, settings.author, reposOf(this.options, ticket));
+          ended = await this.runIn(run!, worktree.folder, workflow, settings.author, reposOf(this.options, ticket), runsCodex);
         }, hooks);
       } else {
         const { prepare, answered } = request.triage;
@@ -269,7 +285,7 @@ export class ArchonEngine implements Engine {
   }
 
   /** Without `repos`, the folder is no git repository, but a triage's copy, which Archon then runs in as a folder project. */
-  private async runIn(run: number, folder: string, workflow: string, author: Author | undefined, repos?: readonly RunRepo[]): Promise<Ended> {
+  private async runIn(run: number, folder: string, workflow: string, author: Author | undefined, repos?: readonly RunRepo[], runsCodex = false): Promise<Ended> {
     // Asked while the ticket was opened, which can take minutes for a new sandbox.
     if (this.stopping !== undefined) return { outcome: 'cancelled', reason: 'stopped' };
     if (runOf(this.options.store, run)?.cancelAsked) return { outcome: 'cancelled' };
@@ -279,12 +295,16 @@ export class ArchonEngine implements Engine {
     const runGit = await writeRunGit(join(source, 'run-git'), [...(repos ?? [{ folder }]), { folder: launch, data: join(launch, '.git'), worktree: launch }, { folder: source }]);
     const config = join(source, 'run-config.yaml');
     writeFileSync(config, RUN_CONFIG, { mode: 0o600 });
-    const archon = this.archon(author, runGit);
+    const archon = this.archon(author, runGit, runsCodex);
     const held = await this.hold(run, archon, archon.start(['workflow', 'run', workflow, '--cwd', folder, '--no-worktree', '--workflow-source', source, '--config', config, ...(repos === undefined ? ['--folder'] : [])]), folder);
     // Under Archon's hold of an update, the run waits as pending until the hold is lifted: the update refuses while a
     // run is pending, and lifts its hold.
     const ended = outcomeOf(held);
-    if (ended.outcome !== 'succeeded' && ended.outcome !== 'cancelled' && ended.reason !== 'usage-limit') return { ...ended, error: new Error(`The run of ${visibleName(workflow)} ${ended.outcome === 'interrupted' ? 'took longer than its time limit' : 'failed'}.\n${held.output.trim()}`) };
+    if (ended.outcome !== 'succeeded' && ended.outcome !== 'cancelled' && ended.reason !== 'usage-limit') {
+      // Nothing else of Archon's output goes into the first line: callers show it as the factory's, and the rest can be an agent's.
+      const why = ended.outcome === 'failed' ? codexReasonIn(held.output, runsCodex) : undefined;
+      return { ...ended, error: new Error(`The run of ${visibleName(workflow)} ${ended.outcome === 'interrupted' ? 'took longer than its time limit' : 'failed'}.${why === undefined ? '' : ` ${why}`}\n${held.output.trim()}`) };
+    }
     return ended;
   }
 
@@ -408,15 +428,28 @@ export class ArchonEngine implements Engine {
     for (const note of notes) this.options.warn?.(`Ticket ${ticket.key} of ${ticket.tracker}: ${note}`);
   }
 
+  /** That no default model in the settings that Archon reads can give a step to the other agent. */
+  private assertModels(codexStep: string, repo: readonly RepoFile[]): void {
+    const own = join(this.options.archon.home, 'config.yaml');
+    const places = [
+      ...(existsSync(own) ? [{ of: `Archon's settings in ${own}`, text: readFileSync(own, 'utf8') }] : []),
+      ...repo.filter(({ name }) => name.toLowerCase() === '.archon/config.yaml').map(({ name, bytes }) => ({ of: `the repo's ${visibleName(name)}`, text: bytes.toString() })),
+    ];
+    for (const { of, text } of places) {
+      const agent = lookedUpDefault(text);
+      if (agent !== undefined) throw new Error(`${codexStep} is for Codex, and ${of} has a default model for ${visibleName(agent)} (\`assistants\`) that Archon looks up, so it can stand for the other agent. Name the model itself. Nothing was started.`);
+    }
+  }
+
   /** Writes the source for a run into a new folder, and checks the workflow in it. */
-  private writeSource(workflow: string, repo: readonly RepoFile[] = []): string {
+  private writeSource(workflow: string, repo: readonly RepoFile[] = []): { source: string; codexStep?: string } {
     const { layout, warn } = this.options;
     mkdirSync(layout.runs, { recursive: true, mode: 0o700 });
     const folder = mkdtempSync(join(layout.runs, 'new-'));
     try {
       for (const line of writeSource(layout, folder, undefined, repo)) warn?.(line);
-      checkWorkflow(folder, workflow);
-      return folder;
+      const { codexStep } = checkWorkflow(folder, workflow);
+      return { source: folder, ...(codexStep !== undefined && { codexStep: codexStep[0]!.toUpperCase() + codexStep.slice(1) }) };
     } catch (error) {
       rmSync(folder, { recursive: true, force: true });
       if (error instanceof WorkflowRefused) throw new EngineRefused('workflow', error.message);
@@ -442,9 +475,9 @@ export class ArchonEngine implements Engine {
     if (signal !== undefined && this.options.raiseAgain !== false) process.kill(process.pid, signal);
   }
 
-  private archon(author: Author | undefined, runGit?: string): Archon {
+  private archon(author: Author | undefined, runGit?: string, runsCodex?: boolean): Archon {
     const { archon, gitLfs, sbx, signal } = this.options;
-    return new Archon({ ...archon, author, gitLfs, sbx, runGit }, signal);
+    return new Archon({ ...archon, author, gitLfs, sbx, runGit, runsCodex }, signal);
   }
 
   private folderOf(run: number): string {

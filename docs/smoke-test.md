@@ -4,6 +4,8 @@ Before a new version of the factory becomes active, it tests itself. The install
 
 The test uses scratch folders only. It calls no model, and can pass on a machine where nobody is signed in.
 
+Two checks are about the providers that come with Archon, its parts that speak to an agent. `Claude provider` and `Codex provider` let Archon simulate a step of that agent, and fail when Archon refuses the provider, such as one of another version. The simulation starts neither agent. Both run on every machine, also on one that does not use Codex. No check installs or starts Codex in a sandbox.
+
 One check creates a state store and reads back what it recorded. When the factory already has a store, the check does this on a copy of it: [state.md](state.md).
 
 Two checks are about programs of this machine, which no release brings along. They plant in a worktree what an agent could plant there, and then use it as the factory does. They need no sandbox and no internet.

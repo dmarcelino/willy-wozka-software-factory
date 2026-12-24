@@ -48,6 +48,7 @@ bun --no-env-file test --preload ./test/cleanup.ts ./sandbox/ticket.test.ts
 | `ticket.test.ts` | What a program in the sandbox of a ticket can and cannot do |
 | `tools.test.ts` | Each package manager, with only its registries open. Takes a few minutes |
 | `agent-step.test.ts` | Claude Code in a sandbox, started as Archon does it, and how much of the plan is used |
+| `codex.test.ts` | The real Codex, and which sites a program beside it can reach. Installs Codex, a download of about 160 MB. It uses a made-up OpenAI key, stored in sbx for its own sandbox only. A few requests go to OpenAI, which refuses them. A script in the sandbox takes the place of the model |
 | `shell.test.ts` | `wozka shell` with an application |
 | `jira.test.ts` | A triage with copies of two repos, and that the token of Jira is not in its sandbox |
 | `instructions.test.ts` | Files the factory writes while a sandbox is stopped: the instructions from `WOZKA.md`, and the instruction files of a pull request |
@@ -64,6 +65,14 @@ WOZKA_TEST_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./sandbox/
 ```
 
 Two short conversations with the smallest model, of at most four turns each. They show that an agent can run a command without the mode that skips permission checks, gets no connectors of your account, and continues a conversation.
+
+One more is a review of a file of two lines by a real model of OpenAI, the one Codex takes by default. It is paid by the sign-in that you stored in sbx ([configuration.md](configuration.md#codex)): it uses your ChatGPT plan, or costs money with an API key. So it has a variable of its own. `WOZKA_TEST_MODEL` does not start it, and this one does not start the tests with Claude's model. **Nobody has run it yet:**
+
+```bash
+WOZKA_TEST_CODEX_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./sandbox/codex.test.ts
+```
+
+`WOZKA_TEST_CODEX_SIGN_IN` says which sign-in you stored: `chatgpt`, the default, or `api-key`. When sbx has no OpenAI credential, the test fails and says so.
 
 ## The tests with Claude Code and Codex
 
@@ -194,7 +203,7 @@ security add-generic-password -s wozka-jira-test-second -a acme.atlassian.net -w
 
 ## Stand-ins
 
-The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `test/stand-in-sbx.ts`, which also takes the place of `curl` and `ssh-add` inside its sandboxes, and `test/stand-in-claude.py`. `test/stand-ins.ts` sets them up. A stand-in imitates only the calls the factory makes, and fails with the name of any other. There is none for git: the tests use the real one, with repos on this machine in the place of GitHub (`test/git-repos.ts`) and a small LFS server (`test/lfs-server.ts`).
+The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `test/stand-in-sbx.ts`, which also takes the place of `curl` and `ssh-add` inside its sandboxes, `test/stand-in-claude.py` and `test/stand-in-codex.py`. `test/stand-ins.ts` sets them up. A stand-in imitates only the calls the factory makes, and fails with the name of any other. There is none for git: the tests use the real one, with repos on this machine in the place of GitHub (`test/git-repos.ts`) and a small LFS server (`test/lfs-server.ts`).
 
 `test/stand-in-github.ts` is a server in the place of GitHub, for git, Git LFS and the API. It asks for a token as GitHub does. It shows no page, so it cannot tell whether GitHub loads an image, notifies somebody or closes an issue. When the factory starts to use another call, add it to `test/github-contract.ts` first, and run the tests with GitHub.
 
@@ -209,6 +218,11 @@ For a ticket in Jira, take `test/ticket-at-jira.ts` (one ticket with its worktre
 For a [superproject](superprojects.md), take `test/superproject-at.ts` (three repos and a ticket's worktrees), `test/superproject-at-github.ts` (with a stand-in for GitHub per repo, the steps and the engine), `test/superproject-readers.ts` (the pollers) or `test/superproject-close-at.ts` (all of it, with the dispatcher and pull requests in review). `e2e/superproject.test.ts` takes a ticket from its trigger to the last of three merges with the real Archon, and `e2e/superproject-archon.test.ts` tries what the factory relies on in Archon when a worktree has others in it.
 
 For the [usage budget](usage.md), take `test/plan-at.ts`: a ticket with a run, whose agent steps are started from source, and a Claude plan of made-up figures. The stand-in for Claude Code answers `get_usage` with the `usage.json` in the home of its sandbox, and a prompt with `SAY{...}SAY` or `ERROR{rate_limit}ERROR` makes it say what Claude Code says at a limit. That follows the types of Claude Code: nobody has seen it at a real limit. `sandbox/agent-step.test.ts` asks the real one for the figures of the account that sbx is signed in with, without a model, and prints none of them. Never write such a figure, a plan or a reset time of a real account into a test, a document or a message.
+
+For Codex there are two, for different things:
+
+- `test/stand-in-codex.py` takes the place of Codex itself, in the unit tests and in `e2e/codex.test.ts`. Its messages have the order and the fields of the pinned Codex, as they were seen in a sandbox. What it has to do is in the prompt: `SH{...}SH` runs a script, `SAY{...}SAY` sends a message as it is, such as a request for a tool on the host, `TOKENS{...}TOKENS`, `LIMITS{...}LIMITS` and `ERROR{...}ERROR` give figures and refusals. Its first lines list them all. What Codex says at a real limit of OpenAI, nobody has seen.
+- `sandbox/stand-in-model.py` takes the place of OpenAI's model, for the real Codex in a real sandbox. It writes down each request, so that a test can look at what Codex sends. `RUN{...}RUN` in a prompt makes it ask once for that command, and it answers anything else with a fixed text. It has no WebSockets, which the real API has.
 
 For [`WOZKA.md`](wozka-md.md), `test/wozka-md.test.ts` reads repos and needs no sandbox, `test/instructions-file.test.ts` looks at what an agent step finds, and `e2e/wozka-md.test.ts` has the real Archon and a script in the place of the model. They show what an agent is given. No test shows that a model follows it.
 

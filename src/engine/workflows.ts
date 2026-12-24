@@ -1,8 +1,10 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { type Agent, AGENTS } from '../agents.ts';
 import type { Layout } from '../layout.ts';
 import { visibleName } from '../visible.ts';
 import { BUILT_IN } from './built-in.ts';
+import { TRIAGE_WORKFLOW } from './engine.ts';
 
 // Which workflows a run may use: docs/engine.md. The engine writes them into one folder per run, and checks the one it
 // starts and every child workflow against the list below before a run.
@@ -61,6 +63,11 @@ export const ALLOWED_KINDS: Readonly<Record<Kind, readonly string[]>> = {
 };
 
 const AGENT: readonly Kind[] = ['prompt', 'command'];
+/**
+ * What Archon does not apply to a step for Codex: it warns and goes on, or, for `maxBudgetUsd`, ends the run that was already
+ * counted. Of these the format has only `fallbackModel` for a whole workflow too, which no workflow of the factory may use there.
+ */
+const IGNORED_BY_CODEX = ['allowed_tools', 'denied_tools', 'fallbackModel', 'maxBudgetUsd'] as const;
 /** What must not run beside an agent step: it would read what the agent writes before the check. */
 const BESIDE: readonly Kind[] = ['bash', 'workflow'];
 
@@ -123,9 +130,36 @@ export function writeSource(layout: Pick<Layout, 'workflows' | 'commands'>, fold
   return left;
 }
 
+/** The agents that a run of a workflow starts, its child workflows included. */
+export interface WorkflowAgents {
+  agents: ReadonlySet<Agent>;
+  /** The first step for Codex, for a message: `the step review of the workflow story-build`. */
+  codexStep?: string;
+  /** The first agent step whose `model` Archon looks up in its settings, for a message. */
+  lookedUp?: string;
+}
+
+/**
+ * An alias or a level of Archon's settings, as a `model` or in a list of them, of which Archon takes the first alias it knows. It
+ * can stand for a model of the other agent, and wins over `provider`.
+ */
+const isLookedUp = (model: unknown): boolean => Array.isArray(model) ? model.some(isLookedUp) : typeof model === 'string' && /^\s*(?:@.*|small|medium|large)\s*$/i.test(model);
+
+/**
+ * The agent for which Archon's settings name a default model of that kind, as `assistants.claude.model: '@review'`. It counts for
+ * each step without a `model`, and `checkWorkflow` does not see it.
+ */
+export function lookedUpDefault(settings: string): string | undefined {
+  const { assistants } = (Bun.YAML.parse(settings) ?? {}) as { assistants?: Record<string, { model?: unknown } | null> | null };
+  return Object.entries(assistants ?? {}).find(([, its]) => isLookedUp(its?.model))?.[0];
+}
+
 interface Step {
   id: string;
   kind: Kind;
+  /** Only for an agent step. */
+  agent: Agent | undefined;
+  model: unknown;
   value: unknown;
   after: string[];
   triggerRule: unknown;
@@ -134,10 +168,16 @@ interface Step {
 /**
  * Checks the workflow `name` in the folder of a run, and every child workflow it can start, against the list above
  * and the rules of requirements section 10. Throws a `WorkflowRefused` that names the workflow, the step and the rule.
+ * Returns the agents they name. A `model` that Archon looks up in its settings can choose the other one, so it is
+ * refused beside a step for Codex: docs/workflows.md.
  */
-export function checkWorkflow(source: string, name: string): void {
+export function checkWorkflow(source: string, name: string): WorkflowAgents {
   checkNames(source);
-  checkOne(source, name, []);
+  const found = checkOne(source, name, []);
+  if (found.codexStep !== undefined && found.lookedUp !== undefined) {
+    throw new WorkflowRefused(name, `The workflow ${visibleName(name)} cannot run: it has a step for Codex, and ${found.lookedUp} names a \`model\` that Archon looks up in its settings, where it can stand for the other agent. Name the model itself. Nothing was started.`);
+  }
+  return found;
 }
 
 /** Archon finds a workflow by the `name` in its file, and takes the first: every file in the folder has to name itself. */
@@ -165,11 +205,11 @@ function checkNames(source: string): void {
 /** A reference to the output of a step, which Archon puts into the text of a host step's script. */
 const OUTPUT_REFERENCE = /\$(?:LOOP_PREV\.)?[a-zA-Z_][a-zA-Z0-9_-]*\.output/;
 
-/** Checks one workflow and its child workflows. Returns whether it, or a child workflow of it, has an agent step. */
-function checkOne(source: string, name: string, path: readonly string[]): boolean {
-  const shown = visibleName(name);
+/** Checks one workflow and its child workflows, which `path` started. Returns the agents of their steps. */
+function checkOne(source: string, name: string, path: readonly string[]): WorkflowAgents {
+  const shown = `${visibleName(name)}${path.length > 0 ? ` (started by ${path.map(visibleName).join(' → ')})` : ''}`;
   const refuse = (what: string): never => {
-    throw new WorkflowRefused(name, `The workflow ${shown}${path.length > 0 ? ` (started by ${path.map(visibleName).join(' → ')})` : ''} cannot run: ${what}. Nothing was started.`);
+    throw new WorkflowRefused(name, `The workflow ${shown} cannot run: ${what}. Nothing was started.`);
   };
   if (path.includes(name)) refuse('it starts itself through its child workflows');
   if (!NAME.test(name)) refuse('its name is not a plain name');
@@ -191,6 +231,10 @@ function checkOne(source: string, name: string, path: readonly string[]): boolea
   }
   if (workflow.name !== name) refuse(`its file names it ${typeof workflow.name === 'string' ? visibleName(workflow.name) : 'nothing'}. Name the file after the workflow`);
   if (!Array.isArray(workflow.nodes) || workflow.nodes.length === 0) refuse('it has no list of steps (`nodes`)');
+  // Archon runs a workflow whose own `provider` is no text as if it named none.
+  const agentOf = (from: Record<string, unknown>, at: string): Agent | undefined =>
+    !Object.hasOwn(from, 'provider') ? undefined : AGENTS.find(agent => agent === from.provider) ?? refuse(`${at} has a \`provider\` that a workflow of the factory may not use. Only \`claude\` and \`codex\` are allowed`);
+  const usual = agentOf(workflow, 'it') ?? 'claude';
 
   const steps = new Map<string, Step>();
   for (const [index, node] of (workflow.nodes as unknown[]).entries()) {
@@ -210,16 +254,32 @@ function checkOne(source: string, name: string, path: readonly string[]): boolea
     if (!Array.isArray(after) || !after.every(dependency => typeof dependency === 'string')) refuse(`${at} has a \`depends_on\` that is not a list of ids`);
     const triggerRule = step.trigger_rule;
     if (triggerRule !== undefined && !(TRIGGER_RULES as readonly unknown[]).includes(triggerRule)) refuse(`${at} has a \`trigger_rule\` that Archon does not know`);
-    steps.set(id, { id, kind, value: step[kind], after: after as string[], triggerRule });
+    const named = agentOf(step, at);
+    // Archon ignores the `provider` of any other step, and a child workflow does not get that of its parent.
+    const agent = AGENT.includes(kind) ? named ?? usual : undefined;
+    if (agent === 'codex') {
+      if ((path[0] ?? name) === TRIAGE_WORKFLOW) refuse(`${at} is for Codex, and triage runs on Claude Code only`);
+      const ignored = IGNORED_BY_CODEX.find(key => Object.hasOwn(step, key));
+      if (ignored !== undefined) refuse(`${at} is for Codex and has \`${ignored}\`, which Codex would not follow. Remove it, or let Claude Code run the step`);
+    }
+    steps.set(id, { id, kind, agent, model: step.model ?? workflow.model, value: step[kind], after: after as string[], triggerRule });
   }
 
   const before = ancestors(steps, refuse);
   const ordered = (one: string, other: string) => before.get(one)!.has(other) || before.get(other)!.has(one);
   /** The steps that run an agent: agent steps, and child workflows with one. */
-  const agents = new Set<string>();
+  const agentSteps = new Set<string>();
+  const agents = new Set<Agent>();
+  let codexStep: string | undefined;
+  let lookedUp: string | undefined;
   for (const step of steps.values()) {
     const at = `the step ${visibleName(step.id)}`;
-    if (AGENT.includes(step.kind)) agents.add(step.id);
+    if (step.agent !== undefined) {
+      agentSteps.add(step.id);
+      agents.add(step.agent);
+      if (step.agent === 'codex') codexStep ??= `${at} of the workflow ${shown}`;
+      if (isLookedUp(step.model)) lookedUp ??= `${at} of the workflow ${shown}`;
+    }
     if (step.kind === 'bash' && typeof step.value === 'string' && OUTPUT_REFERENCE.test(step.value)) {
       refuse(`the host step ${visibleName(step.id)} puts the output of a step into its script, where an agent's text could run as a command on your Mac. Let the agent write a file in .wozka/out/ and read that`);
     }
@@ -237,10 +297,14 @@ function checkOne(source: string, name: string, path: readonly string[]): boolea
         refuse(`${at} starts a child workflow after the step ${visibleName(lenient)}, which has \`trigger_rule: ${String(steps.get(lenient)!.triggerRule)}\`, so it could run after a step that failed its check. Only ${DEFAULT_TRIGGER_RULE} is allowed before a child workflow`);
       }
       const child = typeof step.value === 'string' ? step.value : refuse(`${at} names no child workflow`);
-      if (checkOne(source, child, [...path, name])) agents.add(step.id);
+      const inside = checkOne(source, child, [...path, name]);
+      if (inside.agents.size > 0) agentSteps.add(step.id);
+      for (const agent of inside.agents) agents.add(agent);
+      codexStep ??= inside.codexStep;
+      lookedUp ??= inside.lookedUp;
     }
   }
-  for (const agent of agents) {
+  for (const agent of agentSteps) {
     const agentText = steps.get(agent)!.kind === 'workflow' ? `the child workflow ${visibleName(agent)}, which has an agent step,` : `the agent step ${visibleName(agent)}`;
     for (const other of [...steps.values()].filter(step => BESIDE.includes(step.kind) && step.id !== agent)) {
       if (!ordered(agent, other.id)) {
@@ -249,7 +313,7 @@ function checkOne(source: string, name: string, path: readonly string[]): boolea
       }
     }
   }
-  return agents.size > 0;
+  return { agents, ...(codexStep !== undefined && { codexStep }), ...(lookedUp !== undefined && { lookedUp }) };
 }
 
 /** For each step, every step that has ended before it can start. Refuses an unknown id and a cycle. */

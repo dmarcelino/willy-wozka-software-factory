@@ -3,8 +3,10 @@ import { createReadStream, realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import type { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
+import { type Agent, AGENTS } from '../agents.ts';
 import { layoutOf } from '../layout.ts';
 import { runAgentStep } from '../sandbox/agent-step.ts';
+import { runCodexStep } from '../sandbox/codex-step.ts';
 import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { openStore } from '../state/store.ts';
 import { type Command, UsageError } from './command.ts';
@@ -13,25 +15,28 @@ import { self } from './self.ts';
 const NAME = 'agent-step';
 
 /**
- * What Archon starts in the place of Claude Code: docs/sandboxes.md. Archon kills what it started a few seconds
+ * What Archon starts in the place of Claude Code, and with `--agent codex` in the place of Codex: docs/sandboxes.md. Archon kills what it started a few seconds
  * after its last message, also when the sandbox is not stopped yet. So this only starts a second one, the keeper,
  * which Archon does not know. The keeper has the output, and Archon waits for the end of that.
  */
 export const agentStep: Command = {
   name: NAME,
-  summary: "Run Claude Code in the sandbox of the ticket whose folder this is started in",
+  summary: "Run Claude Code or Codex in the sandbox of the ticket whose folder it is for",
   internal: true,
   options: {
     home: { type: 'string', value: 'folder', help: "The factory's folder" },
+    agent: { type: 'string', value: 'name', help: 'The agent to run: claude, the default, or codex' },
     keeper: { type: 'boolean', help: 'Set by this command for the second program it starts' },
   },
   async run(argv, { env }) {
     const end = argv.indexOf('--');
-    if (end < 0) throw new UsageError("The arguments for Claude Code have to follow after '--'", NAME);
-    const { values } = parseArgs({ args: argv.slice(0, end), options: { home: { type: 'string' }, keeper: { type: 'boolean' } } });
+    if (end < 0) throw new UsageError("The arguments for the agent have to follow after '--'", NAME);
+    const { values } = parseArgs({ args: argv.slice(0, end), options: { home: { type: 'string' }, agent: { type: 'string', default: 'claude' }, keeper: { type: 'boolean' } } });
     if (values.home === undefined || !isAbsolute(values.home)) throw new UsageError("--home has to name the factory's folder by its full path", NAME);
+    const agent = AGENTS.find(name => name === values.agent);
+    if (agent === undefined) throw new UsageError(`--agent has to be one of ${AGENTS.join(', ')}`, NAME);
     if (!values.keeper) return await startKeeper(argv);
-    return await keep(realpathSync(values.home), argv.slice(end + 1), env);
+    return await keep(realpathSync(values.home), agent, argv.slice(end + 1), env);
   },
 };
 
@@ -57,7 +62,7 @@ function startKeeper(argv: readonly string[]): Promise<number> {
   });
 }
 
-async function keep(home: string, args: readonly string[], env: Record<string, string | undefined>): Promise<number> {
+async function keep(home: string, agent: Agent, args: readonly string[], env: Record<string, string | undefined>): Promise<number> {
   const stopping = new AbortController();
   const line = createReadStream('', { fd: 3, autoClose: false });
   for (const event of ['data', 'end', 'error']) line.on(event, () => stopping.abort());
@@ -70,7 +75,7 @@ async function keep(home: string, args: readonly string[], env: Record<string, s
     const layout = layoutOf(home);
     const store = openStore(layout);
     const driver = new SbxDriver({ program: env.WOZKA_SBX || undefined });
-    code = await runAgentStep({
+    code = await (agent === 'codex' ? runCodexStep : runAgentStep)({
       layout, store, driver, args, env, error,
       cwd: process.cwd(),
       input: process.stdin,

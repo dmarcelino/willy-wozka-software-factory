@@ -1,5 +1,6 @@
 import type { ExecResult, Flow } from '../exec.ts';
-import type { Site } from './sites.ts';
+import type { CodexSignIn } from '../agents.ts';
+import type { Provider, Site } from './sites.ts';
 
 /** How to make a sandbox. It can reach nothing until it is opened with a list of sites. */
 export interface BoxSpec {
@@ -45,19 +46,23 @@ export class NoImage extends Error {}
  * says nothing about sbx. Every call throws with a message for the developer when it fails.
  */
 export interface SandboxDriver {
-  /** Throws when no sandbox can be used now: the program is missing, a default does not hold, or nobody is signed in to Claude. */
-  assertReady(): Promise<void>;
+  /**
+   * Throws when no sandbox can be used now: the program is missing, a default does not hold, or nobody is signed in to
+   * Claude. With `codex`, also when nothing is stored for OpenAI. Which sign-in is stored cannot be told.
+   */
+  assertReady(codex?: CodexSignIn): Promise<void>;
   /** The names of all sandboxes on this machine, also those of others, and whether each one runs. */
   list(): Promise<{ name: string; running: boolean }[]>;
   /** Makes a sandbox that reaches nothing. Leaves none behind when it fails. Throws a `NoImage` when that is the reason. */
   make(spec: BoxSpec, signal?: AbortSignal): Promise<void>;
   /**
    * Lets it reach the sites on the list and no other, whatever was set before. While that is not
-   * complete, it reaches nothing. It does not have to run.
+   * complete, it reaches nothing. It does not have to run. `provider` is that of the agent that will work in it, by default
+   * Claude: its sites are on the list, and its sign-in is the only one that a program may use.
    */
-  setSites(name: string, sites: readonly Site[], signal?: AbortSignal): Promise<void>;
-  /** Starts it, and throws unless attempts from inside to leave the list are shown to be blocked. */
-  assertClosed(name: string, sites: readonly Site[], signal?: AbortSignal): Promise<void>;
+  setSites(name: string, sites: readonly Site[], signal?: AbortSignal, provider?: Provider): Promise<void>;
+  /** Starts it, and throws unless attempts from inside to leave the list are shown to be blocked, to the other agent's provider too. */
+  assertClosed(name: string, sites: readonly Site[], signal?: AbortSignal, provider?: Provider): Promise<void>;
   /** Runs a program as the user agents have, and collects its output. */
   exec(name: string, command: readonly string[], options?: RunOptions & { timeoutMs?: number; input?: string | Uint8Array | ReadableStream<Uint8Array> }): Promise<ExecResult>;
   /** Runs a program whose input and output flow. Ending it on the host does not end it in the sandbox: only `stop` does. */

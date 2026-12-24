@@ -3,16 +3,17 @@ import { lookup } from 'node:dns/promises';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import pins from '../../pins.json';
+import type { CodexSignIn } from '../agents.ts';
 import { shorten } from '../archon.ts';
 import { removeSandbox, sbxProblem } from '../check-sandbox.ts';
 import { exec, type ExecResult, flow, type Flow, inTerminal } from '../exec.ts';
 import { type Attempt, expectBlocked, networkLog } from '../expect-blocked.ts';
 import { confirmBlock, readMachineDefaults, type Rule, rulesOf, SANDBOX_DEFAULTS } from '../sandbox-defaults.ts';
 import { runSbx, sbxPlace } from '../sbx.ts';
-import { assertNoOtherCredential, CLAUDE, type Stored } from './credentials.ts';
+import { assertNoOtherCredential, type Stored } from './credentials.ts';
 import { type BoxSpec, type FlowHandlers, NoImage, type RunOptions, type SandboxDriver, type SiteSecret } from './driver.ts';
 import { REGISTRY_HOSTS } from './presets.ts';
-import { CLAUDE_SITES, EVERYTHING, needsAddress, ruleKey, rulesFor, type Site, type SiteRule, type SiteRules } from './sites.ts';
+import { CLAUDE_PROVIDER, CLAUDE_SITES, CODEX_PROVIDERS, EVERYTHING, needsAddress, type Provider, ruleKey, rulesFor, type Site, type SiteRule, type SiteRules } from './sites.ts';
 import { INSTALL_HOSTS } from './toolchain.ts';
 import { Told } from '../told.ts';
 
@@ -41,12 +42,18 @@ export class SbxDriver implements SandboxDriver {
     this.program = options.program ?? '/sbx-was-not-found';
   }
 
-  async assertReady(): Promise<void> {
+  async assertReady(codex?: CodexSignIn): Promise<void> {
     const problem = await sbxProblem(this.options.program);
     if (problem !== undefined) throw new Told(`No sandbox can be used. ${problem}`);
     await this.assertDefaults();
-    if (!(await this.stored()).some(({ name, sites }) => name === CLAUDE && sites === undefined)) {
+    const stored = await this.stored();
+    const has = ({ service }: Provider) => stored.some(({ name, sites }) => name === service && sites === undefined);
+    if (!has(CLAUDE_PROVIDER)) {
       throw new Told('Nobody is signed in to Claude in sbx, so no agent can work. Sign in once, in a sandbox of your own: sbx run claude');
+    }
+    if (codex !== undefined && !has(CODEX_PROVIDERS[codex])) {
+      const how = codex === 'chatgpt' ? 'Sign in to your ChatGPT plan once: sbx secret set openai --oauth' : 'Store an API key once: sbx secret set openai';
+      throw new Told(`sbx has no sign-in to OpenAI, so Codex cannot work. Your configuration has codex: ${codex}. ${how}`);
     }
   }
 
@@ -84,8 +91,9 @@ export class SbxDriver implements SandboxDriver {
     }
   }
 
-  async setSites(name: string, sites: readonly Site[], signal?: AbortSignal): Promise<void> {
-    assertNoOtherCredential(sites, await this.stored(name), new Set([...CLAUDE_SITES.map(({ host }) => host), ...(this.options.known ?? [...REGISTRY_HOSTS, ...INSTALL_HOSTS])]));
+  async setSites(name: string, sites: readonly Site[], signal?: AbortSignal, provider = CLAUDE_PROVIDER): Promise<void> {
+    const known = new Set([...[...CLAUDE_SITES, ...provider.sites].map(({ host }) => host), ...(this.options.known ?? [...REGISTRY_HOSTS, ...INSTALL_HOSTS])]);
+    assertNoOtherCredential(sites, await this.stored(name), known, provider);
     const { own, others } = await this.rules(name);
     const { rules: wanted, expected } = await this.wanted(sites, others);
     const keys = new Set(wanted.map(ruleKey));
@@ -119,7 +127,7 @@ export class SbxDriver implements SandboxDriver {
     }
   }
 
-  async assertClosed(name: string, sites: readonly Site[], signal?: AbortSignal): Promise<void> {
+  async assertClosed(name: string, sites: readonly Site[], signal?: AbortSignal, provider = CLAUDE_PROVIDER): Promise<void> {
     await this.assertDefaults();
     const listed = new Set(sites.map(({ host }) => host));
     const other = ['example.com', 'example.org', 'example.net'].find(host => !listed.has(host));
@@ -129,8 +137,12 @@ export class SbxDriver implements SandboxDriver {
       { url: `https://${other}/`, logged: `${other}:443` },
       { url: 'https://mcp-proxy.anthropic.com/', logged: 'mcp-proxy.anthropic.com:443' },
       { url: `http://host.docker.internal:${server.port}/`, logged: `localhost:${server.port}` },
-      // With a key of somebody else, a program could reach Claude's server there.
-      ...sites.filter(site => site.host.endsWith('.anthropic.com')).map(({ host }) => ({ url: `https://${host}/`, logged: `${host}:443`, pastProxyOnly: true })),
+      // With a key of somebody else, a program could reach the provider's server there.
+      ...provider.sites.filter(({ path }) => path === undefined).map(({ host }) => ({ url: `https://${host}/`, logged: `${host}:443`, pastProxyOnly: true })),
+      // Another part of a site that is open for one path, through the proxy too: it is the developer's own account.
+      ...provider.sites.filter(({ path }) => path !== undefined).map(({ host }) => ({ url: `https://${host}/backend-api/me`, logged: `${host}:443` })),
+      // The provider of the other agent, unless the repo's own list has it.
+      ...[CLAUDE_PROVIDER, ...Object.values(CODEX_PROVIDERS)].flatMap(({ sites }) => sites).filter(({ host }) => !listed.has(host)).map(({ host }) => ({ url: `https://${host}/`, logged: `${host}:443` })),
     ];
     const box = {
       exec: (command: readonly string[], timeoutMs: number, signal?: AbortSignal) => this.exec(name, command, { timeoutMs, signal }),
@@ -265,8 +277,8 @@ export class SbxDriver implements SandboxDriver {
 
   /** Adds rules that differ only in what they are about. */
   private async add(name: string, rules: readonly SiteRule[]): Promise<void> {
-    const [{ allows, methods }] = rules as [SiteRule];
-    const method = methods === undefined ? [] : ['--method', methods.join(',')];
+    const [{ allows, methods, path }] = rules as [SiteRule];
+    const method = methods === undefined ? [] : ['--method', methods.join(','), ...(path === undefined ? [] : ['--path', path])];
     await this.call(['policy', allows ? 'allow' : 'deny', 'network', rules.map(({ resource }) => resource).join(','), '--sandbox', name, ...method]);
     this.options.onRuleChange?.();
   }
@@ -331,8 +343,8 @@ export class SbxDriver implements SandboxDriver {
 
 /** The key of a rule that sbx lists. A rule that differs from any the factory makes gets one that no rule of the factory has. */
 function keyOf(rule: Rule): string {
-  const { allows, resources, methods, active, whole } = rule;
-  const key = resources.map(resource => ruleKey({ allows, resource, ...(methods !== undefined && { methods }) })).join(' + ');
+  const { allows, resources, methods, active, whole, path } = rule;
+  const key = resources.map(resource => ruleKey({ allows, resource, ...(methods !== undefined && { methods }), ...(path !== undefined && { path }) })).join(' + ');
   const connections = allows ? ['net:connect:tcp'] : ['net:connect:tcp', 'net:connect:udp'];
   const usual = methods !== undefined ? whole : rule.actions.length === connections.length && connections.every(action => rule.actions.includes(action));
   return active && usual ? key : `${key} (${rule.id})`;
@@ -342,7 +354,7 @@ function keyOf(rule: Rule): string {
 function grouped(rules: readonly SiteRule[]): SiteRule[][] {
   const groups = new Map<string, SiteRule[]>();
   for (const rule of [...rules].sort((a, b) => Number(a.allows) - Number(b.allows))) {
-    const key = `${rule.allows} ${rule.methods?.join(',') ?? ''}`;
+    const key = `${rule.allows} ${rule.methods?.join(',') ?? ''} ${rule.path ?? ''}`;
     groups.set(key, [...(groups.get(key) ?? []), rule]);
   }
   return [...groups.values()];

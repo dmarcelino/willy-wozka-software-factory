@@ -1,13 +1,14 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { Agent } from './agents.ts';
 import { Archon, shorten } from './archon.ts';
 import { restoreBackup } from './backup.ts';
 import { CheckSandbox, checkSandboxName, sbxProblem, UnblockedSandbox } from './check-sandbox.ts';
 import { exec, SYSTEM_PATH } from './exec.ts';
 import { expectBlocked } from './expect-blocked.ts';
 import { Git, initRepo } from './git.ts';
-import { archonProgram, claudeProgram, replaceLink, writeClaude } from './layout.ts';
+import { archonProgram, claudeProgram, replaceLink, writeAgents } from './layout.ts';
 import type { Manifest } from './manifest.ts';
 import { agentStep, NotRun, TicketPlace, ticketSandbox } from './sandbox/smoke-checks.ts';
 import { approve, isApproved } from './state/approvals.ts';
@@ -59,6 +60,14 @@ export interface SmokeReport {
   checks: { name: string; ok: boolean; durationMs: number; output?: string; skipped?: string }[];
 }
 
+const simulatedStep = (agent: Agent) => `name: wozka-${agent}-step
+description: One agent step, only ever simulated.
+nodes:
+  - id: step
+    provider: ${agent}
+    prompt: Say hello.
+`;
+
 const WORKFLOWS = {
   'wozka-host-step': `name: wozka-host-step
 description: One step on the host.
@@ -66,14 +75,22 @@ nodes:
   - id: step
     bash: echo done > wozka-host-step.txt
 `,
-  'wozka-agent-step': `name: wozka-agent-step
-description: One agent step, only ever simulated.
-nodes:
-  - id: step
-    provider: claude
-    prompt: Say hello.
-`,
+  'wozka-claude-step': simulatedStep('claude'),
+  'wozka-codex-step': simulatedStep('codex'),
 };
+
+/** Passes when Archon accepts the provider that came with it. The step is simulated: it starts no agent and needs no sandbox. */
+const provider = (name: string, agent: Agent): SmokeCheck => ({
+  name,
+  timeoutMs: 120_000,
+  async run({ scratch, archon }) {
+    const repo = await scratchRepo(scratch);
+    const answer = await (await archon('home')).json([
+      'workflow', 'run', `wozka-${agent}-step`, '--cwd', repo, '--dry-run', '--default-stubs',
+    ]);
+    if (answer.outcome !== 'completed') throw new Error(`The simulated run ended as ${String(answer.outcome)}`);
+  },
+});
 
 export const SMOKE_CHECKS: readonly SmokeCheck[] = [
   {
@@ -108,17 +125,8 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
       }
     },
   },
-  {
-    name: 'Claude provider',
-    timeoutMs: 120_000,
-    async run({ scratch, archon }) {
-      const repo = await scratchRepo(scratch);
-      const answer = await (await archon('home')).json([
-        'workflow', 'run', 'wozka-agent-step', '--cwd', repo, '--dry-run', '--default-stubs',
-      ]);
-      if (answer.outcome !== 'completed') throw new Error(`The simulated run ended as ${String(answer.outcome)}`);
-    },
-  },
+  provider('Claude provider', 'claude'),
+  provider('Codex provider', 'codex'),
   {
     name: 'host step',
     timeoutMs: 120_000,
@@ -424,7 +432,7 @@ async function scratchArchon(
   for (const dir of [home, launch, tmp, bin]) mkdirSync(dir, { recursive: true });
   // As in a factory folder, with the release under test as the active one.
   replaceLink(join(scratch, 'current'), release);
-  writeClaude({ bin, tmp });
+  writeAgents({ bin, tmp });
   replaceLink(join(home, 'plugins'), join(release, 'archon', 'plugins'));
   if (!existsSync(join(launch, '.git'))) await initRepo(launch);
   return new Archon({ program: archonProgram(release), home, launch, tmp, claude: claudeProgram({ bin }) }, signal);

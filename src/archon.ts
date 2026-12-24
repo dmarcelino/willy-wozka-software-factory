@@ -3,6 +3,7 @@ import { userInfo } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { exec, type ExecResult, flow, SYSTEM_PATH } from './exec.ts';
 import { type Author, gitEnvironment } from './git.ts';
+import { codexProgram } from './layout.ts';
 
 export interface ArchonPlace {
   /** The full path of the Archon program. */
@@ -14,10 +15,14 @@ export interface ArchonPlace {
   tmp: string;
   /** What Archon starts as Claude Code. It runs that in a sandbox. */
   claude: string;
-  /** The developer's sbx, for that program. */
+  /** What Archon starts as Codex, in a sandbox too. By default the one beside `claude`. */
+  codex?: string | undefined;
+  /** The developer's sbx, for those programs. */
   sbx?: string | undefined;
   /** The developer's git-lfs, for the steps that commit and push. Archon has another PATH. */
   gitLfs?: string | undefined;
+  /** Whether the workflow of the run has a step for Codex. Only then does the program in its place run one. */
+  runsCodex?: boolean | undefined;
   /** The folder with the factory's program, for workflows. By default the one of `claude`. */
   bin?: string | undefined;
   /** The folder with the git of a run, which Archon then finds before the system's: src/run-git.ts. */
@@ -76,9 +81,12 @@ export class Archon {
       // Its server would otherwise listen on every network of the machine, without a sign-in.
       HOST: '127.0.0.1',
       CLAUDE_BIN_PATH: this.place.claude,
+      // Always set, also when no step uses Codex. Without it, Archon looks for one that the developer installed.
+      CODEX_BIN_PATH: this.place.codex ?? codexProgram({ bin: dirname(this.place.claude) }),
       ARCHON_CLAUDE_FIRST_EVENT_TIMEOUT_MS: String(FIRST_EVENT_MS),
       // Archon itself does not know these. Always set, so that no settings file can be the one that does.
       WOZKA_SBX: this.place.sbx ?? '',
+      WOZKA_CODEX: this.place.runsCodex === true ? 'yes' : '',
       WOZKA_GIT_LFS: this.place.gitLfs ?? '',
       WOZKA_BIN: this.place.bin ?? dirname(this.place.claude),
       WOZKA_AUTHOR_NAME: this.place.author?.name ?? '',

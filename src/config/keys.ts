@@ -43,6 +43,8 @@ export const SETTINGS: readonly Setting[] = [
   top('budget.five_hour', 'number', 'use'),
   top('budget.weekly', 'number', 'use'),
   top('budget.runs', 'number', 'use'),
+  // It lets the code of the repos go to OpenAI, and uses the developer's plan or money there.
+  top('codex', 'text', 'use'),
   // Both are needed at once.
   top('author', 'yaml', 'use'),
   top('author.name', 'text', 'use'),

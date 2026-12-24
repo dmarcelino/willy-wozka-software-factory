@@ -46,11 +46,30 @@ bun run build:release --archon-package /tmp/wozka-build/archon-package.tar.gz --
 WOZKA_E2E_WORK=/tmp/wozka-build WOZKA_E2E_PACKAGE=/tmp/wozka-build/archon-package.tar.gz bun run test:e2e
 ```
 
+The package holds Archon and its providers for Claude and for Codex, all built from the pinned commit. The build fails when the packed Archon does not accept one of them. Nothing of Claude Code or Codex itself is in it.
+
 ## Move the pin to Archon 0.20
 
 `pins.json` names the Archon commit and the sbx versions the factory was tested with. At the moment Archon is built from a commit that is not part of any Archon release. When Archon 0.20 is out, do this in a change of its own:
 
 1. Set `commit` to the full commit of the `v0.20.0` tag and `version` to `0.20.0`.
-2. Replace the build in `scripts/build-archon.ts` by a download of the official programs, checked against their published hashes, and let `archon provider add claude` fill `archon/plugins`. Then delete `scripts/archon-receipt.ts`.
+2. Replace the build in `scripts/build-archon.ts` by a download of the official programs, checked against their published hashes, and let `archon provider add claude codex` fill `archon/plugins`. Then delete `scripts/archon-receipt.ts`.
 3. Keep the layout of the package, so that installed factories can update to it.
 4. Run the end-to-end tests, and look at what the new Archon reads from a repo: [testing.md](testing.md#look-at-what-a-new-archon-reads-from-a-repo). Check that an installed factory with `0.20.0-wozka.3ff489a92` updates and keeps its runs.
+
+## Move to another version of Codex
+
+`codex` in `pins.json` names the version of Codex that the factory installs in sandboxes, and the SHA-512 of its two packages for Linux. It is the version that the pinned Archon was built against (`@openai/codex` in Archon's `packages/providers/package.json`), so look there first when the pin of Archon moves. The messages between the two are not declared stable. Do this in a change of its own, with `0.176.0` as the example:
+
+1. Ask the npm registry for the checksums. Each processor has a package of its own:
+
+   ```bash
+   npm view @openai/codex@0.176.0-linux-arm64 dist.integrity
+   npm view @openai/codex@0.176.0-linux-x64 dist.integrity
+   ```
+
+2. Set `version` to `0.176.0`, and `sha512.arm64` and `sha512.x64` to what follows `sha512-` in the two answers. When Archon has the same version, its `bun.lock` holds the same values.
+3. Run `bun test test/codex-talk.test.ts`. It compares the factory's lists of messages with the source of the pinned Archon, and only when the checkout of `build:archon` is in `.scratch/archon-build/work`. Without that, the comparison is reported as skipped. It says nothing about the new Codex.
+4. Run `sandbox/codex.test.ts` on a Mac where sbx is ready ([testing.md](testing.md#the-sandbox-suite)). It installs the new version with its checksum, has it work through the factory's lists, and looks at what it sends and where. A message that the new version sends and the factory does not know is left out without a word, so read the changes of Codex's app-server too.
+
+A ticket whose sandbox has Codex gets a new sandbox at its next run, around the same worktree. The others keep theirs (`test/ticket-codex.test.ts`, "another version in the release…").

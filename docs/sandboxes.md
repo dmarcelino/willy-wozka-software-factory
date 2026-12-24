@@ -17,7 +17,7 @@ Of the commands, `wozka shell` and `wozka approve` use them. Runs use them throu
 | `withWork` | Lets a step on your Mac use the worktree while nothing runs in the sandbox. For the steps in [github.md](github.md) |
 | `sweep` | Removes what belongs to no open ticket, and stops what nobody uses. For the start of the factory, and from time to time |
 
-Between two steps the sandbox is stopped. A step starts it, tests it, runs, and stops it again. What was installed and the conversations of Claude Code stay. The sandbox is made again when the repo asks for other tools, when a secret for a site is dropped, and when an agent changed the `.git` file.
+Between two steps the sandbox is stopped. A step starts it, tests it, runs, and stops it again. What was installed and the conversations of Claude Code and Codex stay. The sandbox is made again when the repo asks for other tools, when a run is the first with a step for [Codex](#codex-in-a-sandbox), when a secret for a site is dropped, and when an agent changed the `.git` file.
 
 Runs start only through the [engine](engine.md), which runs Archon in `duringRun`. It also says how a run ends and what a workflow may use.
 
@@ -40,7 +40,7 @@ A triage's sandbox reaches three folders of the factory, each at the same path a
 | `input` | What the factory gives the triage, such as `triage.json` | Can only read it, also as root |
 | `answer` | What the agent answers | Can write to it. The factory empties it before each triage, with the sandbox stopped |
 
-An agent finds them as `../input/` and `../answer/` from the copy. A triage sandbox is used again only for the same repos at the same commits, and one made by a version before these folders is made again at the next triage. Tests: `sandbox/ticket.test.ts`, "a triage cannot write to its copy" and "escape: a triage cannot write to its input"; `test/ticket-sandbox.test.ts`, "triage".
+An agent finds them as `../input/` and `../answer/` from the copy. A triage sandbox is used again only for the same repos at the same commits, and one made by a version before these folders is made again at the next triage. Tests: `sandbox/ticket.test.ts`, "a triage cannot write to its copy" and "escape: a triage cannot write to its input"; `test/ticket-sandbox-triage.test.ts`, "triage".
 
 ## What a repo may do on your Mac
 
@@ -83,19 +83,20 @@ The command needs a terminal, and no option skips the question. That makes it ha
 | | |
 |---|---|
 | Files of this Mac | The worktree, and nothing else. The `.git` file of the worktree is replaced by one for a git repo inside the sandbox, so `git status` and `git diff` work there. It has the files of the branch as one commit, and not the history. In a [superproject](superprojects.md#the-sandbox) the same holds for the `.git` file of each listed submodule |
-| Sites, for everything | `api.anthropic.com` |
+| Sites, for everything | The provider of the agent that works in it, and not that of the other: [below](#the-provider-of-each-agent). For Claude Code `api.anthropic.com` |
 | Sites, for reading | The registries of the stacks the repo uses, see below, and what `.wozka/sandbox.yaml` adds |
 | During the installation of tools | The sites of their makers, for reading. No agent runs then |
-| Not | Any other site or address, servers on your Mac and in your network, the connectors of your claude.ai account, your SSH agent and your skills. The same holds when your own sbx rules allow a site |
+| Not | Any other site or address, servers on your Mac and in your network, the connectors of your claude.ai account, the rest of your ChatGPT account, your SSH agent and your skills. The same holds when your own sbx rules allow a site |
 
 For reading means `GET` and `HEAD`. Publishing a package is blocked, and so is `npm audit`, because it sends the list of packages. `npm install` works, and only its audit is left out.
 
-**Tested at every start**, before anything of the ticket runs. The step fails unless sbx's log shows that these attempts from inside were blocked, each through the proxy and past it:
+**Tested at every start**, before anything of the ticket runs. The step fails unless sbx's log shows that these attempts from inside were blocked, each through the proxy and past it. One that is in no log is made again, three times in all (`test/expect-blocked.test.ts`):
 
 - a site that is not on the list
 - the address of the claude.ai connectors
 - a small server that the factory opens on your Mac for this
-- Claude's own address, only past the proxy
+- the address of the agent's own provider, only past the proxy. With a ChatGPT plan, another part of `chatgpt.com` in its place, both ways
+- the addresses of the other providers, unless the repo's own approved list names one
 
 A few attempts do not prove that nothing can get out. The other rules are read back from sbx and compared.
 
@@ -104,8 +105,28 @@ A few attempts do not prove that nothing can get out. The other rules are read b
 - An address that is read can carry data out: a secret can be part of a `GET` to a registry.
 - A method that sbx has no name for gets through to a registry that your own sbx rules allow for everything, as sbx's policy "Balanced" does.
 - Names can be looked up under a wildcard that your sbx rules allow: [README](../README.md#what-a-sandbox-can-reach).
-- An agent can use your Claude plan for anything, and the figures for its tokens come from inside the sandbox.
+- **What the provider itself fetches.** A model's provider can search the web or fetch a picture by its address when a request asks for it. A program in the sandbox can send such a request, and the address can carry data out. No rule for sites closes this way, for Claude's API or for OpenAI's. The factory's switches only keep Codex itself from web search ([below](#steps-of-codex)). This is from what the providers offer, and was not tried from a sandbox.
+- With a ChatGPT plan, other spellings of the one open path of `chatgpt.com`: [below](#the-provider-of-each-agent).
+- During a step, any program in the sandbox can use the account of the agent's provider for anything: your Claude plan, or in a step of Codex your ChatGPT plan or your API key. The figures for the tokens come from inside the sandbox.
 - An agent has root in its sandbox, and can get past the replaced `.git` file. The factory therefore checks the real one after each step and before each start. When it was changed, it is restored, the step fails and the sandbox is removed. For a submodule an agent needs no root, because it can move the folder: [superprojects.md](superprojects.md#the-sandbox).
+
+### The provider of each agent
+
+| In the sandbox works | Open for everything | Your sign-in in sbx |
+|---|---|---|
+| Claude Code, also in a triage, and a `wozka shell` | `api.anthropic.com` | That to Claude |
+| Codex, with `codex: chatgpt` | `chatgpt.com`, only `POST` to `/backend-api/codex/responses` | `openai`: your ChatGPT plan |
+| Codex, with `codex: api-key` | `api.openai.com` | `openai`: your API key |
+
+The registries of the repo, its approved sites and those of its secrets are open for either agent. Between two steps with another agent the list is changed while the sandbox is closed for everything, and then tested before the agent starts. A kill in the middle leaves neither both providers open nor more than the new list (`test/sbx-driver.test.ts`, "the list of each agent"; `test/ticket-codex.test.ts`, "Codex"; with the real sbx `sandbox/codex.test.ts`, "escape: the providers of the others are blocked during a step…").
+
+**The sign-in stays outside.** sbx puts it into requests on their way out. A program in the sandbox finds only a placeholder, also with root, and a request with somebody else's key arrives with yours, or not at all. Tried with the real sbx and a made-up API key, which OpenAI refused (`sandbox/codex.test.ts`, "escape: with somebody else's key…" and "looking for the key inside…"). With the sign-in of a real ChatGPT plan it was not tried.
+
+**Only one path of ChatGPT.** The rest of `chatgpt.com` is your account: its conversations, connectors and settings. So only the address that gives Codex its model is open, and every other path and method is blocked, also when your own sbx rules allow the whole site, as Docker's policy "Balanced" does. A repo cannot ask for the site (`test/sites.test.ts`, "Codex's one path of ChatGPT"; `test/sbx-driver.test.ts`, "escape: with a plan only the one path…"; `sandbox/codex.test.ts`, "escape: with a plan, no other part of ChatGPT can be asked for…").
+
+**What stays open there: other spellings of that same path.** sbx compares paths without looking at upper and lower case, and reads some spellings as the same path. So these leave the sandbox too: the path in other letters, such as `/Backend-API/Codex/Responses`, with `//` or `/./` in it, with `%62` for a letter or `%2f` for a slash, and with a `/` or a question mark after it. No rule of sbx can close them and keep the path open. Three were tried at the real `chatgpt.com`, once and without a ChatGPT sign-in: `//` reached the same address, `%2f` got a redirect, and other letters got the public web page with an error. What they give with a sign-in is not known.
+
+**Your sign-ins at other times.** sbx has one place, `openai`, for the plan and for the key, and could add it at `api.openai.com`, `openai.com` and `chatgpt.com`. So once you stored one, a repo whose approved list has one of the first two gets no sandbox any more: the error names the credential and the site. Without a stored one, such a repo can use `api.openai.com` with a key of its own (`test/sbx-driver.test.ts`, "escape: a key for OpenAI counts only where it is meant…").
 
 ## Agent steps
 
@@ -113,20 +134,49 @@ Archon starts `bin/claude` in the factory's folder in the place of Claude Code. 
 
 - Agents work in the mode `auto`, also when a workflow asks for the one that skips all permission checks. An organization can forbid that one.
 - Of Archon's environment, only a fixed list of variables gets in. A file outside the worktree in the arguments, such as a settings file, makes the step fail.
-- Two steps of one ticket take turns.
+- Two steps of one ticket take turns, whichever agents they are for.
 - When a run is cancelled or Archon is killed, the sandbox is stopped.
 - The tokens are recorded per ticket, run and model.
 
 **The Claude plan.** Before a step of a run, the factory asks Claude Code in the same sandbox how much of the plan is used, unless it did so in the last 5 minutes. A process of its own asks, in an empty folder, so no setting or hook of the repo takes part. It uses no model, and it gets no site, credential or variable that an agent's step does not have. A step that meets a limit is stopped, and Archon is not told: the engine ends the run, and it goes on later. What counts as a limit, and what the figures are worth, is in [usage.md](usage.md). A step that belongs to no run, as in the test of a new version, is not stopped. Tests: `test/plan-usage.test.ts`, `test/usage-steps.test.ts`, and with the real sbx `sandbox/agent-step.test.ts`, "the figures of the plan come back with their resets".
 
+### Steps of Codex
+
+A step with `provider: codex` runs [Codex](codex.md) in the same sandbox and the same folder, with the same checks before and after it, when your configuration has [`codex`](configuration.md#codex). Archon starts `bin/codex` in the factory's folder in the place of Codex. The factory always names that program to Archon, also when no step uses it: otherwise Archon looks for a Codex that you installed. Yours is never started, and its folder with your sign-in is not used. When Archon's own `.env` file names another program, the factory does not start Archon (`test/archon.test.ts`, "the Codex that Archon gets"; `e2e/real-archon.test.ts`, "which Codex Archon starts"; `test/codex-step.test.ts`, "the version is the release's…").
+
+**Before a folder is named.** Archon starts Codex without saying for which ticket, and asks first whether somebody is signed in, also before a run. The factory answers that itself, and starts no sandbox for it. The first message that names a folder decides the ticket. Then the factory looks again whether `codex` is in your configuration, whether the workflow names a step for Codex, whether sbx has the sign-in, and whether the sandbox was made with Codex. If not, or when the folder is no ticket's worktree or that of a triage, the step fails and says why. A second folder in the same step ends it (`test/codex-step.test.ts`, "before the step" and "where Codex does not run"; `test/codex-talk.test.ts`, "another folder in the same step ends it").
+
+**What passes.** The two speak in messages, one per line. An agent has root in the sandbox and can put another program in the place of Codex, so only messages on two lists pass, and the factory writes each again:
+
+| From | Passes | Everything else |
+|---|---|---|
+| Archon | `config/read`, `mcpServerStatus/list`, `thread/start`, `thread/resume`, `thread/fork`, `turn/start`, `turn/steer` and `turn/interrupt`, each with the fields the factory knows | A request gets an error, any other message is left out |
+| The sandbox | The answer to a question that Archon asked, once. And `error`, `item/started`, `item/completed`, `thread/tokenUsage/updated`, `mcpServer/startupStatus/updated`, `turn/started` and `turn/completed` | A request gets an error in the sandbox, any other message is left out |
+
+- **No request from the sandbox reaches Archon.** Archon would carry out one of them, the call of a tool, on your Mac.
+- **No sign-in goes in.** A key or token that Archon sends on is refused, also inside the settings of a conversation. Of Archon's environment nothing gets in, only the variables of the sandbox itself.
+- **A message of a later version** of Codex is left out, and the step goes on.
+
+Tests: `test/codex-talk.test.ts`, "from Archon" and "from the sandbox"; `test/codex-step.test.ts`, "no request and no answer of the sandbox that is not for Archon"; and with the real Archon and scripts in the place of the agents `e2e/codex.test.ts`, "escape: a tool on the host". One test compares both lists with the source of the pinned Archon. It is skipped where there is no checkout of it.
+
+**How Codex is started.** By its full path, and with switches that win over the repo's `.codex/config.toml` and the settings in the home folder of the sandbox. Codex' settings for a whole machine, in `/etc/codex`, win over the switches. So the factory removes them from the sandbox before each start, and does not start Codex when that fails:
+
+- **Off:** web search, plugins, the connectors of ChatGPT, analytics, feedback and the check for updates. Requests of the real Codex then offered no web search, and sbx's log showed no attempt to reach another site. Without the switches the same settings file made Codex offer it (`sandbox/codex.test.ts`, "escape: a setting of the repo switches no web search on…", with a server in the place of the model). A file that an agent wrote with root did not switch it on for the next step either ("escape: a file of the sandbox, written with root…", with a control for `/etc/codex/managed_config.toml`; `test/codex-step.test.ts`, "escape: settings for the whole machine…"). This is about Codex itself: an agent with root can put another program in its place.
+- **The worktree is a folder that it trusts.** In another, Codex leaves out `AGENTS.md`. So it also follows the settings in the ticket's own `.codex/`, and starts the servers named there, in the sandbox. On a pull request that the factory did not open these are [the base branch's](#instruction-files-of-a-pull-request). Archon switches off the servers that it finds in those settings (read in Archon's source, not tried).
+- **It works without asking.** Its own sandbox and its questions are off, because nobody is there to answer. The ticket's sandbox is the boundary. Archon asks for exactly this, and any other mode is refused (`sandbox/codex.test.ts`, "runs commands and changes files without a question…"; `test/codex-talk.test.ts`, "a mode in which Codex would ask…").
+
+**The end.** When Archon has the end of the work it closes the conversation. Codex gets up to 10 seconds to write it down, so that a later step can continue it. Then the sandbox is stopped and the `.git` file checked, and only after that does the step end for Archon. A changed `.git` file fails the step and removes the sandbox. After a cancel, or when Archon is killed, nothing in the sandbox runs any more when the step is reported as ended (`test/codex-step.test.ts`, "a step of Codex"; `e2e/codex.test.ts`, "a cancel during a step of Codex…").
+
+What Codex writes beside its messages is shown to you as it is, but for OpenAI keys, of which only `sk-…` is left ("a sign-in that is not valid…"). The tokens and limits of Codex: [usage.md](usage.md#steps-of-codex).
+
 ### Instruction files of a pull request
 
 On a pull request that the factory did not open ([pull-requests.md](pull-requests.md)), the branch is somebody else's. Its instruction files could tell an agent what to do, or start a hook in the sandbox. So during each agent step these files hold what the base branch holds:
 
-- `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md` and `WOZKA.md`, in any folder;
-- `.claude/` and `.mcp.json`, at the root.
+- `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md` and `WOZKA.md`, in any folder;
+- `.claude/`, `.codex/`, `.agents/` and `.mcp.json`, at the root.
 
-The names count in any spelling, as the disk of a Mac takes `claude.md` for `CLAUDE.md`. Where the base branch has none, there is none during the step.
+The names count in any spelling, as the disk of a Mac takes `claude.md` for `CLAUDE.md`. All of them count for a step of Claude Code and for one of Codex, because a link in `.claude/skills/` can lead into `.agents/`. Where the base branch has none, there is none during the step.
 
 - **When.** Before each agent step of the ticket, while its sandbox is stopped, the factory removes these files from the worktree and writes the base branch's versions, from the latest commit of the base branch it fetched. After the step, once the sandbox is stopped, it removes them again and writes the pull request's versions, from its own git. That covers every use of the sandbox by a step, also Archon's question about plugins, which reads `.claude/`.
 - **Reviewed as a change.** The branch's changes to these files are in `.wozka/in/change.diff`, like any other change. An agent reads them there as data.
@@ -173,7 +223,19 @@ Every sandbox for work also gets the OpenSpec CLI (`@fission-ai/openspec`), for 
 - **Telemetry.** `OPENSPEC_TELEMETRY=0` is in the environment of every agent step. Every site is blocked anyway, and the variable keeps the CLI from trying its own.
 - **A new version** in a release makes a new sandbox at the ticket's next start, as any other tool does, and the worktree stays as it is. A triage sandbox has no tools, so it has no CLI.
 
-Tested by `test/presets.test.ts` ("the factory's tools") and `test/ticket-sandbox.test.ts` ("the OpenSpec CLI", and "has no OpenSpec CLI" for a triage) with the stand-in for sbx, and with the real one by `sandbox/tools.test.ts` ("the OpenSpec CLI…"): installed, then `init`, `validate --strict` and `archive` with every site closed, the registry too.
+Tested by `test/presets.test.ts` ("the factory's tools") and `test/ticket-sandbox.test.ts` ("the OpenSpec CLI", and `test/ticket-sandbox-triage.test.ts`, "has no OpenSpec CLI" for a triage) with the stand-in for sbx, and with the real one by `sandbox/tools.test.ts` ("the OpenSpec CLI…"): installed, then `init`, `validate --strict` and `archive` with every site closed, the registry too.
+
+### Codex in a sandbox
+
+A ticket's sandbox gets Codex when a run's workflow, or a child workflow of it, has a step for it. No other sandbox does, and never that of a triage.
+
+- **A new sandbox.** A ticket that has a sandbox without Codex gets a new one at that run, before Archon starts. The worktree stays as it is. Earlier conversations of Claude Code are gone, as with every new sandbox. Later runs keep the sandbox, also those without a step for Codex.
+- **From where.** The factory downloads the package `@openai/codex` for Linux, in the version of `codex` in `pins.json`, from `registry.npmjs.org`. The site is open for reading only, before any agent runs, and closed again afterwards unless the repo's stack opens it. No npm and no Node takes part.
+- **Checked.** Its SHA-512 has to be the one in `pins.json`. With another one no agent runs, the sandbox is removed, and the error names both.
+- **A new version** in a release makes a new sandbox at the ticket's next run, where the sandbox has Codex. All others stay.
+- **Size.** The download is about 156 MB, and Codex takes about 410 MB in each sandbox that has it.
+
+Tests: `test/ticket-codex.test.ts`; `test/engine-codex.test.ts`, "switched on"; and with the real sbx and the real package `sandbox/codex.test.ts`, "Codex in the version of the release".
 
 ### When a repo needs more
 
@@ -195,7 +257,7 @@ It counts only when you approved exactly this content, with [`wozka approve gith
 
 The sandbox of a [superproject's](superprojects.md#the-sandbox) ticket has the sites and tools of all its repos. **So a site that you approved with `access: full` for one repo is open to the code of all of them:** an agent can send the code of any of these repos there.
 
-Only full names are possible, with a port when it is not 443 (`npm.acme.example:8443`). A site of Claude, this Mac, and a site for which your sbx has a credential of yours are refused. The last would let an agent act as you.
+Only full names are possible, with a port when it is not 443 (`npm.acme.example:8443`). A site of Claude or ChatGPT, this Mac, and a site for which your sbx has a credential of yours are refused. The last would let an agent act as you.
 
 ## Secrets
 

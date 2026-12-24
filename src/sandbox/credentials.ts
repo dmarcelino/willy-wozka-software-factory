@@ -1,4 +1,4 @@
-import { matches, type Site } from './sites.ts';
+import { CLAUDE_PROVIDER, matches, type Provider, type Site } from './sites.ts';
 
 /** A credential the developer stored in sbx. Never its value. */
 export interface Stored {
@@ -13,6 +13,7 @@ export interface Stored {
  * From "Built-in services" in https://docs.docker.com/ai/sandboxes/security/credentials/, read on 17 December 2026.
  */
 const SERVICES: Readonly<Record<string, readonly string[]>> = {
+  anthropic: ['api.anthropic.com'],
   cursor: ['api2.cursor.sh', 'api3.cursor.sh', 'repo42.cursor.sh', 'cursor.com'],
   droid: ['api.factory.ai', 'app.factory.ai', 'relay.factory.ai'],
   github: ['api.github.com', 'github.com', 'raw.githubusercontent.com', 'gist.github.com', 'copilot.github.com', 'api.githubcopilot.com'],
@@ -25,16 +26,14 @@ const SERVICES: Readonly<Record<string, readonly string[]>> = {
   xai: ['api.x.ai'],
 };
 
-/** The one credential a sandbox may use. */
-export const CLAUDE = 'anthropic';
-
 /**
- * Throws when a program in the sandbox could use a credential of the developer, other than the one for
- * Claude. `known` are the sites of the factory's own, for which no service has a credential.
+ * Throws when a program in the sandbox could use a credential of the developer, other than the one for the provider of
+ * the agent that works in it. That one counts only at the provider's own sites: at another, a key could be used in the
+ * place of a plan. `known` are the sites of the factory's own, for which no service has a credential.
  */
-export function assertNoOtherCredential(sites: readonly Site[], stored: readonly Stored[], known: ReadonlySet<string>): void {
+export function assertNoOtherCredential(sites: readonly Site[], stored: readonly Stored[], known: ReadonlySet<string>, provider: Provider = CLAUDE_PROVIDER): void {
   for (const { name, sites: own } of stored) {
-    if (name === CLAUDE && own === undefined) continue;
+    const isIts = name === provider.service && own === undefined;
     const its = own ?? SERVICES[name];
     if (its === undefined) {
       const asked = sites.find(site => !known.has(site.host));
@@ -44,7 +43,7 @@ export function assertNoOtherCredential(sites: readonly Site[], stored: readonly
           `not started. To go on without that credential: sbx secret rm ${name}`
       );
     }
-    const hit = sites.find(site => its.some(pattern => matches(pattern.toLowerCase(), site.host)));
+    const hit = sites.find(site => !(isIts && provider.sites.some(({ host }) => host === site.host)) && its.some(pattern => matches(pattern.toLowerCase(), site.host)));
     if (hit !== undefined) {
       throw new Error(
         `sbx would add the credential you stored for ${name} to requests for ${hit.host}, and a program in the sandbox could use it. So the sandbox was not started. ` +

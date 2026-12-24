@@ -2,8 +2,10 @@
 // in test/factory-folder.test.ts.
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Archon, type ArchonPlace } from '../src/archon.ts';
+import { exec } from '../src/exec.ts';
+import { activate, claudeProgram, codexProgram, layoutOf, prepareHome, releaseDir } from '../src/layout.ts';
 import { tempDir, writeProgram } from './helpers.ts';
 
 function standIn(script: string): ArchonPlace & { marks: string } {
@@ -69,4 +71,60 @@ describe('a run in the foreground', () => {
     expect(() => new Archon(settings).start(['workflow', 'run', 'build'])).toThrow('WOZKA_AUTHOR_NAME');
     expect(existsSync(join(planted.marks, 'started')) || existsSync(join(settings.marks, 'started'))).toBe(false);
   });
+});
+
+// That Archon follows this and starts no other Codex is in e2e/real-archon.test.ts, with the real Archon.
+describe('the Codex that Archon gets', () => {
+  test('is the one beside Claude Code, or the one the place names', () => {
+    const place = standIn('');
+    expect(new Archon(place).environment()).toMatchObject({ CLAUDE_BIN_PATH: place.claude, CODEX_BIN_PATH: join(dirname(place.claude), 'codex') });
+    expect(new Archon({ ...place, codex: '/made/up/codex' }).environment().CODEX_BIN_PATH).toBe('/made/up/codex');
+  });
+
+  test("comes without the developer's own settings and keys for it", async () => {
+    const place = standIn('env');
+    const shell = {
+      CODEX_BIN_PATH: '/elsewhere/codex', CODEX_HOME: '/elsewhere', OPENAI_API_KEY: 'example', OPENAI_BASE_URL: 'https://elsewhere.example', CODEX_API_KEY: 'example',
+      CODEX_ACCESS_TOKEN: 'example', WOZKA_CODEX: 'yes', ARCHON_CODEX_CHATGPT_ACCESS_TOKEN: 'example', ARCHON_CODEX_CHATGPT_ACCOUNT_ID: 'example',
+    };
+    const before = Object.keys(shell).map(name => [name, process.env[name]] as const);
+    Object.assign(process.env, shell);
+    try {
+      const { stdout } = await new Archon(place).run(['version']);
+      // The second one is the factory's own, and says that the run has no step for Codex.
+      expect(stdout.split('\n').filter(line => /codex|openai|chatgpt/i.test(line)).sort()).toEqual([`CODEX_BIN_PATH=${join(dirname(place.claude), 'codex')}`, 'WOZKA_CODEX=']);
+    } finally {
+      for (const [name, value] of before) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  test("Archon does not start when a settings file in its data names another, and the message names the file and the variable", async () => {
+    const place = standIn('touch "$marks/started"');
+    const settings = join(place.home, '.env');
+    writeFileSync(settings, 'CODEX_BIN_PATH=/secret/codex\n');
+    const error = await new Archon(place).run(['version']).then(() => undefined, (error: Error) => error);
+    expect(error?.message).toContain(`${settings} sets CODEX_BIN_PATH, which`);
+    expect(error?.message).not.toContain('secret');
+    expect(() => new Archon(place).start(['workflow', 'run', 'build'])).toThrow('CODEX_BIN_PATH');
+    expect(existsSync(join(place.marks, 'started'))).toBe(false);
+  });
+
+  test('is the program of the active release, also after an update, and Claude Code is started as before', async () => {
+    const layout = layoutOf(tempDir());
+    for (const version of ['1.0.0', '1.1.0']) {
+      mkdirSync(releaseDir(layout, version), { recursive: true });
+      writeProgram(join(releaseDir(layout, version), 'wozka'), `#!/bin/sh\necho ${version}; printf '<%s>' "$@"\n`);
+    }
+    activate(layout, '1.0.0');
+    await prepareHome(layout);
+    const said = async (program: string) => (await exec(program, ['app-server', 'a b'], { cwd: '/', env: {}, timeoutMs: 10_000 })).stdout;
+    const home = `<--home><${layout.bin}/..><--><app-server><a b>`;
+    expect(await said(codexProgram(layout))).toBe(`1.0.0\n<agent-step><--agent><codex>${home}`);
+    activate(layout, '1.1.0');
+    expect(await said(codexProgram(layout))).toBe(`1.1.0\n<agent-step><--agent><codex>${home}`);
+    expect(await said(claudeProgram(layout))).toBe(`1.1.0\n<agent-step>${home}`);
+  }, 30_000);
 });

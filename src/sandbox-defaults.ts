@@ -32,8 +32,9 @@ export interface Rule {
   actions: string[];
   /** The HTTP methods it is about, when it is not about every connection. */
   methods?: string[];
-  /** With methods: it is about every path of the site. */
+  /** With methods: it is about every path of the site, or about those of the pattern `path`. False for a form that is not known. */
   whole: boolean;
+  path?: string;
   editable: boolean;
   /** One of the developer's own, not one of an organization. */
   local: boolean;
@@ -161,7 +162,8 @@ function parseRule(rule: Record<string, unknown>): Rule | undefined {
   const allows = decision === 'allow';
   // An unknown status counts against the factory: an allowing rule as active, a block as not.
   const active = allows ? !status.startsWith('inactive') : status === 'active';
-  return { id: String(id), scope, type, allows, resources, active, actions, ...(methods !== undefined && { methods }), whole: isWhole(targets), editable: editable === true, local: origin === 'local' };
+  const path = pathOf(targets);
+  return { id: String(id), scope, type, allows, resources, active, actions, ...(methods !== undefined && { methods }), whole: path !== undefined, ...(path !== undefined && path !== EVERY_PATH && { path }), editable: editable === true, local: origin === 'local' };
 }
 
 async function readSettings(program: string): Promise<Map<string, unknown>> {
@@ -179,8 +181,15 @@ function listOf(value: unknown): Record<string, unknown>[] {
   return value as Record<string, unknown>[];
 }
 
-/** The targets of a rule with methods have no path but the one for everything, and nothing else the factory does not know. */
-const isWhole = (targets: unknown): boolean =>
-  Array.isArray(targets) && targets.every(target => Object.keys(target as object).every(key => key === 'host' || (key === 'path' && (target as { path: unknown }).path === '/**')));
+const EVERY_PATH = '/**';
+
+/** The one path of the targets of a rule with methods. Undefined when they have several, or something else the factory does not know. */
+function pathOf(targets: unknown): string | undefined {
+  if (!Array.isArray(targets)) return undefined;
+  const paths = new Set(targets.map(target => (Object.keys(target as object).every(key => key === 'host' || key === 'path') ? ((target as { path?: unknown }).path ?? EVERY_PATH) : undefined)));
+  if (paths.size === 0) return EVERY_PATH;
+  const [path] = paths;
+  return paths.size === 1 && typeof path === 'string' ? path : undefined;
+}
 
 const isTexts = (value: unknown): value is string[] => Array.isArray(value) && value.every(entry => typeof entry === 'string');

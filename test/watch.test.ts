@@ -378,7 +378,7 @@ describe('leftovers are swept at the start', () => {
     const store = at.store();
     const ticket = { tracker: REPO, key: '7' };
     recordTicket(store, ticket);
-    recordSandbox(store, ticket, { kind: 'work', name, tools: 'made-up', secrets: [] });
+    recordSandbox(store, ticket, { kind: 'work', name, tools: 'made-up', secrets: [], codex: false });
     moveTicket(store, ticket, 'triage', 'ended');
     store.close();
     const removed: string[] = [];

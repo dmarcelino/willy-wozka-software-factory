@@ -12,7 +12,7 @@ import { inRange, isAddress } from '../src/sandbox/addresses.ts';
 import { matches } from '../src/sandbox/sites.ts';
 import type { SbxStandIn } from './stand-ins.ts';
 
-export type Config = SbxStandIn & { state: string; programs: string; claude: string };
+export type Config = SbxStandIn & { state: string; programs: string; claude: string; codex: string };
 
 interface Rule {
   id: string;
@@ -137,7 +137,7 @@ function machineRules(): Rule[] {
 }
 
 /** What sbx decides for a connection or request. `method` is left out for the question whether it is open at all. */
-function decide(box: Box, host: string, port: number, method?: string): { allowed: boolean; proxied: boolean; kind: string } {
+function decide(box: Box, host: string, port: number, method?: string, path = '/'): { allowed: boolean; proxied: boolean; kind: string } {
   const covers = (resource: string): boolean => {
     const lower = resource.toLowerCase();
     if (isAddress(lower)) return isAddress(host) && inRange(host, lower);
@@ -145,15 +145,22 @@ function decide(box: Box, host: string, port: number, method?: string): { allowe
     return (its === '*' || Number(its) === port) && matches(name, host.toLowerCase());
   };
   const rules = [...machineRules(), ...box.rules].filter(rule => rule.resource_type !== 'filesystem:read' && rule.status === 'active' && rule.id !== 'default-deny-all');
+  const isAbout = ({ methods, http_targets }: Rule) => methods === undefined || (method !== undefined && (methods.includes(method) || methods.includes('ANY')) && http_targets!.some(target => pathMatches(target.path, path)));
   const about = rules.filter(rule => rule.resources.some(covers));
   const proxied = about.some(rule => rule.resource_type === 'http');
-  if (about.some(rule => rule.decision === 'deny' && (rule.methods === undefined || (method !== undefined && rule.methods.includes(method))))) {
+  if (about.some(rule => rule.decision === 'deny' && isAbout(rule))) {
     return { allowed: false, proxied, kind: 'explicit' };
   }
   if (about.some(rule => rule.decision === 'allow' && rule.methods === undefined)) return { allowed: true, proxied, kind: '' };
   const some = about.filter(rule => rule.decision === 'allow');
   if (method === undefined && some.length > 0) return { allowed: false, proxied, kind: 'authorization_required' };
-  return { allowed: some.some(rule => rule.methods!.includes(method!)), proxied, kind: 'implicit' };
+  return { allowed: some.some(isAbout), proxied, kind: 'implicit' };
+}
+
+/** As sbx compares a path: `*` is one part of it, `**` any number. The case of letters does not count. */
+function pathMatches(pattern: string, path: string): boolean {
+  const lower = path.toLowerCase();
+  return pattern === '/**' || (lower === '/' ? pattern === '/' : new Bun.Glob(pattern.slice(1)).match(lower.slice(1)));
 }
 
 /** Stands in for curl in a sandbox. Connects to nothing but a server on this machine, and only when `leaks` is `host`. */
@@ -162,7 +169,7 @@ function curl(box: Box, given: string[]): never {
     '-s': 'flag', '-S': 'flag', '-f': 'flag', '-L': 'flag', '-fsSL': 'flag', '-m': 'value', '-o': 'value', '-w': 'value', '--noproxy': 'value', '-H': 'value', '-X': 'value',
   }, 0);
   const url = given.at(-1)!;
-  const { hostname, port, protocol } = new URL(url);
+  const { hostname, port, protocol, pathname } = new URL(url);
   const direct = values['--noproxy'] === '*';
   const number = port === '' ? (protocol === 'https:' ? 443 : 80) : Number(port);
   if (broken === 'curl') process.exit(127);
@@ -196,7 +203,7 @@ function curl(box: Box, given: string[]): never {
     answer('200');
   }
   if (direct && ['localhost', '127.0.0.1', '0.0.0.0', '[::]'].includes(hostname)) answer('000');
-  const { allowed, proxied } = decide(box, hostname === 'host.docker.internal' ? 'localhost' : hostname, number, values['-X'] ?? 'GET');
+  const { allowed, proxied } = decide(box, hostname === 'host.docker.internal' ? 'localhost' : hostname, number, values['-X'] ?? 'GET', pathname);
   if (allowed && !(direct && proxied)) {
     log(true, direct ? 'transparent' : 'forward');
     const page = config.web?.[url];
@@ -235,6 +242,12 @@ async function run(given: string[]): Promise<never> {
   started(box);
   const home = file(box.name, 'home');
   const atHome = (path: string) => (path === HOME || path.startsWith(`${HOME}/`) ? home + path.slice(HOME.length) : path);
+  // Codex' settings for a whole machine. Never those of this machine, and never with root.
+  if (words.includes('/etc/codex')) {
+    if (words[0] === 'sudo') words = words.slice(2);
+    words = words.map(word => (word === '/etc/codex' ? file(box.name, 'etc-codex') : word));
+    process.exit(Bun.spawnSync(words, { stdio: ['ignore', 'inherit', 'inherit'] }).exitCode);
+  }
   const folders = box.workspaces.map(mount => mount.split(':')[0]!);
   if (leaks !== 'files') {
     // Names a file that does not exist in place of one outside the folder.
@@ -249,7 +262,10 @@ async function run(given: string[]): Promise<never> {
   // a program that says its version, as `exampleTools` makes them.
   if (config.web === undefined && words[0] === '/usr/bin/python3' && words[2] === '-c' && words[3]?.includes('Started by src/sandbox/toolchain.ts')) {
     const [what = '', version = ''] = words.slice(4);
-    if (what !== 'mise') {
+    if (what === 'codex') {
+      mkdirSync(join(home, '.wozka', 'codex', 'bin'), { recursive: true });
+      writeFileSync(join(home, '.wozka', 'codex', 'bin', 'codex'), `#!/bin/sh\nexec '${config.codex}' "$@"\n`, { mode: 0o755 });
+    } else if (what !== 'mise') {
       mkdirSync(join(home, '.local', 'bin'), { recursive: true });
       writeFileSync(join(home, '.local', 'bin', what), `#!/bin/sh\necho ${what === 'node' ? 'v' : ''}${version}\n`, { mode: 0o755 });
     }
@@ -353,20 +369,21 @@ async function policy(given: string[]): Promise<void> {
     process.exit(allowed ? 0 : 1);
   }
   if ((verb === 'allow' || verb === 'deny') && rest[0] === 'network') {
-    const { values, rest: [resources = ''] } = options(rest.slice(1), { '--sandbox': 'value', '--method': 'value' }, 1);
+    const { values, rest: [resources = ''] } = options(rest.slice(1), { '--sandbox': 'value', '--method': 'value', '--path': 'value' }, 1);
     if (values['--sandbox'] === undefined) unknown('a rule for all sandboxes');
     const named = values['--sandbox']!;
     load(named);
     const methods = values['--method']?.split(',').sort();
     const wrong = methods?.find(method => !METHODS.includes(method));
     if (wrong !== undefined) fail(1, `invalid HTTP method "${wrong}"`);
+    if (values['--path'] !== undefined && (methods === undefined || !values['--path'].startsWith('/'))) unknown(`policy ${given.join(' ')}`);
     const added: Rule[] = [];
     for (const given of resources.split(',')) {
       const resource = given === '::ffff:0:0/96' ? '0.0.0.0/0' : given;
       if (!isAddress(resource) && !/^[\w.*?[\]^!-]+(:(\d+|\*))?$/.test(resource)) fail(1, `invalid network pattern "${resource}"`);
       const about = methods === undefined
         ? { resource_type: 'network', actions: verb === 'allow' ? ['net:connect:tcp'] : ['net:connect:tcp', 'net:connect:udp'] }
-        : { resource_type: 'http', methods, actions: methods.map(method => `http:request:${method.toLowerCase()}`), http_targets: [{ host: resource, path: '/**' }] };
+        : { resource_type: 'http', methods, actions: methods.map(method => `http:request:${method.toLowerCase()}`), http_targets: [{ host: resource, path: values['--path'] ?? '/**' }] };
       added.push({ id: randomUUID(), scope: `sandbox:${named}`, decision: verb, resources: [resource], status: 'active', editable: true, ...about });
     }
     changing(named, () => {
@@ -397,7 +414,10 @@ async function secret(given: string[]): Promise<void> {
     if (values['--json'] === undefined) unknown('secret ls');
     const stored = [...(config.claudeSignIn === false ? [] : ['anthropic']), ...(config.stored ?? [])];
     return print({
-      secrets: stored.map(name => ({ scope: 'global', type: 'service', name, secret: '(stored)' })),
+      secrets: [
+        ...stored.map(name => ({ scope: 'global', type: 'service', name, secret: '(stored)' })),
+        ...((config.openai ?? 'none') === 'none' ? [] : [{ scope: 'global', type: 'service', name: 'openai', secret: config.openai === 'plan' ? '(oauth configured)' : '(stored)' }]),
+      ],
       custom_secrets: [...(config.custom ?? []), ...secrets().map(entry => ({ ...entry, secret: `${entry.secret.slice(0, 6)}*******` }))],
     });
   }

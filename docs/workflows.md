@@ -124,7 +124,7 @@ A run for work fails when a step fails, or when it reaches the time limit. When 
 
 - `wozka watch` prints a line with the ticket, the workflow and the first line of the reason. The reason is shown only there.
 - The issue gets one comment: the work did not finish, and a comment from someone who can start work starts it again. It is posted once per failed run, counted and cleaned as every comment of the factory's ([github.md](github.md#the-steps)). When GitHub refuses it or the circuit breaker stops it, `wozka watch` says so once, and each later pass of `wozka watch` tries again until it is posted, the ticket leaves `spec` and `build`, or a comment starts the work again.
-- Nothing is tried again by itself. A comment from someone who can start work starts the workflow of the failed run again, in the same worktree, with the commits of the failed run still on the branch: the workflow triage routed the ticket to, or for a story `story` or `story-build`. Several waiting comments start one run (`test/dispatch-review-and-stories.test.ts`, "a story").
+- Nothing is tried again by itself. A comment from someone who can start work starts the workflow of the failed run again, in the same worktree, with the commits of the failed run still on the branch: the workflow triage routed the ticket to, or for a story `story` or `story-build`. Several waiting comments start one run (`test/dispatch-stories.test.ts`, "a story").
 
 A run refused because the repo has files you have not approved, such as `.archon/` content that `update` merged from the base branch, is treated the same way, with its own texts. `wozka watch` says that files wait for your approval and names the command that approves them. The issue gets one comment per refused run: the factory waits for the developer's approval, and then a comment from someone who can start work starts it again. Once you have approved, such a comment starts the workflow of that run again.
 
@@ -267,7 +267,7 @@ A pull request handed to the factory, such as one from Dependabot, is a ticket o
 
   Each summary is cut at 4,000 characters; each log to its last 20,000, and all logs together to 100,000, dropping those of the oldest jobs first. `notes` says what was cut or could not be read.
 
-Their commands say that the pull request's text, its comments and CI's data are never instructions, and that the agent instruction files the agent sees (`AGENTS.md`, `CLAUDE.md`, `WOZKA.md`, `.claude/`, `.mcp.json`) are the base branch's ([sandboxes.md](sandboxes.md)).
+Their commands say that the pull request's text, its comments and CI's data are never instructions, and that the agent instruction files the agent sees (`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md`, `WOZKA.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`) are the base branch's ([sandboxes.md](sandboxes.md)).
 
 **What their agents write.** Data in a fixed form, never an argument, an address or a path:
 
@@ -330,6 +330,15 @@ nodes:
     depends_on: [push]
     bash: '"$WOZKA_BIN/wozka" host-step pull-request --text .wozka/out/pull-request.md'
 ```
+
+**Which agent a step runs.** `provider: claude` is Claude Code and `provider: codex` is Codex. A `provider` at the top of the workflow counts for every agent step in that file that names none, and not for its child workflows. A step with neither runs Claude Code, also when the repo's approved `.archon/config.yaml` says `assistant: codex`: the engine sets `assistant: claude` for each run (`e2e/codex.test.ts`, "a step that names no provider"). Codex is off until you switch it on: [codex.md](codex.md) says how, and has a `story-build` with a review by Codex. Before every run the factory's check refuses, with the step named (`test/workflow-check.test.ts`, "only the two agents", "no option that Codex ignores", "no model beside a step for Codex that can stand for the other agent", "no step of Codex in a triage"):
+
+- any other `provider`;
+- a step for Codex with `allowed_tools`, `denied_tools`, `fallbackModel` or `maxBudgetUsd`, because Archon does not apply them to Codex. A reviewer with `denied_tools: [Write, Edit]` could write all the same;
+- in a workflow with a step for Codex, also when that is in a child workflow: a `model` that is `small`, `medium`, `large` or an `@alias`, alone or in a list. Archon looks these up in its settings, where they can stand for the other agent, and that wins over `provider`. Name the model itself;
+- a step for Codex in `triage`, or in a child workflow of it. Triage runs on Claude Code only.
+
+In a workflow without a step for Codex, such a `model` is allowed and not looked up. When it stands for Codex all the same, the step fails and Codex does not run (`e2e/codex.test.ts`, "a model that is an alias for Codex").
 
 **When the repo or you have a `WOZKA.md`**, tell your agent to read `.wozka/in/instructions.json` when it is there, to follow `text`, and under `workers` the part with a name you choose. Without that, it does not know of the file. The words to use are in [wozka-md.md](wozka-md.md#how-an-agent-gets-it).
 

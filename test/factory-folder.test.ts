@@ -165,8 +165,8 @@ describe('launcher', () => {
       // The shell that runs the stand-in adds these itself.
       for (const name of ['PWD', 'SHLVL', '_', 'OLDPWD']) delete env[name];
       expect(Object.keys(env).sort()).toEqual([
-        'ARCHON_CLAUDE_FIRST_EVENT_TIMEOUT_MS', 'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'CLAUDE_BIN_PATH', 'DO_NOT_TRACK', ...Object.keys(gitEnvironment()).sort(),
-        'HOME', 'HOST', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER', 'WOZKA_AUTHOR_EMAIL', 'WOZKA_AUTHOR_NAME', 'WOZKA_BIN', 'WOZKA_GIT_LFS', 'WOZKA_SBX',
+        'ARCHON_CLAUDE_FIRST_EVENT_TIMEOUT_MS', 'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'CLAUDE_BIN_PATH', 'CODEX_BIN_PATH', 'DO_NOT_TRACK', ...Object.keys(gitEnvironment()).sort(),
+        'HOME', 'HOST', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER', 'WOZKA_AUTHOR_EMAIL', 'WOZKA_AUTHOR_NAME', 'WOZKA_BIN', 'WOZKA_CODEX', 'WOZKA_GIT_LFS', 'WOZKA_SBX',
       ]);
       expect(env).toMatchObject({
         CLAUDE_BIN_PATH: place.claude, WOZKA_SBX: '/made/up/sbx', WOZKA_BIN: dirname(place.claude), WOZKA_AUTHOR_NAME: '', WOZKA_AUTHOR_EMAIL: '', ARCHON_HOME: place.home, TMPDIR: place.tmp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', DO_NOT_TRACK: '1', ARCHON_TELEMETRY_DISABLED: '1',

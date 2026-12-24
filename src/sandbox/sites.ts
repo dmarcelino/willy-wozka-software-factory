@@ -1,3 +1,4 @@
+import type { CodexSignIn } from '../agents.ts';
 import type { Rule } from '../sandbox-defaults.ts';
 import { inRange, isAddress, without } from './addresses.ts';
 
@@ -10,10 +11,29 @@ export interface Site {
   access: 'read' | 'full';
   /** Its address is in a private network, and only that address is opened there. */
   internal?: boolean;
+  /** The one path that is open, from its first `/`, and only for `POST`. Everything else of the site is closed. */
+  path?: string;
+}
+
+/** Who gives an agent its model: what it needs open, and the developer's sign-in in sbx that belongs to it. */
+export interface Provider {
+  /** The name that sbx has for the sign-in. */
+  service: 'anthropic' | 'openai';
+  sites: readonly Site[];
 }
 
 /** All that Claude Code needs. What else its kit allows is closed. */
 export const CLAUDE_SITES: readonly Site[] = [{ host: 'api.anthropic.com', port: 443, access: 'full' }];
+export const CLAUDE_PROVIDER: Provider = { service: 'anthropic', sites: CLAUDE_SITES };
+
+/**
+ * All that Codex needs, by the sign-in. The site decides who pays, so there is never more than one. The rest of
+ * `chatgpt.com` is the developer's account: their conversations, connectors and settings.
+ */
+export const CODEX_PROVIDERS: Readonly<Record<CodexSignIn, Provider>> = {
+  'api-key': { service: 'openai', sites: [{ host: 'api.openai.com', port: 443, access: 'full' }] },
+  chatgpt: { service: 'openai', sites: [{ host: 'chatgpt.com', port: 443, access: 'full', path: '/backend-api/codex/responses' }] },
+};
 
 /** The name of a site that somebody asks for, in lower case. Throws for what no list may open. */
 export function siteName(text: string): string {
@@ -25,6 +45,7 @@ export function siteName(text: string): string {
   const under = (domain: string) => host === domain || host.endsWith(`.${domain}`);
   if (under('localhost') || under('docker.internal')) throw new Error(`${host} is this machine, and no sandbox may connect to it`);
   if (under('anthropic.com') || under('claude.ai')) throw new Error(`${host} belongs to Claude, and only the factory decides about that`);
+  if (under('chatgpt.com')) throw new Error(`${host} belongs to ChatGPT, and only the factory decides about that`);
   return host;
 }
 
@@ -34,6 +55,8 @@ export interface SiteRule {
   resource: string;
   /** The HTTP methods it is about. Without them it is about every connection. */
   methods?: readonly string[];
+  /** With methods: the paths it is about, as a pattern of sbx. Without it, all of them. */
+  path?: string;
 }
 
 export const EVERYTHING: SiteRule = { allows: false, resource: '**' };
@@ -74,7 +97,14 @@ export function rulesFor(sites: readonly Site[], { others, own, addresses }: Sur
   const closed = new Set<string>(HOST_NAMES);
   const expected = { open: new Set<string>(), closed: new Set<string>() };
 
-  for (const { host, port, access } of listed) {
+  for (const { host, port, access, path } of listed) {
+    if (path !== undefined) {
+      rules.push({ allows: true, resource: `${host}:${port}`, methods: ['POST'], path });
+      rules.push({ allows: false, resource: host, methods: [...READING, ...SENDING].filter(method => method !== 'POST') });
+      // The machine can allow the whole site.
+      for (const other of allButPath(path)) rules.push({ allows: false, resource: host, methods: ['POST'], path: other });
+      continue;
+    }
     rules.push({ allows: true, resource: `${host}:${port}`, ...(access === 'read' && { methods: READING }) });
     // Without a port, also for what the machine allows on others. A rule with a method makes every connection go through
     // sbx's proxy. Past it, a key of somebody else would reach Claude.
@@ -130,8 +160,8 @@ export function needsAddress(site: Site, others: readonly Rule[]): boolean {
 }
 
 /** One text per rule, to compare those of the factory with what sbx lists. */
-export function ruleKey({ allows, resource, methods }: SiteRule): string {
-  return [allows ? 'allow' : 'deny', ...(methods === undefined ? [] : [[...methods].sort().join(',')]), resource.toLowerCase()].join(' ');
+export function ruleKey({ allows, resource, methods, path }: SiteRule): string {
+  return [allows ? 'allow' : 'deny', ...(methods === undefined ? [] : [[...methods].sort().join(',')]), resource.toLowerCase(), ...(path === undefined ? [] : [path])].join(' ');
 }
 
 /** One entry per site. Full access wins from reading. */
@@ -142,7 +172,9 @@ function merged(sites: readonly Site[]): Site[] {
   for (const site of sites) {
     const key = `${site.host}:${site.port}`;
     const internal = site.internal === true || found.get(key)?.internal === true;
-    found.set(key, { host: site.host, port: site.port, access: full.has(site.host) ? 'full' : 'read', ...(internal && { internal }) });
+    // The narrower one wins: only the factory lists a path.
+    const path = site.path ?? found.get(key)?.path;
+    found.set(key, { host: site.host, port: site.port, access: full.has(site.host) ? 'full' : 'read', ...(internal && { internal }), ...(path !== undefined && { path }) });
   }
   return [...found.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, site]) => site);
 }
@@ -222,6 +254,24 @@ function otherLabels(labels: readonly string[]): string[] {
   };
   visit('');
   return patterns;
+}
+
+/**
+ * Patterns of sbx for paths that together cover every path but this one. sbx compares paths without looking at the case of
+ * letters, and first resolves `//`, `/./` and `%62`: such spellings of the path itself stay open. `?` is no pattern for sbx.
+ */
+export function allButPath(path: string): string[] {
+  const parts = path.slice(1).split('/');
+  const any = parts.map(() => '*');
+  const shorter = parts.map((_, count) => `/${any.slice(0, count).join('/')}`);
+  const others = parts.map((part, at) => {
+    const names: string[] = [];
+    for (let end = 0; end < part.length; end++) names.push(...(end > 0 ? [part.slice(0, end)] : []), `${part.slice(0, end)}[!${part[end]}]*`);
+    // Longer ones, whatever comes next.
+    names.push(`${part}[!${part[0]}]*`, `${part}${part[0]}*`);
+    return `/${any.with(at, `{${names.join(',')}}`).join('/')}`;
+  });
+  return [...shorter, ...others, `/${any.join('/')}/*`, `/${any.join('/')}/*/**`];
 }
 
 /** Names close to the listed ones that are not listed: one letter more, less or different, one part more, and the base. */

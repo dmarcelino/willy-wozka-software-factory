@@ -2,7 +2,7 @@
 
 You can hand the factory a pull request it did not open, such as one from Dependabot, with the same trigger as an issue: the label, and in the mode `label+assignee` also the assignment to you ([configuration.md](configuration.md)). Handing it over allows the factory to push to its branch. If its CI is red, the factory fixes it. If its CI is green, the factory tests the change and comments with what it tested, its findings and a verdict. It never merges: you do.
 
-The code is in `src/pull/` and `src/dispatch/dispatch.ts`; reading CI is in `src/github/ci.ts`. The workflows and their commands are in `src/engine/built-in.ts` ([workflows.md](workflows.md#pull-requests-the-factory-did-not-open)). The tests are in `test/pull-request-tickets.test.ts`, `test/ci-results.test.ts`, `test/dispatch-events.test.ts` ("a pull request ticket"), `test/ticket-close.test.ts` and, with the real Archon, `e2e/pull-request.test.ts`.
+The code is in `src/pull/` and `src/dispatch/dispatch.ts`; reading CI is in `src/github/ci.ts`. The workflows and their commands are in `src/engine/built-in.ts` ([workflows.md](workflows.md#pull-requests-the-factory-did-not-open)). The tests are in `test/pull-request-tickets.test.ts`, `test/ci-results.test.ts`, `test/dispatch-events.test.ts` ("a pull request ticket"), `test/ticket-close-story.test.ts` and, with the real Archon, `e2e/pull-request.test.ts`.
 
 ## A pull request is a ticket
 
@@ -65,7 +65,7 @@ The base branch is not followed. The worktree keeps the base branch it was made 
 
 ## The instruction files come from the base branch
 
-A pull request can change the files that tell an agent what to do. During each agent step of a pull request ticket, the files `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md` and `WOZKA.md` at any depth, and `.claude/` and `.mcp.json` at the root, hold what the base branch holds, and are missing where it has none. The host swaps them while the sandbox is stopped, and puts the branch's versions back afterwards, from its own git ([sandboxes.md](sandboxes.md#instruction-files-of-a-pull-request)). So a hook or an instruction that the pull request adds never runs; the agent still reviews those changes in the diff, like any other change. What an agent changes in them is not kept, and `wozka watch` says so.
+A pull request can change the files that tell an agent what to do. During each agent step of a pull request ticket, the files `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md` and `WOZKA.md` at any depth, and `.claude/`, `.codex/`, `.agents/` and `.mcp.json` at the root, hold what the base branch holds, and are missing where it has none. The host swaps them while the sandbox is stopped, and puts the branch's versions back afterwards, from its own git ([sandboxes.md](sandboxes.md#instruction-files-of-a-pull-request)). They are the same for a step of Claude Code and one of Codex, because a link in `.claude/skills/` can lead into `.agents/`. So a hook, a server or an instruction that the pull request adds in these files is not there for the agent (`test/pull-instructions.test.ts`); the agent still reviews those changes in the diff, like any other change. What an agent changes in them is not kept, and `wozka watch` says so.
 
 ## Dependabot, and CI with secrets
 

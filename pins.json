@@ -9,6 +9,13 @@
     "image": "docker.io/sbx/claude@sha256:6991b895f412f5cdbbf061f996a85739d264b02dcc2dab6715fa3819d0810e2f",
     "version": "2.1.351"
   },
+  "codex": {
+    "version": "0.175.0",
+    "sha512": {
+      "arm64": "R92W06UmBMX8NaLnTFkytxO9jSvZYdNdTSqR1PGHwnuXa8Zb4slupDtOsw6RHWv9rMjHu8PUITqETi7fT2coAQ==",
+      "x64": "Kl0Q6Kb+1/bNJn9p7N08e4bnW0S3vHQVzzJkVOMgamm8CNLs7EqjSb2sNu39LZmR3OibyLWJTakj21trlj99sg=="
+    }
+  },
   "mise": {
     "version": "2026.12.1",
     "sha256": {

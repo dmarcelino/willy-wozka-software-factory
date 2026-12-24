@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { CodexSignIn } from '../agents.ts';
 import { shorten } from '../archon.ts';
 import type { Author } from '../git.ts';
 import { type Missing, missingInWorktree, missingOnBase, NotApproved, type Subject } from '../guard/guard.ts';
@@ -28,8 +29,8 @@ import { needsFor, together } from './needs.ts';
 import ownGit from './own-git.sh' with { type: 'text' };
 import { fingerprintOf, type Needs, registriesOf } from './presets.ts';
 import { assertSecrets, sitesOf, valuesOf } from './secrets.ts';
-import { CLAUDE_SITES, type Site } from './sites.ts';
-import { BOX_HOME, installSites, installTools, RECIPE, type ToolchainOptions, toolVariables } from './toolchain.ts';
+import { CLAUDE_PROVIDER, CODEX_PROVIDERS, type Provider, type Site } from './sites.ts';
+import { BOX_HOME, CODEX_INSTALL_SITES, codexRecipe, installCodex, installSites, installTools, RECIPE, type ToolchainOptions, toolVariables } from './toolchain.ts';
 
 // The only file that calls the functions for worktrees. A test checks that, because the sandbox has to be stopped
 // before git touches a worktree, and gone before a worktree is removed.
@@ -47,6 +48,7 @@ export interface SandboxOptions extends Omit<WorktreeOptions, 'layout' | 'onStep
   /** Only tests take another download of Gradle or another mise. */
   download?: Download | undefined;
   mise?: ToolchainOptions['mise'];
+  codex?: Parameters<typeof installCodex>[1]['codex'];
   /** What to call the sandbox. Only the smoke test says it, so that an update can clean up after it. */
   sandboxName?: string | undefined;
 }
@@ -54,6 +56,8 @@ export interface SandboxOptions extends Omit<WorktreeOptions, 'layout' | 'onStep
 export interface TicketWish extends Wanted {
   /** What builds and tests in the sandbox can use. None unless the caller names it. Holds no values. */
   secrets?: readonly SecretName[] | undefined;
+  /** Whether a step of the run is for Codex. A sandbox that has it keeps it, also for a run without such a step. */
+  codex?: boolean | undefined;
 }
 
 /** A sandbox that has started and was tested. */
@@ -179,7 +183,7 @@ export async function openTicket(options: SandboxOptions, ticket: Ref, wanted: T
       if (missing.length > 0) refusals.push(new NotApproved({ repo, base, ...(path === '' && { ticket }) }, missing, 'Nothing was started.'));
     }
     if (refusals.length > 0) throw together(refusals);
-    await inSandbox(options, placeOf(options, ticket), async () => {}, { secrets, checked: true });
+    await inSandbox(options, placeOf(options, ticket), async () => {}, { secrets, withCodex: wanted.codex === true, checked: true });
     const { repo, base } = findWorktree(store, ticket)!;
     return { ...worktree, baseCommit: await Clone.reader(layout, repo, options).fetched(base) };
   });
@@ -308,7 +312,7 @@ export async function openTriage(options: SandboxOptions, ticket: Ref, wanted: T
     if (known === undefined || known.commit !== commits || known.state !== 'ready' || !whole(known.name)) {
       await removeSandbox(options, ticket, 'triage');
       const name = newName(layout);
-      recordSandbox(store, ticket, { kind: 'triage', name, tools: '', secrets: [] });
+      recordSandbox(store, ticket, { kind: 'triage', name, tools: '', secrets: [], codex: false });
       onStep?.('sandbox recorded');
       if (sources.length > 1) mkdirSync(copyFolder(layout, name), { recursive: true, mode: 0o700 });
       for (const source of sources) await Clone.use(layout, source.repo, options, clone => copyCommit(clone, source.commit, join(copyFolder(layout, name), source.name)));
@@ -438,16 +442,21 @@ export function findPlace(options: Pick<SandboxOptions, 'layout' | 'store'>, fol
  * Starts the sandbox of a ticket and tests it, lets `work` use it, stops it and checks the `.git` file. Waits for
  * another step, or throws a `BusyError` after `waitMs`, and closes an open shell. Throws when an agent changed the
  * file: that sandbox is then removed. Throws a `NotApproved` when the worktree then has files that the developer has
- * to approve, because Archon can read them again in the same run. The sandbox and the files stay.
+ * to approve, because Archon can read them again in the same run. The sandbox and the files stay. With `codex`, the sandbox
+ * reaches the provider of Codex for that sign-in in the place of Claude's.
  */
 export async function useSandbox<T>(
   options: SandboxOptions,
   place: Place,
   work: (sandbox: OpenSandbox) => Promise<T>,
-  { waitMs, say }: { waitMs?: number | undefined; say?: ((line: string) => void) | undefined } = {}
+  { waitMs, say, codex }: { waitMs?: number | undefined; say?: ((line: string) => void) | undefined; codex?: CodexSignIn | undefined } = {}
 ): Promise<T> {
   const use = async () => {
-    await options.driver.assertReady();
+    await options.driver.assertReady(codex);
+    // Before anything is swapped or made: a step for Codex that the check of the workflow did not see, or not for this run.
+    if (codex !== undefined && findSandbox(options.store, place.ticket, place.kind)?.codex !== true) {
+      throw new Error("The sandbox of this ticket was made without Codex, so the step was not run. Name `provider: codex` in the step: a `model` alone does not tell the factory");
+    }
     // The files are right again. A folder is not, and nothing may start in it.
     const { replaced } = await settle(options, place.ticket, place.kind, { say });
     if (replaced !== undefined) throw replaced;
@@ -456,7 +465,7 @@ export async function useSandbox<T>(
     // On a pull request ticket, the agent reads the base branch's instruction files: docs/sandboxes.md.
     const swapped = place.kind === 'work' ? await swapInstructions(options, place.ticket) : undefined;
     if (swapped !== undefined) options.onStep?.('instructions swapped');
-    return await inSandbox(options, place, work, { checked: true, swapped, say });
+    return await inSandbox(options, place, work, { checked: true, swapped, say, codex });
   };
   return await exclusively(options, place.ticket, place.kind, use, waitMs);
 }
@@ -751,6 +760,10 @@ function assertUntouched(ticket: Ref, { files, replaced }: Touched): void {
 interface Start {
   /** The secrets from now on. By default those that the ticket has. */
   secrets?: readonly SecretName[];
+  /** The sandbox has to have Codex. By default it has it when it had it before. */
+  withCodex?: boolean;
+  /** The sign-in, when it is Codex that works in it. By default it is Claude Code. */
+  codex?: CodexSignIn | undefined;
   /** `assertReady` was already called. */
   checked?: boolean;
   /** Gets what the developer has to approve after `work`. Without it, that is thrown. */
@@ -817,27 +830,29 @@ async function open(options: SandboxOptions, place: Place, start: Start): Promis
   assertSecrets(secrets);
   const values = await valuesOf(secrets, keychain);
   const { needs, sites: approved } = work === undefined ? { needs: NOTHING, sites: [] } : await needsFor(options, work.parts, ticket);
-  const sites = [...CLAUDE_SITES, ...registriesOf(needs.presets), ...approved, ...sitesOf(secrets)];
+  const provider = start.codex === undefined ? CLAUDE_PROVIDER : CODEX_PROVIDERS[start.codex];
+  const sites = [...provider.sites, ...registriesOf(needs.presets), ...approved, ...sitesOf(secrets)];
   // A secret that sbx keeps for a sandbox goes with it, so without that secret there has to be another sandbox.
   const kept = secrets.flatMap(({ name, site }) => (site === undefined ? [] : [[name, site]]));
   // What hides the `.git` files of submodules is fixed when it is made.
   const paths = work !== undefined && work.parts.length > 1 ? [work.parts.map(({ path }) => path)] : [];
-  const tools = kind === 'triage' ? '' : fingerprintOf(needs, [RECIPE, kept, ...paths]);
+  const codex = kind === 'work' && (start.withCodex === true || before?.codex === true);
+  const tools = kind === 'triage' ? '' : fingerprintOf(needs, [RECIPE, kept, ...paths, ...(codex ? [codexRecipe()] : [])]);
 
   const fits = before?.state === 'ready' && before.tools === tools && (await driver.list()).some(({ name }) => name === before.name);
-  if (!fits) await make(options, place, { needs, sites, tools, secrets, before });
+  if (!fits) await make(options, place, { needs, sites, provider, tools, secrets, codex, before });
   else if (!Bun.deepEquals(before.secrets, secrets)) changeSandbox(store, ticket, kind, { secrets });
   const record = findSandbox(store, ticket, kind)!;
   const { name } = record;
 
   // A port of a killed shell would open again.
   await driver.closePorts(name);
-  await driver.setSites(name, sites, signal);
+  await driver.setSites(name, sites, signal, provider);
   const env: Record<string, string> = toolVariables(needs.tools);
   for (const { name: variable, site, value } of values) {
     env[variable] = site === undefined ? value : await driver.keepSecret(name, { name: variable, host: site, value });
   }
-  await driver.assertClosed(name, sites, signal);
+  await driver.assertClosed(name, sites, signal, provider);
   onStep?.('sandbox tested');
 
   if (work !== undefined) {
@@ -862,19 +877,21 @@ async function commitsOf(layout: Layout, parts: readonly WorkPart[]): Promise<st
 interface Making {
   needs: Needs;
   sites: readonly Site[];
+  provider: Provider;
   tools: string;
   secrets: SecretName[];
+  codex: boolean;
   before: SandboxRecord | undefined;
 }
 
-async function make(options: SandboxOptions, place: Place, { needs, sites, tools, secrets, before }: Making): Promise<void> {
+async function make(options: SandboxOptions, place: Place, { needs, sites, provider, tools, secrets, codex, before }: Making): Promise<void> {
   const { driver, store, layout, download, mise, signal, onStep } = options;
   const { ticket, kind, folder, work } = place;
   if (before !== undefined) await driver.remove(before.name);
   // A copy for a triage has the name of its sandbox, and there are files in it already.
   const name = kind === 'triage' ? before!.name : (options.sandboxName ?? newName(layout));
   const commit = before?.commit ?? '';
-  recordSandbox(store, ticket, { kind, name, tools, secrets });
+  recordSandbox(store, ticket, { kind, name, tools, secrets, codex });
   if (kind === 'triage') changeSandbox(store, ticket, kind, { commit });
   onStep?.('sandbox recorded');
   if (work === undefined) {
@@ -893,8 +910,16 @@ async function make(options: SandboxOptions, place: Place, { needs, sites, tools
       await driver.setSites(name, installSites(needs.tools), signal);
       await installTools(name, needs, { driver, downloads: join(layout.sandboxes, 'downloads'), download, mise, signal });
     }
+    if (codex) {
+      await driver.setSites(name, CODEX_INSTALL_SITES, signal);
+      await installCodex(name, { driver, codex: options.codex, signal }).catch((error: Error) => {
+        // Or a later run without a step for Codex would fail for it too.
+        changeSandbox(store, ticket, kind, { codex: false });
+        throw error;
+      });
+    }
     onStep?.('tools installed');
-    await driver.setSites(name, sites, signal);
+    await driver.setSites(name, sites, signal, provider);
     onStep?.('sites set');
     if (work !== undefined) {
       const current = await commitsOf(layout, work.parts);

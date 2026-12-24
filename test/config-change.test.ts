@@ -71,7 +71,7 @@ const remove = (key: string, value?: string, project?: string): ConfigChange => 
 /** A file that has every map that `checkConfig` reads, for asking it which keys it knows. */
 const FULL = () => ({
   projects: [{ repo: SHOP, submodules: ['github.com/acme/webshop-api'], tracker: { jira: 'acme.atlassian.net', project: 'PLAT' }, people: [{ github: 'rui-acme' }], inform: ['Developers'], tickets: { required: true, type: 'Task', components: ['Shop'], fields: { priority: 1 } }, status: { started: 'A', review: 'B' }, triage: { rules: [{ when: { label: 'bug' }, workflow: 'bugfix' }], default: 'story' } }],
-  jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, trigger: { label: 'wozka', mode: 'label' }, labels: { approved: 'ok' }, interval: 30, limits: { runs: { hour: 1, day: 2 }, comments: { hour: 1, day: 2 } }, parallel: 2, budget: { five_hour: 60, weekly: 50, runs: 30 }, author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, spec_pull_requests: true } },
+  jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, trigger: { label: 'wozka', mode: 'label' }, labels: { approved: 'ok' }, interval: 30, limits: { runs: { hour: 1, day: 2 }, comments: { hour: 1, day: 2 } }, parallel: 2, budget: { five_hour: 60, weekly: 50, runs: 30 }, codex: 'chatgpt', author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, spec_pull_requests: true } },
 }) as Record<string, any>;
 
 /** The keys that `checkConfig` names as known, for the map at `path`. */
@@ -251,6 +251,27 @@ describe('settings are changed by their key', () => {
     for (const key of ['budget.five_hour', 'budget.runs', 'budget.weekly']) expect(await at.change(remove(key))).toMatchObject({ security: true });
     expect(budget()).toEqual({ fiveHour: 80, weekly: 80, runs: 100 });
     expect(at.content()).not.toContain('budget');
+  });
+
+  test('Codex: switched on, moved from the plan to the key, and switched off', async () => {
+    const at = factory();
+    const codex = () => readMachineConfig(at.layout.config).codex;
+    const row = () => shownConfig(at.layout.config).settings.find(({ key }) => key === 'codex');
+    expect(row()).toEqual({ key: 'codex', value: null, default: true });
+    // Each change waits for the developer, and counts without a restart.
+    const waits = { security: true, setting: { key: 'codex', counts: 'use' } };
+    expect(await at.change(set('codex', 'chatgpt'))).toMatchObject(waits);
+    expect(codex()).toBe('chatgpt');
+    expect(row()).toEqual({ key: 'codex', value: 'chatgpt', default: false });
+    expect(await at.change(set('codex', 'api-key'))).toMatchObject(waits);
+    expect(codex()).toBe('api-key');
+    const before = at.content();
+    for (const value of ['true', 'openai', '']) expect(() => planChange(at.layout.config, set('codex', value))).toThrow('has to be `chatgpt`');
+    expect(at.content()).toBe(before);
+    expect(await at.change(remove('codex'))).toMatchObject(waits);
+    expect(codex()).toBeUndefined();
+    // The rest of the file is as it was.
+    expect(at.content()).toBe(BASE);
   });
 
   test('one of the default status names is removed: the others are written out', async () => {

@@ -534,13 +534,37 @@ describe('what needs the developer becomes a request', () => {
     expect((await client.call('configuration')).value!.settings).toContainEqual({ key: 'budget.weekly', value: 100, default: false });
   });
 
+  test('escape: a session switches Codex on: the file stays, and a request waits; control: once the developer confirms it, the file holds chatgpt', async () => {
+    const at = await place();
+    const client = at.connect();
+    const before = at.content();
+    const { value } = await client.call('change_configuration', { action: 'set', key: 'codex', value: 'chatgpt' });
+    expect(value).toMatchObject({ result: 'nothing was changed: a request waits for the developer' });
+    expect(at.content()).toBe(before);
+    const [request, ...others] = listRequests(at.layout);
+    expect(others).toEqual([]);
+    expect((await at.confirm(request!.id, 'Do you want this change?')).code).toBe(0);
+    expect(at.content()).toContain('codex: chatgpt');
+    expect(readMachineConfig(at.layout.config).codex).toBe('chatgpt');
+  });
+
+  test('a session asks to change Codex from the plan to the key: the file stays, and a request waits', async () => {
+    const at = await place({ config: `${CONFIG}codex: chatgpt\n` });
+    const client = at.connect();
+    const before = at.content();
+    const { value } = await client.call('change_configuration', { action: 'set', key: 'codex', value: 'api-key' });
+    expect(value).toMatchObject({ result: 'nothing was changed: a request waits for the developer' });
+    expect(at.content()).toBe(before);
+    expect(listRequests(at.layout)).toHaveLength(1);
+  });
+
   test('every setting that protects the factory only becomes a request', async () => {
     const at = await place();
     const client = at.connect();
     const before = at.content();
     const values: Record<string, [string, string]> = {
       'trigger.label': ['set', 'go'], 'trigger.mode': ['set', 'label'], 'labels.approved': ['set', 'fine'], 'limits.runs.hour': ['set', '9'], 'limits.runs.day': ['set', '99'], 'limits.comments.hour': ['set', '20'], 'limits.comments.day': ['set', '99'],
-      parallel: ['set', '9'], 'budget.five_hour': ['set', '100'], 'budget.weekly': ['set', '100'], 'budget.runs': ['set', '999'], author: ['set', '{ name: Eve, email: eve@acme.example }'], 'author.name': ['set', 'Eve'], 'author.email': ['set', 'eve@acme.example'], 'jira.<site>': ['set', 'eve@acme.example'], 'apps.<owner>': ['set', '{ id: 666 }'], projects: ['add', '{ repo: github.com/acme/evil }'],
+      parallel: ['set', '9'], 'budget.five_hour': ['set', '100'], 'budget.weekly': ['set', '100'], 'budget.runs': ['set', '999'], codex: ['set', 'chatgpt'], author: ['set', '{ name: Eve, email: eve@acme.example }'], 'author.name': ['set', 'Eve'], 'author.email': ['set', 'eve@acme.example'], 'jira.<site>': ['set', 'eve@acme.example'], 'apps.<owner>': ['set', '{ id: 666 }'], projects: ['add', '{ repo: github.com/acme/evil }'],
       repo: ['set', 'github.com/acme/evil'], submodules: ['add', 'github.com/acme/secrets'], tracker: ['set', `{ jira: ${SITE}, project: EVIL }`], people: ['add', 'mallory'], 'triage.rules': ['add', '{ when: { label: x }, workflow: y }'], 'triage.default': ['set', 'chore'],
     };
     const direct = SETTINGS.filter(({ security }) => security === false).map(({ key }) => key);

@@ -161,7 +161,7 @@ const waits = ({ id, asks, again }: Asked) => ({
 
 /** The settings by name. What is not here is not given, so a new setting is left out until somebody adds it. */
 const GIVEN: ReadonlySet<string> = new Set([
-  'interval', 'trigger.label', 'trigger.mode', 'labels.approved', 'limits.runs.hour', 'limits.runs.day', 'limits.comments.hour', 'limits.comments.day', 'parallel', 'budget.five_hour', 'budget.weekly', 'budget.runs', 'author.name',
+  'interval', 'trigger.label', 'trigger.mode', 'labels.approved', 'limits.runs.hour', 'limits.runs.day', 'limits.comments.hour', 'limits.comments.day', 'parallel', 'budget.five_hour', 'budget.weekly', 'budget.runs', 'codex', 'author.name',
   'repo', 'repos', 'submodules', 'tracker.jira', 'tracker.project', 'people', 'inform', 'tickets.required', 'tickets.type', 'tickets.components', 'status.started', 'status.review', 'triage.rules', 'triage.default',
 ]);
 

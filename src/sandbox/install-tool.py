@@ -146,6 +146,23 @@ def install_gradle(version, archive):
     link(os.path.join(folder, "gradle-" + version, "bin", "gradle"))
 
 
+def install_codex(version, arm, x64):
+    # The registry's own checksum in its own form, as the factory's release has it. The package holds the whole program, and needs no Node.
+    archive = os.path.join(PLACE, "codex.tgz")
+    download("https://registry.npmjs.org/@openai/codex/-/codex-%s-linux-%s.tgz" % (version, "arm64" if ARM else "x64"), archive)
+    with open(archive, "rb") as file:
+        found = "sha512-" + base64.b64encode(hashlib.sha512(file.read()).digest()).decode()
+    if found != (arm if ARM else x64):
+        os.remove(archive)
+        sys.exit("The download of Codex has the checksum %s, and not %s, the one of the factory's release" % (found, arm if ARM else x64))
+    folder = fresh("codex")
+    # Without `package/vendor/<system>`: its files are then at the same place on both processors.
+    run("tar", "-xzf", archive, "-C", folder, "--strip-components=3")
+    os.remove(archive)
+    if not os.access(os.path.join(folder, "bin", "codex"), os.X_OK):
+        sys.exit("The package has no program for this processor")
+
+
 os.makedirs(PLACE, exist_ok=True)
 os.makedirs(BIN, exist_ok=True)
 what, *arguments = sys.argv[1:]
@@ -156,4 +173,4 @@ elif what == "openspec":
     npm("@fission-ai/openspec@%s" % tuple(arguments))
 else:
     {"mise": install_mise, "node": install_node, "yarn": install_yarn, "uv": install_uv, "python": install_python,
-     "java": install_java, "maven": install_maven, "gradle": install_gradle}[what](*arguments)
+     "java": install_java, "maven": install_maven, "gradle": install_gradle, "codex": install_codex}[what](*arguments)

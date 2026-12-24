@@ -17,9 +17,10 @@ interface Start {
 }
 const linesOf = (path: string): Start[] => (existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Start) : []);
 
-export async function stepAt() {
-  const at = await ticketFactory();
-  await at.open();
+/** With `codex`, the sandbox has Codex too. */
+export async function stepAt({ codex = false }: { codex?: boolean } = {}) {
+  const at = await ticketFactory({ sbx: { openai: 'key' } });
+  await at.open(TICKET, { codex });
   /** Records a run as running, as an admission does. */
   const begin = (ticket: Ref = TICKET, workflow = 'bugfix') => at.store.transaction(db => recordRunIn(db, ticket, null, workflow));
   const run = begin();

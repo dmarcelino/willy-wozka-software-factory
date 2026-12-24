@@ -535,7 +535,7 @@ describe('own comments', () => {
 
 describe('sandboxes', () => {
   const secrets = [{ name: 'NPM_TOKEN', keychain: 'npm', site: 'npm.acme.example', access: 'read' as const }];
-  const WORK = { kind: 'work' as const, name: 'wozka-1', tools: 'node 22', secrets };
+  const WORK = { kind: 'work' as const, name: 'wozka-1', tools: 'node 22', secrets, codex: false };
 
   test('a store of the previous form keeps what it holds, and can then hold them', () => {
     const layout = place();
@@ -567,6 +567,58 @@ describe('sandboxes', () => {
     forgetSandbox(store, TICKET, 'work');
     expect(findSandbox(store, TICKET, 'work')).toBeUndefined();
     expect(allSandboxes(store)).toHaveLength(2);
+  });
+
+  test('whether one has Codex is there after a restart, and each sandbox has its own', () => {
+    const layout = place();
+    const before = openStore(layout);
+    recordTicket(before, TICKET);
+    recordTicket(before, PR);
+    recordSandbox(before, TICKET, { ...WORK, codex: true });
+    changeSandbox(before, TICKET, 'work', { state: 'ready', commit: 'abc' });
+    recordSandbox(before, TICKET, { ...WORK, kind: 'triage', name: 'wozka-2' });
+    recordSandbox(before, PR, { ...WORK, name: 'wozka-3' });
+    before.close();
+    const store = openStore(layout);
+    expect(findSandbox(store, TICKET, 'work')).toEqual({ ...WORK, state: 'ready', commit: 'abc', plugins: '', codex: true });
+    expect(allSandboxes(store).map(({ record }) => [record.name, record.codex])).toEqual([['wozka-2', false], ['wozka-1', true], ['wozka-3', false]]);
+    // The one in its place is what it is recorded as, and has nothing of the one before.
+    recordSandbox(store, TICKET, { ...WORK, name: 'wozka-4' });
+    expect(findSandbox(store, TICKET, 'work')!.codex).toBe(false);
+  });
+
+  test('of Codex the store holds a 0 or a 1 per sandbox, and nothing of an OpenAI account', () => {
+    const store = openStore(place());
+    recordTicket(store, TICKET);
+    recordSandbox(store, TICKET, { ...WORK, codex: true });
+    const step = STEPS.find(step => step.includes('ADD COLUMN codex'));
+    expect(step).toBe('ALTER TABLE sandbox ADD COLUMN codex INTEGER NOT NULL DEFAULT 0;');
+    expect(store.transaction(db => db.query('SELECT * FROM sandbox').all())).toEqual([{
+      ticket_id: 1, kind: 'work', name: 'wozka-1', state: 'making', tools: 'node 22', branch_commit: '', secrets: JSON.stringify(secrets), plugins: '', created_at: expect.any(String), codex: 1,
+    }]);
+  });
+
+  test('those of a store of the version before have no Codex and are otherwise as they were, and an older release refuses the store', () => {
+    const layout = place();
+    const steps = STEPS.slice(0, STEPS.findIndex(step => step.includes('ADD COLUMN codex')));
+    const before = openStore(layout, { steps });
+    recordTicket(before, TICKET);
+    before.transaction(db => {
+      const add = "INSERT INTO sandbox (ticket_id, kind, name, state, tools, branch_commit, secrets, plugins, created_at) VALUES (1, ?, ?, ?, 'node 22', 'abc', ?, '[]', '2026-01-05T08:00:00Z')";
+      db.run(add, ['work', 'wozka-1', 'ready', JSON.stringify(secrets)]);
+      db.run(add, ['triage', 'wozka-2', 'making', '[]']);
+    });
+    const rows = (store: Store) => store.transaction(db => db.query<object, []>('SELECT * FROM sandbox ORDER BY name').all());
+    const held = rows(before);
+    before.close();
+    const store = openStore(layout);
+    expect(rows(store)).toEqual(held.map(row => ({ ...row, codex: 0 })));
+    expect(allSandboxes(store).map(({ record }) => record)).toEqual([
+      { ...WORK, kind: 'triage', name: 'wozka-2', state: 'making', commit: 'abc', secrets: [], plugins: '[]', codex: false },
+      { ...WORK, state: 'ready', commit: 'abc', plugins: '[]', codex: false },
+    ]);
+    store.close();
+    expect(() => openStore(layout, { steps })).toThrow('was changed by a newer version of the factory');
   });
 
   test('a name in use by another ticket, and a ticket that is not recorded, are errors', () => {

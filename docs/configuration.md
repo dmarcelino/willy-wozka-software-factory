@@ -2,7 +2,7 @@
 
 Your own settings for the factory on this machine are in `config.yaml` in the factory's folder (`~/.wozka` by default). You write it, in an editor or with [`wozka config`](#changing-it-with-wozka-config). `wozka watch` and the runs only read it, and nothing in a repo can change it or add to it. The code that reads it is in `src/config/machine.ts`.
 
-For now it holds what `wozka watch` needs: which repos to watch, the labels, and who besides you can start work; the limits of the circuit breaker; the budget; what runs get; and how triage chooses a workflow. Later versions add keys. A key the factory does not know is refused, so a misspelt key never goes unnoticed.
+For now it holds what `wozka watch` needs: which repos to watch, the labels, and who besides you can start work; the limits of the circuit breaker; the budget; whether workflows can use Codex; what runs get; and how triage chooses a workflow. Later versions add keys. A key the factory does not know is refused, so a misspelt key never goes unnoticed.
 
 ## Example
 
@@ -43,6 +43,7 @@ budget:                   # what the factory leaves of your Claude plan
   five_hour: 80           # percent of the five-hour limit from which no new run starts
   weekly: 80              # the same for the weekly limit
   runs: 100               # runs in 24 hours on this machine, for all tickets together
+# codex: chatgpt          # or: api-key. Without the #, steps for Codex can run, and code goes to OpenAI
 author:                   # whose name the factory's commits get; without it, nothing is committed
   name: Ana Lima
   email: ana@acme.example
@@ -72,6 +73,7 @@ The keys for tickets in Jira are [below](#keys-for-jira), and [jira.md](jira.md)
 | `parallel` | `5` | How many runs may be active at a time on this machine, for all tickets together. A ticket that waits, for example for a review, does not count |
 | `budget.five_hour`, `budget.weekly` | `80`, `80` | From how much use of your Claude plan's five-hour and weekly limit no new run starts, as a percentage from 1 to 100. Your own use counts too. See [the budget](#the-budget) |
 | `budget.runs` | `100` | How many runs the factory starts on this machine within any 24 hours, for all tickets together |
+| `codex` | none: off | Whether workflows can have steps for Codex, and which sign-in to OpenAI they use: `chatgpt` or `api-key`. See [Codex](#codex) |
 | `author.name`, `author.email` | none | Whose name the commits of the factory's runs get, as author and as committer. Without it, runs start, and every step that commits fails and names this key |
 | `apps.<owner>.id` | none | The App ID of [your GitHub App](github-app.md) that posts the factory's comments in the repos of this owner, a user or an organization. Its private key is in the keychain, never in this file: `wozka app-key`. Without an entry the comments appear under your account |
 | `apps.<owner>.spec_pull_requests` | `false` | `true`: the app also opens the spec pull requests of stories, so that you can approve them in a review |
@@ -149,6 +151,27 @@ The two shares are whole numbers from 1 to 100, so `80` and not `0.8`. `runs` is
 
 The factory reads the budget again at each start of a run and each agent step, so a change counts from the next one, without a restart. More: [usage.md](usage.md).
 
+## Codex
+
+Every agent of the factory is Claude Code, unless a workflow gives a step to Codex. Such a step sends code of the repo to OpenAI, so it is off until you name the sign-in that it uses:
+
+| `codex` | Steps for Codex use | You store it in sbx with |
+|---|---|---|
+| `chatgpt` | Your ChatGPT plan | `sbx secret set openai --oauth` |
+| `api-key` | Your OpenAI API key, which costs money for each use | `sbx secret set openai` |
+
+```bash
+wozka config set codex chatgpt
+wozka config remove codex
+```
+
+- **There is no default.** Without the key, Codex is off, and nothing is sent to OpenAI.
+- **The factory never changes from one sign-in to the other by itself.** You name the one it uses.
+- **The key or token itself is never in this file.** A value other than the two is refused, and the message does not show it.
+- **A change waits for your `yes`**, also from the plan to the key (`test/mcp-tools.test.ts`, "a session switches Codex on" and "from the plan to the key"; `test/config-change.test.ts`, "Codex: switched on").
+
+The factory reads `codex` again at each start of a run and each step of Codex, so a change counts from the next one, without a restart. How to sign in, what goes to OpenAI and what it costs: [codex.md](codex.md).
+
 ## Your own instructions
 
 What you want to tell the factory's agents in all your repos goes into `~/.wozka/WOZKA.md`, beside `config.yaml`. It is text for agents and no setting: [wozka-md.md](wozka-md.md) (`test/wozka-md.test.ts`, "a developer's personal file counts least").
@@ -208,13 +231,13 @@ The rest of the file stays as you wrote it. Only the part that changes is writte
 
 The file is replaced as a whole, so it is never half written. When it changed between the difference and your answer, nothing is written. The content from before is in `config.yaml.previous`.
 
-The command says from when a change counts. `parallel`, `budget`, `author`, `limits`, `status`, `triage` and `tickets` count from their next use. For the others, start `wozka watch` again.
+The command says from when a change counts. `parallel`, `budget`, `codex`, `author`, `limits`, `status`, `triage` and `tickets` count from their next use. For the others, start `wozka watch` again.
 
 **The log.** Each change is a line in `config-changes.jsonl` in the factory's folder: when, through which way, the change itself, and the fingerprints of the file before and after. A change made in an editor or by another program is noted at the next `wozka config` or start of `wozka watch`, as made outside the factory's commands. The log holds what you set, so also email addresses. It is a record and no protection: who can change the file can change the log.
 
 ## What is refused
 
-Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice or in two projects, also as a submodule, a list of `submodules` beside `repos` or with the project's own `repo` in it, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds or over a day, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, a share under `budget` that is no whole number from 1 to 100 or a `budget.runs` that is no whole number from 1, an `author` without both a name and an email address on one line, a moment under `status` other than `started` and `review`, a status name that is empty, longer than 100 characters or not on one line, a rule without exactly one `when`, or without a `workflow` or a `repo`, a workflow name that is not a plain name (letters, digits, `.`, `_` and `-`), the mode `account` (a dedicated account is not available yet), and an email address in the place of a login in `people`.
+Nothing is watched while the file has a mistake. The message names the key and the project. Refused are: a key the factory does not know, a value of the wrong kind, a repo named twice or in two projects, also as a submodule, a list of `submodules` beside `repos` or with the project's own `repo` in it, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds or over a day, a limit that is no whole number from 1 or an hourly limit above its daily one, a `parallel` that is no whole number from 1, a share under `budget` that is no whole number from 1 to 100 or a `budget.runs` that is no whole number from 1, a `codex` other than `chatgpt` and `api-key`, an `author` without both a name and an email address on one line, a moment under `status` other than `started` and `review`, a status name that is empty, longer than 100 characters or not on one line, a rule without exactly one `when`, or without a `workflow` or a `repo`, a workflow name that is not a plain name (letters, digits, `.`, `_` and `-`), the mode `account` (a dedicated account is not available yet), and an email address in the place of a login in `people`.
 
 ### A key that is there twice
 

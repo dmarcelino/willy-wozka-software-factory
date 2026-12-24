@@ -13,7 +13,7 @@ import { findPlace, type OpenSandbox, type Place, type SandboxOptions, useSandbo
 import { BOX_HOME, CLAUDE } from './toolchain.ts';
 
 /** The exit code of a program that was asked to end. */
-const ENDED = 143;
+export const ENDED = 143;
 /** How long the figures of the plan count as read a moment ago, for every step on this machine. */
 const ASK_AGAIN_MS = 5 * 60_000;
 /** How long a run waits when no limit of the plan was named. Claude Code has tried again by itself before that. */
@@ -105,7 +105,7 @@ export async function runAgentStep(options: StepOptions): Promise<number> {
 }
 
 /** Says nothing more to Archon, and waits until the engine ended the run. When nobody does, the step fails. */
-async function untilEnded({ stop, endMs = 60_000 }: StepOptions): Promise<number> {
+export async function untilEnded({ stop, endMs = 60_000 }: StepOptions): Promise<number> {
   const deadline = Date.now() + endMs;
   while (!stop.aborted && Date.now() < deadline) await Bun.sleep(100);
   return stop.aborted ? ENDED : 1;

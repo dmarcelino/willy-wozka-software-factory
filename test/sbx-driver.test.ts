@@ -5,7 +5,7 @@ import { checkSandboxName } from '../src/check-sandbox.ts';
 import { exec } from '../src/exec.ts';
 import { runSbx } from '../src/sbx.ts';
 import { CLAUDE_IMAGE, SbxDriver, type SbxOptions } from '../src/sandbox/sbx-driver.ts';
-import { CLAUDE_SITES, type Site } from '../src/sandbox/sites.ts';
+import { CLAUDE_PROVIDER, CLAUDE_SITES, CODEX_PROVIDERS, type Provider, type Site } from '../src/sandbox/sites.ts';
 import { tempDir } from './helpers.ts';
 import { machineRule, type Sbx, type SbxStandIn, standInSbx } from './stand-ins.ts';
 
@@ -72,6 +72,23 @@ describe('whether sandboxes can be used', () => {
   test('a credential of the developer with the same name as the service is no sign-in', async () => {
     const { program } = standInSbx({ claudeSignIn: false, custom: [{ scope: 'global', env: 'anthropic', targets: ['api.example.com'] }] });
     await expect(new SbxDriver({ program }).assertReady()).rejects.toThrow('sbx run claude');
+  });
+});
+
+describe('whether Codex can be used', () => {
+  test.each([
+    ['chatgpt', 'sbx secret set openai --oauth'],
+    ['api-key', 'sbx secret set openai'],
+  ] as const)('not with codex: %s and nothing stored for OpenAI, with the command for that sign-in', async (signIn, command) => {
+    const own = [{ scope: 'global', env: 'openai', targets: ['api.openai.com'] }];
+    for (const options of [{}, { custom: own }]) {
+      const refused = new SbxDriver({ program: standInSbx(options).program }).assertReady(signIn);
+      await expect(refused).rejects.toThrow(`codex: ${signIn}`);
+      await refused.catch((error: Error) => expect(error.message).toEndWith(command));
+    }
+    for (const openai of ['key', 'plan'] as const) await new SbxDriver({ program: standInSbx({ openai }).program }).assertReady(signIn);
+    // A step of Claude Code needs none.
+    await new SbxDriver({ program: standInSbx().program }).assertReady();
   });
 });
 
@@ -285,6 +302,85 @@ describe('the list of sites', () => {
   }, 180_000);
 });
 
+describe('the list of each agent', () => {
+  const BALANCED = readFileSync(join(import.meta.dir, 'fixtures', 'balanced.txt'), 'utf8').split('\n').filter(line => line !== '' && !line.startsWith('#'));
+  const balanced: SbxStandIn = { rules: [machineRule(BALANCED)] };
+  const ADDRESSES = ['api.anthropic.com', 'api.openai.com', 'chatgpt.com'];
+  const providers: [string, Provider, string][] = [['Claude', CLAUDE_PROVIDER, ADDRESSES[0]!], ['Codex with a key', CODEX_PROVIDERS['api-key'], ADDRESSES[1]!], ['Codex with a plan', CODEX_PROVIDERS.chatgpt, ADDRESSES[2]!]];
+  const set = async ({ sites, ...provider }: Provider, more: readonly Site[] = [NPM]) => await driver.setSites(name, [...sites, ...more], undefined, { ...provider, sites });
+  const post = async (path: string, method = 'POST') => (await driver.exec(name, ['curl', '-s', '-m', '5', '-w', '%{http_code}', '-X', method, `https://chatgpt.com${path}`])).stdout;
+
+  test.each(providers)('escape: during a step of %s, the providers of the others are closed, also with "Balanced"', async (_, provider, own) => {
+    await newBox(balanced);
+    // One after the other in the same sandbox, whatever came before.
+    for (const [, before] of providers) {
+      await set(before);
+      await set(provider);
+      expect(await openOf(...ADDRESSES)).toEqual([own]);
+      await driver.assertClosed(name, [...provider.sites, NPM], undefined, provider);
+    }
+  });
+
+  test('escape: with a plan only the one path of ChatGPT goes out, also with "Balanced"', async () => {
+    await newBox(balanced);
+    const paths = ['/', '/backend-api/me', '/backend-api/conversations', '/backend-api/codex', '/backend-api/codex/responses/x', '/backend-api/codex/responsesx', '/backend-api/codex/usage', '/x/backend-api/codex/responses'];
+    // Control: by the machine's rules alone, all of it does. Those of the sandbox are taken away one by one.
+    const { stdout } = await runSbx(sbx.program, ['policy', 'ls', name, '--json']);
+    for (const { id, editable, scope } of (JSON.parse(stdout) as { rules: { id: string; editable: boolean; scope: string }[] }).rules) {
+      if (editable && scope !== 'global') await runSbx(sbx.program, ['policy', 'rm', 'network', '--sandbox', name, '--id', id, '--force']);
+    }
+    for (const path of paths) expect({ path, code: await post(path) }).toEqual({ path, code: '200' });
+
+    await set(CODEX_PROVIDERS.chatgpt);
+    for (const path of paths) expect({ path, code: await post(path) }).toEqual({ path, code: '403' });
+    expect([await post('/backend-api/codex/responses'), await post('/backend-api/codex/responses', 'GET')]).toEqual(['200', '403']);
+  });
+
+  test('a rule for paths that the factory did not set is removed, and the same list again changes nothing', async () => {
+    await newBox();
+    await set(CODEX_PROVIDERS.chatgpt);
+    const changes = () => sbx.calls().filter(call => /^policy (allow|deny|rm)/.test(call)).length;
+    const made = changes();
+    await set(CODEX_PROVIDERS.chatgpt);
+    expect(changes()).toBe(made);
+    await runSbx(sbx.program, ['policy', 'allow', 'network', '--sandbox', name, 'other.example.com', '--method', 'POST', '--path', '/x']);
+    await set(CODEX_PROVIDERS.chatgpt);
+    expect(await isOpen('other.example.com')).toBe(false);
+  });
+
+  test('the test at every start fails when another part of ChatGPT is open', async () => {
+    await newBox(balanced);
+    await set(CODEX_PROVIDERS.chatgpt, []);
+    const { stdout } = await runSbx(sbx.program, ['policy', 'ls', name, '--json']);
+    for (const { id } of (JSON.parse(stdout) as { rules: { id: string; decision: string; methods?: string[]; http_targets?: { path: string }[] }[] }).rules.filter(rule => rule.decision === 'deny' && rule.methods?.includes('GET') && rule.http_targets?.[0]?.path === '/**')) {
+      await runSbx(sbx.program, ['policy', 'rm', 'network', '--sandbox', name, '--id', id, '--force']);
+    }
+    await expect(driver.assertClosed(name, CODEX_PROVIDERS.chatgpt.sites, undefined, CODEX_PROVIDERS.chatgpt)).rejects.toThrow('https://chatgpt.com/backend-api/me');
+  });
+
+  test('killed at any change from one agent to the other, the sandbox reaches neither more than the new list nor both', async () => {
+    const run = (limit: number, { sites }: Provider, signIn: string) =>
+      exec(process.execPath, ['--no-env-file', join(import.meta.dir, 'sites-driver.ts'), sbx.program, name, String(limit), JSON.stringify(sites), ...(signIn === '' ? [] : [signIn])], {
+        cwd: '/', env: { PATH: '/usr/bin:/bin', HOME: process.env.HOME! }, timeoutMs: 30_000,
+      });
+    const changes: [Provider, Provider, string][] = [[CLAUDE_PROVIDER, CODEX_PROVIDERS.chatgpt, 'chatgpt'], [CODEX_PROVIDERS['api-key'], CLAUDE_PROVIDER, '']];
+    for (const [from, to, signIn] of changes) {
+      let killed = 0;
+      for (let limit = 1; ; limit++) {
+        await newBox({ ...balanced, openai: 'key' });
+        await set(from, []);
+        const { code } = await run(limit, to, signIn);
+        if (code === 0) break;
+        killed++;
+        const allowed = to.sites.map(({ host }) => host);
+        expect({ limit, outside: (await openOf(...ADDRESSES)).filter(host => !allowed.includes(host)) }).toEqual({ limit, outside: [] });
+        if (await isOpen('chatgpt.com')) expect(await post('/backend-api/me')).toBe('403');
+      }
+      expect(killed).toBeGreaterThan(2);
+    }
+  }, 180_000);
+});
+
 describe('credentials that the developer stored in sbx', () => {
   const site = (host: string): Site => ({ host, port: 443, access: 'read' });
   const set = async (options: SbxStandIn, ...hosts: string[]) => {
@@ -307,6 +403,24 @@ describe('credentials that the developer stored in sbx', () => {
   test('a site of GitHub without a token is allowed', async () => {
     await set({}, 'api.github.com');
     expect(await isOpen('api.github.com')).toBe(true);
+  });
+
+  test('escape: a key for OpenAI counts only where it is meant: for Codex with a key, and not for a step of Claude Code', async () => {
+    const start = async (provider: Provider, options: SbxStandIn, ...hosts: string[]) => {
+      await newBox(options, { known: ['registry.npmjs.org'] });
+      await driver.setSites(name, [...provider.sites, NPM, ...hosts.map(site)], undefined, provider);
+    };
+    await expect(start(CLAUDE_PROVIDER, { openai: 'key' }, 'api.openai.com')).rejects.toThrow(/openai[\s\S]*api\.openai\.com/);
+    await start(CLAUDE_PROVIDER, { openai: 'key' });
+    expect(await isOpen('api.openai.com')).toBe(false);
+    // Without anything stored, a repo can ask for it with a key of its own.
+    await start(CLAUDE_PROVIDER, {}, 'api.openai.com');
+    await start(CODEX_PROVIDERS['api-key'], { openai: 'key' }, 'docs.example.com');
+    expect(await openOf('api.openai.com', 'chatgpt.com')).toEqual(['api.openai.com']);
+    // With a plan, the address that a key pays for is closed, and no repo can open it.
+    await start(CODEX_PROVIDERS.chatgpt, { openai: 'both' });
+    expect(await openOf('api.openai.com')).toEqual([]);
+    await expect(start(CODEX_PROVIDERS.chatgpt, { openai: 'both' }, 'api.openai.com')).rejects.toThrow('api.openai.com');
   });
 
   test('a service that is not in the table is a problem only when the list has a site of the repo', async () => {

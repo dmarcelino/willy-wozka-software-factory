@@ -5,7 +5,7 @@ import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { RUN_CONFIG } from '../src/engine/archon-engine.ts';
 import { askCancel, latestRun, runningRuns, runOf, setWait } from '../src/state/runs.ts';
-import { limitReached } from '../src/state/plan.ts';
+import { limitReached, recordPlan } from '../src/state/plan.ts';
 import { type At, BUILD, engineAt } from './engine-at.ts';
 import { OTHER, REPO, TICKET } from './ticket-factory.ts';
 import { until } from './triage-at.ts';
@@ -109,6 +109,23 @@ describe('a run that met a limit of the plan', () => {
   });
 });
 
+test("a run with only steps for Codex: held at the developer's share of the Claude plan, and counted for the cap on runs", async () => {
+  const at = await engineAt();
+  at.config('codex: api-key\nbudget: { five_hour: 80, runs: 1 }\n');
+  at.at.sbx.change({ openai: 'key' });
+  at.workflow('build', 'name: build\ndescription: For a test.\nprovider: codex\nnodes:\n  - id: review\n    prompt: Review it.\n');
+  const until = inHours(2);
+  recordPlan(at.store, { five_hour: { used: 83, resetsAt: until } });
+  const id = at.event();
+  expect(await at.start(id)).toMatchObject({ started: false, why: 'held', hold: { for: 'five_hour', until } });
+  expect(at.isNew(id)).toBe(true);
+  expect(latestRun(at.store, TICKET)).toBeUndefined();
+
+  at.store.transaction(db => db.run('UPDATE plan_limit SET resets_at = ?', [inHours(-1)]));
+  expect(await at.start(id)).toMatchObject({ started: true, run: { state: 'succeeded' } });
+  expect(await at.start(at.event())).toMatchObject({ started: false, why: 'held', hold: { for: 'runs' } });
+});
+
 test('every run is given the file that switches off Archon\'s own waiting for a limit', async () => {
   const at = await engineAt();
   // The arguments of Archon, which is what started this script.
@@ -116,5 +133,5 @@ test('every run is given the file that switches off Archon\'s own waiting for a 
   expect(await at.start(at.event())).toMatchObject({ started: true, run: { state: 'succeeded' } });
   expect(readFileSync(at.mark('args'), 'utf8')).toMatch(/ --config \S+\/run-config\.yaml/);
   expect(readFileSync(at.mark('config'), 'utf8')).toBe(RUN_CONFIG);
-  expect(RUN_CONFIG).toBe('workflows:\n  autoResumeOnQuotaReset: false\n');
+  expect(RUN_CONFIG).toBe('assistant: claude\nworkflows:\n  autoResumeOnQuotaReset: false\n');
 });

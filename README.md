@@ -49,7 +49,7 @@ Actions:
   add <key> <value>     Add one value to a setting that holds a list, such as people
   remove <key> [value]  Remove one value of a list: a person by login, a project by its repo, a rule by its position. Without a value, the whole setting, which then has its default
 
-Settings: interval, trigger.label, trigger.mode, labels.approved, limits.runs.hour, limits.runs.day, limits.comments.hour, limits.comments.day, parallel, budget.five_hour, budget.weekly, budget.runs, author, author.name, author.email, jira.<site>, apps.<owner>, projects.
+Settings: interval, trigger.label, trigger.mode, labels.approved, limits.runs.hour, limits.runs.day, limits.comments.hour, limits.comments.day, parallel, budget.five_hour, budget.weekly, budget.runs, codex, author, author.name, author.email, jira.<site>, apps.<owner>, projects.
 Settings of a project, with --project when there is more than one: repo, repos, submodules, tracker, tracker.jira, tracker.project, people, inform, tickets, tickets.required, tickets.type, tickets.components, tickets.fields.<id>, status.started, status.review, triage.rules, triage.default.
 
 A list or a map is written in YAML, such as "{ repo: github.com/acme/webshop }". Every change is checked first and shown as the difference it makes to config.yaml. Every setting but interval and status protects the factory: a change of it needs a terminal and your answer, and no option skips the question. More: docs/configuration.md.
@@ -92,6 +92,8 @@ Options:
 A repo with git submodules can have tickets that change several of its repos, with a pull request in each. You list the submodules that take part: [docs/superprojects.md](docs/superprojects.md).
 
 A repo can tell the factory's agents how to work in it, such as what triage should ask and how to word a pull request, in a file `WOZKA.md`. You can have one of your own for all repos: [docs/wozka-md.md](docs/wozka-md.md).
+
+The factory's agents are Claude Code. In a workflow of your own, a step can run Codex in its place, such as a review by another agent. That is off until you switch it on, because it sends code to OpenAI: [docs/codex.md](docs/codex.md).
 
 ```
 Listen to GitHub and Jira for work, in this terminal, until Ctrl-C
@@ -236,7 +238,7 @@ cd ~/.wozka/launch && ARCHON_HOME=~/.wozka/archon-home DO_NOT_TRACK=1 ~/.wozka/c
 
 Agents work in a sandbox, one per ticket:
 
-- It can connect to Claude, and read from the package registries of the repo's stack. Nothing else, also when your own sbx rules allow it. This includes servers on your Mac and the connectors of your claude.ai account. The full list: [docs/sandboxes.md](docs/sandboxes.md).
+- It can connect to Claude, or during a step of Codex to OpenAI in its place, and read from the package registries of the repo's stack. Nothing else, also when your own sbx rules allow it. This includes servers on your Mac and the connectors of your claude.ai account. The full list: [docs/sandboxes.md](docs/sandboxes.md).
 - No SSH agent, no skills of yours, no MCP servers, and no tool to add one.
 - Of your files, only the ticket's own copy of the code.
 

@@ -1,10 +1,11 @@
 // Usage: bun run build:archon --work <folder> --out <file.tar.gz>
-// Builds Archon at the pinned commit with its own build script and packs it with its Claude provider.
+// Builds Archon at the pinned commit with its own build script and packs it with its providers for Claude and Codex.
 // The work folder keeps the checkout and the programs. It can be used again for the same pin.
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { AGENTS } from '../src/agents.ts';
 import type { Manifest } from '../src/manifest.ts';
 import { runSmokeTest, SMOKE_CHECKS } from '../src/smoke-test.ts';
 import { PINS, ROOT, step } from './pins.ts';
@@ -57,7 +58,7 @@ export async function buildArchon(work: string): Promise<{ checkout: string; pro
   return { checkout, programs };
 }
 
-/** Packs the programs. Fails when the packed Archon does not accept the provider or cannot run a step. */
+/** Packs the programs. Fails when the packed Archon does not accept a provider or cannot run a step. */
 export async function packArchon(options: {
   work: string;
   checkout: string;
@@ -72,13 +73,15 @@ export async function packArchon(options: {
     mkdirSync(join(pack, 'archon', 'plugins'), { recursive: true });
     mkdirSync(join(pack, 'licenses'));
     cpSync(join(programs, 'archon-darwin-arm64'), join(pack, 'archon', 'archon'));
-    await step(
-      [
-        'bun', '--no-env-file', join(ROOT, 'scripts', 'archon-receipt.ts'),
-        join(programs, 'archon-provider-claude-darwin-arm64'), join(pack, 'archon', 'plugins'), archon.version, archon.commit,
-      ],
-      { cwd: checkout, env: buildEnv(work) }
-    );
+    for (const agent of AGENTS) {
+      await step(
+        [
+          'bun', '--no-env-file', join(ROOT, 'scripts', 'archon-receipt.ts'), agent,
+          join(programs, `archon-provider-${agent}-darwin-arm64`), join(pack, 'archon', 'plugins'), archon.version, archon.commit,
+        ],
+        { cwd: checkout, env: buildEnv(work) }
+      );
+    }
     copyFileSync(join(checkout, 'LICENSE'), join(pack, 'licenses', 'archon-LICENSE.txt'));
     copyFileSync(join(ROOT, 'LICENSE'), join(pack, 'licenses', 'wozka-LICENSE.txt'));
 

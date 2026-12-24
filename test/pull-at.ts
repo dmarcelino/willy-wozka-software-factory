@@ -1,5 +1,5 @@
 // Pull requests the factory did not open, handed to it, with the poller, the engine on the stand-ins and a dispatcher as
-// `wozka watch` makes it: for test/pull-request-tickets.test.ts, test/review-loop.test.ts and test/ticket-close.test.ts.
+// `wozka watch` makes it: for test/pull-request-tickets.test.ts, test/review-loop.test.ts and test/ticket-close-story.test.ts.
 // People as in triage-at.ts: ana is the developer, rui is on the project's list, bob can not start work.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';

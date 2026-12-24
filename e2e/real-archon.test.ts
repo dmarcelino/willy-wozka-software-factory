@@ -1,17 +1,18 @@
 // Tests with the real Archon. They need the work folder and the package of `bun run build:archon`:
 //   WOZKA_E2E_WORK=<folder> WOZKA_E2E_PACKAGE=<file.tar.gz> bun run test:e2e
 import { beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { packArchon } from '../scripts/build-archon.ts';
 import { buildFactory } from '../scripts/build-factory.ts';
 import { buildRelease } from '../scripts/build-release.ts';
 import { PINS } from '../scripts/pins.ts';
+import { AGENTS } from '../src/agents.ts';
 import { Archon } from '../src/archon.ts';
 import { exec } from '../src/exec.ts';
 import { findGitLfs, Git, initRepo } from '../src/git.ts';
-import { claudeProgram, layoutOf } from '../src/layout.ts';
+import { activate, claudeProgram, codexProgram, layoutOf, prepareHome, releaseDir } from '../src/layout.ts';
 import type { Manifest } from '../src/manifest.ts';
 import { runSmokeTest, SMOKE_CHECKS, type SmokeReport } from '../src/smoke-test.ts';
 import { copyStore, openStore } from '../src/state/store.ts';
@@ -80,8 +81,8 @@ describe('programs ignore .env and bunfig.toml in the folder they start in', () 
     expect(await startFactory(program)).toEqual({ envRead: true, preloadRan: true });
   });
 
-  test('Archon and its Claude provider', async () => {
-    for (const program of ['archon/archon', 'archon/plugins/archon-provider-claude']) {
+  test('Archon and its providers for Claude and Codex', async () => {
+    for (const program of ['archon/archon', 'archon/plugins/archon-provider-claude', 'archon/plugins/archon-provider-codex']) {
       const { folder, elsewhere, preloadRan } = await plantedFolder();
       const user = tempDir();
       await exec(join(unpacked, program), ['version'], {
@@ -299,6 +300,133 @@ nodes:
   });
 });
 
+/**
+ * A program that answers Archon as Codex does, as far as one step asks (`stream.ts` in Archon's provider for Codex).
+ * It writes to `marks` which one was started and with what, and each request it gets.
+ */
+function answeringCodex(path: string, name: string, marks: string): string {
+  const source = join(tempDir(), 'codex.ts');
+  writeFileSync(source, `
+    import { appendFileSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const mark = (line: string) => appendFileSync(${JSON.stringify(marks)}, line + '\\n');
+    const say = (message: object) => console.log(JSON.stringify(message));
+    const [threadId, turnId] = ['thread-1', 'turn-1'];
+    const tokens = { totalTokens: 3, inputTokens: 2, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0 };
+    const turn = (status: string) => ({ id: turnId, items: [], status, error: null });
+    const results: Record<string, unknown> = {
+      initialize: { userAgent: 'example', codexHome: '/made/up', platformFamily: 'unix', platformOs: 'macos' },
+      'account/login/start': { type: 'apiKey' },
+      'account/read': { account: null, requiresOpenaiAuth: false },
+      'config/read': { config: {}, origins: {}, layers: null },
+      'thread/start': { thread: { id: threadId }, model: 'example' },
+      'mcpServerStatus/list': { data: [], nextCursor: null },
+      'turn/start': { turn: turn('inProgress') },
+    };
+    mark(${JSON.stringify(name)} + ' ' + process.argv.slice(2).join(' '));
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) continue;
+      mark(method);
+      say(method in results ? { id, result: results[method] } : { id, error: { code: -32601, message: method } });
+      if (method !== 'turn/start') continue;
+      say({ method: 'turn/started', params: { threadId, turn: turn('inProgress') } });
+      say({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'item-1', text: 'Hello.' } } });
+      say({ method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { total: tokens, last: tokens, modelContextWindow: null } } });
+      say({ method: 'turn/completed', params: { threadId, turn: turn('completed') } });
+    }
+  `);
+  return writeProgram(path, `#!/bin/sh\nexec '${process.execPath}' --no-env-file '${source}' "$@"\n`);
+}
+
+describe('which Codex Archon starts', () => {
+  const KEYS = { OPENAI_API_KEY: 'example', CODEX_API_KEY: 'example', ARCHON_CODEX_CHATGPT_ACCESS_TOKEN: 'example', ARCHON_CODEX_CHATGPT_ACCOUNT_ID: 'example' };
+  const args = (repo: string) => ['workflow', 'run', 'review', '--cwd', repo, '--no-worktree'];
+
+  /** Where Archon looks for one. Not tried: `/opt/homebrew/bin` and `/usr/local/bin`, which belong to the machine of the test. */
+  const PLACES = ['in the home folder of the developer', "in Archon's data", "in the settings in Archon's data"] as const;
+
+  /** A factory with two releases, on the machine of a developer who has Codex in that place and keys in their shell. */
+  async function machine(place: (typeof PLACES)[number]) {
+    const [layout, user, marks] = [layoutOf(tempDir()), tempDir(), join(tempDir(), 'marks')];
+    for (const version of ['1.0.0', '1.1.0']) {
+      mkdirSync(releaseDir(layout, version), { recursive: true });
+      symlinkSync(join(unpacked, 'archon'), join(releaseDir(layout, version), 'archon'));
+      answeringCodex(join(releaseDir(layout, version), 'wozka'), version, marks);
+    }
+    activate(layout, '1.0.0');
+    await prepareHome(layout);
+    const installed = { [PLACES[0]]: join(user, '.npm-global', 'bin'), [PLACES[1]]: join(layout.archonHome, 'vendor', 'codex'), [PLACES[2]]: join(user, 'bin') }[place]!;
+    mkdirSync(installed, { recursive: true });
+    answeringCodex(join(installed, 'codex'), 'installed', marks);
+    if (place === PLACES[2]) writeFileSync(join(layout.archonHome, 'config.yaml'), `assistants:\n  codex:\n    codexBinaryPath: ${join(installed, 'codex')}\n`);
+    const repo = join(tempDir(), 'repo');
+    mkdirSync(join(repo, '.archon', 'workflows'), { recursive: true });
+    writeFileSync(join(repo, '.archon', 'workflows', 'review.yaml'), 'name: review\ndescription: One step of Codex.\nnodes:\n  - id: step\n    provider: codex\n    model: example\n    prompt: Say hello.\n');
+    await initRepo(repo);
+    const program = join(layout.current, 'archon', 'archon');
+    const archon = new Archon({ program, home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) });
+    /** Does `work` in the shell of that developer, and returns what was started and asked. */
+    const during = async (work: () => Promise<unknown>) => {
+      const before = Object.fromEntries(['HOME', ...Object.keys(KEYS)].map(name => [name, process.env[name]]));
+      rmSync(marks, { force: true });
+      Object.assign(process.env, KEYS, { HOME: user });
+      try {
+        await work();
+      } finally {
+        for (const [name, value] of Object.entries(before)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+      return existsSync(marks) ? readFileSync(marks, 'utf8').trim().split('\n') : [];
+    };
+    return { layout, repo, program, archon, during };
+  }
+  /** The programs that were started, by what they wrote. */
+  const started = (lines: string[]) => [...new Set(lines.filter(line => line.includes(' ')))];
+  const own = (home: string, version: string) => `${version} agent-step --agent codex --home ${join(home, 'bin')}/.. -- app-server`;
+
+  test.each(PLACES)("the factory's, also after an update, without a key of the developer, and not the one %s", async place => {
+    const { layout, repo, archon, during } = await machine(place);
+    for (const version of ['1.0.0', '1.1.0']) {
+      activate(layout, version);
+      let output = '';
+      const lines = await during(async () => {
+        const { code, stdout, stderr } = await archon.run(args(repo));
+        output = `${code}\n${stdout}${stderr}`;
+      });
+      expect({ output, started: started(lines) }).toEqual({ output: expect.stringMatching(/^0\n/), started: [own(layout.home, version)] });
+      expect(lines).toContain('turn/start');
+      expect(lines).not.toContain('account/login/start');
+    }
+  });
+
+  test.each(PLACES)("control: without the factory's setting it starts the one %s, and it hands over a key it is given", async place => {
+    const { layout, repo, program, archon, during } = await machine(place);
+    const run = async (env: Record<string, string>) => {
+      const { code, stdout, stderr } = await exec(program, args(repo), { cwd: layout.launch, env, timeoutMs: 60_000 });
+      if (code !== 0) throw new Error(stdout + stderr);
+    };
+    const without = await during(() => {
+      const { CODEX_BIN_PATH, ...env } = archon.environment();
+      expect(CODEX_BIN_PATH).toBe(codexProgram(layout));
+      return run(env);
+    });
+    expect(started(without)).toEqual(['installed app-server']);
+    expect(without).toContain('turn/start');
+    expect(await during(() => run({ ...archon.environment(), CODEX_API_KEY: KEYS.CODEX_API_KEY }))).toContain('account/login/start');
+  });
+
+  test("a settings file in Archon's data that names another: nothing is started, and the message names both", async () => {
+    const { layout, repo, archon, during } = await machine(PLACES[0]);
+    const settings = join(layout.archonHome, '.env');
+    writeFileSync(settings, 'CODEX_BIN_PATH=/made/up/codex\n');
+    const lines = await during(async () => await expect(archon.run(args(repo))).rejects.toThrow(`${settings} sets CODEX_BIN_PATH, which`));
+    expect(lines).toEqual([]);
+  });
+});
+
 // The package leaves the server out, so this takes it from the build. Nothing of the factory starts it yet.
 test('Archon\'s server, with the environment of the factory, answers on this machine only', async () => {
   const others = Object.values(networkInterfaces()).flat().filter(address => address?.family === 'IPv4' && !address.internal).map(address => address!.address);
@@ -331,18 +459,33 @@ test('Archon\'s server, with the environment of the factory, answers on this mac
   }
 });
 
+test('the packaged Archon lists its providers for Claude and Codex, with its own version', async () => {
+  const [home, launch, tmp] = [tempDir(), tempDir(), tempDir()];
+  await initRepo(launch);
+  symlinkSync(join(unpacked, 'archon', 'plugins'), join(home, 'plugins'));
+  const { code, stdout } = await new Archon({ program: join(unpacked, 'archon', 'archon'), home, launch, tmp, claude: '/not/used' }).run(['plugin', 'list']);
+  expect(code).toBe(0);
+  expect(stdout.trim().split('\n').map(line => line.split(/\s+/).slice(0, 4)).sort()).toEqual(
+    ['claude', 'codex'].map(name => [`coleam00/Archon/plugins/provider-${name}`, 'provider', `v${PINS.archon.version}`, PINS.archon.commit.slice(0, 12)])
+  );
+});
+
 describe('a provider that does not match', () => {
-  test('fails the smoke test', async () => {
+  test.each(AGENTS)('fails the smoke test, for %s', async agent => {
     const release = tempDir();
     cpSync(join(unpacked, 'archon'), join(release, 'archon'), { recursive: true });
-    const receipt = join(release, 'archon/plugins/installed/coleam00/Archon/plugins/provider-claude/receipt.json');
+    const receipt = join(release, `archon/plugins/installed/coleam00/Archon/plugins/provider-${agent}/receipt.json`);
     const text = readFileSync(receipt, 'utf8');
     const changed = text.replaceAll(`"version": "${PINS.archon.version}"`, '"version": "0.19.0"');
     expect(changed).not.toBe(text);
     writeFileSync(receipt, changed);
-    const checks = SMOKE_CHECKS.filter(check => check.name === 'Claude provider');
+    const checks = SMOKE_CHECKS.filter(check => check.name.endsWith(' provider'));
+    expect(checks).toHaveLength(2);
     const report = await runSmokeTest({ manifest, release, scratch: tempDir() }, checks);
-    expect(report.checks).toMatchObject([{ ok: false, output: expect.stringContaining('0.19.0') }]);
+    // The other one still passes, so the check is about its own provider.
+    const own = { claude: 'Claude provider', codex: 'Codex provider' }[agent];
+    expect(report.checks.map(({ name, ok }) => [name, ok])).toEqual(checks.map(({ name }) => [name, name !== own]));
+    expect(report.checks.find(check => !check.ok)?.output).toContain('0.19.0');
   });
 
   test('fails the build of the package', async () => {
@@ -350,6 +493,17 @@ describe('a provider that does not match', () => {
     const archon = { ...PINS.archon, version: '0.20.0-wozka.other' };
     const packing = packArchon({ work, checkout: join(work, 'archon'), programs: join(work, 'programs'), out, archon });
     await expect(packing).rejects.toThrow('failed with exit code');
+    expect(existsSync(out)).toBe(false);
+  });
+
+  // The package of this suite was built from the same programs, with the right one in this place.
+  test('fails the build of the package when only the one for Codex is another program', async () => {
+    const [out, programs] = [join(tempDir(), 'package.tar.gz'), tempDir()];
+    const of = (agent: string) => `archon-provider-${agent}-darwin-arm64`;
+    for (const [name, from] of [['archon-darwin-arm64', 'archon-darwin-arm64'], [of('claude'), of('claude')], [of('codex'), of('claude')]] as const) {
+      symlinkSync(join(work, 'programs', from), join(programs, name));
+    }
+    await expect(packArchon({ work, checkout: join(work, 'archon'), programs, out })).rejects.toThrow('failed with exit code');
     expect(existsSync(out)).toBe(false);
   });
 });

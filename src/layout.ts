@@ -117,18 +117,26 @@ export async function prepareHome(layout: Layout): Promise<void> {
   }
   replaceLink(join(layout.bin, 'wozka'), '../current/wozka');
   replaceLink(join(layout.archonHome, 'plugins'), '../current/archon/plugins');
-  writeClaude(layout);
+  writeAgents(layout);
   if (!existsSync(join(layout.launch, '.git'))) await initRepo(layout.launch);
 }
 
 /** What Archon starts in the place of Claude Code. */
 export const claudeProgram = (layout: Pick<Layout, 'bin'>): string => join(layout.bin, 'claude');
 
-/** Writes it. It leads to the active release, and takes the factory's folder from where it is itself. */
-export function writeClaude(layout: Pick<Layout, 'bin' | 'tmp'>): void {
-  const next = join(layout.tmp, `claude-${process.pid}`);
-  writeFileSync(next, '#!/bin/sh\nexec "${0%/*}/../current/wozka" agent-step --home "${0%/*}/.." -- "$@"\n', { mode: 0o755 });
-  renameSync(next, claudeProgram(layout));
+/** What Archon starts in the place of Codex. */
+export const codexProgram = (layout: Pick<Layout, 'bin'>): string => join(layout.bin, 'codex');
+
+/** Writes both. They lead to the active release, and take the factory's folder from where they are themselves. */
+export function writeAgents(layout: Pick<Layout, 'bin' | 'tmp'>): void {
+  for (const dir of [layout.bin, layout.tmp]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const write = (path: string, script: string) => {
+    const next = join(layout.tmp, `${basename(path)}-${process.pid}`);
+    writeFileSync(next, script, { mode: 0o755 });
+    renameSync(next, path);
+  };
+  write(claudeProgram(layout), '#!/bin/sh\nexec "${0%/*}/../current/wozka" agent-step --home "${0%/*}/.." -- "$@"\n');
+  write(codexProgram(layout), '#!/bin/sh\nexec "${0%/*}/../current/wozka" agent-step --agent codex --home "${0%/*}/.." -- "$@"\n');
 }
 
 /** Points `path` at `target` in one step: at every moment the old or the new link is there. */

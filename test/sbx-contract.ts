@@ -108,10 +108,11 @@ export function sbxContract(program: string): void {
       await policy('allow', 'network', 'c.example.com:443', '--sandbox', sandbox.name, '--method', 'HEAD,GET');
       await policy('deny', 'network', '10.0.0.0/8,fd00::/8', '--sandbox', sandbox.name);
       await policy('deny', 'network', 'c.example.com', '--sandbox', sandbox.name, '--method', 'TRACE,POST');
+      await policy('deny', 'network', 'd.example.com', '--sandbox', sandbox.name, '--method', 'POST', '--path', '/{[!a]*,b}/*');
       const rules = await own();
       const common = { active: true, editable: true, whole: true };
       const [tcp, udp] = ['net:connect:tcp', 'net:connect:udp'];
-      expect(rules).toHaveLength(6);
+      expect(rules).toHaveLength(7);
       for (const rule of [
         { ...common, type: 'network', allows: true, resources: ['a.example.com:443'], actions: [tcp] },
         { ...common, type: 'network', allows: true, resources: ['[^b-]*.example.org'], actions: [tcp] },
@@ -119,6 +120,7 @@ export function sbxContract(program: string): void {
         { ...common, type: 'network', allows: false, resources: ['10.0.0.0/8'], actions: [tcp, udp] },
         { ...common, type: 'network', allows: false, resources: ['fd00::/8'], actions: [tcp, udp] },
         { ...common, type: 'http', allows: false, resources: ['c.example.com'], methods: ['POST', 'TRACE'] },
+        { ...common, type: 'http', allows: false, resources: ['d.example.com'], methods: ['POST'], path: '/{[!a]*,b}/*' },
       ]) expect(rules).toContainEqual(expect.objectContaining(rule));
       for (const { id } of rules) await policy('rm', 'network', '--sandbox', sandbox.name, '--id', id, '--force');
       expect(await own()).toEqual([]);
@@ -129,6 +131,24 @@ export function sbxContract(program: string): void {
       for (const method of ['GET', 'HEAD', 'CONNECT', ...SENDING]) expect({ method, known: await known(method) }).toEqual({ method, known: true });
       // When sbx learns one of these, it belongs in SENDING.
       for (const method of ['PROPFIND', 'MKCOL', 'QUERY', 'LOCK', 'COPY', 'PURGE']) expect({ method, known: await known(method) }).toEqual({ method, known: false });
+    });
+
+    test("policy: a path is one pattern, a part of it is '*', and the case of letters does not count", async () => {
+      const other = await CheckSandbox.make(program, join(tempDir(), 'folder'));
+      try {
+        const policy = (...args: string[]) => runSbx(program, ['policy', ...args]);
+        const deny = async (path: string) => expect((await policy('deny', 'network', 'example.com', '--sandbox', other.name, '--method', 'POST', '--path', path)).code).toBe(0);
+        const block = (await rulesOf(program, other.name)).find(rule => rule.editable && rule.resources.includes('**'))!;
+        await policy('rm', 'network', '--sandbox', other.name, '--id', block.id, '--force');
+        await policy('allow', 'network', 'example.com:443', '--sandbox', other.name);
+        for (const path of ['/', '/*/a', '/b[!c]*/*', '/{d,e}', '/f/**']) await deny(path);
+        const status = async (path: string) => (await other.exec(['curl', '-s', '-m', '20', '-w', '%{http_code}', '-X', 'POST', `https://example.com${path}`])).stdout.slice(-3);
+        const [closed, open] = [['/', '/x/a', '/X/A', '/bd/x', '/d', '/e', '/f/x/y'], ['/x', '/x/b', '/x/a/b', '/bc/x', '/b/x', '/de']];
+        const found = await Promise.all([...closed, ...open].map(async path => ({ path, blocked: (await status(path)) === '403' })));
+        expect(found).toEqual([...closed.map(path => ({ path, blocked: true })), ...open.map(path => ({ path, blocked: false }))]);
+      } finally {
+        await other.remove();
+      }
     });
 
     test('policy: patterns, names and ports mean what the factory takes them to mean', async () => {

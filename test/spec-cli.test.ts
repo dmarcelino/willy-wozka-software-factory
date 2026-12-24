@@ -1,5 +1,5 @@
 // `wozka spec start`, `hand-off` and `drop` (spec developer-spec, "The terminal route ..." and "A terminal spec is dropped"),
-// against the stand-ins for sbx and GitHub. What `wozka watch` does with the event is in test/dispatch-events.test.ts. Escape
+// against the stand-ins for sbx and GitHub. What `wozka watch` does with the event is in test/dispatch-work.test.ts. Escape
 // tests are marked: each has its control.
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, linkSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';

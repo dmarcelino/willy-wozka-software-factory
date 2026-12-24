@@ -6,7 +6,7 @@ import { inRange, isAddress, without } from '../src/sandbox/addresses.ts';
 import { assertNoOtherCredential } from '../src/sandbox/credentials.ts';
 import { PRESETS, registriesOf, REGISTRY_HOSTS, TOOLS } from '../src/sandbox/presets.ts';
 import { INSTALL_HOSTS, installSites } from '../src/sandbox/toolchain.ts';
-import { allBut, CannotNarrow, CLAUDE_SITES, matches, needsAddress, ruleKey, rulesFor, type Site, type Surroundings } from '../src/sandbox/sites.ts';
+import { allBut, allButPath, CannotNarrow, CLAUDE_PROVIDER, CLAUDE_SITES, CODEX_PROVIDERS, matches, needsAddress, ruleKey, rulesFor, type Site, siteName, type Surroundings } from '../src/sandbox/sites.ts';
 
 const OWN = ['192.0.2.10', '2001:db8::10', '192.168.1.7', '127.0.0.1', '::1', 'fe80::1'];
 const read = (host: string, more: Partial<Site> = {}): Site => ({ host, port: 443, access: 'read', ...more });
@@ -228,6 +228,47 @@ describe('a pattern of the machine', () => {
   });
 });
 
+describe("Codex's one path of ChatGPT", () => {
+  const PATH = '/backend-api/codex/responses';
+  const [site] = CODEX_PROVIDERS.chatgpt.sites as [Site];
+  /** What sbx decides for a request, on a machine that allows the whole site. */
+  const goesOut = (path: string, method = 'POST') => {
+    const about = rulesOf([site], { others: [allowing('chatgpt.com:443')] }).rules.filter(({ resource }) => matches(resource.replace(/:443$/, ''), 'chatgpt.com'));
+    const covers = (rule: (typeof about)[number]) => rule.methods === undefined || (rule.methods.includes(method) && (rule.path === undefined || (path === '/' ? rule.path === '/' : new Bun.Glob(rule.path.slice(1)).match(path.slice(1)))));
+    return !about.some(rule => !rule.allows && covers(rule));
+  };
+
+  test('is open for POST alone', () => {
+    expect(goesOut(PATH)).toBe(true);
+    for (const method of ['GET', 'HEAD', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE']) expect({ method, out: goesOut(PATH, method) }).toEqual({ method, out: false });
+  });
+
+  test('every other path is closed: shorter, longer, one letter less, more or another, and other parts of the site', () => {
+    const parts = PATH.slice(1).split('/');
+    const changed = parts.flatMap((part, at) => [
+      ...Array.from(part, (_, i) => part.slice(0, i) + part.slice(i + 1)), ...Array.from(part, (_, i) => `${part.slice(0, i)}~${part.slice(i + 1)}`), ...Array.from({ length: part.length }, (_, i) => part.slice(0, i + 1)),
+      ...Array.from(`${part}x`, (_, i) => `${part.slice(0, i)}-${part.slice(i)}`), ...Array.from(part, letter => part + letter), '~', part + part, `${part}.`, `.${part}`, `${part};x`,
+    ].map(other => `/${parts.with(at, other).join('/')}`));
+    const others = ['/', '/me', '/backend-api', '/backend-api/me', '/backend-api/codex', '/backend-api/conversations', '/backend-api/codex/usage', '/backend-api/accounts/check', `${PATH}/x`, `${PATH}/x/y/z`, `/x${PATH}`, '/x/codex/responses', '/backend-api/x/responses'];
+    for (const path of new Set([...changed, ...others])) if (path !== PATH) expect({ path, out: goesOut(path) }).toEqual({ path, out: false });
+  });
+
+  test('works for any path', () => {
+    for (const path of ['/a', '/ab/c', '/aa/aab']) {
+      const patterns = allButPath(path);
+      const covered = (other: string) => patterns.some(pattern => (other === '/' ? pattern === '/' : new Bun.Glob(pattern.slice(1)).match(other.slice(1))));
+      const words = ['a', 'b', 'c', 'aa', 'ab', 'ac', 'ba', 'aaa', 'aab', 'aac', 'aaba', 'aabc'];
+      const all = ['/', ...words.map(one => `/${one}`), ...words.flatMap(one => words.map(two => `/${one}/${two}`)), '/a/a/a', '/aa/aab/c'];
+      expect(all.filter(other => !covered(other))).toEqual([path]);
+    }
+  });
+
+  test('no repo can ask for the site', () => {
+    for (const host of ['chatgpt.com', 'CHATGPT.com', 'ab.chatgpt.com']) expect(() => siteName(host)).toThrow('ChatGPT');
+    expect(siteName('api.openai.com')).toBe('api.openai.com');
+  });
+});
+
 /** Read from sbx, since Docker does not publish it. */
 export const BALANCED = readFileSync(join(import.meta.dir, 'fixtures', 'balanced.txt'), 'utf8').split('\n').filter(line => line !== '' && !line.startsWith('#'));
 
@@ -240,6 +281,8 @@ describe('with Docker\'s "Balanced" policy on the machine', () => {
   const machine = [allowing(...BALANCED)];
   const lists: [string, Site[]][] = [
     ['no preset', [...CLAUDE_SITES]],
+    ['Codex with a key', [...CODEX_PROVIDERS['api-key'].sites]],
+    ['Codex with a plan', [...CODEX_PROVIDERS.chatgpt.sites]],
     ...PRESETS.map((preset): [string, Site[]] => [`the preset ${preset}`, [...CLAUDE_SITES, ...registriesOf([preset])]]),
     ['all presets', [...CLAUDE_SITES, ...registriesOf(PRESETS)]],
     ...TOOLS.map((tool): [string, Site[]] => [`the installation of ${tool}`, installSites([{ tool, version: '1', from: '' }])]),
@@ -258,7 +301,11 @@ describe('with Docker\'s "Balanced" policy on the machine', () => {
 
   test('no site for installing is one of GitHub, or one that a stored credential is for', () => {
     const stored = ['cursor', 'droid', 'github', 'google', 'groq', 'mistral', 'nebius', 'openai', 'openrouter', 'xai'].map(name => ({ name }));
-    for (const [, sites] of lists) assertNoOtherCredential(sites, stored, new Set([...CLAUDE_SITES.map(({ host }) => host), ...REGISTRY_HOSTS, ...INSTALL_HOSTS]));
+    const providers = [CLAUDE_PROVIDER, ...Object.values(CODEX_PROVIDERS)];
+    for (const [, sites] of lists) {
+      const provider = providers.findLast(its => its.sites.some(({ host }) => sites.some(site => site.host === host)));
+      assertNoOtherCredential(sites, stored, new Set([...providers.flatMap(its => its.sites).map(({ host }) => host), ...REGISTRY_HOSTS, ...INSTALL_HOSTS]), provider);
+    }
     expect(INSTALL_HOSTS.filter(host => /github/.test(host))).toEqual([]);
   });
 });
