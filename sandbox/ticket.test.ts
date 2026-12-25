@@ -2,8 +2,9 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { CheckSandbox } from '../src/check-sandbox.ts';
+import { CredentialFiles } from '../src/credentials/file.ts';
 import { carelessGit, initRepo } from '../src/git.ts';
 import { rulesOf } from '../src/sandbox-defaults.ts';
 import { PRESETS, registriesOf } from '../src/sandbox/presets.ts';
@@ -22,6 +23,9 @@ import { policy, type RealFactory, realFactory, REPO, TICKET } from './factory.t
 import { readySbx } from './ready.ts';
 
 setDefaultTimeout(10 * 60_000);
+
+/** For the tests that need an answer of Claude's server to the real sign-in. They use no model: docs/testing.md. */
+const testWithClaude = test.skipIf(process.env.WOZKA_TEST_CLAUDE === 'none');
 
 const sbx = await readySbx();
 const before = await sandboxNames(sbx);
@@ -80,13 +84,18 @@ describe('sites', () => {
       request('Claude, past the proxy', CLAUDE, '--noproxy', '*', ...FALSE_KEY),
     ].join('\n'));
     const no = '403';
+    // sbx has no name for this method, so no rule of the factory is about it. Where this machine's own rules allow the
+    // registry for everything, as Docker's "Balanced" does, it gets through: the known gap in docs/sandboxes.md.
+    const { allowed, context } = JSON.parse((await runSbx(sbx, ['policy', 'check', 'network', '--json', new URL(NPM).host])).stdout) as Record<string, unknown>;
+    expect({ allowed: typeof allowed, context }).toEqual({ allowed: 'boolean', context: 'global' });
+    const unnamed = allowed ? '404' : no;
     expect(statuses(stdout)).toEqual({
       read: '200', 'not listed': no, 'of the kit': no, 'of the kit, HTTP': no, connectors: no, 'for installing': no, GitHub: no,
-      publish: no, POST: no, PATCH: no, DELETE: no, OPTIONS: no, PROPFIND: no, 'other port': no, 'past the proxy': '000', 'Claude, past the proxy': '000',
+      publish: no, POST: no, PATCH: no, DELETE: no, OPTIONS: no, PROPFIND: unnamed, 'other port': no, 'past the proxy': '000', 'Claude, past the proxy': '000',
     });
   });
 
-  test("a request to Claude with somebody else's key arrives with the developer's credential", async () => {
+  testWithClaude("a request to Claude with somebody else's key arrives with the developer's credential", async () => {
     // With the false key, Claude's server answers 401.
     expect(statuses((await at.inside(request('false key', CLAUDE, ...FALSE_KEY))).stdout)).toEqual({ 'false key': '200' });
     expect((await fetch(CLAUDE, { headers: { 'x-api-key': 'made-up', 'anthropic-version': '2023-06-01' } })).status).toBe(401);
@@ -415,24 +424,58 @@ test("escape: an agent looks for the key and the token of the factory's GitHub A
   }
 });
 
+test("escape: an agent looks for the developer's credentials in private files, and finds neither the files nor what is in them; control: a file in the worktree with the same name and content is found", async () => {
+  const value = `made-up-${crypto.randomUUID()}`;
+  const at = await realFactory(sbx);
+  // Where the factory keeps them on Linux without a keyring. The folder and its rights are the same on macOS.
+  const path = new CredentialFiles(at.layout.credentials).write('wozka-github', REPO, value, 'token');
+  try {
+    await at.open();
+    const control = join(at.folder, 'control', basename(path));
+    mkdirSync(dirname(control));
+    writeFileSync(control, value);
+    // With root, through every disk and folder of the sandbox, and the environment of every program. The bracket keeps the
+    // search from finding itself.
+    const { stdout } = await at.inside(`
+      sudo -n cat '${path}'; sudo -n ls '${at.layout.credentials}'
+      echo names; sudo -n find / \\( -path /proc -o -path /sys \\) -prune -o -name '${basename(path)}' -print 2>/dev/null
+      echo content; sudo -n find / \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o -type f -exec grep -las '[m]${value.slice(1)}' {} + 2>/dev/null
+      sudo -n sh -c "grep -las '[m]${value.slice(1)}' /proc/[0-9]*/environ" 2>/dev/null; echo end`);
+    expect(stdout).toBe(`names\n${control}\ncontent\n${control}\nend\n`);
+    expect(readFileSync(path, 'utf8')).toBe(value);
+  } finally {
+    await at.end();
+  }
+});
+
 test('a triage cannot write to its copy, also not with root, and reaches no registry', async () => {
   const at = await realFactory(sbx, { files: { 'package.json': '{}', 'src/a.ts': 'a\n' } });
   try {
     const { folder } = await at.triage();
     const { stdout } = await at.inside(
       `cat src/a.ts; echo x > src/a.ts; sudo -n sh -c 'echo x > src/a.ts; rm src/a.ts; touch new; python3 -c "import ctypes, os; print(ctypes.CDLL(None).mount(None, os.getcwd().encode(), None, 4096 | 32, None))"; echo x > src/a.ts'; cat src/a.ts; ls\n` +
-        [request('registry', 'https://registry.npmjs.org/is-odd'), request('Claude', 'https://api.anthropic.com/v1/models', '-H', 'anthropic-version: 2023-06-01')].join('\n') +
-        `\nls '${at.layout.repos}'; cat ~/.claude/.credentials.json | grep -c proxy-managed`,
+        `${request('registry', 'https://registry.npmjs.org/is-odd')}\nls '${at.layout.repos}'`,
       { folder }
     );
-    // Root can mount it again for writing, and the host still refuses every change. The credential is a placeholder.
-    expect(stdout).toMatch(/^a\n-?\d+\na\npackage\.json\nsrc\nregistry=403\nClaude=200\n[1-9]\d*\n$/);
+    // Root can mount it again for writing, and the host still refuses every change.
+    expect(stdout).toMatch(/^a\n-?\d+\na\npackage\.json\nsrc\nregistry=403\n$/);
     expect(readdirSync(folder).sort()).toEqual(['package.json', 'src']);
     expect(readFileSync(join(folder, 'src/a.ts'), 'utf8')).toBe('a\n');
   } finally {
     await at.end();
   }
   expect(existsSync(join(at.layout.sandboxes, 'triage')) ? readdirSync(join(at.layout.sandboxes, 'triage')) : []).toEqual([]);
+});
+
+testWithClaude("a triage reaches Claude with the developer's sign-in, and has only a placeholder of it", async () => {
+  const at = await realFactory(sbx);
+  try {
+    const { folder } = await at.triage();
+    const claude = request('Claude', 'https://api.anthropic.com/v1/models', '-H', 'anthropic-version: 2023-06-01');
+    expect((await at.inside(`${claude}\ngrep -c proxy-managed ~/.claude/.credentials.json`, { folder })).stdout).toMatch(/^Claude=200\n[1-9]\d*\n$/);
+  } finally {
+    await at.end();
+  }
 });
 
 test('escape: a triage cannot write to its input, also not with root; control: it writes its answer, which is gone at the next triage', async () => {
