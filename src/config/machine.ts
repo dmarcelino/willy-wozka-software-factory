@@ -132,7 +132,7 @@ export interface Budget {
 
 export interface MachineConfig {
   projects: Project[];
-  /** The account at each Jira site, by the name of the site in lower case. Its token is in the keychain only. */
+  /** The account at each Jira site, by the name of the site in lower case. Its token is in the credential store only. */
   jira: Record<string, { email: string }>;
   trigger: { label: string; mode: TriggerMode };
   labels: { approved: string };
@@ -146,7 +146,7 @@ export interface MachineConfig {
   codex: CodexSignIn | undefined;
   /** Whose name the commits of runs get. Without one, no step commits. */
   author: Author | undefined;
-  /** The GitHub App that posts for the factory in the repos of an owner, by the owner in lower case. Its key is in the keychain only. */
+  /** The GitHub App that posts for the factory in the repos of an owner, by the owner in lower case. Its key is in the credential store only. */
   apps: Record<string, AppSettings>;
 }
 
@@ -223,7 +223,7 @@ function saidOf(mistake: KeyMistake, text: string): string {
   const twice = `${named(key)} is there twice, ${first === second ? `both in line ${first}` : `in lines ${first} and ${second}`}.`;
   const ofEntry = entry !== undefined && deeper.length === 0;
   // Keeping one would leave a secret in the file.
-  if (top === 'jira' && ofEntry && key === 'token') return `${twice} Remove both. A token is never in this file: add it to the keychain${SITE.test(entry) ? ` with: ${jiraTokenCommand(entry)}` : ''}`;
+  if (top === 'jira' && ofEntry && key === 'token') return `${twice} Remove both. A token is never in this file: store it${SITE.test(entry) ? ` with: ${jiraTokenCommand(entry)}` : ' as docs/jira.md says'}`;
   if (SECRET.test(key) || (top === 'apps' && ofEntry && SECRET_NAME.test(key))) return `${twice} Remove both. ${NEVER_HERE}`;
   return `${twice} Only the last one counted until now. Keep one of them.${SECRET.test(text) ? ` ${NEVER_HERE}` : ''}`;
 }
@@ -397,7 +397,7 @@ function jiraAt(value: unknown, wrong: Wrong): MachineConfig['jira'] {
     const where = `\`jira.${site}\``;
     if (jira[site] !== undefined) throw wrong(where, 'is there twice');
     const account = objectAt(entry, where, wrong);
-    if (Object.hasOwn(account, 'token')) throw wrong(where, `has the key \`token\`. A token is never in this file: remove it here, and add it to the keychain with: ${jiraTokenCommand(site)}`);
+    if (Object.hasOwn(account, 'token')) throw wrong(where, `has the key \`token\`. A token is never in this file: remove it here, and store it with: ${jiraTokenCommand(site)}`);
     onlyKeys(account, ['email'], where, wrong);
     if (account.email === undefined) throw wrong(where, 'has no `email`. It has to be the email address of the account whose token the factory uses there');
     if (typeof account.email !== 'string' || !EMAIL.test(account.email)) throw wrong(`\`jira.${site}.email\``, 'is no email address. It has to be that of the account whose token the factory uses there');
@@ -410,13 +410,13 @@ function jiraAt(value: unknown, wrong: Wrong): MachineConfig['jira'] {
 const SECRET = /PRIVATE KEY|\bgh[a-z]_|github_pat_/;
 /** A key of an app that is for one of them. */
 const SECRET_NAME = /key|token|secret|pem/i;
-const NEVER_HERE = "A private key or a token is never in this file: remove it, and store an app's private key in the keychain with: wozka app-key <id> <file>";
+const NEVER_HERE = "A private key or a token is never in this file: remove it, and store an app's private key with: wozka app-key <id> <file>";
 
 /** `apps`: the GitHub App of each owner. No value is shown, because somebody could have put the key there. */
 function appsAt(value: unknown, wrong: Wrong): MachineConfig['apps'] {
   const apps: MachineConfig['apps'] = {};
   if (value === undefined) return apps;
-  const never = (where: string, id?: unknown) => wrong(where, `holds a private key or a token, or a key for one. Neither is ever in this file: remove it here, and store the app's private key in the keychain with: ${typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? appKeyCommand(id) : 'wozka app-key <id> <file>'}`);
+  const never = (where: string, id?: unknown) => wrong(where, `holds a private key or a token, or a key for one. Neither is ever in this file: remove it here, and store the app's private key with: ${typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? appKeyCommand(id) : 'wozka app-key <id> <file>'}`);
   if (typeof value === 'string' && SECRET.test(value)) throw never('`apps`');
   for (const [name, entry] of Object.entries(objectAt(value, '`apps`', wrong))) {
     if (SECRET.test(name)) throw never('`apps`');

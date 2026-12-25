@@ -3,10 +3,11 @@ import { lookForOutsideChange } from '../control/config-log.ts';
 import { newRequestLines } from '../control/requests.ts';
 import { type Account, type GitHub, GitHubError } from '../github/api.ts';
 import type { InstalledApp } from '../github/app.ts';
-import { noToken } from '../github/token.ts';
+import { saysNoToken } from '../github/token.ts';
 import { Jira, JiraError } from '../jira/api.ts';
 import { type InformPlace, jiraStart, resolvePeople, UnknownPerson } from '../jira/people.ts';
-import { keychainJiraTokens } from '../jira/token.ts';
+import { storedJiraTokens } from '../jira/token.ts';
+import { credentialStore } from '../credentials/store.ts';
 import type { JiraWho } from '../jira/types.ts';
 import type { Layout } from '../layout.ts';
 import { BusyError, waitForLock } from '../lock.ts';
@@ -33,7 +34,7 @@ export interface WatchOptions {
   gitHubFor: (repo: string, signal: AbortSignal) => GitHub;
   /** The GitHub App with this id, when it can post in the repo. Throws with what to do when it cannot. */
   appFor: (repo: string, id: number, signal: AbortSignal) => Promise<InstalledApp>;
-  /** The same as `gitHubFor` for a Jira site, as the account with this address. Without it, with the token in the keychain. */
+  /** The same as `gitHubFor` for a Jira site, as the account with this address. Without it, with the token that the developer stored. */
   jiraFor?: (site: string, email: string, signal: AbortSignal) => Jira;
   /** The sweeper of the sandbox driver. */
   sweep: (store: Store) => Promise<Swept>;
@@ -69,7 +70,7 @@ interface Watched {
   memory: ReaderMemory;
 }
 
-const jiraWithKeychain = (site: string, email: string, signal: AbortSignal): Jira => new Jira({ site, email, signal, tokens: keychainJiraTokens() });
+const jiraOf = (layout: Layout) => (site: string, email: string, signal: AbortSignal): Jira => new Jira({ site, email, signal, tokens: storedJiraTokens(credentialStore(layout)) });
 
 /** A Jira project that is watched, with whom it counts there. */
 interface WatchedJira {
@@ -175,7 +176,7 @@ async function start(options: WatchOptions, config: MachineConfig, store: Store)
         if (signal.aborted) return undefined;
         const { message } = error as Error;
         // For a submodule that is no mistake: without a token, tickets only read its code.
-        if (superproject !== undefined && message === noToken(repo).message) err(`${repo} is not watched: it has no token, so tickets of ${superproject} only read its code.`);
+        if (superproject !== undefined && saysNoToken(repo, message)) err(`${repo} is not watched: it has no token, so tickets of ${superproject} only read its code.`);
         else err(`${repo} is not watched: ${message}`);
         continue;
       }
@@ -273,7 +274,7 @@ function configNow(layout: Layout, before: MachineConfig): MachineConfig {
  * The same for the Jira projects: a site that cannot be used is named and not read, and so is a project that Jira does not
  * show. A listed person that Jira does not know stops the start. Undefined when it is not to go on.
  */
-async function startJira({ layout, jiraFor = jiraWithKeychain, err, signal }: WatchOptions, config: MachineConfig, repos: readonly Watched[]): Promise<WatchedJira[] | undefined> {
+async function startJira({ layout, jiraFor = jiraOf(layout), err, signal }: WatchOptions, config: MachineConfig, repos: readonly Watched[]): Promise<WatchedJira[] | undefined> {
   const watched: WatchedJira[] = [];
   /** Each site is asked once whose its token is. Undefined for one that cannot be used. */
   const sites = new Map<string, { jira: Jira; developer: string } | undefined>();

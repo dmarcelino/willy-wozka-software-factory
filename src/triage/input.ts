@@ -141,7 +141,7 @@ function least(from: number, to: number, holds: (n: number) => boolean): number 
   return low;
 }
 
-/** Writes the input into the folder of a triage. Only the developer can read it on this Mac. */
+/** Writes the input into the folder of a triage. Only the developer can read it on this machine. */
 export function writeInput(folder: string, input: TriageInput): void {
   writeFileSync(join(folder, INPUT_FILE), `${JSON.stringify(input, null, 2)}\n`, { mode: 0o600 });
 }

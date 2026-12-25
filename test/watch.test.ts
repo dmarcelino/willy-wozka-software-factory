@@ -316,7 +316,7 @@ describe('the checks at the start', () => {
     const { code, err } = await at.run({ tokens: async repo => (repo === REPO ? TOKEN : undefined) });
     expect(code).toBe(0);
     expect(err).toContain(`${OTHER} is not watched`);
-    expect(err).toContain('security add-generic-password');
+    expect(err).toContain('wozka credential set');
     expect(at.gitHub.requests.some(request => request.endsWith('/repos/acme/webshop/issues/events'))).toBe(true);
   });
 

@@ -34,7 +34,7 @@ describe('what a session may read of an error', () => {
     for (const Own of [Told, UsageError, ConfigError, BusyError, StoreUnusable, CommitGone, UnknownPerson]) expect(safeMessage(new Own('There is no ticket 12.'))).toBe('There is no ticket 12.');
     expect(safeMessage(new Paused(TICKET, 'runs', false))).toContain(`wozka resume ${REPO}/12`);
     expect(safeMessage(new TicketBusy(TICKET))).toContain('is active already');
-    expect(safeMessage(noToken(REPO))).toContain('Then add it, and paste it when asked: security add-generic-password');
+    expect(safeMessage(noToken(REPO))).toContain('Then store it, and paste it when asked: wozka credential set github-token');
   });
 
   test('of GitHub and Jira only the operation and the status are given', () => {

@@ -32,6 +32,17 @@ describe('folder', () => {
     expect(() => resolveHome({}, '/elsewhere/wozka')).toThrow('WOZKA_HOME');
   });
 
+  test('can hold credentials before it is installed, and is not taken when it holds something else', () => {
+    const layout = layoutOf(tempDir());
+    mkdirSync(join(layout.credentials, 'wozka-github'), { recursive: true });
+    claimHome(layout);
+    expect(existsSync(layout.releases)).toBe(true);
+    const other = layoutOf(tempDir());
+    mkdirSync(other.credentials);
+    writeFileSync(join(other.home, 'notes.txt'), '');
+    expect(() => claimHome(other)).toThrow('is not empty and is not a factory folder');
+  });
+
   test('is readable by the user only, and preparing it again changes nothing', async () => {
     const layout = await factory();
     for (const dir of [layout.home, layout.archonHome, layout.backups]) expect(lstatSync(dir).mode & 0o777).toBe(0o700);

@@ -1,22 +1,29 @@
 import { Told } from '../told.ts';
-import { addCommand, readKeychain } from '../keychain.ts';
+import { credentialCommand, type CredentialKind, type CredentialStore, type Reader, readerOf } from '../credentials/store.ts';
 import { visible } from '../visible.ts';
 import { SITE } from './types.ts';
 
-/** Under this service the tokens are in the keychain, by the name of their site. Not under the one for secrets of sandboxes. */
-const SERVICE = 'wozka-jira';
-
 /** The token for a site, or undefined when the developer stored none. Read again for each call that needs it. */
-export type JiraTokens = (site: string) => Promise<string | undefined>;
+export type JiraTokens = Reader<string>;
 
-/** The tokens in the keychain of macOS. Only tests take another program. */
-export function keychainJiraTokens(program?: string): JiraTokens {
-  return async site => {
-    const token = await readKeychain(SERVICE, checkedSite(site), `Jira token for ${site}`, program);
+/** The tokens that the developer stored. */
+export const storedJiraTokens = (store: CredentialStore): JiraTokens =>
+  readerOf(store, async site => {
+    const token = await store.read(JIRA_TOKEN.service, checkedSite(site), JIRA_TOKEN.what(site));
     if (token !== undefined) assertToken(site, token);
     return token;
-  };
-}
+  });
+
+/** Tokens are stored by the name of their site, and not under the service for secrets of sandboxes. */
+export const JIRA_TOKEN: CredentialKind = {
+  kind: 'jira-token',
+  service: 'wozka-jira',
+  names: 'a site of Jira Cloud, such as acme.atlassian.net',
+  account: name => (SITE.test(name) ? name : undefined),
+  what: site => `Jira token for ${site}`,
+  from: typed => typed.trim(),
+  check: (site, token) => assertToken(site, token),
+};
 
 /** The site as it was given, when it is one of Jira Cloud. Throws otherwise: the token must not go to another place. */
 export function checkedSite(site: string): string {
@@ -28,24 +35,22 @@ export function checkedSite(site: string): string {
 export const SCOPES = ['read:jira-work', 'read:jira-user', 'write:jira-work'] as const;
 const scopes = `the scopes ${SCOPES.slice(0, -1).join(', ')} and ${SCOPES.at(-1)}`;
 
-/** How the developer adds the token for a site. */
-export const jiraTokenCommand = (site: string): string => addCommand(SERVICE, checkedSite(site));
+/** How the developer stores the token for a site, also in the place of another. */
+export const jiraTokenCommand = (site: string): string => credentialCommand(JIRA_TOKEN, checkedSite(site));
 
-/** The same for one that is there already. `-w` has to stay at the end: it takes what follows for the token. */
-export const replaceJiraCommand = (site: string): string => jiraTokenCommand(site).replace(/ -w$/, ' -U -w');
-
-export function noJiraToken(site: string): Told {
-  return new Told(`There is no Jira token for ${site}, so nothing was sent. Make an API token with scopes in the settings of your Atlassian account, for Jira, with ${scopes}. Then add it, and paste it when asked: ${jiraTokenCommand(site)}`);
+/** `note` is what the reader of the tokens has to add. */
+export function noJiraToken(site: string, note = ''): Told {
+  return new Told(`There is no Jira token for ${site}, so nothing was sent.${note} Make an API token with scopes in the settings of your Atlassian account, for Jira, with ${scopes}. Then store it, and paste it when asked: ${jiraTokenCommand(site)}`);
 }
 
 /** Jira gives the same answer, 401, for a token it does not know, an old one, and one without the scope of the call. */
 export const jiraNotValid = (site: string): string =>
-  `The Jira token for ${site} is not valid or has expired, belongs to another email address than the machine configuration names, or lacks one of ${scopes}. Put another in its place: ${replaceJiraCommand(site)}`;
+  `The Jira token for ${site} is not valid or has expired, belongs to another email address than the machine configuration names, or lacks one of ${scopes}. Put another in its place: ${jiraTokenCommand(site)}`;
 
 /** Before it is sent anywhere: only characters that can be put into a header, and found again in an answer, as they are. */
 function assertToken(site: string, token: string): void {
   if (/^[A-Za-z0-9_=.+\/~-]{8,2000}$/.test(token)) return;
-  throw new Error(`The Jira token for ${site} holds characters that no such token has, or is too short, so it was not used. Put another in its place: ${replaceJiraCommand(site)}`);
+  throw new Error(`The Jira token for ${site} holds characters that no such token has, or is too short, so it was not used. Put another in its place: ${jiraTokenCommand(site)}`);
 }
 
 const basic = (email: string, token: string): string => Buffer.from(`${email}:${token}`).toString('base64');

@@ -1,14 +1,18 @@
 // The real GitHub, for the tests in this folder. They run only when asked for: docs/testing.md.
 import { beforeAll, describe } from 'bun:test';
 import { GitHub } from '../src/github/api.ts';
-import { keychainTokens, noToken } from '../src/github/token.ts';
+import { credentialStore } from '../src/credentials/store.ts';
+import { noToken, storedTokens } from '../src/github/token.ts';
+import { layoutOf, resolveHome } from '../src/layout.ts';
 import { Git, initRepo } from '../src/git.ts';
 import { onGitHub } from '../src/worktree/clone.ts';
 import type { GitHubPlace, IssueActs } from '../test/github-contract.ts';
 import { tempDir } from '../test/helpers.ts';
 
 export const named = process.env.WOZKA_TEST_GITHUB ?? '';
-export const tokens = keychainTokens();
+/** The credentials of the person who runs the tests. */
+export const credentials = credentialStore(layoutOf(resolveHome(process.env)));
+export const tokens = storedTokens(credentials);
 
 /** Reported as skipped unless the developer names a repo made for tests. */
 export function describeReal(name: string, tests: () => void): void {

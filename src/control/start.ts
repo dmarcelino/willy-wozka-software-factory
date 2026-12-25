@@ -1,7 +1,8 @@
 import type { Database } from 'bun:sqlite';
 import { type MachineConfig, projectAt, readMachineConfig } from '../config/machine.ts';
 import { GitHub, secondOf } from '../github/api.ts';
-import { keychainTokens, type Tokens } from '../github/token.ts';
+import { credentialStore } from '../credentials/store.ts';
+import { storedTokens, type Tokens } from '../github/token.ts';
 import { jiraFor, type JiraOptions } from '../jira/connect.ts';
 import { ISSUE_KEY, SITE } from '../jira/types.ts';
 import type { Layout } from '../layout.ts';
@@ -28,7 +29,7 @@ export interface StartOptions extends Pick<JiraOptions, 'jiraTokens' | 'jiraAddr
   store: Store;
   source: Source;
   signal?: AbortSignal | undefined;
-  /** Only tests take another place for the tokens than the keychain, and another server for GitHub. */
+  /** Only tests take another place for the tokens than the credential store, and another server for GitHub. */
   tokens?: Tokens | undefined;
   address?: string | undefined;
 }
@@ -160,7 +161,7 @@ function record({ store, layout, source }: StartOptions, { ticket, kind, trigger
 }
 
 async function onGitHub(options: StartOptions, ticket: Ref): Promise<Started> {
-  const { store, signal, tokens = keychainTokens(), address } = options;
+  const { layout, store, signal, tokens = storedTokens(credentialStore(layout)), address } = options;
   const gitHub = new GitHub({ repo: ticket.tracker, tokens, signal, address });
   // Before the issue is read, and a second back: GitHub's times have no fractions, so what somebody writes in the second
   // of the start could be from after it. It is held back, and not vouched for.

@@ -81,7 +81,7 @@ export async function superprojectAtGitHub({ files, open = [], noToken = [], lis
       return { url, lfsUrl, protocol: 'http' };
     },
     keychain: async name => {
-      if (values[name] === undefined) throw new Error(`The keychain has no secret ${name}`);
+      if (values[name] === undefined) throw new Error(`There is no secret ${name}`);
       return values[name];
     },
   };

@@ -99,7 +99,7 @@ async function askSigned({ id, signal, address }: Pick<AppOptions, 'id' | 'signa
   try {
     return await ask({ method, path, what, token: signedToken(id, key), signal, address, hint, ...more });
   } catch (error) {
-    // `Told`: the key in the keychain cannot be read.
+    // `Told`: the stored key cannot be read.
     throw error instanceof Told || (error instanceof GitHubError && error.status === 401) ? cannotBeUsed(error) : error;
   }
 }
@@ -126,7 +126,7 @@ export async function findApp(options: AppOptions): Promise<InstalledApp> {
 async function looked(options: AppOptions): Promise<{ app: InstalledApp; key: string }> {
   const { id, repo, keys, tokens, signal, address } = options;
   const key = await keys(id);
-  if (key === undefined) throw cannotBeUsed(noAppKey(id));
+  if (key === undefined) throw cannotBeUsed(noAppKey(id, keys.note?.()));
   const what = `Looking for the GitHub App ${id} in ${repo}`;
   const { status, answer } = await askSigned(options, key, 'GET', `${pathOf(repo)}/installation`, what, { accept: [404] });
   if (status === 404) throw cannotBeUsed(new Told(`The GitHub App ${id} is not installed on ${repo}, so nothing was sent. Install it there: on the page of the app on GitHub, under "Install App", choose this repo.`));

@@ -14,7 +14,7 @@ export type SandboxState = (typeof STATES)[number];
 export interface SecretName {
   /** The variable in the sandbox. */
   name: string;
-  /** Its name in the keychain. */
+  /** Its name in the credential store. */
   keychain: string;
   /** For one that is added to requests on their way out: the site, and whether more than reading is open there. */
   site?: string;

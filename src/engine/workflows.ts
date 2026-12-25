@@ -281,7 +281,7 @@ function checkOne(source: string, name: string, path: readonly string[]): Workfl
       if (isLookedUp(step.model)) lookedUp ??= `${at} of the workflow ${shown}`;
     }
     if (step.kind === 'bash' && typeof step.value === 'string' && OUTPUT_REFERENCE.test(step.value)) {
-      refuse(`the host step ${visibleName(step.id)} puts the output of a step into its script, where an agent's text could run as a command on your Mac. Let the agent write a file in .wozka/out/ and read that`);
+      refuse(`the host step ${visibleName(step.id)} puts the output of a step into its script, where an agent's text could run as a command on your machine. Let the agent write a file in .wozka/out/ and read that`);
     }
     if (step.kind === 'command') {
       const command = typeof step.value === 'string' && NAME.test(step.value) ? step.value : refuse(`${at} names a command that is not a plain name`);

@@ -120,9 +120,9 @@ describe('calls', () => {
 
   test('a token that does not reach the repo is refused', async () => {
     answerWith(404, { message: 'Not Found' });
-    expect((await refusal(as().checkToken())).message).toMatch(/does not reach that repo[\s\S]* -U -w$/);
+    expect((await refusal(as().checkToken())).message).toMatch(/does not reach that repo[\s\S]*wozka credential set github-token \S+$/);
     answerWith(401, { message: 'Bad credentials' });
-    expect((await refusal(as().checkToken())).message).toEndWith(`is not valid, or has expired. Put another in its place: security add-generic-password -s wozka-github -a ${REPO} -U -w`);
+    expect((await refusal(as().checkToken())).message).toEndWith(`is not valid, or has expired. Put another in its place: wozka credential set github-token ${REPO}`);
   });
 
   test('too many requests during the check do not pass for a missing right', async () => {

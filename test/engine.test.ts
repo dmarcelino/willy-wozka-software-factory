@@ -166,7 +166,7 @@ describe('checks before the admission', () => {
     const refused = await refusal(at.start(id));
     expect(refused.check).toBe('token');
     expect(refused.message).toContain('There is no GitHub token for github.com/acme/webshop');
-    expect(refused.message).toContain('security add-generic-password');
+    expect(refused.message).toContain('wozka credential set github-token');
     untouched(at, id);
   });
 

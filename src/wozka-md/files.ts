@@ -47,7 +47,7 @@ export interface Source {
 }
 
 export interface InstructionsOptions extends CloneOptions {
-  layout: Pick<Layout, 'repos' | 'instructions'>;
+  layout: Pick<Layout, 'repos' | 'instructions' | 'credentials'>;
   store: Store;
 }
 

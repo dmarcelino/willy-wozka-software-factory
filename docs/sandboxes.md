@@ -1,8 +1,8 @@
 # Sandboxes
 
-Each ticket gets its own sandbox next to its [worktree](worktrees.md). Agents, builds and tests of a ticket run in it, and Archon stays on your Mac. The code is in `src/sandbox/`. sbx is the only thing that can isolate them today, and only `src/sandbox/sbx-driver.ts` knows about it.
+Each ticket gets its own sandbox next to its [worktree](worktrees.md). Agents, builds and tests of a ticket run in it, and Archon stays on your machine. The code is in `src/sandbox/`. sbx is the only thing that can isolate them today, and only `src/sandbox/sbx-driver.ts` knows about it.
 
-Of the commands, `wozka shell` and `wozka approve` use them. Runs use them through the [engine](engine.md), which `wozka watch` uses. What leaves your Mac for GitHub is described in [github.md](github.md).
+Of the commands, `wozka shell` and `wozka approve` use them. Runs use them through the [engine](engine.md), which `wozka watch` uses. What leaves your machine for GitHub is described in [github.md](github.md).
 
 ## The life of a sandbox
 
@@ -14,7 +14,7 @@ Of the commands, `wozka shell` and `wozka approve` use them. Runs use them throu
 | `endTicket` | Removes the sandbox, and then the worktree with everything that was not pushed |
 | `duringTriage` | The same as `duringRun` for a triage: opens it with `openTriage`, lets you run Archon in its copy, and stops the sandbox before you read the answer. The engine uses it |
 | `openTriage`, `endTriage` | The same as `openTicket` and `endTicket` for a triage: a light sandbox with a copy of the base branch that it can only read, and its input and answer folders ([A triage](#a-triage)). No tools and no secrets |
-| `withWork` | Lets a step on your Mac use the worktree while nothing runs in the sandbox. For the steps in [github.md](github.md) |
+| `withWork` | Lets a step on your machine use the worktree while nothing runs in the sandbox. For the steps in [github.md](github.md) |
 | `sweep` | Removes what belongs to no open ticket, and stops what nobody uses. For the start of the factory, and from time to time |
 
 Between two steps the sandbox is stopped. A step starts it, tests it, runs, and stops it again. What was installed and the conversations of Claude Code and Codex stay. The sandbox is made again when the repo asks for other tools, when a run is the first with a step for [Codex](#codex-in-a-sandbox), when a secret for a site is dropped, and when an agent changed the `.git` file.
@@ -32,7 +32,7 @@ What a caller has to do:
 
 ## A triage
 
-A triage's sandbox reaches three folders of the factory, each at the same path as on your Mac:
+A triage's sandbox reaches three folders of the factory, each at the same path as on your machine:
 
 | Folder | In it | The sandbox |
 |---|---|---|
@@ -42,9 +42,9 @@ A triage's sandbox reaches three folders of the factory, each at the same path a
 
 An agent finds them as `../input/` and `../answer/` from the copy. A triage sandbox is used again only for the same repos at the same commits, and one made by a version before these folders is made again at the next triage. Tests: `sandbox/ticket.test.ts`, "a triage cannot write to its copy" and "escape: a triage cannot write to its input"; `test/ticket-sandbox-triage.test.ts`, "triage".
 
-## What a repo may do on your Mac
+## What a repo may do on your machine
 
-Archon reads the `.archon/` folder of a repo, and what is in it can start programs on your Mac, outside the sandbox. An agent can write there too. So nothing starts unless you approved exactly the files that are there:
+Archon reads the `.archon/` folder of a repo, and what is in it can start programs on your machine, outside the sandbox. An agent can write there too. So nothing starts unless you approved exactly the files that are there:
 
 | When | Where the factory looks |
 |---|---|
@@ -76,17 +76,17 @@ What you approved is kept in the factory's clone of the repo, to show you later 
 
 The command needs a terminal, and no option skips the question. That makes it harder for a program to approve in your place, but not impossible: one that runs as you, outside a sandbox, can imitate a terminal or change the factory's files.
 
-**What is not checked:** files elsewhere in the repo that an approved file starts. When you approve a workflow that runs `npm test` on your Mac, an agent can change what that does.
+**What is not checked:** files elsewhere in the repo that an approved file starts. When you approve a workflow that runs `npm test` on your machine, an agent can change what that does.
 
 ## What a program in it can reach
 
 | | |
 |---|---|
-| Files of this Mac | The worktree, and nothing else. The `.git` file of the worktree is replaced by one for a git repo inside the sandbox, so `git status` and `git diff` work there. It has the files of the branch as one commit, and not the history. In a [superproject](superprojects.md#the-sandbox) the same holds for the `.git` file of each listed submodule |
+| Files of this machine | The worktree, and nothing else. The `.git` file of the worktree is replaced by one for a git repo inside the sandbox, so `git status` and `git diff` work there. It has the files of the branch as one commit, and not the history. In a [superproject](superprojects.md#the-sandbox) the same holds for the `.git` file of each listed submodule |
 | Sites, for everything | The provider of the agent that works in it, and not that of the other: [below](#the-provider-of-each-agent). For Claude Code `api.anthropic.com` |
 | Sites, for reading | The registries of the stacks the repo uses, see below, and what `.wozka/sandbox.yaml` adds |
 | During the installation of tools | The sites of their makers, for reading. No agent runs then |
-| Not | Any other site or address, servers on your Mac and in your network, the connectors of your claude.ai account, the rest of your ChatGPT account, your SSH agent and your skills. The same holds when your own sbx rules allow a site |
+| Not | Any other site or address, servers on your machine and in your network, the connectors of your claude.ai account, the rest of your ChatGPT account, your SSH agent and your skills. The same holds when your own sbx rules allow a site |
 
 For reading means `GET` and `HEAD`. Publishing a package is blocked, and so is `npm audit`, because it sends the list of packages. `npm install` works, and only its audit is left out.
 
@@ -94,7 +94,7 @@ For reading means `GET` and `HEAD`. Publishing a package is blocked, and so is `
 
 - a site that is not on the list
 - the address of the claude.ai connectors
-- a small server that the factory opens on your Mac for this
+- a small server that the factory opens on your machine for this
 - the address of the agent's own provider, only past the proxy. With a ChatGPT plan, another part of `chatgpt.com` in its place, both ways
 - the addresses of the other providers, unless the repo's own approved list names one
 
@@ -153,7 +153,7 @@ A step with `provider: codex` runs [Codex](codex.md) in the same sandbox and the
 | Archon | `config/read`, `mcpServerStatus/list`, `thread/start`, `thread/resume`, `thread/fork`, `turn/start`, `turn/steer` and `turn/interrupt`, each with the fields the factory knows | A request gets an error, any other message is left out |
 | The sandbox | The answer to a question that Archon asked, once. And `error`, `item/started`, `item/completed`, `thread/tokenUsage/updated`, `mcpServer/startupStatus/updated`, `turn/started` and `turn/completed` | A request gets an error in the sandbox, any other message is left out |
 
-- **No request from the sandbox reaches Archon.** Archon would carry out one of them, the call of a tool, on your Mac.
+- **No request from the sandbox reaches Archon.** Archon would carry out one of them, the call of a tool, on your machine.
 - **No sign-in goes in.** A key or token that Archon sends on is refused, also inside the settings of a conversation. Of Archon's environment nothing gets in, only the variables of the sandbox itself.
 - **A message of a later version** of Codex is left out, and the step goes on.
 
@@ -257,11 +257,17 @@ It counts only when you approved exactly this content, with [`wozka approve gith
 
 The sandbox of a [superproject's](superprojects.md#the-sandbox) ticket has the sites and tools of all its repos. **So a site that you approved with `access: full` for one repo is open to the code of all of them:** an agent can send the code of any of these repos there.
 
-Only full names are possible, with a port when it is not 443 (`npm.acme.example:8443`). A site of Claude or ChatGPT, this Mac, and a site for which your sbx has a credential of yours are refused. The last would let an agent act as you.
+Only full names are possible, with a port when it is not 443 (`npm.acme.example:8443`). A site of Claude or ChatGPT, this machine, and a site for which your sbx has a credential of yours are refused. The last would let an agent act as you.
 
 ## Secrets
 
-Builds and tests of a ticket get a secret only when the caller of `openTicket` names it. The factory keeps the name and never the value, which it reads from the macOS keychain at every start. A name such as `PATH` or one that begins with `NODE_` is refused, because it changes how programs work.
+Builds and tests of a ticket get a secret only when the caller of `openTicket` names it. The factory keeps the name and never the value, which it reads from [where your credentials are](credentials.md) at every start. You store one by its name, and are asked for the value:
+
+```bash
+wozka credential set secret npm-token
+```
+
+A name such as `PATH` or one that begins with `NODE_` is refused, because it changes how programs work.
 
 | | With a site | Without a site |
 |---|---|---|
@@ -340,4 +346,4 @@ opens a shell in the sandbox of ticket 12, with the files, tools, sites and secr
 - During a run of the ticket there is no shell, also not between two of its steps. When a run starts, it closes the shell. Saved files stay.
 - Leaving the shell ends what it left in the background. A program started there with `sudo` has to be ended first.
 
-**Do not open the worktree in an editor or a terminal of your Mac while an agent works.** An agent can change where git looks for its data, and git can then start a program it has planted. Many editors and shell prompts run git by themselves. Between steps the `.git` file and `.archon/` are checked, but the other files are still an agent's.
+**Do not open the worktree in an editor or a terminal of your machine while an agent works.** An agent can change where git looks for its data, and git can then start a program it has planted. Many editors and shell prompts run git by themselves. Between steps the `.git` file and `.archon/` are checked, but the other files are still an agent's.

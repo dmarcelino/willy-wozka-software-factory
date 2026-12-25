@@ -5,7 +5,8 @@ import type { CodexSignIn } from '../agents.ts';
 import { shorten } from '../archon.ts';
 import type { Author } from '../git.ts';
 import { type Missing, missingInWorktree, missingOnBase, NotApproved, type Subject } from '../guard/guard.ts';
-import { type Keychain, macKeychain } from '../keychain.ts';
+import { type Secrets, storedSecrets } from '../credentials/secrets.ts';
+import { credentialStore } from '../credentials/store.ts';
 import type { Layout } from '../layout.ts';
 import { allSandboxes, changeSandbox, findSandbox, forgetSandbox, recordSandbox, type SandboxKind, type SandboxRecord, type SecretName } from '../state/sandboxes.ts';
 import { findTicket, type Ref } from '../state/tickets.ts';
@@ -43,7 +44,8 @@ export type BoxStep =
 export interface SandboxOptions extends Omit<WorktreeOptions, 'layout' | 'onStep'> {
   layout: Layout;
   driver: SandboxDriver;
-  keychain?: Keychain | undefined;
+  /** The values of secrets. Only tests take another place than the credential store. */
+  keychain?: Secrets | undefined;
   onStep?: ((step: BoxStep | WorktreeStep) => void) | undefined;
   /** Only tests take another download of Gradle or another mise. */
   download?: Download | undefined;
@@ -823,7 +825,7 @@ function refuse(subject: Subject, missing: readonly Missing[], consequence: stri
 
 /** Starts the sandbox with its list of sites in force. Makes it first when there is none that fits. */
 async function open(options: SandboxOptions, place: Place, start: Start): Promise<OpenSandbox> {
-  const { driver, store, layout, keychain = macKeychain(), signal, onStep } = options;
+  const { driver, store, layout, keychain = storedSecrets(credentialStore(layout)), signal, onStep } = options;
   const { ticket, kind, folder, work } = place;
   const before = findSandbox(store, ticket, kind);
   const secrets = [...(start.secrets ?? before?.secrets ?? [])];
