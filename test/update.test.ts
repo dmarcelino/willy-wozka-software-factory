@@ -1,18 +1,20 @@
 // `wozka update` as it goes, with the checks it makes and what it refuses. An update that is killed or stopped on its way
 // is in test/interrupted-update.test.ts, and one with checks in a sandbox in test/update-sandbox.test.ts.
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { writeChecksums } from '../scripts/build-release.ts';
 import { takeLock } from '../src/lock.ts';
-import { layoutOf } from '../src/layout.ts';
+import { layoutOf, releaseDir } from '../src/layout.ts';
+import { factoryFile } from '../src/platform.ts';
 import { SandboxLocks } from '../src/sandbox/locks.ts';
 import { recordRunIn } from '../src/state/runs.ts';
 import { openStore, STEPS } from '../src/state/store.ts';
 import { recordTicket } from '../src/state/tickets.ts';
 import { HOLD_REASON } from '../src/transition.ts';
 import { tempDir, writeProgram } from './helpers.ts';
-import { dataOf, expectStateKept, release, stateOf, updateTo, userWithV1, versionOf, withReleases, withState, wozka } from './install-at.ts';
-import { asUser } from './releases.ts';
+import { dataOf, drive, expectStateKept, release, stateOf, updateTo, userWithV1, versionOf, withReleases, withState, wozka } from './install-at.ts';
+import { asUser, systemPath, withSbxOfTheSystem } from './releases.ts';
 
 setDefaultTimeout(60_000);
 withReleases();
@@ -149,7 +151,7 @@ describe('wozka update', () => {
 
   describe('with Git LFS', () => {
     const updateWith = (user: string, dir: string) =>
-      asUser(user, join(user, '.wozka', 'bin', 'wozka'), ['update', '--from', release('v2')], { PATH: `/usr/bin:/bin:${dir}` });
+      asUser(user, join(user, '.wozka', 'bin', 'wozka'), ['update', '--from', release('v2')], { PATH: `${systemPath()}:${dir}` });
 
     test('the git-lfs on the PATH of the user is tested, and stops the update when it does not work', async () => {
       const { user, home } = userWithV1();
@@ -169,6 +171,24 @@ describe('wozka update', () => {
       expect(result.code).toBe(0);
       expect(result.stdout + result.stderr).not.toContain('LFS');
     });
+  });
+
+  test('an sbx in the folders of the system is not started to ask the two programs for their version', async () => {
+    const { home } = userWithV1();
+    const next = join(tempDir(), 'release');
+    cpSync(release('v2'), next, { recursive: true });
+    const asked = [withSbxOfTheSystem(join(releaseDir(layoutOf(home), '1.0.0'), 'wozka')), withSbxOfTheSystem(join(next, factoryFile()))];
+    await writeChecksums(next);
+    await drive('update', home, next, 'fetched');
+    expect(asked.map(of => of())).toEqual([[], []]);
+    expect(readdirSync(join(home, 'tmp'))).toEqual([]);
+    // Control: with the PATH of the system, both start it, and it leaves something behind.
+    for (const [i, program] of [join(home, 'bin', 'wozka'), join(next, factoryFile())].entries()) {
+      const own = tempDir();
+      expect((await asUser(own, program, ['version', '--json'])).code).toBe(0);
+      expect(asked[i]!()).not.toEqual([]);
+      expect(readdirSync(own)).toEqual(['.sbx']);
+    }
   });
 
   test('only one at a time', async () => {

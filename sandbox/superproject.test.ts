@@ -6,6 +6,7 @@ import { checkSandboxName } from '../src/check-sandbox.ts';
 import { exec, type ExecResult } from '../src/exec.ts';
 import { carelessGit } from '../src/git.ts';
 import { layoutOf } from '../src/layout.ts';
+import { sessionOf } from '../src/platform.ts';
 import ownGitScript from '../src/sandbox/own-git.sh' with { type: 'text' };
 import { SbxDriver } from '../src/sandbox/sbx-driver.ts';
 import { BOX_HOME } from '../src/sandbox/toolchain.ts';
@@ -243,7 +244,7 @@ async function ticket() {
   const call = (name: string, more: Record<string, unknown> = {}): Promise<ExecResult> => {
     const urls = Object.fromEntries(Object.entries(upstreams).map(([repo, { url }]) => [repo, url]));
     const json = JSON.stringify({ home: layout.home, urls, sbx, ticket: TICKET, folder, realNames: true, wanted: WANTED, ...more });
-    return exec(program, [name, '-', json], { cwd: '/', env: { HOME: process.env.HOME!, PATH: '/usr/bin:/bin' }, timeoutMs: 15 * 60_000 });
+    return exec(program, [name, '-', json], { cwd: '/', env: { ...sessionOf(process.env), HOME: process.env.HOME!, PATH: '/usr/bin:/bin' }, timeoutMs: 15 * 60_000 });
   };
   const ok = async (name: string, more?: Record<string, unknown>) => {
     const { code, stdout, stderr } = await call(name, more);

@@ -2,6 +2,7 @@ import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { type Manifest, parseManifest } from '../src/manifest.ts';
+import { PLATFORMS, thisPlatform } from '../src/platform.ts';
 import { ROOT, step } from './pins.ts';
 
 /** The files in the working folder that Bun would load settings from. An agent can write there. */
@@ -13,7 +14,7 @@ export async function buildFactory(manifest: Manifest, outfile: string, autoload
   // Bun leaves a large temporary file in the folder it compiles in.
   const cwd = mkdtempSync(join(tmpdir(), 'wozka-build-'));
   const command = [
-    process.execPath, 'build', '--compile', '--minify', '--target=bun-darwin-arm64', ...autoload,
+    process.execPath, 'build', '--compile', '--minify', `--target=${PLATFORMS[thisPlatform()].target}`, ...autoload,
     `--define=WOZKA_MANIFEST=${JSON.stringify(manifest)}`,
     `--outfile=${resolve(outfile)}`, join(ROOT, 'src', 'main.ts'),
   ];

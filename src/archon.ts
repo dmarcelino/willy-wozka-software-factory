@@ -4,6 +4,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { exec, type ExecResult, flow, SYSTEM_PATH } from './exec.ts';
 import { type Author, gitEnvironment } from './git.ts';
 import { codexProgram } from './layout.ts';
+import { SESSION_VARIABLES, sessionOf } from './platform.ts';
 
 export interface ArchonPlace {
   /** The full path of the Archon program. */
@@ -71,6 +72,8 @@ export class Archon {
   environment(): Record<string, string> {
     const { username, homedir } = userInfo();
     return {
+      // On Linux, for sbx and the keyring, which the steps of a run use too.
+      ...sessionOf(process.env),
       HOME: process.env.HOME ?? homedir,
       USER: username,
       LOGNAME: username,
@@ -108,8 +111,9 @@ export class Archon {
   /** Throws when the settings file in Archon's data sets something of the factory, because Archon would follow that file. */
   checkSettings(): void {
     const settings = join(this.place.home, '.env');
-    const env = this.environment();
-    const overridden = namesIn(settings).filter(name => name in env);
+    // Those of the session also when it does not set them: the file would name another keyring or another sbx for the steps.
+    const own = [...Object.keys(this.environment()), ...(process.platform === 'linux' ? SESSION_VARIABLES : [])];
+    const overridden = namesIn(settings).filter(name => own.includes(name));
     if (overridden.length > 0) {
       throw new Error(`${settings} sets ${overridden.join(', ')}, which the factory sets itself. Archon was not started. Remove it from that file.`);
     }

@@ -69,7 +69,7 @@ async function factory() {
       .map(({ workflow, state }) => `${workflow} ${state}`);
   const archonProjects = () => {
     const root = join(at.layout.archonHome, 'workspaces');
-    return (existsSync(root) ? readdirSync(root) : []).flatMap(kind => readdirSync(join(root, kind)).map(name => `${kind}/${name}`));
+    return (existsSync(root) ? readdirSync(root) : []).flatMap(kind => readdirSync(join(root, kind)).map(name => `${kind}/${name}`)).sort();
   };
   return { ...at, pushed, git, onBranch, show, headOf, isIn, workflows, archonProjects };
 }

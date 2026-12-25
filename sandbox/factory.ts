@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { AUTOLOAD_OFF, buildFactory } from '../scripts/build-factory.ts';
 import { exec, type ExecResult } from '../src/exec.ts';
 import { activate, type Layout, layoutOf, prepareHome, releaseDir } from '../src/layout.ts';
+import { PLATFORMS, sessionOf, thisPlatform } from '../src/platform.ts';
 import { findSandbox } from '../src/state/sandboxes.ts';
 import { openStore } from '../src/state/store.ts';
 import { runSbx } from '../src/sbx.ts';
@@ -20,7 +21,7 @@ let compiled: Promise<string> | undefined;
 export function ticketProgram(): Promise<string> {
   return (compiled ??= (async () => {
     const out = join(tempDir(), 'ticket-program');
-    const args = ['build', '--compile', '--minify', '--target=bun-darwin-arm64', ...AUTOLOAD_OFF, `--outfile=${out}`, join(root, 'test', 'ticket-driver.ts')];
+    const args = ['build', '--compile', '--minify', `--target=${PLATFORMS[thisPlatform()].target}`, ...AUTOLOAD_OFF, `--outfile=${out}`, join(root, 'test', 'ticket-driver.ts')];
     const { code, stderr } = await exec(process.execPath, args, { cwd: tempDir(), env: { HOME: process.env.HOME!, PATH: '/usr/bin:/bin' }, timeoutMs: 120_000 });
     if (code !== 0) throw new Error(stderr);
     return out;
@@ -58,7 +59,7 @@ export async function realFactory(sbx: string, { files = { 'README.md': 'example
       home: layout.home, url: upstream.url, sbx, ticket: TICKET, folder, secrets, realNames: true, wanted: { repo: REPO, title: 'Example', ...wanted },
       approved: approved.map(text => ({ repo: REPO, sha256: new Bun.CryptoHasher('sha256').update(text).digest('hex') })), ...more,
     });
-    return await exec(program, [name, killAt, json], { cwd: '/', env: { HOME: process.env.HOME!, PATH: '/usr/bin:/bin' }, timeoutMs: 15 * 60_000 });
+    return await exec(program, [name, killAt, json], { cwd: '/', env: { ...sessionOf(process.env), HOME: process.env.HOME!, PATH: '/usr/bin:/bin' }, timeoutMs: 15 * 60_000 });
   };
   const ok = async (name: string, more: Record<string, unknown> = {}) => {
     const result = await call(name, more);

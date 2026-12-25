@@ -45,7 +45,7 @@ async function specAt({ author = true, sbx, raw, jira }: { author?: boolean; sbx
   if (raw !== undefined) await commitRaw(at.upstream.dir, raw);
   const gitHub = await standInGitHub();
   await new Git(join(at.upstream.dir, '.git'), { protocol: 'file' }).text(['push', '--quiet', '--force', gitHub.dir, 'HEAD:refs/heads/main']);
-  writeFileSync(at.layout.config, `projects:\n  - repo: ${REPO}\n${author ? 'author:\n  name: Ana\n  email: ana@acme.example\n' : ''}`);
+  writeFileSync(at.layout.config, `projects:\n  - repo: ${REPO}\n${author ? 'author:\n  name: Ana\n  email: ana@acme.example\n' : ''}`, { mode: 0o644 });
   const forgotten: string[] = [];
   const command = specCommand({
     remote: () => ({ url: gitHub.url, lfsUrl: gitHub.lfsUrl, protocol: 'http' }), tokens: async () => TOKEN, address: gitHub.address,

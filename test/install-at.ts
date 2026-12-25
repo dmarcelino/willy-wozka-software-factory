@@ -8,7 +8,7 @@ import { layoutOf } from '../src/layout.ts';
 import { openStore } from '../src/state/store.ts';
 import { openTickets, recordTicket } from '../src/state/tickets.ts';
 import { tempDir } from './helpers.ts';
-import { asUser, type StandIn, standInRelease } from './releases.ts';
+import { asUser, type StandIn, standInRelease, systemPath } from './releases.ts';
 
 const releases = new Map<string, string>();
 /** Release folders by a short name. Built once, never changed by a test. */
@@ -41,9 +41,11 @@ export function withReleases(): void {
 /** The folder of a release of `RELEASES`. */
 export const release = (name: string): string => releases.get(name)!;
 
-/** Runs install.sh as `user`, with the release at `from`. */
-export function installer(user: string, from: string, env: Record<string, string> = {}) {
-  return asUser(user, '/bin/bash', [join(import.meta.dir, '..', 'install.sh')], { WOZKA_RELEASE_URL: from, ...env });
+export const INSTALLER = join(import.meta.dir, '..', 'install.sh');
+
+/** Runs install.sh, or the copy of it at `script`, as `user`, with the release at `from`. */
+export function installer(user: string, from: string, env: Record<string, string> = {}, script = INSTALLER) {
+  return asUser(user, '/bin/bash', [script], { WOZKA_RELEASE_URL: from, ...env });
 }
 
 /** A user folder with version 1 installed and some data in it. */
@@ -105,7 +107,7 @@ export function stateOf(home: string) {
 }
 
 /** Runs the command and expects it to be killed at `step`. */
-export async function drive(command: 'install' | 'update', home: string, from: string, step: string, PATH = '/usr/bin:/bin'): Promise<void> {
+export async function drive(command: 'install' | 'update', home: string, from: string, step: string, PATH = systemPath()): Promise<void> {
   const args = ['--no-env-file', join(import.meta.dir, 'driver.ts'), command, home, from, step];
   const result = await exec(process.execPath, args, { cwd: '/', env: { HOME: join(home, '..'), PATH }, timeoutMs: 60_000 });
   if (result.code !== null) throw new Error(`Not killed at "${step}":\n${result.stdout}${result.stderr}`);

@@ -8,9 +8,7 @@ import { isVersion } from './version-number.ts';
 
 export const REPOSITORY = 'https://github.com/dmarcelino/willy-wozka-software-factory';
 
-/** The names of the files in a release. The installer script uses the same names. */
-export const FACTORY_FILE = 'wozka-darwin-arm64';
-export const ARCHON_PACKAGE_FILE = 'archon-package-darwin-arm64.tar.gz';
+/** The names of the files in a release that are the same for every platform: src/platform.ts has the others. The installer script uses the same names. */
 export const VERSION_FILE = 'version.txt';
 export const CHECKSUMS_FILE = 'checksums.txt';
 

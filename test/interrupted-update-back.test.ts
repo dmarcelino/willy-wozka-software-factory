@@ -3,6 +3,7 @@ import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { appendFileSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dataOf, drive, expectStateKept, release, stateOf, updateTo, userWithV1, versionOf, withReleases, withState } from './install-at.ts';
+import { systemPath } from './releases.ts';
 
 setDefaultTimeout(60_000);
 withReleases();
@@ -61,7 +62,7 @@ describe('wozka update', () => {
     const { user, home } = userWithV1();
     const before = stateOf(home);
     const program = join(home, 'bin', 'wozka');
-    const child = Bun.spawn([program, 'update', '--from', release('v2')], { env: { HOME: user, PATH: '/usr/bin:/bin' }, stdout: 'pipe', stderr: 'pipe' });
+    const child = Bun.spawn([program, 'update', '--from', release('v2')], { env: { HOME: user, PATH: systemPath() }, stdout: 'pipe', stderr: 'pipe' });
     for await (const chunk of child.stdout) {
       if (new TextDecoder().decode(chunk).includes('Getting version')) break;
     }

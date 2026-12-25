@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { packArchon } from '../scripts/build-archon.ts';
+import { archonFile, packArchon, providerFile, serverFile } from '../scripts/build-archon.ts';
 import { buildFactory } from '../scripts/build-factory.ts';
 import { buildRelease } from '../scripts/build-release.ts';
 import { PINS } from '../scripts/pins.ts';
@@ -14,6 +14,7 @@ import { exec } from '../src/exec.ts';
 import { findGitLfs, Git, initRepo } from '../src/git.ts';
 import { activate, claudeProgram, codexProgram, layoutOf, prepareHome, releaseDir } from '../src/layout.ts';
 import type { Manifest } from '../src/manifest.ts';
+import { factoryFile } from '../src/platform.ts';
 import { runSmokeTest, SMOKE_CHECKS, type SmokeReport } from '../src/smoke-test.ts';
 import { copyStore, openStore } from '../src/state/store.ts';
 import { findTicket, recordTicket } from '../src/state/tickets.ts';
@@ -72,7 +73,7 @@ describe('programs ignore .env and bunfig.toml in the folder they start in', () 
   }
 
   test('the factory', async () => {
-    expect(await startFactory(join(first, 'wozka-darwin-arm64'))).toEqual({ envRead: false, preloadRan: false });
+    expect(await startFactory(join(first, factoryFile()))).toEqual({ envRead: false, preloadRan: false });
   });
 
   test('control: a factory built without the two switches reads both', async () => {
@@ -437,7 +438,7 @@ test('Archon\'s server, with the environment of the factory, answers on this mac
   const unused = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
   const { port } = unused;
   await unused.stop(true);
-  const server = Bun.spawn([join(work, 'programs', 'archon-server-darwin-arm64'), '--cli-version', PINS.archon.version, '--port', String(port), '--no-wake'], {
+  const server = Bun.spawn([join(work, 'programs', serverFile()), '--cli-version', PINS.archon.version, '--port', String(port), '--no-wake'], {
     cwd: launch,
     env: { ...env, ARCHON_CLI_COMMAND: JSON.stringify([join(unpacked, 'archon', 'archon')]) },
     stdout: Bun.file(join(tmp, 'output')),
@@ -499,8 +500,7 @@ describe('a provider that does not match', () => {
   // The package of this suite was built from the same programs, with the right one in this place.
   test('fails the build of the package when only the one for Codex is another program', async () => {
     const [out, programs] = [join(tempDir(), 'package.tar.gz'), tempDir()];
-    const of = (agent: string) => `archon-provider-${agent}-darwin-arm64`;
-    for (const [name, from] of [['archon-darwin-arm64', 'archon-darwin-arm64'], [of('claude'), of('claude')], [of('codex'), of('claude')]] as const) {
+    for (const [name, from] of [[archonFile(), archonFile()], [providerFile('claude'), providerFile('claude')], [providerFile('codex'), providerFile('claude')]] as const) {
       symlinkSync(join(work, 'programs', from), join(programs, name));
     }
     await expect(packArchon({ work, checkout: join(work, 'archon'), programs, out })).rejects.toThrow('failed with exit code');

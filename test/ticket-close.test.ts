@@ -46,7 +46,7 @@ async function reviewed() {
     recordEvent(store, { tracker: REPO, key, ticket: TICKET, thread, kind, actor: gitHub.people.get('ana')!.id, happenedAt: gitHub.now(), via, ...((kind === 'review' || kind === 'comment') && { comment: key }), ...(kind === 'review' && { commit: 'c'.repeat(40) }) });
     return eventsOf(store, TICKET).find(event => event.key === key)!;
   };
-  const projects = () => ['_local', '_folder'].flatMap(kind => (existsSync(join(at.archon.home, 'workspaces', kind)) ? readdirSync(join(at.archon.home, 'workspaces', kind)).map(name => `${kind}/${name}`) : []));
+  const projects = () => ['_local', '_folder'].flatMap(kind => (existsSync(join(at.archon.home, 'workspaces', kind)) ? readdirSync(join(at.archon.home, 'workspaces', kind)).map(name => `${kind}/${name}`) : [])).sort();
   const onGitHub = async (branch: string) => (await gitHub.git.run(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { accept: [0, 1] })).code === 0;
   return { ...at, pull: pull.number, close, said, happens, projects, onGitHub, branch: at.branch, worktree: realpathSync(at.folder) };
 }

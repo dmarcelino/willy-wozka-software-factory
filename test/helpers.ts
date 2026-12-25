@@ -1,7 +1,8 @@
-import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Manifest } from '../src/manifest.ts';
+import { archonPackageFile } from '../src/platform.ts';
 
 const created: string[] = [];
 /** Called by test/cleanup.ts after the last test file. */
@@ -16,6 +17,16 @@ export function tempDir(): string {
   return dir;
 }
 
+/** Whether the disk of the tests keeps `readme.md` and `README.md` apart, as one of Linux does and that of a Mac usually does not. */
+export function keepsCaseApart(): boolean {
+  const dir = tempDir();
+  writeFileSync(join(dir, 'a'), '');
+  return !existsSync(join(dir, 'A'));
+}
+
+/** Lists what a process has open. macOS and Linux have it in different places. */
+export const LSOF = process.platform === 'darwin' ? '/usr/sbin/lsof' : '/usr/bin/lsof';
+
 export function writeProgram(path: string, source: string): string {
   writeFileSync(path, source);
   chmodSync(path, 0o755);
@@ -28,7 +39,7 @@ export function exampleManifest(factory = '1.0.0'): Manifest {
     archon: {
       version: '0.20.0-wozka.aaaaaaaaa',
       commit: 'a'.repeat(40),
-      package: { file: 'archon-package-darwin-arm64.tar.gz', sha256: 'b'.repeat(64) },
+      package: { file: archonPackageFile(), sha256: 'b'.repeat(64) },
     },
     sbxTested: ['0.56.0'],
   };

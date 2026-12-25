@@ -3,6 +3,7 @@ import { expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { exec } from '../src/exec.ts';
+import { sessionOf } from '../src/platform.ts';
 import { SMOKE_CHECKS, type SmokeReport } from '../src/smoke-test.ts';
 import { tempDir } from '../test/helpers.ts';
 import { sandboxNames } from '../test/stand-ins.ts';
@@ -19,8 +20,9 @@ const sbx = await readySbx();
 test('the release installs, and every check runs, also the ones in a sandbox', async () => {
   const before = await sandboxNames(sbx);
   const home = join(tempDir(), 'factory');
-  // The real HOME, because sbx keeps its service and its sign-in there. The factory goes into WOZKA_HOME.
-  const env = { HOME: process.env.HOME!, PATH: `/usr/bin:/bin:/usr/sbin:/sbin:${dirname(sbx)}`, WOZKA_HOME: home, WOZKA_RELEASE_URL: release };
+  // The real HOME, because sbx keeps its service and its sign-in there, on Linux with the folders of the session. The
+  // factory goes into WOZKA_HOME.
+  const env = { ...sessionOf(process.env), HOME: process.env.HOME!, PATH: `/usr/bin:/bin:/usr/sbin:/sbin:${dirname(sbx)}`, WOZKA_HOME: home, WOZKA_RELEASE_URL: release };
   const installed = await exec('/bin/bash', [join(release, 'install.sh')], { cwd: tempDir(), env, timeoutMs: 9 * 60_000 });
   expect(installed.stderr).not.toContain('did not run');
   expect(installed.stderr).not.toContain('Error');
