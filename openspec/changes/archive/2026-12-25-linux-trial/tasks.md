@@ -31,7 +31,7 @@ Decisions are those in `proposal.md` and `design.md`. Answers go into "What the 
 ## 6. The end
 
 - [x] 6.1 Bring together the list for the port in `design.md`: what has to change, where, and which answer it comes from. Done when each failure of 2 to 5 is on it, or `design.md` says why not, and it names what was not tried.
-- [ ] 6.2 Ask the maintainer to sign out of Docker and Claude in both machines, `wozka-linux` and `wozka-linux-keyring`, then delete the machines, the worktree `.scratch/linux-trial/branch`, the local branch `linux-trial`, and the branch on GitHub if it was pushed. Done when `limactl list` names neither machine, `git worktree list` and `git branch` do not name `linux-trial`, `git ls-remote` does not name the branch, and `git status` shows changes only under `openspec/changes/linux-trial/`.
+- [x] 6.2 Ask the maintainer to sign out of Docker and Claude in both machines, `wozka-linux` and `wozka-linux-keyring`, then delete the machines, the worktree `.scratch/linux-trial/branch`, the local branch `linux-trial`, and the branch on GitHub if it was pushed. Done when `limactl list` names neither machine, `git worktree list` and `git branch` do not name `linux-trial`, `git ls-remote` does not name the branch, and `git status` shows changes only under `openspec/changes/linux-trial/`.
 
 ## Workflow follow-up
 
