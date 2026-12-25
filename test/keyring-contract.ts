@@ -58,7 +58,10 @@ export function keyringContract(make: (state: KeyringIs) => Promise<KeyringUnder
     const cut = Bun.spawn([tool, 'store', '--label=made up', 'service', SERVICE, 'account', 'cut'], { env: { PATH: '/usr/bin:/bin', ...env }, stdin: new Blob(['x'.repeat(9_000)]), stdout: 'ignore', stderr: 'ignore' });
     expect(await cut.exited).toBe(0);
     const { stdout } = await exec(tool, ['lookup', 'service', SERVICE, 'account', 'cut'], { cwd: '/', env: { PATH: '/usr/bin:/bin', ...env }, timeoutMs: KEYRING_TIMEOUT_MS });
-    expect(stdout).toHaveLength(8191);
+    // 8,191 bytes in the trial of the change linux-trial, and 8,192 in the first run in CI. What counts is that a value
+    // that the factory takes is never cut, and that a longer one would be, without a word.
+    expect(stdout.length).toBeGreaterThan(MAX_VALUE_BYTES);
+    expect(stdout.length).toBeLessThan(9_000);
   });
 
   test('no answer: it is given up after 10 seconds, and the state is not known', async () => {
