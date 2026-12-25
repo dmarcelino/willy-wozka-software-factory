@@ -17,6 +17,8 @@ jobs:
   # Once on each platform. Runs code from this repo and the install scripts of Archon's dependencies. No secrets, read only.
   build:
     strategy:
+      # A failure on one platform says nothing about the others, so they go on.
+      fail-fast: false
       matrix:
         runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
@@ -61,6 +63,8 @@ jobs:
   # The credential store against the real gnome-keyring and secret-tool, with a keyring made for the test.
   keyring:
     strategy:
+      # A failure on one platform says nothing about the others, so they go on.
+      fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
