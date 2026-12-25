@@ -34,7 +34,7 @@ The host steps are those of [sandboxes.md](sandboxes.md#steps-for-github). No ho
 
 ## Git in a host step of your own
 
-In a workflow of your own, `git` in a host step (`bash`) is [the git of the run](worktrees.md#the-git-of-a-run). It works in the ticket's worktree, and in the folders of its submodules, as you expect: `git status`, `git diff` and `git log` give their usual answers. It refuses every other repo, because an agent can make one in the worktree whose settings start a program on your Mac:
+In a workflow of your own, `git` in a host step (`bash`) is [the git of the run](worktrees.md#the-git-of-a-run). It works in the ticket's worktree, and in the folders of its submodules, as you expect: `git status`, `git diff` and `git log` give their usual answers. It refuses every other repo, because an agent can make one in the worktree whose settings start a program on your machine:
 
 ```
 fatal: the git of a run works only on the repos of its ticket. It was refused in /tmp/fixtures: git init -q

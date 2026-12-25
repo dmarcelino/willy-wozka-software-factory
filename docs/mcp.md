@@ -1,6 +1,6 @@
 # Using the factory from an AI tool
 
-`wozka mcp` is an MCP server for the AI tools on your Mac, such as Claude Code and Codex. With it a session can see what the factory does, start work on a ticket, and start a spec and hand it over. What protects the factory it can only ask for: you decide in your terminal, with [`wozka requests`](#requests).
+`wozka mcp` is an MCP server for the AI tools on your machine, such as Claude Code and Codex. With it a session can see what the factory does, start work on a ticket, and start a spec and hand it over. What protects the factory it can only ask for: you decide in your terminal, with [`wozka requests`](#requests).
 
 The AI tool starts the server itself and speaks to it over standard input and output. The server opens no port. The code is in `src/mcp/` and `src/cli/mcp.ts`.
 
@@ -49,7 +49,7 @@ tool_timeout_sec = 1200
 | `start_spec` | Starts a spec, as [`wozka spec start`](stories.md#from-the-terminal) does, and gives its folder | acts |
 | `hand_off_spec` | Hands a spec over, as `wozka spec hand-off` does | acts |
 | `change_configuration` | Changes a setting. `interval`, `status.started` and `status.review` change at once. Every other setting becomes a request | acts or asks |
-| `request_approval` | Asks you to approve the files of a repo that can act on this Mac | asks |
+| `request_approval` | Asks you to approve the files of a repo that can act on this machine | asks |
 | `request_resume` | Asks you to end the pause of a ticket | asks |
 | `request_spec_drop` | Asks you to end a spec and remove its worktree, sandbox and branch | asks |
 
