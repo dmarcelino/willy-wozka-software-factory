@@ -1,5 +1,5 @@
-# A version tag builds a release and leaves it as a draft. A person publishes it: docs/releasing.md.
-# A pull request runs the same build without the draft.
+# A version tag builds a release for every platform and leaves it as a draft. A person publishes it: docs/releasing.md.
+# A pull request runs the same build, without the sandbox and the draft.
 name: release
 
 on:
@@ -14,9 +14,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Runs code from this repo and the install scripts of Archon's dependencies. No secrets, read only.
+  # Once on each platform. Runs code from this repo and the install scripts of Archon's dependencies. No secrets, read only.
   build:
-    runs-on: macos-15
+    strategy:
+      matrix:
+        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -32,7 +35,7 @@ jobs:
         if: github.ref_type == 'tag'
         run: test "$GITHUB_REF_NAME" = "v$(bun --print 'require("./package.json").version')"
       # The tests of Git LFS need it. The images of GitHub have it.
-      - run: git-lfs version || brew install git-lfs
+      - run: git-lfs version || if [ "$RUNNER_OS" = macOS ]; then brew install git-lfs; else sudo apt-get update -qq && sudo apt-get install -y -qq git-lfs; fi
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       # Four files at a time: the runner has few cores. A developer's machine runs eight: docs/testing.md.
@@ -44,9 +47,65 @@ jobs:
         env:
           WOZKA_E2E_WORK: ${{ runner.temp }}/archon
           WOZKA_E2E_PACKAGE: ${{ runner.temp }}/archon-package.tar.gz
-      - name: Build the release
-        run: bun run build:release --archon-package "$RUNNER_TEMP/archon-package.tar.gz" --out dist
-      # Only for a tag: anyone with a GitHub account can download the artifacts of a public repo.
+      - name: Build the program and the package of this platform
+        run: bun run build:release platform --archon-package "$RUNNER_TEMP/archon-package.tar.gz" --out dist
+      # For the job "assemble". Anyone with a GitHub account can download the artifacts of a public repo, so those of a
+      # pull request are gone the next day, the shortest time there is.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: part-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: ${{ github.ref_type == 'tag' && 7 || 1 }}
+
+  # The credential store against the real gnome-keyring and secret-tool, with a keyring made for the test.
+  keyring:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - name: Install the keyring
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dbus-daemon gnome-keyring libsecret-tools > /dev/null
+      - run: bun install --frozen-lockfile
+      - run: dbus-run-session -- bun --no-env-file test --preload ./test/cleanup.ts ./test/keyring.test.ts
+        env:
+          WOZKA_TEST_KEYRING: '1'
+
+  # Makes one release of the parts. Compiles nothing and runs none of the programs, so what was tested on a platform is what is published for it.
+  assemble:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: dist
+      - run: bun run build:release complete --out dist
+      # For a tag only: the release of a pull request is not kept.
       - if: github.ref_type == 'tag'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -55,10 +114,89 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Installs those files on a real sbx, with every check. For a tag only: a pull request has the job "release" of
+  # sandbox.yml. Waits for the maintainer. x64 only: nobody has looked yet whether GitHub's arm64 runner can start a
+  # sandbox, which needs /dev/kvm. The steps are those of sandbox.yml, which says more about them.
+  sandbox:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [build, keyring, assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: sandbox-approval
+    permissions:
+      contents: read
+    env:
+      SBX_NO_TELEMETRY: '1'
+    defaults:
+      run:
+        # A new session for each step, so that it is in the group that the first one adds.
+        shell: sudo -E -u runner bash -eo pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: KVM for the user
+        shell: bash
+        run: |
+          sudo usermod -aG kvm runner
+          # sudo has a PATH of its own.
+          sudo ln -s "$(command -v bun)" /usr/local/bin/bun
+      - name: Install the tested sbx from Docker's package source
+        run: |
+          if ! (exec 3<>/dev/kvm) 2> /dev/null; then echo "This runner cannot start a sandbox: /dev/kvm does not open"; exit 1; fi
+          version="$(bun --print 'require("./pins.json").sbxTested.at(-1)')"
+          sudo install -m 0755 -d /etc/apt/keyrings
+          sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "docker-sbx=$version-1~ubuntu.24.04~noble" > /dev/null
+          sbx version
+      # The factory starts no agent without a credential for Claude. This one is made up, and WOZKA_TEST_CLAUDE below says so.
+      - name: Start its service, with every site blocked and a made-up credential for Claude
+        run: |
+          sbx settings set telemetry.disabled true > /dev/null 2>&1
+          (setsid nohup sbx daemon start > /dev/null 2>&1 < /dev/null &)
+          for _ in $(seq 30); do if sbx daemon status > /dev/null 2>&1; then break; fi; sleep 1; done
+          sbx daemon status > /dev/null
+          sbx policy init deny-all
+          sbx secret set anthropic --token made-up --no-input > /dev/null 2>&1 < /dev/null
+      # The only step that gets the token. sbx keeps the sign-in until the sign-out below.
+      - name: Sign in to Docker
+        env:
+          DOCKER_USER: ${{ secrets.DOCKER_USER }}
+          DOCKER_PAT: ${{ secrets.DOCKER_PAT }}
+        run: |
+          if [ -z "$DOCKER_USER" ] || [ -z "$DOCKER_PAT" ]; then echo "The environment has no DOCKER_USER or no DOCKER_PAT: docs/testing.md"; exit 1; fi
+          if printf '%s' "$DOCKER_PAT" | sbx login --username "$DOCKER_USER" --password-stdin --no-input > /dev/null 2>&1; then echo "signed in"; else echo "The sign-in failed. Has the token ended? docs/testing.md"; exit 1; fi
+      - name: Install the release
+        env:
+          WOZKA_TEST_CLAUDE: none
+          WOZKA_SANDBOX_RELEASE: ${{ github.workspace }}/dist
+        run: bun --no-env-file scripts/sandbox-ci.ts run release --out "$RUNNER_TEMP/encrypted"
+      - name: Sign out
+        if: always()
+        run: sbx logout --yes > /dev/null 2>&1
+      - name: Keep what the tests said, encrypted
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encrypted-release
+          path: ${{ runner.temp }}/encrypted/*.cms
+          if-no-files-found: ignore
+          retention-days: 7
+
   # The only job that may write releases. It runs nothing from this repo and does not check it out.
   draft:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, keyring, assemble, sandbox]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
