@@ -97,4 +97,4 @@ Values that you stored with `security` before this command existed are used as b
 
 - **(unverified)** A real desktop session on Linux, with the keyring that signing in opens, and a window of the keyring.
 - **(unverified)** KDE Wallet and other keyrings than GNOME's. The factory uses the interface that they share, the Secret Service, and expects them to answer in the same way.
-- **(unverified)** The keyring of GNOME itself. The tests ran with stand-ins for `busctl` and `secret-tool`. The same tests can run with the real programs ([testing.md](testing.md)), and have not yet.
+- **(unverified)** The keyring of GNOME outside of a test. The tests with the real `busctl`, `secret-tool` and `gnome-keyring-daemon` passed on Ubuntu 24.04, with a bus and a keyring of their own ([testing.md](testing.md)).

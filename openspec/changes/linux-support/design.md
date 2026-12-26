@@ -356,3 +356,23 @@ The five jobs of the sandbox suite ran no test. One approval started all of them
 | Tests with the real keyring | 8, 0, 7 | 8, 0, 7 | |
 
 On a developer's machine with macOS the unit tests of the same code passed: 4,374, 0, 1. The test in which a run begins while a shell starts passed on both Linux platforms. Why it failed once in the fifth run is still not known.
+
+**The sandbox suite on GitHub's runner (tasks 5.5, 6.1 and 6.3), 2026-12-26.** It ran for the pull request on x64, with the code of the sixth run. It waited for the maintainer's approval, as it did for each commit before, and one approval started all five jobs. No test failed:
+
+| File | Passed | Skipped | Seconds |
+|---|---|---|---|
+| `ticket.test.ts` | 16 | 2 | 650 |
+| `tools.test.ts` | 4 | 0 | 372 |
+| `superproject.test.ts` | 13 | 0 | 306 |
+| `release.test.ts` | 1 | 0 | 146 |
+| `sbx.test.ts` | 24 | 0 | 93 |
+| `shell.test.ts` | 2 | 0 | 64 |
+| `instructions.test.ts` | 4 | 1 | 55 |
+| `codex.test.ts` | 13 | 1 | 45 |
+| `agent-step.test.ts` | 2 | 1 | 33 |
+| `spec.test.ts` | 1 | 0 | 31 |
+| `jira.test.ts` | 1 | 0 | 15 |
+
+Of the 5 skipped tests, two need the real sign-in to Claude, two a model of Claude, and one a model of OpenAI. Task 5.5 names only tests that need Claude. The one with OpenAI's model runs nowhere unless a developer asks for it, because it costs money. The escape of task 6.1 passed here and on the maintainer's machine. The test of a release passes only when no check was left out, so task 6.3 is done too. On arm64 the suite did not run, and the README, `docs/testing.md` and `docs/releasing.md` say so.
+
+Task 5.5 stays open for one point: that GitHub refuses a pull request that names the environment `sandbox`. Its rule allows only the branch `main`. A pull request that tries it was not made yet.

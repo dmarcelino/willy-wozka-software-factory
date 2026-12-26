@@ -45,9 +45,9 @@ Work on `main` without a branch, as usual. What needs Linux runs on GitHub's run
 
 ## 6. Escape tests on a real sandbox and integration
 
-- [ ] 6.1 Extend `sandbox/ticket.test.ts` with the escape "looking for it from a sandbox": a made-up credential in a private file of the test's factory, a program with root that looks for it, and the control in the worktree. Done when it passes on the maintainer's machine, with sbx ready, and in the run of 5.5. When sbx is not ready, done when the summary says which of the two did not run.
+- [x] 6.1 Extend `sandbox/ticket.test.ts` with the escape "looking for it from a sandbox": a made-up credential in a private file of the test's factory, a program with root that looks for it, and the control in the worktree. Done when it passes on the maintainer's machine, with sbx ready, and in the run of 5.5. When sbx is not ready, done when the summary says which of the two did not run.
 - [x] 6.2 Extend `e2e/` with a run on Linux whose step reads a token from a private file, and one with the stand-in for the keyring on a bus address that only the user's session has. Done when both pass in 5.2.
-- [ ] 6.3 Let `sandbox/release.test.ts` run on Linux, in `sandbox.yml` with a release built in a job before it (decision 11), so that it was tried before the first tag. Done when it passes there and names no check that did not run.
+- [x] 6.3 Let `sandbox/release.test.ts` run on Linux, in `sandbox.yml` with a release built in a job before it (decision 11), so that it was tried before the first tag. Done when it passes there and names no check that did not run.
 - [x] 6.4 Run `bun run typecheck`, `bun run test`, `bun run test:timings` and `openspec validate linux-support --strict` on macOS. Done when all pass and no test file takes longer than four minutes.
 - [x] 6.5 Update `docs/factory/requirements.md` (sections 10 and 13, item 6), `docs/factory/configuration.md` (section 3), findings 1 and 8 of `docs/factory/red-team-review.md`, and `docs/testing.md`. Done when each names the change and claims no more than the runs showed.
 

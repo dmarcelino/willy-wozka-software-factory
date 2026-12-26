@@ -102,16 +102,11 @@ WOZKA_TEST_CODEX_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./sa
 
 `.github/workflows/sandbox.yml` runs the suite on GitHub's Linux runner, for each commit of `main` and for each pull request from a branch of this repo. A pull request from a fork does not start it.
 
-**This workflow has not run yet.** It needs what the maintainer makes [below](#what-the-maintainer-makes-once), and its jobs fail or wait until then.
+It needs what the maintainer makes [below](#what-the-maintainer-makes-once), and its jobs fail or wait until then.
 
-What did run on Linux, on 25 December 2026, was a trial from a branch that is not merged:
+It first ran all files on 26 December 2026, for a pull request, on x64: 81 tests passed, none failed and 5 were skipped. Of those, two need the real sign-in to Claude, two a model of Claude and one a model of OpenAI.
 
-| Where | What ran |
-|---|---|
-| GitHub's runner, x64 | All files but `release.test.ts`: 77 tests passed, 3 failed, 3 were skipped. Two of the failed ones need the real sign-in to Claude. The third wrote a file that other accounts could change. All three were changed since and have not run on Linux again |
-| A virtual machine, arm64 | `sbx.test.ts` passed. `ticket.test.ts` had 10 passed and 7 failed: the machine was slow, and the factory's time limits were too short for it |
-
-On arm64 the workflow does not run. A sandbox needs `/dev/kvm`, and GitHub's arm64 runner did not have it on 26 December 2026. When it gets it, add that runner to `RUNNERS` in `scripts/sandbox-ci.ts`, and every job runs there too.
+On arm64 the workflow does not run. A sandbox needs `/dev/kvm`, and GitHub's arm64 runner did not have it on 26 December 2026. When it gets it, add that runner to `RUNNERS` in `scripts/sandbox-ci.ts`, and every job runs there too. Until then there is only a trial of 25 December 2026 in a virtual machine, with the code from before the factory was made for Linux: `sbx.test.ts` passed, and `ticket.test.ts` had 10 passed and 7 failed, because the machine was slow and the factory's time limits were too short for it.
 
 **The jobs.** `scripts/sandbox-ci.ts` lists them: each long file has a job of its own, and the short ones share one. When you add a file to `sandbox/`, add it to `JOBS` there. The workflow and a unit test fail until you do. `release.test.ts` gets a release that a job without the token builds first.
 
