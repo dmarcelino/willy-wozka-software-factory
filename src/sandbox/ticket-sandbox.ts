@@ -436,7 +436,7 @@ export function findPlace(options: Pick<SandboxOptions, 'layout' | 'store'>, fol
     if (ticket !== undefined && open(ticket)) return placeOf(options, ticket);
   }
   const copy = within(copies(layout));
-  const triage = copy === undefined ? undefined : allSandboxes(store).find(({ record }) => record.kind === 'triage' && copy === `${record.name}/code`);
+  const triage = copy === undefined ? undefined : allSandboxes(store).find(({ record }) => record.kind === 'triage' && copy === join(record.name, copyWithin(record.name)));
   return triage !== undefined && open(triage.ticket) ? placeOfTriage(options, triage.ticket) : undefined;
 }
 
@@ -616,7 +616,10 @@ export async function sweep(options: SandboxOptions): Promise<Swept> {
 
 const copies = (layout: Layout): string => join(layout.sandboxes, 'triage');
 // sbx needs a folder that programs can write to: a triage's agent writes its answer there.
-const copyFolder = (layout: Layout, name: string): string => join(copies(layout), name, 'code');
+// The last part of the sandbox's name is in it too: Archon names its project after this folder, and refuses one of two
+// triages that start at the same moment when both have the same name.
+const copyWithin = (name: string): string => `code-${name.slice(name.lastIndexOf('-') + 1)}`;
+const copyFolder = (layout: Layout, name: string): string => join(copies(layout), name, copyWithin(name));
 const answerFolder = (layout: Layout, name: string): string => join(copies(layout), name, TRIAGE_ANSWER);
 const inputFolder = (layout: Layout, name: string): string => join(copies(layout), name, TRIAGE_INPUT);
 

@@ -121,11 +121,12 @@ describe('triage with the real Archon', () => {
     for (const { number } of issues) at.gitHub.act.label(number, 'wozka', 'ana');
     await at.pass();
     await at.pass();
+    // First, because it says why.
+    expect(at.err).toEqual([]);
     for (const { number } of issues) {
       const ref = { tracker: REPO, key: String(number) };
       expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'triage', state: 'succeeded' });
       expect(findTicket(at.store, ref)?.stage).toBe('questions');
     }
-    expect(at.err).toEqual([]);
   });
 });
