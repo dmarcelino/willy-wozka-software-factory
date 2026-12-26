@@ -5,7 +5,7 @@ import type { Agent } from './agents.ts';
 import { Archon, shorten } from './archon.ts';
 import { restoreBackup } from './backup.ts';
 import { CheckSandbox, checkSandboxName, sbxProblem, UnblockedSandbox } from './check-sandbox.ts';
-import { exec, SYSTEM_PATH } from './exec.ts';
+import { exec, NO_PATH } from './exec.ts';
 import { expectBlocked } from './expect-blocked.ts';
 import { Git, initRepo } from './git.ts';
 import { archonProgram, claudeProgram, replaceLink, writeAgents } from './layout.ts';
@@ -99,7 +99,7 @@ export const SMOKE_CHECKS: readonly SmokeCheck[] = [
     async run({ manifest, release, scratch, signal, archon }) {
       const factory = await exec(join(release, 'wozka'), ['version', '--json'], {
         cwd: scratch,
-        env: { PATH: SYSTEM_PATH, HOME: scratch },
+        env: { PATH: NO_PATH, HOME: scratch },
         timeoutMs: 60_000,
         signal,
       });

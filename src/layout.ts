@@ -37,6 +37,8 @@ export interface Layout {
   watchLock: string;
   /** Held for the moment in which somebody looks whether `watchLock` is held. */
   watchLookLock: string;
+  /** On Linux without a keyring, the developer's credentials: docs/credentials.md. */
+  credentials: string;
   /** The developer's own workflows and commands: docs/engine.md. */
   workflows: string;
   commands: string;
@@ -71,6 +73,7 @@ export function layoutOf(home: string): Layout {
     tickets: join(home, 'tickets'),
     watchLock: join(home, 'watch.lock'),
     watchLookLock: join(home, 'watch-look.lock'),
+    credentials: join(home, 'credentials'),
     workflows: join(home, 'workflows'),
     commands: join(home, 'commands'),
     instructions: join(home, 'WOZKA.md'),
@@ -101,7 +104,8 @@ export function resolveHome(env: Record<string, string | undefined>, program = p
 export function claimHome(layout: Layout): void {
   if (existsSync(layout.home)) {
     // WOZKA_HOME may name a folder that holds something else. Never take that over.
-    const entries = readdirSync(layout.home).filter(name => name !== '.DS_Store');
+    // A credential can be stored before the factory is installed.
+    const entries = readdirSync(layout.home).filter(name => name !== '.DS_Store' && name !== basename(layout.credentials));
     if (entries.length > 0 && !existsSync(layout.releases)) {
       throw new Error(`${layout.home} is not empty and is not a factory folder. Nothing was changed.`);
     }

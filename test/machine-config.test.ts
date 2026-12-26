@@ -146,7 +146,7 @@ describe('a key that is there twice', () => {
     for (const part of ['`id` is there twice', 'never in this file', 'wozka app-key <id> <file>']) expect(id).toContain(part);
     expect(id).not.toContain('made-up-key');
     const jira = refusal(`${SHOP}jira: { acme.atlassian.net: { email: ana@acme.example, token: made-up, token: made-up } }\n`);
-    for (const part of ['`token` is there twice', 'Remove both.', 'security add-generic-password']) expect(jira).toContain(part);
+    for (const part of ['`token` is there twice', 'Remove both.', 'wozka credential set jira-token']) expect(jira).toContain(part);
     const other = refusal(`${SHOP}apps: { acme: { id: 1, id: 2 } }\n`);
     expect(other).toEndWith('Keep one of them.');
   });
@@ -683,8 +683,8 @@ describe('a Jira project', () => {
     expect(first(jira().replaceAll('acme.atlassian.net', '"acme.atlassian.net"')).tracker).toEqual({ site: 'acme.atlassian.net', project: 'PLAT' });
   });
 
-  test('a token in the file is refused with the command that adds it to the keychain, and is not repeated', () => {
-    const message = refused(jira().replace('ana@acme.example }', 'ana@acme.example, token: made-up-token }'), '`jira.acme.atlassian.net`', '`token`', 'security add-generic-password -s wozka-jira -a acme.atlassian.net -w');
+  test('a token in the file is refused with the command that stores it, and is not repeated', () => {
+    const message = refused(jira().replace('ana@acme.example }', 'ana@acme.example, token: made-up-token }'), '`jira.acme.atlassian.net`', '`token`', 'wozka credential set jira-token acme.atlassian.net');
     expect(message).not.toContain('made-up-token');
     // Nor one that stands where the address belongs.
     expect(refused(jira().replace('email: ana@acme.example', 'email: made-up-token'), '`jira.acme.atlassian.net.email`')).not.toContain('made-up-token');

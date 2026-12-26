@@ -9,7 +9,7 @@ import { duringRun, findPlace, openTriage, type TicketWish, useSandbox, whileIdl
 import { approve, revoke } from '../src/state/approvals.ts';
 import { Clone, fetchBase } from '../src/worktree/clone.ts';
 import { commit, commitRaw } from './git-repos.ts';
-import { tempDir } from './helpers.ts';
+import { keepsCaseApart, tempDir } from './helpers.ts';
 import { OTHER, REPO, TICKET, ticketFactory, type TicketFactory, writeFiles } from './ticket-factory.ts';
 
 setDefaultTimeout(60_000);
@@ -146,9 +146,9 @@ describe('a check that cannot see the files', () => {
     expect(first.message).not.toContain('\u001b');
     rmSync(join(at.folder(), '.archon'), { recursive: true });
 
-    // Step by step, because the whole path is longer than one call can take.
+    // Step by step, because the whole path is longer than one call can take: 1024 characters on macOS, 4096 on Linux.
     const long = 'x'.repeat(200);
-    const made = Bun.spawnSync(['/bin/bash', '-c', `mkdir .archon; cd .archon; for i in 1 2 3 4 5 6; do mkdir ${long}; cd ${long} 2> /dev/null || cd -P ./${long}; done; touch end`], { cwd: at.folder() });
+    const made = Bun.spawnSync(['/bin/bash', '-c', `mkdir .archon; cd .archon; for i in $(seq 1 25); do mkdir ${long}; cd ${long} 2> /dev/null || cd -P ./${long}; done; touch end`], { cwd: at.folder() });
     expect(made.exitCode).toBe(0);
     expect((await refusal(at.open())).missing[0]).toMatchObject({ where: 'worktree', problem: 'Its path is too long' });
     Bun.spawnSync(['/bin/rm', '-rf', '.archon'], { cwd: at.folder() });
@@ -163,7 +163,7 @@ describe('a check that cannot see the files', () => {
     }
   });
 
-  test('names that the disk cannot keep apart are shown without their codes', async () => {
+  test.skipIf(keepsCaseApart())('names that the disk cannot keep apart are shown without their codes', async () => {
     const at = await ticketFactory();
     await commitRaw(at.upstream.dir, { 'a\u001b[2J': 'x', 'A\u001b[2J': 'y' });
     const error = await at.open().then(() => undefined, (error: Error) => error);

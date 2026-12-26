@@ -24,8 +24,9 @@ async function build(): Promise<string> {
 export async function installAgents(layout: Layout, sbx: string): Promise<{ archon: Archon; status: (workflow: string) => Promise<string[]>; runId: (workflow: string) => Promise<string | undefined> }> {
   const from = await (release ??= build());
   mkdirSync(layout.releases, { recursive: true });
-  // No link: the program finds its factory by the folder it is in. `-c` shares the space on the disk.
-  const copied = await exec('/bin/cp', ['-Rc', from, releaseDir(layout, '1.0.0')], { cwd: from, env: {}, timeoutMs: 60_000 });
+  // No link: the program finds its factory by the folder it is in. The option shares the space on the disk, on Linux where the disk can.
+  const share = process.platform === 'linux' ? ['-R', '--reflink=auto'] : ['-Rc'];
+  const copied = await exec('/bin/cp', [...share, from, releaseDir(layout, '1.0.0')], { cwd: from, env: {}, timeoutMs: 60_000 });
   if (copied.code !== 0) throw new Error(copied.stderr);
   activate(layout, '1.0.0');
   await prepareHome(layout);

@@ -21,8 +21,10 @@ locked() {
   "$@"; local code=$?
   rmdir "$db.lock"; return $code
 }
+# As `sed -i`, which GNU and macOS want in different ways. In one move, because others read the database meanwhile.
+edit() { cp -p "$db" "$db.$$" && sed "$1" "$db" > "$db.$$" && mv -f "$db.$$" "$db"; }
 add_run() { echo "run=$1|$2|$3|$4|$5" >> "$db"; }
-set_status() { sed -i '' "s/^run=$1|\([^|]*\)|[^|]*|/run=$1|\1|$2|/" "$db"; }
+set_status() { edit "s/^run=$1|\([^|]*\)|[^|]*|/run=$1|\1|$2|/"; }
 field() { sed -n "s/^run=$1|//p" "$db" | cut -d'|' -f"$2"; }
 add_project() {
   local folder="$1" kind="$2" owner name key n=1
@@ -41,7 +43,7 @@ open_data() {
   local found; found="$(sed -n 's/^schema=//p' "$db")"
   [ "$found" -le "$SCHEMA" ] || fail "the data was changed by a newer version"
   if [ "$found" -lt "$SCHEMA" ]; then
-    sed -i '' "s/^schema=.*/schema=$SCHEMA/" "$db"
+    edit "s/^schema=.*/schema=$SCHEMA/"
     echo "left over from the newer database" > "$db-wal"
     echo "changed by the newer version" > "$ARCHON_HOME/config.yaml"
   fi
@@ -61,7 +63,7 @@ case "$1 ${2:-}" in
     open_data
     grep -q '^hold=' "$db" || echo "hold=$4" >> "$db"
     echo '{"alreadySet": false}' ;;
-  "hold lift") open_data; sed -i '' '/^hold=/d' "$db"; echo '{"lifted": "hold"}' ;;
+  "hold lift") open_data; edit '/^hold=/d'; echo '{"lifted": "hold"}' ;;
   "workflow runs")
     open_data
     [ ! -f "$ARCHON_HOME/unreadable-runs" ] || { echo "Something else entirely"; exit 0; }

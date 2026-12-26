@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { readMachineConfig } from '../config/machine.ts';
+import { type CredentialPlace, credentialStore, placeText } from '../credentials/store.ts';
 import { type AppIdentity, identify, quoted } from '../github/app.ts';
 import { readKeyFile, storeAppKey } from '../github/app-key.ts';
 import { layoutOf, resolveHome } from '../layout.ts';
@@ -8,19 +9,17 @@ import { command, type Command, UsageError } from './command.ts';
 
 const NAME = 'app-key';
 
-export interface AppKeyElsewhere {
+export interface AppKeyElsewhere extends CredentialPlace {
   /** The server of GitHub's API. */
   address?: string | undefined;
-  /** The program for the keychain. */
-  security?: string | undefined;
 }
 
-/** Only tests take another server and another keychain. */
-export const appKeyCommandFor = ({ address, security }: AppKeyElsewhere = {}): Command => command({
+/** Only tests take another server and another place for the key. */
+export const appKeyCommandFor = ({ address, ...place }: AppKeyElsewhere = {}): Command => command({
   name: NAME,
   summary: 'Store the private key of the GitHub App that posts for the factory',
   details:
-    'Reads the file with the private key that GitHub gave you, asks GitHub with it whether it is the key of that app, and stores it in the keychain, in the place of another for the same app. ' +
+    'Reads the file with the private key that GitHub gave you, asks GitHub with it whether it is the key of that app, and stores it in the keychain of macOS, or as docs/credentials.md says on Linux, in the place of another for the same app. ' +
     'It changes no setting, and leaves the file as it is: remove it afterwards. See docs/github-app.md.',
   arguments: [
     { name: 'id', help: 'The App ID, as the page of the app on GitHub shows it, such as 123456' },
@@ -33,10 +32,11 @@ export const appKeyCommandFor = ({ address, security }: AppKeyElsewhere = {}): C
     const key = readKeyFile(file!);
     const app = await identify({ id, address }, key);
     if (app.id !== id) throw new Error(`The key belongs to the app ${app.id} and not to the app ${id}, so nothing was stored.`);
-    await storeAppKey(id, key, security);
-    out(`The key of the GitHub App "${visibleName(app.name)}" (${id}), which belongs to ${visibleName(app.owner)}, is in the keychain.`);
+    const layout = layoutOf(resolveHome(env));
+    const where = await storeAppKey(credentialStore(layout, env, place), id, key);
+    out(`The key of the GitHub App "${visibleName(app.name)}" (${id}), which belongs to ${visibleName(app.owner)}, is ${placeText(where)}.`);
     for (const line of rightsToChange(app)) out(line);
-    const named = isNamed(layoutOf(resolveHome(env)).config, id, err);
+    const named = isNamed(layout.config, id, err);
     // The command and not a line for the file: a second `apps` there would take the place of the first without a word.
     const owner = /^[A-Za-z0-9-]+$/.test(app.owner) ? app.owner : '<owner>';
     if (!named) out(`Name it in the machine configuration, for the owner of the repos it posts in:\n\nwozka config set apps.${owner} '{ id: ${id} }'\n\nThat puts this line under \`apps\` in config.yaml: ${owner}: { id: ${id} }\n`);

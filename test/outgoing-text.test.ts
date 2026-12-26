@@ -379,8 +379,8 @@ test('a function that posts does not take a text that was not cleaned', async ()
     const check = async (value: string) => {
       const file = join(dir, 'example.ts');
       writeFileSync(file, `import type { Poster } from '../../src/github/api.ts';\nimport { Outgoing } from '../../src/outgoing/text.ts';\nexport const post = (poster: Poster, text: string) => poster.comment(12, ${value});\nvoid Outgoing;\n`);
-      const args = ['--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck', '--target', 'ESNext', '--module', 'Preserve', '--moduleResolution', 'bundler', '--allowImportingTsExtensions', '--types', 'bun', file];
-      const { code, stdout } = await exec(join(import.meta.dir, '..', 'node_modules', '.bin', 'tsc'), args, { cwd: join(import.meta.dir, '..'), env: { PATH: `${join(process.execPath, '..')}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin` }, timeoutMs: 50_000 });
+      const args = ['--no-env-file', '--bun', join(import.meta.dir, '..', 'node_modules', 'typescript', 'bin', 'tsc'), '--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck', '--target', 'ESNext', '--module', 'Preserve', '--moduleResolution', 'bundler', '--allowImportingTsExtensions', '--types', 'bun', file];
+      const { code, stdout } = await exec(process.execPath, args, { cwd: join(import.meta.dir, '..'), env: { PATH: '/usr/bin:/bin' }, timeoutMs: 50_000 });
       return { code, said: stdout };
     };
     expect(await check("Outgoing.comment(text, 'github.com/acme/webshop')")).toEqual({ code: 0, said: '' });

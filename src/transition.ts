@@ -3,12 +3,13 @@ import { join } from 'node:path';
 import { Archon, shorten } from './archon.ts';
 import { restoreBackup } from './backup.ts';
 import { checkSandboxName, removeLeftSandbox } from './check-sandbox.ts';
-import { exec, SYSTEM_PATH } from './exec.ts';
+import { exec, NO_PATH, SYSTEM_PATH } from './exec.ts';
 import { findGitLfs } from './git.ts';
 import { clearJournal, type Journal, readJournal, writeJournal } from './journal.ts';
 import { activate, activeVersion, archonProgram, claudeProgram, type Layout, releaseDir, stagingDir } from './layout.ts';
 import { type Manifest, parseManifest } from './manifest.ts';
-import { CHECKSUMS_FILE, FACTORY_FILE, fetchVerified, parseChecksums, type ReleaseSource, verify } from './release.ts';
+import { factoryFile, sessionOf } from './platform.ts';
+import { CHECKSUMS_FILE, fetchVerified, parseChecksums, type ReleaseSource, verify } from './release.ts';
 import { findSbx } from './sbx.ts';
 import type { SmokeReport } from './smoke-test.ts';
 import { SandboxLocks } from './sandbox/locks.ts';
@@ -169,35 +170,36 @@ async function stage({ layout, source }: TransitionOptions, version: string, pro
 
   const checksums = parseChecksums(await source.readText(version, CHECKSUMS_FILE));
   const factory = join(staging, 'wozka');
+  const file = factoryFile();
   if (program === undefined) {
-    await fetchVerified(source, version, FACTORY_FILE, checksums, factory);
+    await fetchVerified(source, version, file, checksums, factory);
   } else {
-    const expected = checksums.get(FACTORY_FILE);
-    if (expected === undefined) throw new Error(`The release has no checksum for ${FACTORY_FILE}, so it was not used`);
+    const expected = checksums.get(file);
+    if (expected === undefined) throw new Error(`The release has no checksum for ${file}, so it was not used`);
     copyFileSync(program, factory);
-    await verify(factory, FACTORY_FILE, expected);
+    await verify(factory, file, expected);
   }
   chmodSync(factory, 0o700);
 
   const answer = await exec(factory, ['version', '--json'], {
     cwd: layout.tmp,
-    env: { PATH: SYSTEM_PATH, HOME: layout.tmp },
+    env: { PATH: NO_PATH, HOME: layout.tmp },
     timeoutMs: 60_000,
   });
   if (answer.code !== 0) throw new Error(`The program of version ${version} does not start: ${shorten(answer.stderr)}`);
   const manifest = parseManifest((JSON.parse(answer.stdout) as { manifest?: unknown }).manifest);
   if (manifest.factory !== version) throw new Error(`The release ${version} holds a program of version ${manifest.factory}`);
 
-  const { file, sha256 } = manifest.archon.package;
+  const { file: pack, sha256 } = manifest.archon.package;
   const archive = join(staging, 'archon-package.tar.gz');
-  await fetchVerified(source, version, file, checksums, archive);
-  await verify(archive, file, sha256);
+  await fetchVerified(source, version, pack, checksums, archive);
+  await verify(archive, pack, sha256);
   const unpacked = await exec('/usr/bin/tar', ['-xzf', archive, '-C', staging], {
     cwd: staging,
     env: { PATH: SYSTEM_PATH },
     timeoutMs: 5 * 60_000,
   });
-  if (unpacked.code !== 0) throw new Error(`${file} could not be unpacked: ${shorten(unpacked.stderr)}`);
+  if (unpacked.code !== 0) throw new Error(`${pack} could not be unpacked: ${shorten(unpacked.stderr)}`);
   rmSync(archive);
   return manifest;
 }
@@ -252,7 +254,7 @@ async function smokeTest({ layout, env, warn, onStep }: TransitionOptions, relea
     onStep?.('testing');
     const result = await exec(join(release, 'wozka'), args, {
       cwd: scratch,
-      env: { PATH: SYSTEM_PATH, HOME: process.env.HOME ?? scratch },
+      env: { ...sessionOf(env), PATH: SYSTEM_PATH, HOME: process.env.HOME ?? scratch },
       timeoutMs: SMOKE_TEST_TIMEOUT_MS,
     });
     if (result.timedOut) throw new Error('The smoke test did not end in time');

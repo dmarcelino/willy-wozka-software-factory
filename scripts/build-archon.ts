@@ -5,10 +5,16 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { AGENTS } from '../src/agents.ts';
+import { type Agent, AGENTS } from '../src/agents.ts';
 import type { Manifest } from '../src/manifest.ts';
+import { PLATFORMS, thisPlatform } from '../src/platform.ts';
 import { runSmokeTest, SMOKE_CHECKS } from '../src/smoke-test.ts';
 import { PINS, ROOT, step } from './pins.ts';
+
+/** What Archon's build script calls its programs, by the name of the first. */
+export const archonFile = (): string => `archon-${thisPlatform()}`;
+export const providerFile = (agent: Agent): string => `archon-provider-${agent}-${thisPlatform()}`;
+export const serverFile = (): string => `archon-server-${thisPlatform()}`;
 
 /** The build runs install scripts of Archon's dependencies, so it gets no more than it needs. */
 function buildEnv(work: string, extra: Record<string, string> = {}): Record<string, string> {
@@ -51,8 +57,8 @@ export async function buildArchon(work: string): Promise<{ checkout: string; pro
     env: buildEnv(work, {
       VERSION: version,
       GIT_COMMIT: commit.slice(0, 8),
-      TARGET: 'bun-darwin-arm64',
-      OUTFILE: join(programs, 'archon-darwin-arm64'),
+      TARGET: PLATFORMS[thisPlatform()].target,
+      OUTFILE: join(programs, archonFile()),
     }),
   });
   return { checkout, programs };
@@ -72,12 +78,12 @@ export async function packArchon(options: {
   try {
     mkdirSync(join(pack, 'archon', 'plugins'), { recursive: true });
     mkdirSync(join(pack, 'licenses'));
-    cpSync(join(programs, 'archon-darwin-arm64'), join(pack, 'archon', 'archon'));
+    cpSync(join(programs, archonFile()), join(pack, 'archon', 'archon'));
     for (const agent of AGENTS) {
       await step(
         [
           'bun', '--no-env-file', join(ROOT, 'scripts', 'archon-receipt.ts'), agent,
-          join(programs, `archon-provider-${agent}-darwin-arm64`), join(pack, 'archon', 'plugins'), archon.version, archon.commit,
+          join(programs, providerFile(agent)), join(pack, 'archon', 'plugins'), archon.version, archon.commit,
         ],
         { cwd: checkout, env: buildEnv(work) }
       );
@@ -90,7 +96,9 @@ export async function packArchon(options: {
     const report = await runSmokeTest({ manifest, release: pack, scratch }, checks);
     if (!report.ok) throw new Error(`The packed Archon does not work:\n${JSON.stringify(report.checks, null, 2)}`);
     mkdirSync(dirname(out), { recursive: true });
-    await step(['tar', '--no-xattrs', '--uid', '0', '--gid', '0', '-czf', out, '-C', pack, 'archon', 'licenses']);
+    // Whoever unpacks it gets files of their own. The tar of macOS and the one of GNU call that otherwise.
+    const nobody = process.platform === 'linux' ? ['--owner=0', '--group=0', '--numeric-owner'] : ['--no-xattrs', '--uid', '0', '--gid', '0'];
+    await step(['tar', ...nobody, '-czf', out, '-C', pack, 'archon', 'licenses']);
   } finally {
     rmSync(pack, { recursive: true, force: true });
     rmSync(scratch, { recursive: true, force: true });

@@ -1,10 +1,10 @@
 // Tests with the real Archon. They need the work folder and the package of `bun run build:archon`:
 //   WOZKA_E2E_WORK=<folder> WOZKA_E2E_PACKAGE=<file.tar.gz> bun run test:e2e
 import { beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { packArchon } from '../scripts/build-archon.ts';
+import { archonFile, packArchon, providerFile, serverFile } from '../scripts/build-archon.ts';
 import { buildFactory } from '../scripts/build-factory.ts';
 import { buildRelease } from '../scripts/build-release.ts';
 import { PINS } from '../scripts/pins.ts';
@@ -14,6 +14,7 @@ import { exec } from '../src/exec.ts';
 import { findGitLfs, Git, initRepo } from '../src/git.ts';
 import { activate, claudeProgram, codexProgram, layoutOf, prepareHome, releaseDir } from '../src/layout.ts';
 import type { Manifest } from '../src/manifest.ts';
+import { factoryFile } from '../src/platform.ts';
 import { runSmokeTest, SMOKE_CHECKS, type SmokeReport } from '../src/smoke-test.ts';
 import { copyStore, openStore } from '../src/state/store.ts';
 import { findTicket, recordTicket } from '../src/state/tickets.ts';
@@ -72,7 +73,7 @@ describe('programs ignore .env and bunfig.toml in the folder they start in', () 
   }
 
   test('the factory', async () => {
-    expect(await startFactory(join(first, 'wozka-darwin-arm64'))).toEqual({ envRead: false, preloadRan: false });
+    expect(await startFactory(join(first, factoryFile()))).toEqual({ envRead: false, preloadRan: false });
   });
 
   test('control: a factory built without the two switches reads both', async () => {
@@ -224,7 +225,7 @@ describe('runs in the worktree of a ticket', () => {
 description: Adds a line to a file, and takes a moment.
 nodes:
   - id: step
-    bash: pwd -P >> runs.txt && sleep 2 && echo done >> runs.txt
+    bash: pwd -P >> runs.txt && touch began && sleep 2 && echo done >> runs.txt && touch ended
 `;
 
   /** A factory with its own data for Archon, and three tickets of one repo. */
@@ -264,15 +265,15 @@ nodes:
   test('two tickets run at the same time, each in its own', async () => {
     const { worktree, run, statuses } = await factory();
     const [first, second] = [await worktree('1'), await worktree('2')];
-    const started = performance.now();
     const results = await Promise.all([run(first.folder), run(second.folder)]);
-    const took = performance.now() - started;
     expect(results.map(({ code }) => code)).toEqual([0, 0]);
     expect(left(first.folder)).toBe(lines(first.folder));
     expect(left(second.folder)).toBe(lines(second.folder));
     expect(await statuses()).toEqual(['completed', 'completed']);
-    // One after the other would take at least twice the two seconds of a step.
-    expect(took).toBeLessThan(4_000);
+    // Each began before the other had ended, however slow the computer is.
+    const at = (folder: string, name: string) => statSync(join(folder, name)).mtimeMs;
+    expect(at(first.folder, 'began')).toBeLessThan(at(second.folder, 'ended'));
+    expect(at(second.folder, 'began')).toBeLessThan(at(first.folder, 'ended'));
   });
 
   test('a later ticket runs after the worktree of the first was removed', async () => {
@@ -437,7 +438,7 @@ test('Archon\'s server, with the environment of the factory, answers on this mac
   const unused = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
   const { port } = unused;
   await unused.stop(true);
-  const server = Bun.spawn([join(work, 'programs', 'archon-server-darwin-arm64'), '--cli-version', PINS.archon.version, '--port', String(port), '--no-wake'], {
+  const server = Bun.spawn([join(work, 'programs', serverFile()), '--cli-version', PINS.archon.version, '--port', String(port), '--no-wake'], {
     cwd: launch,
     env: { ...env, ARCHON_CLI_COMMAND: JSON.stringify([join(unpacked, 'archon', 'archon')]) },
     stdout: Bun.file(join(tmp, 'output')),
@@ -499,8 +500,7 @@ describe('a provider that does not match', () => {
   // The package of this suite was built from the same programs, with the right one in this place.
   test('fails the build of the package when only the one for Codex is another program', async () => {
     const [out, programs] = [join(tempDir(), 'package.tar.gz'), tempDir()];
-    const of = (agent: string) => `archon-provider-${agent}-darwin-arm64`;
-    for (const [name, from] of [['archon-darwin-arm64', 'archon-darwin-arm64'], [of('claude'), of('claude')], [of('codex'), of('claude')]] as const) {
+    for (const [name, from] of [[archonFile(), archonFile()], [providerFile('claude'), providerFile('claude')], [providerFile('codex'), providerFile('claude')]] as const) {
       symlinkSync(join(work, 'programs', from), join(programs, name));
     }
     await expect(packArchon({ work, checkout: join(work, 'archon'), programs, out })).rejects.toThrow('failed with exit code');

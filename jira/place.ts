@@ -1,21 +1,24 @@
 // The real Jira, for the tests in this folder. They run only when asked for: docs/testing.md. Nobody has run them yet.
 import { beforeAll, describe } from 'bun:test';
-import { addCommand, readKeychain } from '../src/keychain.ts';
+import { credentialStore } from '../src/credentials/store.ts';
 import { Jira } from '../src/jira/api.ts';
-import { checkedSite, jiraAuthorization, keychainJiraTokens, noJiraToken } from '../src/jira/token.ts';
+import { checkedSite, jiraAuthorization, noJiraToken, storedJiraTokens } from '../src/jira/token.ts';
 import { PROJECT_KEY } from '../src/jira/types.ts';
+import { layoutOf, resolveHome } from '../src/layout.ts';
 import type { JiraExtras, JiraPlace, OtherPerson, OwnerActs } from '../test/jira-contract.ts';
 
 /** `acme.atlassian.net/TEST`: a site and the key of a project made for tests. */
 export const named = process.env.WOZKA_TEST_JIRA ?? '';
 const [site = '', project = ''] = named.split('/');
-/** The address of the account whose token is in the keychain. */
+/** The address of the account whose token is stored. */
 const email = process.env.WOZKA_TEST_JIRA_EMAIL ?? '';
 const type = process.env.WOZKA_TEST_JIRA_TYPE || 'Task';
-/** The address of a second account that can see the project, and the keychain service of its token, kept for these tests alone. */
+/** The address of a second account that can see the project, and the service under which its token is stored, kept for these tests alone. */
 export const secondEmail = process.env.WOZKA_TEST_JIRA_SECOND ?? '';
 export const SECOND = 'wozka-jira-test-second';
-export const tokens = keychainJiraTokens();
+/** The credentials of the person who runs the tests. */
+const credentials = credentialStore(layoutOf(resolveHome(process.env)));
+export const tokens = storedJiraTokens(credentials);
 
 const yesOrNo = (name: string): boolean | undefined => ({ yes: true, no: false })[process.env[name] ?? ''];
 
@@ -35,7 +38,7 @@ export function describeRealJira(name: string, tests: () => void): void {
   describe(name, () => {
     beforeAll(async () => {
       if (named.split('/').length !== 2 || !PROJECT_KEY.test(project)) throw new Error('WOZKA_TEST_JIRA has to be a site and the key of a project made for tests, such as acme.atlassian.net/TEST');
-      if (email === '') throw new Error('WOZKA_TEST_JIRA_EMAIL has to be the address of the account whose token is in the keychain');
+      if (email === '') throw new Error('WOZKA_TEST_JIRA_EMAIL has to be the address of the account whose token is stored');
       if ((await tokens(checkedSite(site))) === undefined) throw noJiraToken(site);
     });
     tests();
@@ -116,8 +119,8 @@ export const realJira = (): JiraPlace => ({
 
 /** The second account, from its token. What it may do in the project is the developer's to say. */
 export async function secondPerson(): Promise<OtherPerson> {
-  const token = await readKeychain(SECOND, site, `Jira token of the second account for ${site}`);
-  if (token === undefined) throw new Error(`There is no Jira token of the second account for ${site}. Add it, and paste it when asked: ${addCommand(SECOND, site)}`);
+  const token = await credentials.read(SECOND, site, `Jira token of the second account for ${site}`);
+  if (token === undefined) throw new Error(`There is no Jira token of the second account for ${site}. docs/testing.md says how to add it`);
   const as = (method: string, path: string, body?: unknown) => asHolder(token, secondEmail, method, path, body);
   return {
     account: (await as('GET', '/myself')).accountId, email: secondEmail,

@@ -3,7 +3,7 @@ import { shorten } from '../archon.ts';
 import type { Outgoing } from '../outgoing/text.ts';
 import { visible } from '../visible.ts';
 import { checkedRepo } from '../worktree/names.ts';
-import { noToken, notValid, replaceCommand, type Tokens, withoutToken } from './token.ts';
+import { noToken, notValid, tokenCommand, type Tokens, withoutToken } from './token.ts';
 
 // The only file that calls GitHub's API: `ask`, which `app.ts` uses too, for the calls of a GitHub App. What GitHub documents
 // about the calls here: the tables in the design of the OpenSpec change host-steps.
@@ -216,7 +216,7 @@ export class GitHub {
   async checkToken(): Promise<{ visibility: 'public' | 'private' }> {
     const { repo } = this.options;
     const found = await this.call('GET', '', { what: `Reading ${repo}`, right: 'Contents: read', accept: [404] });
-    if (found.status === 404) throw new Error(`The GitHub token for ${repo} does not reach that repo, so nothing was sent. Choose the repo in the settings of the token, or put another in its place: ${replaceCommand(repo)}`);
+    if (found.status === 404) throw new Error(`The GitHub token for ${repo} does not reach that repo, so nothing was sent. Choose the repo in the settings of the token, or put another in its place: ${tokenCommand(repo)}`);
     const settings = await this.call('GET', '/actions/permissions', { what: `Looking whether the token can read the administration settings of ${repo}`, right: '', accept: [403, 404] });
     // 403 is also the answer to somebody who asks too often, and `call` throws for that one.
     if (settings.status === 200) {
@@ -548,7 +548,7 @@ async function askAsDeveloper({ repo, tokens, signal, address }: GitHubOptions, 
   let token: string | undefined;
   try {
     token = await tokens(repo);
-    if (token === undefined) throw noToken(repo);
+    if (token === undefined) throw noToken(repo, tokens.note?.());
   } catch (error) {
     throw new GitHubError((error as Error).message, undefined, false);
   }

@@ -4,10 +4,9 @@ import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { writeFileSync } from 'node:fs';
 import { runCli } from '../src/cli.ts';
 import { layoutOf } from '../src/layout.ts';
-import { readKeychain } from '../src/keychain.ts';
 import { openStore } from '../src/state/store.ts';
 import { tempDir } from '../test/helpers.ts';
-import { asDeveloper, asHolder, describeReal, named } from './place.ts';
+import { asDeveloper, asHolder, credentials, describeReal, named } from './place.ts';
 
 // GitHub's lists can take a while to show an action.
 setDefaultTimeout(15 * 60_000);
@@ -85,12 +84,12 @@ describeReal('wozka watch on the real GitHub', () => {
   }
 
   beforeAll(async () => {
-    const token = await readKeychain(SECOND, named.toLowerCase(), 'the token of the second account');
+    const token = await credentials.read(SECOND, named.toLowerCase(), 'the token of the second account');
     if (token === undefined) throw new Error(`The token of a second account, with access to ${named}, is missing. Add it: security add-generic-password -s ${SECOND} -a ${named.toLowerCase()} -w`);
     secondToken = token;
     const user = async (bearer: string) =>
       ((await (await fetch('https://api.github.com/user', { headers: { authorization: `Bearer ${bearer}`, 'user-agent': 'willy-wozka-software-factory-tests' } })).json()) as { login: string }).login;
-    developer = await user((await readKeychain('wozka-github', named.toLowerCase(), 'the token'))!);
+    developer = await user((await credentials.read('wozka-github', named.toLowerCase(), 'the token'))!);
     second = await user(secondToken);
     if (second === developer) throw new Error('The second account is the developer. Give the token of another account.');
     openStore(layoutOf(home)).close();

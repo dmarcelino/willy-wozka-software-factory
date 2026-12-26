@@ -25,7 +25,7 @@ import { knownOf, recordPlan } from '../src/state/plan.ts';
 import { recordRunIn } from '../src/state/runs.ts';
 import { recordUsage } from '../src/state/usage.ts';
 import { findTicket, moveTicket, recordTicket } from '../src/state/tickets.ts';
-import { tempDir } from './helpers.ts';
+import { LSOF, tempDir } from './helpers.ts';
 import { type Answer, type McpClient, mcpClient } from './mcp-client.ts';
 import { commit } from './git-repos.ts';
 import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
@@ -89,9 +89,9 @@ const ALL = ['status', 'configuration', 'approvals', 'shell_command', 'start_wor
 describe('a server without a port', () => {
   /** What a process listens on: ports, and sockets in the file system. */
   const listening = async (pid: number) => {
-    const { stdout } = await exec('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN'], { cwd: '/', env: {}, timeoutMs: 20_000 });
-    const udp = await exec('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-iUDP'], { cwd: '/', env: {}, timeoutMs: 20_000 });
-    const unix = await exec('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-U', '-F', 'n'], { cwd: '/', env: {}, timeoutMs: 20_000 });
+    const { stdout } = await exec(LSOF, ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN'], { cwd: '/', env: {}, timeoutMs: 20_000 });
+    const udp = await exec(LSOF, ['-nP', '-a', '-p', String(pid), '-iUDP'], { cwd: '/', env: {}, timeoutMs: 20_000 });
+    const unix = await exec(LSOF, ['-nP', '-a', '-p', String(pid), '-U', '-F', 'n'], { cwd: '/', env: {}, timeoutMs: 20_000 });
     return { ports: [stdout, udp.stdout].flatMap(text => text.split('\n').slice(1).filter(Boolean)).length, sockets: unix.stdout.split('\n').filter(line => line.startsWith('n/')).length };
   };
 

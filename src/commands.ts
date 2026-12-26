@@ -2,7 +2,7 @@ import { realpathSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { sbxProblem } from './check-sandbox.ts';
 import { activeVersion, claimHome, type Layout, prepareHome, releaseDir } from './layout.ts';
-import { exec, SYSTEM_PATH } from './exec.ts';
+import { exec, NO_PATH } from './exec.ts';
 import { takeLock } from './lock.ts';
 import { type Manifest, parseManifest } from './manifest.ts';
 import { defaultsWarnings, readMachineDefaults } from './sandbox-defaults.ts';
@@ -73,7 +73,7 @@ export async function update(options: CommandOptions): Promise<void> {
 async function installedManifest(layout: Layout, version: string): Promise<Manifest> {
   const answer = await exec(join(releaseDir(layout, version), 'wozka'), ['version', '--json'], {
     cwd: layout.tmp,
-    env: { PATH: SYSTEM_PATH, HOME: layout.tmp },
+    env: { PATH: NO_PATH, HOME: layout.tmp },
     timeoutMs: 60_000,
   });
   return parseManifest((JSON.parse(answer.stdout) as { manifest?: unknown }).manifest);

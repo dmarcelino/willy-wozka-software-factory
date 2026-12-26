@@ -1,4 +1,5 @@
 import { exec, type ExecResult, findProgram, SYSTEM_PATH } from './exec.ts';
+import { sessionOf } from './platform.ts';
 
 export type SbxCheck =
   | { status: 'tested' | 'untested'; installed: string }
@@ -11,8 +12,8 @@ const INSTALL_DOCS = 'https://docs.docker.com/ai/sandboxes/install/';
 const OPT_OUT = { SBX_NO_TELEMETRY: '1' };
 
 /**
- * Runs the user's sbx with their settings and sign-in. `program` is its full path. Passes no
- * SSH_AUTH_SOCK on: sbx would give the sandbox it makes the agent behind it.
+ * Runs the user's sbx with their settings and sign-in. `program` is its full path. On Linux it
+ * finds these by the variables of the user's session. Passes no SSH_AUTH_SOCK on: sbx would give the sandbox it makes the agent behind it.
  */
 export function runSbx(program: string, args: readonly string[], timeoutMs = 30_000, signal?: AbortSignal): Promise<ExecResult> {
   return exec(program, args, { ...sbxPlace(), timeoutMs, signal });
@@ -20,7 +21,7 @@ export function runSbx(program: string, args: readonly string[], timeoutMs = 30_
 
 /** Where and with which environment the factory starts sbx, in whatever way. `more` is for values that sbx passes into a sandbox. */
 export function sbxPlace(more: Readonly<Record<string, string>> = {}): { cwd: string; env: Record<string, string> } {
-  return { cwd: '/', env: { ...more, PATH: SYSTEM_PATH, HOME: process.env.HOME ?? '/', ...OPT_OUT } };
+  return { cwd: '/', env: { ...more, ...sessionOf(process.env), PATH: SYSTEM_PATH, HOME: process.env.HOME ?? '/', ...OPT_OUT } };
 }
 
 /** The full path of the sbx on the user's PATH. */
@@ -34,7 +35,7 @@ export async function checkSbx(tested: readonly string[], env: Record<string, st
   try {
     const result = await exec(program, ['version', '--json'], {
       cwd: '/',
-      env: { PATH, HOME: env.HOME ?? '/', ...OPT_OUT },
+      env: { ...sessionOf(env), PATH, HOME: env.HOME ?? '/', ...OPT_OUT },
       timeoutMs: 10_000,
     });
     if (result.timedOut) return { status: 'unreadable', reason: 'sbx did not answer within 10 seconds' };

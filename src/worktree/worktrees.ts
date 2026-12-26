@@ -24,7 +24,7 @@ export type Step =
   | 'followed' | 'made again';
 
 export interface WorktreeOptions extends CloneOptions {
-  layout: Pick<Layout, 'repos' | 'worktrees'>;
+  layout: Pick<Layout, 'repos' | 'worktrees' | 'credentials'>;
   store: Store;
   onStep?: ((step: Step) => void) | undefined;
 }
@@ -738,8 +738,12 @@ export async function deleteFolder(folder: string): Promise<void> {
   try {
     rmSync(folder, { recursive: true, force: true });
   } catch {
-    // Some tools make folders nobody may write to, such as the module cache of Go.
-    await exec('/bin/chmod', ['-R', '-P', 'u+rwX', folder], { cwd: '/', env: { PATH: SYSTEM_PATH }, timeoutMs: 5 * 60_000 });
+    // Some tools make folders nobody may write to, such as the module cache of Go. The system's program opens them, because
+    // an agent can nest folders so deep that no path reaches the last one. It follows no link that it finds, on macOS and
+    // on Linux, but on Linux one that is its argument. Nothing runs in the sandbox meanwhile, so none can take the place.
+    if (lstatSync(folder, { throwIfNoEntry: false })?.isDirectory() === true) {
+      await exec('/bin/chmod', ['-R', 'u+rwX', folder], { cwd: '/', env: { PATH: SYSTEM_PATH }, timeoutMs: 5 * 60_000 });
+    }
     rmSync(folder, { recursive: true, force: true });
   }
 }

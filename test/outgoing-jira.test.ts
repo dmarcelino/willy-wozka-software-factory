@@ -215,7 +215,7 @@ describe('a long text for Jira', () => {
     expect(Outgoing.jiraComment('😀'.repeat(20_000)).text.isWellFormed()).toBe(true);
   });
 
-  test.each(['[', '![', '> ', '- ', '*', '`', '<', '\n', '|', '[a](', '\\', 'www.', 'https://x.example:1/', '**a** ', '  - a\n'])('many of %j take less than a second', piece => {
+  test.each(['[', '![', '> ', '- ', '*', '`', '<', '\n', '|', '[a](', '\\', 'www.', 'https://x.example:1/', '**a** ', '  - a\n'])('many of %j take seconds at most, and not the minutes of a search that starts again at each', piece => {
     const started = performance.now();
     Outgoing.jiraComment(piece.repeat(50_000));
     expect(performance.now() - started).toBeLessThan(1_000);
@@ -309,11 +309,12 @@ describe('commands for Jira in what goes to GitHub', () => {
     expect(Outgoing.comment('PLAT-9\n#a\n\n[b](https://acme.example/#c)', REPO).text).toBe('PLAT-9\n\\#a\n\n[b](<https://acme.example/#c>)');
   });
 
-  test.each(['PLAT-9 #done ', 'PLAT-', 'a', '_', '0', '#a', 'PLAT-9\n', '[a](https://acme.example/PLAT-9#b) '])('many of %j take less than a second', piece => {
+  test.each(['PLAT-9 #done ', 'PLAT-', 'a', '_', '0', '#a', 'PLAT-9\n', '[a](https://acme.example/PLAT-9#b) '])('many of %j take seconds at most, and not the minutes of a search that starts again at each', piece => {
     for (const write of [(text: string) => Outgoing.comment(text, REPO), Outgoing.message, Outgoing.title]) {
       const started = performance.now();
       write(piece.repeat(50_000));
-      expect(performance.now() - started).toBeLessThan(1_000);
+      // About half a second here, and up to 2.4 seconds on a runner of GitHub.
+      expect(performance.now() - started).toBeLessThan(10_000);
     }
   });
 });
@@ -363,8 +364,8 @@ test('a function that posts to Jira does not take a text that was not cleaned fo
     const check = async (value: string) => {
       const file = join(dir, 'example.ts');
       writeFileSync(file, `import { Outgoing } from '../../src/outgoing/text.ts';\nconst post = (_: Outgoing<'jira'>) => {};\nexport const use = (text: string) => post(${value});\nvoid Outgoing;\n`);
-      const args = ['--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck', '--target', 'ESNext', '--module', 'Preserve', '--moduleResolution', 'bundler', '--allowImportingTsExtensions', '--types', 'bun', file];
-      const { code, stdout } = await exec(join(import.meta.dir, '..', 'node_modules', '.bin', 'tsc'), args, { cwd: join(import.meta.dir, '..'), env: { PATH: `${join(process.execPath, '..')}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin` }, timeoutMs: 50_000 });
+      const args = ['--no-env-file', '--bun', join(import.meta.dir, '..', 'node_modules', 'typescript', 'bin', 'tsc'), '--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck', '--target', 'ESNext', '--module', 'Preserve', '--moduleResolution', 'bundler', '--allowImportingTsExtensions', '--types', 'bun', file];
+      const { code, stdout } = await exec(process.execPath, args, { cwd: join(import.meta.dir, '..'), env: { PATH: '/usr/bin:/bin' }, timeoutMs: 50_000 });
       return { code, said: stdout };
     };
     expect(await check('Outgoing.jiraComment(text)')).toEqual({ code: 0, said: '' });

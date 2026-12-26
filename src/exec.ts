@@ -4,6 +4,12 @@ import { delimiter, isAbsolute } from 'node:path';
 /** The PATH of every program the factory starts for itself. */
 export const SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 
+/**
+ * For a program of the factory that is only asked for its version. It looks for sbx on its PATH, and on Linux sbx is on
+ * the system's: asked for its version, it would start its service with the HOME of the call.
+ */
+export const NO_PATH = '';
+
 export interface ExecResult {
   code: number | null;
   stdout: string;

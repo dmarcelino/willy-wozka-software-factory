@@ -5,7 +5,7 @@ A `WOZKA.md` holds instructions that are only for the factory: how to word a pul
 There are two places for one:
 
 - **In a repo**, on its base branch, in any folder. It counts for everyone whose factory works on that repo. Nobody has to approve it, because only agents in a sandbox read it.
-- **On your Mac**, `~/.wozka/WOZKA.md`. It counts for all your repos.
+- **On your machine**, `~/.wozka/WOZKA.md`. It counts for all your repos.
 
 ## An example
 

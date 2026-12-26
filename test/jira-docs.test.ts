@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { projectAt, readMachineConfig } from '../src/config/machine.ts';
 import { CLAIM_WAIT_MS } from '../src/jira/required.ts';
-import { jiraTokenCommand, replaceJiraCommand, SCOPES } from '../src/jira/token.ts';
+import { jiraTokenCommand, SCOPES } from '../src/jira/token.ts';
 import { tempDir } from './helpers.ts';
 import { writeConfig } from './ticket-at-jira.ts';
 
@@ -12,8 +12,6 @@ const doc = readFileSync(join(root, 'docs', 'jira.md'), 'utf8');
 
 test('the command for a token is the one of the code', () => {
   expect(doc).toContain(`\`\`\`bash\n${jiraTokenCommand('acme.atlassian.net')}\n\`\`\``);
-  // Anything behind `-w` would be taken for the token.
-  expect(replaceJiraCommand('acme.atlassian.net')).toBe(jiraTokenCommand('acme.atlassian.net').replace(' -w', ' -U -w'));
 });
 
 test('it names the scopes of the code, and no other', () => {

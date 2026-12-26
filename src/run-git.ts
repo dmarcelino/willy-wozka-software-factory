@@ -113,7 +113,7 @@ exec ${SYSTEM_GIT} -c protocol.file.allow=never "$@"
 `;
 
 /** The worktrees of a ticket and the clones of their repos, as the factory made them. */
-export function reposOf({ layout, store }: { layout: Pick<Layout, 'worktrees' | 'repos'>; store: Store }, ticket: Ref): RunRepo[] {
+export function reposOf({ layout, store }: { layout: Pick<Layout, 'worktrees' | 'repos' | 'credentials'>; store: Store }, ticket: Ref): RunRepo[] {
   return worktreesOf(store, ticket).flatMap(known => {
     const folder = join(layout.worktrees, known.folder);
     const clone = Clone.reader(layout, known.repo);

@@ -5,6 +5,7 @@ import { type CommandOptions, install, update } from '../src/commands.ts';
 import { exec } from '../src/exec.ts';
 import { layoutOf } from '../src/layout.ts';
 import { parseManifest } from '../src/manifest.ts';
+import { factoryFile } from '../src/platform.ts';
 import { releaseSource } from '../src/release.ts';
 
 const [command, home, release, killAt] = process.argv.slice(2) as [string, string, string, string];
@@ -19,7 +20,7 @@ const options: CommandOptions = {
   },
 };
 if (command === 'install') {
-  const program = join(release, 'wozka-darwin-arm64');
+  const program = join(release, factoryFile());
   const { stdout } = await exec(program, ['version', '--json'], { cwd: '/', env: {}, timeoutMs: 30_000 });
   await install(options, { program, manifest: parseManifest(JSON.parse(stdout).manifest) });
 } else {

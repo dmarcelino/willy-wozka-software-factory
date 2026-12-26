@@ -1,8 +1,8 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildRelease } from '../scripts/build-release.ts';
-import { exec, type ExecResult } from '../src/exec.ts';
-import { tempDir } from './helpers.ts';
+import { exec, type ExecResult, SYSTEM_PATH } from '../src/exec.ts';
+import { tempDir, writeProgram } from './helpers.ts';
 import { writeStandIn } from './stand-ins.ts';
 
 export interface StandIn {
@@ -42,7 +42,40 @@ export async function standInRelease(version: string, options: StandIn = {}): Pr
   return out;
 }
 
+/** Programs a Linux may have in the system's folders, where macOS never has them. A test that needs one brings its own. */
+const LEFT_OUT = ['sbx', 'git-lfs'];
+let links: string | undefined;
+
+/** A PATH with links to the system's programs, but not to sbx and git-lfs, so that a test finds the same everywhere. */
+export function systemPath(): string {
+  if (links !== undefined) return links;
+  const folder = tempDir();
+  const taken = new Set(LEFT_OUT);
+  for (const dir of SYSTEM_PATH.split(':')) {
+    for (const name of readdirSync(dir)) {
+      if (!taken.has(name)) symlinkSync(join(dir, name), join(folder, name));
+      taken.add(name);
+    }
+  }
+  return (links = folder);
+}
+
+/**
+ * Makes `program` behave as on a machine with an sbx in the system's folders: whenever it is started with a PATH, a
+ * stand-in for sbx comes first on it. Returns what the stand-in was asked, once for each start.
+ */
+export function withSbxOfTheSystem(program: string): () => string[] {
+  const [dir, real] = [tempDir(), join(tempDir(), 'real')];
+  const asked = join(dir, 'asked');
+  // As the real one, it starts something that writes to the HOME it was given.
+  writeProgram(join(dir, 'sbx'), `#!/bin/sh\necho "$*" >> '${asked}'\n/bin/mkdir -p "$HOME/.sbx"\necho 'sbx version: v0.56.0'\n`);
+  renameSync(program, real);
+  // A shell without a PATH makes one up, so another program says what there was.
+  writeProgram(program, `#!/bin/sh\n[ -n "$(/usr/bin/printenv PATH)" ] && export PATH="${dir}:$PATH"\nexec '${real}' "$@"\n`);
+  return () => (existsSync(asked) ? readFileSync(asked, 'utf8').trimEnd().split('\n') : []);
+}
+
 /** Runs a program as a user without Bun and with nothing else in the environment. */
 export function asUser(home: string, program: string, args: string[], env: Record<string, string> = {}, cwd = home): Promise<ExecResult> {
-  return exec(program, args, { cwd, env: { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', ...env }, timeoutMs: 60_000 });
+  return exec(program, args, { cwd, env: { HOME: home, PATH: systemPath(), ...env }, timeoutMs: 60_000 });
 }

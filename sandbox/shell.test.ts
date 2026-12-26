@@ -3,6 +3,7 @@ import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
+import { sessionOf } from '../src/platform.ts';
 import { sandboxNames } from '../test/stand-ins.ts';
 import { inTerminal } from '../test/terminal.ts';
 import { installProgram, type RealFactory, realFactory } from './factory.ts';
@@ -26,7 +27,7 @@ afterAll(async () => {
 });
 
 const shell = (...args: string[]) =>
-  inTerminal([program, 'shell', '12', ...args], '/', { HOME: process.env.HOME!, WOZKA_HOME: at.layout.home, PATH: `${dirname(sbx)}:/usr/bin:/bin`, TERM: 'xterm-256color' });
+  inTerminal([program, 'shell', '12', ...args], '/', { ...sessionOf(process.env), HOME: process.env.HOME!, WOZKA_HOME: at.layout.home, PATH: `${dirname(sbx)}:/usr/bin:/bin`, TERM: 'xterm-256color' });
 const READY = 'Leave it with: exit';
 const answer = (host: string, port: number) =>
   fetch(`http://${host}:${port}/hello.txt`, { signal: AbortSignal.timeout(3_000) }).then(response => response.text(), () => undefined);

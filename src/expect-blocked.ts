@@ -40,23 +40,33 @@ export interface Probed {
   log(signal?: AbortSignal): Promise<LogEntry[]>;
 }
 
-/** How often an attempt is made that sbx did not log. Now and then a program gives up before sbx sees it, most of all right after a start. */
+/** How often an attempt is made that sbx did not log, or that got no answer. Now and then a program gives up before sbx sees it, most of all right after a start or on a slow machine. */
 const TIMES = 3;
 
 /**
- * Makes all attempts from the sandbox at once, and those again that sbx did not log. Throws unless each one failed and sbx
- * logged it as blocked during this call. An attempt that was not made is in no log.
+ * Makes all attempts from the sandbox at once, and those again that sbx did not log or that got no answer from its proxy.
+ * Throws unless each one failed and sbx logged it as blocked during this call. An attempt that was not made is in no log.
  */
 export async function expectBlocked(box: Probed, attempts: readonly Attempt[], signal?: AbortSignal): Promise<void> {
   let left: Try[] = attempts.flatMap(attempt => [...(attempt.pastProxyOnly ? [] : [{ ...attempt, direct: false }]), { ...attempt, direct: true }]);
   let said = '';
   for (let time = 0; time < TIMES && left.length > 0; time++) ({ left, said } = await tryAll(box, left, signal));
-  if (left.length > 0) throw new Error(`sbx logged no blocked attempt for ${[...new Set(left.map(({ logged }) => logged))].join(', ')}, so this was not tested.\n${said}`);
+  const missing = (ones: Try[]) => [...new Set(ones.map(({ logged }) => logged))].join(', ');
+  const [silent, unlogged] = [left.filter(({ unanswered }) => unanswered), left.filter(({ unanswered }) => !unanswered)];
+  const why = [
+    ...(unlogged.length > 0 ? [`sbx logged no blocked attempt for ${missing(unlogged)}, so this was not tested.`] : []),
+    ...(silent.length > 0 ? [`An attempt to reach ${missing(silent)} through sbx got no answer in time, so this was not tested.`] : []),
+  ];
+  if (why.length > 0) throw new Error(`${why.join(' ')}\n${said}`);
 }
 
-type Try = Attempt & { direct: boolean };
+/** `unanswered`: the last time, curl gave up before the proxy of sbx answered. */
+type Try = Attempt & { direct: boolean; unanswered?: boolean };
 
-/** Returns those that sbx did not log. Throws when one was not blocked. */
+/** What curl prints when no answer came. */
+const NO_ANSWER = '000';
+
+/** Returns those that were not shown to be blocked. Throws when one could reach its site: an answer came, or sbx let it through. */
 async function tryAll(box: Probed, tries: Try[], signal?: AbortSignal): Promise<{ left: Try[]; said: string }> {
   const script =
     'i=0; while [ $# -gt 0 ]; do curl -s -m 5 -o /dev/null -w "$i %{http_code}\\n" --noproxy "$1" "$2" & i=$((i+1)); shift 2; done; wait';
@@ -68,16 +78,18 @@ async function tryAll(box: Probed, tries: Try[], signal?: AbortSignal): Promise<
   const grew = (wanted: (entry: LogEntry) => boolean) => count(after, wanted) > count(before, wanted);
   const codes = new Map([...stdout.matchAll(/^(\d+) (\d{3})$/gm)].map(([, index, code]) => [Number(index), code]));
   const open = new Set<string>();
-  const left = tries.filter(({ url, logged, direct, itself }, i) => {
+  const left = tries.flatMap((attempt, i) => {
+    const { url, logged, direct, itself } = attempt;
     const code = codes.get(i);
+    const unanswered = !direct && code === NO_ANSWER;
     const inLog = ({ host, via }: LogEntry) => host === logged && (direct ? via !== 'forward' : via === 'forward');
-    // The proxy of sbx refuses with 403. An attempt past it gets no answer, which curl shows as 000.
-    if (code !== undefined && code !== (direct ? '000' : '403')) open.add(url);
+    // The proxy of sbx refuses with 403. An attempt past it gets no answer. Without one from the proxy nothing is known yet.
+    if (code !== undefined && !unanswered && code !== (direct ? NO_ANSWER : '403')) open.add(url);
     if (grew(entry => entry.allowed && inLog(entry))) open.add(logged);
     // Past the proxy, sbx often refuses to look the name up, before there is a connection.
     const name = new URL(url).hostname;
     const blocked = grew(entry => !entry.allowed && (inLog(entry) || (direct && entry.via === 'network' && entry.host === name)));
-    return code === undefined || (!blocked && !(direct && itself));
+    return code === undefined || unanswered || (!blocked && !(direct && itself)) ? [{ ...attempt, unanswered }] : [];
   });
   if (open.size > 0) throw new Error(`A program in a sandbox could reach ${[...open].join(', ')}`);
   return { left, said: `${stdout}\n${stderr}` };

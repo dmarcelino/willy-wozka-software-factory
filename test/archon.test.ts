@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { Archon, type ArchonPlace } from '../src/archon.ts';
 import { exec } from '../src/exec.ts';
 import { activate, claudeProgram, codexProgram, layoutOf, prepareHome, releaseDir } from '../src/layout.ts';
+import { runSbx } from '../src/sbx.ts';
 import { tempDir, writeProgram } from './helpers.ts';
 
 function standIn(script: string): ArchonPlace & { marks: string } {
@@ -127,4 +128,67 @@ describe('the Codex that Archon gets', () => {
     expect(await said(codexProgram(layout))).toBe(`1.1.0\n<agent-step><--agent><codex>${home}`);
     expect(await said(claudeProgram(layout))).toBe(`1.1.0\n<agent-step>${home}`);
   }, 30_000);
+});
+
+describe("the user's session", () => {
+  const SESSION = { XDG_RUNTIME_DIR: '/run/user/1000', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus', XDG_CONFIG_HOME: '/home/ana/settings', XDG_STATE_HOME: '/home/ana/state' };
+
+  /** Runs this as if it were on that platform, with these variables in the shell. */
+  async function on<T>(platform: string, shell: Record<string, string>, work: () => Promise<T>): Promise<T> {
+    const [env, own] = [{ ...process.env }, Object.getOwnPropertyDescriptor(process, 'platform')!];
+    for (const name of Object.keys(SESSION)) delete process.env[name];
+    Object.assign(process.env, shell);
+    Object.defineProperty(process, 'platform', { ...own, value: platform });
+    try {
+      return await work();
+    } finally {
+      Object.defineProperty(process, 'platform', own);
+      for (const name of [...Object.keys(SESSION), ...Object.keys(shell)]) {
+        if (env[name] === undefined) delete process.env[name];
+        else process.env[name] = env[name];
+      }
+    }
+  }
+  const lines = (text: string) => Object.fromEntries(text.split('\n').filter(line => line.includes('=')).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+  const seen = async (platform: string, shell: Record<string, string>) => await on(platform, shell, async () => lines((await new Archon(standIn('env')).run(['version'])).stdout));
+
+  test('escape: other variables of the session; control: that of its bus is there', async () => {
+    const got = await seen('linux', { ...SESSION, GITHUB_TOKEN: 'github_pat_madeup', ARCHON_HOME: '/elsewhere', XDG_DATA_HOME: '/home/ana/data' });
+    expect(got).toMatchObject(SESSION);
+    expect(got.ARCHON_HOME).not.toBe('/elsewhere');
+    for (const name of ['GITHUB_TOKEN', 'XDG_DATA_HOME']) expect(got[name]).toBeUndefined();
+  });
+
+  test('one that is not set, or no absolute path or address, is not passed on', async () => {
+    const got = await seen('linux', { XDG_CONFIG_HOME: 'settings', XDG_STATE_HOME: '', DBUS_SESSION_BUS_ADDRESS: 'tcp:host=127.0.0.1' });
+    for (const name of Object.keys(SESSION)) expect(got[name]).toBeUndefined();
+  });
+
+  test('on macOS Archon receives none', async () => {
+    const got = await seen('darwin', SESSION);
+    for (const name of Object.keys(SESSION)) expect(got[name]).toBeUndefined();
+  });
+
+  test("a settings file in Archon's data cannot set one, also when the session does not", async () => {
+    const place = standIn('');
+    writeFileSync(join(place.home, '.env'), 'DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/other\n');
+    await on('linux', {}, async () => expect(() => new Archon(place).checkSettings()).toThrow('sets DBUS_SESSION_BUS_ADDRESS'));
+  });
+
+  test('sbx gets the same four from `wozka watch` and from a step of a run', async () => {
+    const place = standIn('');
+    const file = join(place.marks, 'environment');
+    const sbx = writeProgram(join(place.marks, 'sbx'), `#!/bin/sh\nenv > '${file}'\n`);
+    const ofSbx = () => Object.fromEntries(Object.entries(lines(readFileSync(file, 'utf8'))).filter(([name]) => name in SESSION));
+    await on('linux', SESSION, async () => {
+      await runSbx(sbx, ['ls']);
+      expect(ofSbx()).toEqual(SESSION);
+    });
+    // A step has the environment of Archon, and nothing else.
+    const step = await on('linux', SESSION, async () => new Archon(place).environment());
+    await on('linux', Object.fromEntries(Object.entries(step).filter(([name]) => name in SESSION)), async () => {
+      await runSbx(sbx, ['ls', '--json']);
+      expect(ofSbx()).toEqual(SESSION);
+    });
+  });
 });

@@ -120,9 +120,9 @@ describe('calls', () => {
 
   test('a token that does not reach the repo is refused', async () => {
     answerWith(404, { message: 'Not Found' });
-    expect((await refusal(as().checkToken())).message).toMatch(/does not reach that repo[\s\S]* -U -w$/);
+    expect((await refusal(as().checkToken())).message).toMatch(/does not reach that repo[\s\S]*wozka credential set github-token \S+$/);
     answerWith(401, { message: 'Bad credentials' });
-    expect((await refusal(as().checkToken())).message).toEndWith(`is not valid, or has expired. Put another in its place: security add-generic-password -s wozka-github -a ${REPO} -U -w`);
+    expect((await refusal(as().checkToken())).message).toEndWith(`is not valid, or has expired. Put another in its place: wozka credential set github-token ${REPO}`);
   });
 
   test('too many requests during the check do not pass for a missing right', async () => {
@@ -144,9 +144,11 @@ describe('calls', () => {
   test.each([
     [403, { 'retry-after': '120' }, 120],
     [429, {}, 60],
-    [403, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 900) }, 900],
+    [403, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': 'in 900 seconds' }, 900],
   ])('%i with %j says from when to try again, and the call is not repeated', async (status, headers, seconds) => {
-    answerWith(status, { message: 'slow down' }, headers as Record<string, string>);
+    // Counted from now, and not from when this file was read.
+    const reset = 'x-ratelimit-reset' in headers ? { 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + seconds) } : {};
+    answerWith(status, { message: 'slow down' }, { ...(headers as Record<string, string>), ...reset });
     const { message } = await refusal(poster().comment(12, text('x')));
     const until = Date.parse(/Try again after (\S+)\.$/.exec(message)![1]!);
     expect(Math.abs(until - Date.now() - seconds * 1000)).toBeLessThan(20_000);

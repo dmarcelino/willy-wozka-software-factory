@@ -48,14 +48,16 @@ You still need [the token](github.md#the-token) for each repo. Code pull request
 wozka app-key 123456 ~/Downloads/acme-wozka.private-key.pem
 ```
 
-The command reads the file, asks GitHub with the key about the app, and stores the key in the keychain of macOS only when GitHub takes it for the app with this id. It then says the name and the owner of the app, and what is left to do. It takes the place of another key for the same app. It does not change the file: remove it yourself afterwards. The key is in no argument of a program, and is never shown.
+The command reads the file, asks GitHub with the key about the app, and stores the key only when GitHub takes it for the app with this id: in the keychain on macOS, and in the keyring or a private file on Linux ([credentials.md](credentials.md)). It then says the name and the owner of the app, and what is left to do. It takes the place of another key for the same app. It does not change the file: remove it yourself afterwards. The key is in no argument of a program, and is never shown.
 
 Make a key for each machine. When one is lost or stolen, delete that key on the page of the app, and the others go on.
 
-To remove the key here:
+To remove the key here, on macOS, from the keyring of Linux, or its private file:
 
 ```bash
 security delete-generic-password -s wozka-github-app -a 123456
+secret-tool clear service wozka-github-app account 123456
+rm ~/.wozka/credentials/wozka-github-app/123456
 ```
 
 ## Name it in config.yaml
@@ -86,15 +88,15 @@ With `spec_pull_requests: true` the app opens it. Then you can also approve it i
 **Whoever has the private key can write as the app in every repo it is installed on**, until you delete the key on GitHub: comments, reviews, labels, and closing issues and pull requests. They cannot change code with it, and can read it only if you gave "Contents: read". So:
 
 - Install the app on the chosen repos only.
-- Keep the key nowhere but in the keychain. A program that runs as you, outside a sandbox, can read the keychain. The factory cannot prevent that.
+- Keep the key nowhere but where `wozka app-key` stored it. A program that runs as you, outside a sandbox, can read it there. The factory cannot prevent that.
 
-**Where the key and the tokens go.** The factory reads the key when a step needs it, and signs a short proof with it, for less than 10 minutes. For that GitHub gives a token that lasts an hour. The factory asks for one that works only in the one repo and only for issues and pull requests, keeps it in memory, and forgets it after the step. Neither is in an argument, a file, the state, a message, Archon's environment or a sandbox. Both go to `api.github.com` only, and a redirect is not followed with them (`test/github-app.test.ts`).
+**Where the key and the tokens go.** The factory reads the key when a step needs it, and signs a short proof with it, for less than 10 minutes. For that GitHub gives a token that lasts an hour. The factory asks for one that works only in the one repo and only for issues and pull requests, keeps it in memory, and forgets it after the step. Neither is in an argument, the state, a message, Archon's environment or a sandbox. No file has them, but for the key in its private file on Linux. Both go to `api.github.com` only, and a redirect is not followed with them (`test/github-app.test.ts`).
 
 ## When something is wrong
 
 | The message says | Do |
 |---|---|
-| The keychain has no key of the app | Store it with `wozka app-key` |
+| There is no key of the app | Store it with `wozka app-key` |
 | GitHub does not take the key | It is the key of another app, or was deleted: make another and store it. Or the clock of this computer is wrong: GitHub refuses a proof from another time |
 | The app is not installed on the repo | On the page of the app, under "Install App", add the repo |
 | The app is suspended | An owner of the account ends that in its settings, under "GitHub Apps" |
@@ -103,7 +105,7 @@ With `spec_pull_requests: true` the app opens it. Then you can also approve it i
 ## Stop using it
 
 1. Take the entry out of `config.yaml`: the next comment is under your account.
-2. Remove the key from the keychain, as above.
+2. Remove the key from your machine, as above.
 3. On GitHub, delete the key, or uninstall or delete the app. Its comments stay.
 
 The factory still knows by their ids the comments and replies that the app posted. From its next start on, `wozka watch` treats the app's account as that of any other bot: it starts nothing and approves nothing, but a review by it counts like one of a colleague while GitHub says that it has write access. So uninstall the app, or delete its keys, when you no longer use it.

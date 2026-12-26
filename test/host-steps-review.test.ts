@@ -735,12 +735,12 @@ describe('the command', () => {
     expect(made.gitHub.requests.some(request => request.includes('/comments'))).toBe(true);
   });
 
-  test('in the program itself, it goes to GitHub and to the keychain, whatever the shell says', async () => {
+  test('in the program itself, it goes to GitHub and to the credentials of this machine, whatever the shell says', async () => {
     const made = await ticket();
     made.write({ 'a.txt': 'a' });
     made.gitHub.requests.length = 0;
     expect(await run(made, ['commit', '--text', made.text('commit.md', 'One')], { main: 'src/main.ts' })).toMatchObject({ code: 0 });
-    // The repo is made up, so the keychain has no token for it, and nothing is sent.
+    // The repo is made up, so this machine has no token for it, and nothing is sent.
     const { code, stderr } = await run(made, ['push'], { main: 'src/main.ts', env: { GITHUB_TOKEN: 'github_pat_from_the_shell' } });
     expect([code, stderr]).toEqual([1, expect.stringContaining(`There is no GitHub token for ${REPO}`)]);
     expect(made.gitHub.requests).toEqual([]);

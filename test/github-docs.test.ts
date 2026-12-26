@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { checkConfig } from '../src/config/machine.ts';
 import { APP_MAY_READ, APP_RIGHTS, rightsOfApp } from '../src/github/app.ts';
 import { appKeyCommand } from '../src/github/app-key.ts';
-import { noToken, replaceCommand, tokenCommand } from '../src/github/token.ts';
+import { noToken, tokenCommand } from '../src/github/token.ts';
 import { DRAWN } from '../src/outgoing/text.ts';
 import { CI_RIGHTS, CI_UNREADABLE_COMMENT } from '../src/pull/notices.ts';
 import { AUTHOR } from './git-repos.ts';
@@ -20,9 +20,6 @@ const doc = readFileSync(join(root, 'docs', 'github.md'), 'utf8');
 test('the command for a token is the one that the error shows', () => {
   expect(doc).toContain(`\`\`\`bash\n${tokenCommand(REPO)}\n\`\`\``);
   expect(noToken(REPO).message).toEndWith(tokenCommand(REPO));
-  // Anything behind `-w` would be taken for the token.
-  expect(replaceCommand(REPO)).toBe(tokenCommand(REPO).replace(' -w', ' -U -w'));
-  expect(replaceCommand(REPO)).toEndWith(' -w');
 });
 
 test('it says what the factory cannot see of a token, and what the search does not find', () => {

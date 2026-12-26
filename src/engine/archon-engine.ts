@@ -5,7 +5,8 @@ import { Archon, type ArchonPlace, type RunningArchon } from '../archon.ts';
 import { readRunSettings, type RunSettings } from '../config/machine.ts';
 import type { Author } from '../git.ts';
 import { GitHub } from '../github/api.ts';
-import { keychainTokens } from '../github/token.ts';
+import { credentialStore } from '../credentials/store.ts';
+import { storedTokens } from '../github/token.ts';
 import { approvedOnBase, NotApproved } from '../guard/guard.ts';
 import { codexProgram, writeAgents } from '../layout.ts';
 import { reposOf, type RunRepo, writeRunGit } from '../run-git.ts';
@@ -123,7 +124,7 @@ export class ArchonEngine implements Engine {
     let submodules: Submodule[] = [];
     try {
       if (!alone) submodules = await checkRepos(this.options, request.triage === undefined ? ticket : undefined, repos[0]!);
-      else for (const repo of repos) await new GitHub({ repo, tokens: this.options.tokens ?? keychainTokens(), signal: this.options.signal, address: this.options.address }).checkToken();
+      else for (const repo of repos) await new GitHub({ repo, tokens: this.options.tokens ?? storedTokens(credentialStore(layout)), signal: this.options.signal, address: this.options.address }).checkToken();
       // What a run posts there needs the app of the owner, when there is one: docs/github-app.md.
       for (const repo of [...repos, ...submodules.filter(({ readOnly }) => !readOnly).map(({ repo }) => repo)]) await checkAppOf(this.options, repo);
     } catch (error) {

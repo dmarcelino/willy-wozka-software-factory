@@ -15,7 +15,7 @@ import { assertFolders, assertOnBranch, changesIn, existingFolder, forgetMerge, 
 export type CommitStep = 'files staged' | 'commit made' | 'index replaced' | 'branch moved';
 
 export interface CommitOptions extends Omit<WorktreeOptions, 'layout' | 'onStep'> {
-  layout: Pick<Layout, 'repos' | 'worktrees' | 'tmp'>;
+  layout: Pick<Layout, 'repos' | 'worktrees' | 'tmp' | 'credentials'>;
   onStep?: ((step: CommitStep) => void) | undefined;
 }
 

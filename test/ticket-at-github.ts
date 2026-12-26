@@ -20,7 +20,7 @@ export async function ticketAtGitHub({ files = { 'README.md': 'example\n', 'src/
     ...at.options, tokens: async () => TOKEN, appKeys: appKeysOf(gitHub), address: gitHub.address,
     remote: () => ({ url: gitHub.url, lfsUrl: gitHub.lfsUrl, protocol: 'http' }),
     keychain: async name => {
-      if (values[name] === undefined) throw new Error(`The keychain has no secret ${name}`);
+      if (values[name] === undefined) throw new Error(`There is no secret ${name}`);
       return values[name];
     },
   };

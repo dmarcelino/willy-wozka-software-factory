@@ -14,18 +14,18 @@ A public repo can be read without one. Everything else needs a token for exactly
    Only for [ticket statuses](#ticket-statuses), and optional: under the permissions of the organization that owns your Projects, "Read and write" to **Projects**. GitHub grants it for every Project of that organization, not for one repo or one Project. Without it, everything else works, and the factory moves no status.
    Only for [pull requests you hand to the factory](#reading-ci), and optional, on a private repo: "Read-only" to **Commit statuses** and **Actions**. Without them, issues are worked on as before, and a pull request you hand over gets one comment that its CI cannot be read.
 4. Choose a date on which it expires. The factory does not see that date. Once it has passed, every fetch and push with the token fails, and the error says how to replace it.
-5. Store it in the keychain of macOS. The command asks for the token, so it does not end up in the history of your shell:
+5. Store it. The command asks for the token, so it does not end up in the history of your shell:
 
 ```bash
-security add-generic-password -s wozka-github -a github.com/acme/webshop -w
+wozka credential set github-token github.com/acme/webshop
 ```
 
-Write the name of the repo in lower case. To put another token in the place of one, add `-U` before `-w`. `-w` has to stay at the end.
+The same command puts another token in the place of one. The token is then in the keychain on macOS, and in the keyring or a private file on Linux: [credentials.md](credentials.md).
 
 To remove it here, and then on GitHub too:
 
 ```bash
-security delete-generic-password -s wozka-github -a github.com/acme/webshop
+wozka credential remove github-token github.com/acme/webshop
 ```
 
 A token in your shell (`GITHUB_TOKEN`), of `gh` or in your git settings is not used.
@@ -38,7 +38,7 @@ A token in your shell (`GITHUB_TOKEN`), of `gh` or in your git settings is not u
 
 **It cannot see** whether the token also reaches other repos, whether it may change workflow files ("Workflows"), or when it expires. GitHub documents no way to ask. So choose these with care.
 
-**Where the token goes:** it is read from the keychain for each call that connects. Git and git-lfs get it through their environment, only for the address of that repo, and only while they run. It is in no argument, file, message or record of the factory, not in Archon's environment and not in a sandbox. A redirect is not followed with it, and the server where GitHub keeps LFS files does not get it. A program that runs as you, outside a sandbox, can read the keychain and the environment of your programs. The factory cannot prevent that.
+**Where the token goes:** it is read from [where it is stored](credentials.md) for each call that connects. Git and git-lfs get it through their environment, only for the address of that repo, and only while they run. It is in no argument, file, message or record of the factory, not in Archon's environment and not in a sandbox. A redirect is not followed with it, and the server where GitHub keeps LFS files does not get it. A program that runs as you, outside a sandbox, can read the keychain and the environment of your programs. The factory cannot prevent that.
 
 ## What the poller reads
 

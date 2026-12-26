@@ -104,7 +104,7 @@ export function describeRequest(request: Request, columns: number): string[] {
 export function riskOf(repo: string, requests: readonly Request[]): string {
   return [
     ...(requests.some(({ kind }) => kind === 'archon')
-      ? [`Files in ${ARCHON_FOLDER}/ can start programs on this Mac with your rights, outside the sandbox. Files elsewhere in the repo that they start are not checked, and an agent can change them.`]
+      ? [`Files in ${ARCHON_FOLDER}/ can start programs on this machine with your rights, outside the sandbox. Files elsewhere in the repo that they start are not checked, and an agent can change them.`]
       : []),
     ...(requests.some(({ kind }) => kind === 'sandbox') ? [`What ${EXTRAS_FILE} asks for is given to every agent that works on this repo.`] : []),
     `The approval counts for exactly this content, in every ticket of ${repo}, until you take it back with: wozka revoke ${repo}`,

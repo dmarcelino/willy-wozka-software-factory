@@ -14,7 +14,8 @@ import { type HostStepOptions, jiraKeyOf } from '../host-steps/host-steps.ts';
 import { jiraFor } from '../jira/connect.ts';
 import { ensureIssue } from '../jira/required.ts';
 import { ISSUE_KEY } from '../jira/types.ts';
-import { macKeychain } from '../keychain.ts';
+import { storedSecrets } from '../credentials/secrets.ts';
+import { credentialStore } from '../credentials/store.ts';
 import { archonProgram, claudeProgram, type Layout } from '../layout.ts';
 import { secretsIn } from '../outgoing/secrets.ts';
 import { Outgoing } from '../outgoing/text.ts';
@@ -77,7 +78,7 @@ const DESCRIPTION: Description = {
   },
 };
 
-/** What tests give in the place of GitHub, sbx, the keychain and Archon. */
+/** What tests give in the place of GitHub, sbx, the credential store and Archon. */
 export interface SpecElsewhere extends Pick<HostStepOptions, 'remote' | 'tokens' | 'appKeys' | 'address' | 'keychain' | 'jiraTokens' | 'jiraAddress'> {
   driver?: SandboxDriver | undefined;
   engine?: Pick<Engine, 'forget'> | undefined;
@@ -414,7 +415,7 @@ async function commitSpec(layout: Layout, options: HostStepOptions, ticket: Ref,
   if (author === undefined) {
     throw new Told(`The factory has no author for its commits, so spec ${name} was not committed. Name one with \`author\` (a name and an email address) in ${layout.config}: docs/configuration.md. Nothing was committed.`);
   }
-  const secrets = await secretsIn(findSandbox(options.store, ticket, 'work')?.secrets ?? [], options.keychain ?? macKeychain());
+  const secrets = await secretsIn(findSandbox(options.store, ticket, 'work')?.secrets ?? [], options.keychain ?? storedSecrets(credentialStore(layout)));
   const result = await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message: Outgoing.message(HAND_OFF_MESSAGE, jiraKeyOf(options, ticket)), secrets, under });
   return result.result === 'committed' ? result.commit : undefined;
 }

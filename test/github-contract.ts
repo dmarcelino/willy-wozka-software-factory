@@ -11,6 +11,7 @@ import { Git, initRepo } from '../src/git.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { Clone, type CloneOptions } from '../src/worktree/clone.ts';
 import { AUTHOR } from './git-repos.ts';
+import { layoutOf } from '../src/layout.ts';
 import { tempDir } from './helpers.ts';
 
 export interface GitHubPlace {
@@ -262,7 +263,7 @@ export function describeGitHub(place: () => GitHubPlace): void {
     expect(await fetchedById(place(), never)).toEqual({ code: 128, fetched: false });
 
     // The same with the factory's own clone, which tries the branch first.
-    const fetch = async (wanted: string) => await Clone.use({ repos: tempDir() }, place().repo, cloneOptions(place()), async clone => {
+    const fetch = async (wanted: string) => await Clone.use(layoutOf(tempDir()), place().repo, cloneOptions(place()), async clone => {
       await clone.fetchCommit(`refs/heads/${branch}`, wanted);
       return (await clone.git.text(['rev-parse', `refs/wozka/commits/${wanted}^{commit}`])).trim();
     });
@@ -296,7 +297,7 @@ export function describeGitHub(place: () => GitHubPlace): void {
 
     // Someone force pushes to the pull request: the head recorded with the trigger is still fetched, by its id.
     expect((await git.run(['push', '--porcelain', '--force', place().url, `${await commit('start', 'other')}:refs/heads/${branch}`], { network: true, accept: [0, 1] })).stdout).toContain('(forced update)');
-    expect(await Clone.use({ repos: tempDir() }, place().repo, cloneOptions(place()), async clone => {
+    expect(await Clone.use(layoutOf(tempDir()), place().repo, cloneOptions(place()), async clone => {
       await clone.fetchCommit(`refs/heads/${branch}`, two);
       return (await clone.git.text(['rev-parse', `refs/wozka/commits/${two}^{commit}`])).trim();
     })).toBe(two);

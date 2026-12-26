@@ -152,7 +152,7 @@ describe('the checks of a Jira site at the start', () => {
     const { code, out, err } = await at.run({ jiraToken: null });
     expect(code).toBe(0);
     expect(err.match(new RegExp(`${SITE} is not watched\\. `, 'g'))).toHaveLength(1);
-    expect(err).toContain('add-generic-password');
+    expect(err).toContain('wozka credential set jira-token');
     expect(out).toBe(`${REPO} #${issue.number}: triggered by ana [trigger-${issue.id}]`);
   });
 

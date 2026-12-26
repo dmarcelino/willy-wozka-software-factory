@@ -5,6 +5,7 @@ import { approve } from './cli/approve.ts';
 import { install, update } from './cli/change.ts';
 import { asksForHelp, type CliContext, type Command, type Description, helpOf, listOf, UsageError } from './cli/command.ts';
 import { config } from './cli/config.ts';
+import { credential } from './cli/credential.ts';
 import { hostStep } from './cli/host-step.ts';
 import { mcp } from './cli/mcp.ts';
 import { requests } from './cli/requests.ts';
@@ -19,7 +20,7 @@ import { version } from './cli/version.ts';
 import { watchCli } from './cli/watch.ts';
 
 /** Every command except `help`. A new command gets a file in `src/cli/` and a place here. */
-export const COMMANDS: readonly Command[] = [version, install, update, shell, start, spec, approve, approvals, revoke, config, appKey, watchCli, status, requests, mcp, resume, smokeTest, agentStep, hostStep];
+export const COMMANDS: readonly Command[] = [version, install, update, shell, start, spec, approve, approvals, revoke, config, credential, appKey, watchCli, status, requests, mcp, resume, smokeTest, agentStep, hostStep];
 
 /** Help is answered before anything is parsed, so `help` is described like a command but never run as one. */
 const HELP: Description = {

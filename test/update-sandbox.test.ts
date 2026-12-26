@@ -8,7 +8,7 @@ import { TicketPlace } from '../src/sandbox/smoke-checks.ts';
 import { runSbx } from '../src/sbx.ts';
 import { tempDir } from './helpers.ts';
 import { drive, release, stateOf, updateTo, userWithV1, versionOf, withReleases, wozka } from './install-at.ts';
-import { asUser } from './releases.ts';
+import { asUser, systemPath } from './releases.ts';
 import { machineRule, type SbxStandIn, standInSbx } from './stand-ins.ts';
 
 setDefaultTimeout(60_000);
@@ -16,7 +16,7 @@ withReleases();
 
 describe('wozka update with checks in a sandbox', () => {
   const updateWith = (user: string, sbx: { dir: string }) =>
-    asUser(user, join(user, '.wozka', 'bin', 'wozka'), ['update', '--from', release('v2')], { PATH: `/usr/bin:/bin:${sbx.dir}` });
+    asUser(user, join(user, '.wozka', 'bin', 'wozka'), ['update', '--from', release('v2')], { PATH: `${systemPath()}:${sbx.dir}` });
 
   test('they run with the sbx on the PATH of the user, and no warning is shown', async () => {
     const { user } = userWithV1();
@@ -84,7 +84,7 @@ describe('wozka update with checks in a sandbox', () => {
     /** Kills an update during its smoke test, and makes the sandbox that the test would have had by then. */
     async function killedWith(sbx: { dir: string; program: string }, kind: 'plain' | 'ticket' = 'plain') {
       const { user, home } = userWithV1();
-      await drive('update', home, release('v2'), 'testing', `/usr/bin:/bin:${sbx.dir}`);
+      await drive('update', home, release('v2'), 'testing', `${systemPath()}:${sbx.dir}`);
       const { sandbox } = JSON.parse(readFileSync(join(home, 'update.json'), 'utf8')) as { sandbox: string };
       if (kind === 'plain') await CheckSandbox.make(sbx.program, join(tempDir(), 'folder'), sandbox);
       else await TicketPlace.make({ sbx: sbx.program, scratch: tempDir(), release: tempDir(), name: sandbox, signal: new AbortController().signal });

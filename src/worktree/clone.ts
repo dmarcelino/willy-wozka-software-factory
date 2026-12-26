@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { Git, GitError, initRepo, type Lfs, NETWORK_LIMIT_MS } from '../git.ts';
-import { keychainTokens, notValid, type Tokens } from '../github/token.ts';
+import { credentialStore } from '../credentials/store.ts';
+import { notValid, storedTokens, type Tokens } from '../github/token.ts';
 import type { Layout } from '../layout.ts';
 import { waitForLock } from '../lock.ts';
 import { visibleName } from '../visible.ts';
@@ -46,7 +47,7 @@ export interface CloneOptions {
   remote?: ((repo: string) => Remote) | undefined;
   /** The user's git-lfs, by its full path. */
   gitLfs?: string | undefined;
-  /** Where the GitHub token of a repo comes from. By default the keychain of the developer. */
+  /** Where the GitHub token of a repo comes from. By default the credential store of the developer. */
   tokens?: Tokens | undefined;
   signal?: AbortSignal | undefined;
   /** How long to wait for another that uses the clone. */
@@ -73,6 +74,7 @@ export class Clone {
   private readonly remote: Remote;
 
   private constructor(
+    layout: Pick<Layout, 'credentials'>,
     readonly repo: string,
     readonly dir: string,
     { remote = onGitHub, gitLfs, tokens, signal }: CloneOptions
@@ -80,30 +82,30 @@ export class Clone {
     this.remote = remote(repo);
     const lfs: Lfs | undefined = gitLfs === undefined ? undefined : { program: gitLfs, url: this.remote.lfsUrl };
     const { url, protocol } = this.remote;
-    // A token from the keychain is only for GitHub, also when a test uses another server.
-    const from = tokens ?? (url === onGitHub(repo).url ? keychainTokens() : undefined);
+    // A token that the developer stored is only for GitHub, also when a test uses another server.
+    const from = tokens ?? (url === onGitHub(repo).url ? storedTokens(credentialStore(layout)) : undefined);
     this.git = new Git(dir, { lfs, signal, protocol, signIn: from && { url, token: () => from(repo), refused: notValid(repo) } });
   }
 
   /** Does `work` while nothing else of the factory uses the clone. Makes the clone when there is none. */
-  static async use<T>(layout: Pick<Layout, 'repos'>, repo: string, options: CloneOptions, work: (clone: Clone) => Promise<T>): Promise<T> {
+  static async use<T>(layout: Pick<Layout, 'repos' | 'credentials'>, repo: string, options: CloneOptions, work: (clone: Clone) => Promise<T>): Promise<T> {
     const dir = cloneFolder(layout, repo);
     mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
     const unlock = await waitForLock(`${dir}.lock`, `another ticket in ${repo}`, options.waitMs ?? NETWORK_LIMIT_MS, options.signal);
     try {
       // Doing this again on a clone that is there, complete or not, changes nothing.
       await initRepo(dir, { bare: true });
-      return await work(new Clone(repo, dir, options));
+      return await work(new Clone(layout, repo, dir, options));
     } finally {
       unlock();
     }
   }
 
   /** The clone for reading what was fetched, also while another call uses it. Throws when there is none. */
-  static reader(layout: Pick<Layout, 'repos'>, repo: string, options: CloneOptions = {}): Clone {
+  static reader(layout: Pick<Layout, 'repos' | 'credentials'>, repo: string, options: CloneOptions = {}): Clone {
     const dir = cloneFolder(layout, repo);
     if (!existsSync(dir)) throw new Error(`The factory has no clone of ${repo}`);
-    return new Clone(repo, dir, options);
+    return new Clone(layout, repo, dir, options);
   }
 
   /** The files of a commit. */
@@ -365,7 +367,7 @@ export class Clone {
 export const gitFileFor = (data: string): string => `gitdir: ${realpathSync(data)}\n`;
 
 /** Gets the latest commit of a branch, or of the default one when none is named. Makes the clone when there is none. */
-export async function fetchBase(layout: Pick<Layout, 'repos'>, repo: string, options: CloneOptions, named?: string): Promise<{ base: string; commit: string }> {
+export async function fetchBase(layout: Pick<Layout, 'repos' | 'credentials'>, repo: string, options: CloneOptions, named?: string): Promise<{ base: string; commit: string }> {
   return await Clone.use(layout, repo, options, async clone => {
     const base = named ?? (await clone.remoteBranches()).main;
     if (base === undefined) throw new Error(`${repo} has no default branch. It may be empty.`);

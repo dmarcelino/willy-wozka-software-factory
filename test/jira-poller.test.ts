@@ -16,6 +16,15 @@ afterEach(stopAll);
 
 const saidOf = (at: JiraAt) => at.said.join('\n');
 const isWrite = (call: string) => !call.startsWith('GET ') && call !== 'POST /search/jql';
+/**
+ * A pass a second after the last one. Two in the same millisecond would search once more: the factory's clock then seems to
+ * have been behind Jira's.
+ */
+const passLater = async (at: JiraAt) => {
+  const now = at.reader.now?.() ?? Date.now();
+  at.reader.now = () => now + 1000;
+  await at.pass();
+};
 /** Asks the ticket's questions, as triage does: a comment of the factory, and the stage. */
 function askQuestions(at: JiraAt, ref: Ref, issue: string) {
   const announced = at.announce(ref, 'Which page?');
@@ -206,10 +215,10 @@ describe('comments on a Jira ticket', () => {
     const at = await jiraAt();
     const { issue } = await at.ticket();
     at.calls();
-    await at.pass();
+    await passLater(at);
     expect(at.calls()).toEqual(['POST /search/jql', 'POST /search/jql']);
     at.jira.act.comment(issue.id, 'Go on', 'ana');
-    await at.pass();
+    await passLater(at);
     expect(at.calls()).toEqual(['POST /search/jql', 'POST /search/jql', `GET /issue/${issue.id}`, `GET /issue/${issue.id}/changelog`, `GET /issue/${issue.id}/comment`]);
   });
 });
@@ -390,7 +399,7 @@ describe('the factory\'s own comments', () => {
     expect(at.said).toEqual([`${SITE} ${ref.key}: ignored a comment that may be the factory's own (comment ${comment.id})`]);
     // Not read again at each pass meanwhile.
     at.calls();
-    await at.pass();
+    await passLater(at);
     expect(at.calls()).toEqual(['POST /search/jql', 'POST /search/jql']);
     withdrawComment(at.store, announced);
     expect(await at.kinds()).toEqual([`comment ${ref.key} by Ana Lima`]);

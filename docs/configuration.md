@@ -75,7 +75,7 @@ The keys for tickets in Jira are [below](#keys-for-jira), and [jira.md](jira.md)
 | `budget.runs` | `100` | How many runs the factory starts on this machine within any 24 hours, for all tickets together |
 | `codex` | none: off | Whether workflows can have steps for Codex, and which sign-in to OpenAI they use: `chatgpt` or `api-key`. See [Codex](#codex) |
 | `author.name`, `author.email` | none | Whose name the commits of the factory's runs get, as author and as committer. Without it, runs start, and every step that commits fails and names this key |
-| `apps.<owner>.id` | none | The App ID of [your GitHub App](github-app.md) that posts the factory's comments in the repos of this owner, a user or an organization. Its private key is in the keychain, never in this file: `wozka app-key`. Without an entry the comments appear under your account |
+| `apps.<owner>.id` | none | The App ID of [your GitHub App](github-app.md) that posts the factory's comments in the repos of this owner, a user or an organization. Its private key is [with your credentials](credentials.md), never in this file: `wozka app-key`. Without an entry the comments appear under your account |
 | `apps.<owner>.spec_pull_requests` | `false` | `true`: the app also opens the spec pull requests of stories, so that you can approve them in a review |
 
 The factory reads `apps` again for each step that posts and before each run. `wozka watch` looks up the accounts of the apps at its start, and before each pass that of an app you added or that it could not look up.
@@ -90,7 +90,7 @@ A project whose tickets are in Jira names its Jira project as `tracker`. Its rep
 
 | Key | Default | Means |
 |---|---|---|
-| `jira.<site>.email` | | The email address of the account whose token the factory uses at that site, such as `acme.atlassian.net`. The token itself is in the keychain, never in this file |
+| `jira.<site>.email` | | The email address of the account whose token the factory uses at that site, such as `acme.atlassian.net`. The token itself is [with your credentials](credentials.md), never in this file |
 | `projects[].tracker.jira` | | The site of the project's tickets. It has to have an entry under `jira` |
 | `projects[].tracker.project` | | The key of the Jira project, such as `PLAT`. A Jira project belongs to one entry only |
 | `projects[].repos` | | In the place of `repo`: a list of the repos the tickets can be for. Each ticket gets one of them, by a rule or by triage. Only with a `tracker`, because an issue on GitHub belongs to its own repo |
@@ -178,7 +178,7 @@ What you want to tell the factory's agents in all your repos goes into `~/.wozka
 
 ## Runs: parallel and author
 
-`parallel` keeps the factory from using more of your Mac at a time than you want: a run that would be one too many does not start, and its event waits for the next try. See [engine.md](engine.md).
+`parallel` keeps the factory from using more of your machine at a time than you want: a run that would be one too many does not start, and its event waits for the next try. See [engine.md](engine.md).
 
 `author` decides whose name and email address the factory's commits carry. There is no default: who the author of the factory's commits should be is still open, so the factory commits nothing until you name one. It can be you, or a name that tells the factory's commits from yours. Commits are not signed.
 
@@ -251,6 +251,6 @@ When the key is one for a private key or a token, the message says to remove bot
 
 ### For Jira, and the file itself
 
-For Jira, these are refused too: a site that is not `<name>.atlassian.net`, a `token` under `jira` (it belongs in the keychain, and the message names the command), a `tracker` whose site has no entry under `jira`, a project key that Jira would not allow, a Jira project in two entries, a trigger label with a space, `repo` and `repos` together, and a rule whose `repo` is not one of the project's. Without a `tracker`, `repos`, `inform`, `tickets`, a rule with `jira_type`, `component` or `repo`, and a person's `email` or `jira` are refused.
+For Jira, these are refused too: a site that is not `<name>.atlassian.net`, a `token` under `jira` (it belongs [with your credentials](credentials.md), and the message names the command), a `tracker` whose site has no entry under `jira`, a project key that Jira would not allow, a Jira project in two entries, a trigger label with a space, `repo` and `repos` together, and a rule whose `repo` is not one of the project's. Without a `tracker`, `repos`, `inform`, `tickets`, a rule with `jira_type`, `component` or `repo`, and a person's `email` or `jira` are refused.
 
-The file is also refused when another account owns it or can change it. Fix the rights with `chmod go-w ~/.wozka/config.yaml`.
+The file is also refused when another account owns it or can change it. Fix the rights with `chmod go-w ~/.wozka/config.yaml`. On Ubuntu a file that you make in an editor is refused at first: new files get the mode 664 there, so your group can change them. After that command it has 644, which is enough. `wozka config` makes the file with the right mode by itself.

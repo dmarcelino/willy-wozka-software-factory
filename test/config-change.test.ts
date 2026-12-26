@@ -621,7 +621,7 @@ describe('every change is logged with its source', () => {
 
 describe('a person is looked up before being added', () => {
   const IN_JIRA = `projects:\n  - repo: ${SHOP}\n    tracker: { jira: acme.atlassian.net, project: PLAT }\njira: { acme.atlassian.net: { email: ana@acme.example } }\n`;
-  const options = { tokens: async () => TOKEN, address: gitHub.address, jiraTokens: async () => JIRA_TOKEN, jiraAddress: jira.address };
+  const options = { layout: layoutOf(tempDir()), tokens: async () => TOKEN, address: gitHub.address, jiraTokens: async () => JIRA_TOKEN, jiraAddress: jira.address };
   const lookUp = (text: string, change: ConfigChange) => lookUpPeople(planChange(factory(text).layout.config, change)!, options);
 
   test('found: the login with its id, and the name of the Jira account', async () => {
@@ -647,7 +647,7 @@ jira: { one.atlassian.net: { email: ana@acme.example }, two.atlassian.net: { ema
 
   test('not found, or no token: nothing is asked', async () => {
     await expect(lookUp(BASE, add('people', 'nobody-here'))).rejects.toThrow('GitHub knows no login nobody-here, so nothing was changed.');
-    await expect(lookUpPeople(planChange(factory().layout.config, add('people', 'ana-acme'))!, { ...options, tokens: async () => undefined })).rejects.toThrow('security add-generic-password');
+    await expect(lookUpPeople(planChange(factory().layout.config, add('people', 'ana-acme'))!, { ...options, tokens: async () => undefined })).rejects.toThrow('wozka credential set github-token');
   });
 
   test('escape: a display name like the address', async () => {

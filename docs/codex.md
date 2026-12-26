@@ -169,7 +169,7 @@ After the last five the run has failed, and a comment from someone who can start
 
 ## Versions
 
-The factory installs Codex 0.175.0 in a ticket's sandbox, checked against a checksum in the release, and only for a workflow with a step for it. That adds a download of about 156 MB and about 410 MB in that sandbox ([sandboxes.md](sandboxes.md#codex-in-a-sandbox)). A Codex on your Mac is not used, and neither is its sign-in. The version changes only with a release of the factory, because OpenAI marks the way Archon speaks to Codex, `codex app-server`, as experimental.
+The factory installs Codex 0.175.0 in a ticket's sandbox, checked against a checksum in the release, and only for a workflow with a step for it. That adds a download of about 156 MB and about 410 MB in that sandbox ([sandboxes.md](sandboxes.md#codex-in-a-sandbox)). A Codex on your machine is not used, and neither is its sign-in. The version changes only with a release of the factory, because OpenAI marks the way Archon speaks to Codex, `codex app-server`, as experimental.
 
 ## What was not tried
 

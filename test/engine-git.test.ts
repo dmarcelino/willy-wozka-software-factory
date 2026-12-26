@@ -7,7 +7,7 @@ import { exec, type ExecResult, SYSTEM_PATH } from '../src/exec.ts';
 import { Git, gitEnvironment, initRepo } from '../src/git.ts';
 import { writeRunGit } from '../src/run-git.ts';
 import { AUTHOR, commit, newUpstream } from './git-repos.ts';
-import { tempDir, writeProgram } from './helpers.ts';
+import { keepsCaseApart, tempDir, writeProgram } from './helpers.ts';
 
 setDefaultTimeout(30_000);
 
@@ -175,10 +175,9 @@ describe('the git of a run', () => {
     expect((await at.own(at.ticket, ['grep', '--recursive', 'example'])).stdout).toContain('README.md');
   });
 
-  test('is not led to the repo around a submodule by a name in other letters', async () => {
+  // Only a disk that takes the names for the same can lead there.
+  test.skipIf(keepsCaseApart())('is not led to the repo around a submodule by a name in other letters', async () => {
     const other = join(at.ticket, 'LIBS/API');
-    // Only on a disk that takes them for the same, as a Mac's is by default.
-    if (!existsSync(other)) return;
     for (const [cwd, args] of [[other, []], [at.launch, ['-C', other]], [at.ticket, ['-C', 'LIBS', '-C', 'API']]] as [string, string[]][]) {
       const call = `cd "$1" && shift && exec git "$@" rev-parse --show-toplevel`;
       const { stdout } = await exec('/bin/sh', ['-c', call, 'sh', cwd, ...args], { cwd: '/', env: { PATH: `${at.bin}${delimiter}${SYSTEM_PATH}`, ...gitEnvironment() }, timeoutMs: 20_000 });

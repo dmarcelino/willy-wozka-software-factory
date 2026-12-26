@@ -64,7 +64,7 @@ const unknown = (what: string): never => fail(1, `the stand-in for sbx does not 
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
 const file = (name: string, part: string) => join(state, 'boxes', name, part);
-const names = () => (existsSync(join(state, 'boxes')) ? readdirSync(join(state, 'boxes')).filter(name => existsSync(file(name, 'box.json'))) : []);
+const names = () => (existsSync(join(state, 'boxes')) ? readdirSync(join(state, 'boxes')).filter(name => existsSync(file(name, 'box.json'))).sort() : []);
 function load(name: string | undefined, code = 1): Box {
   if (name === undefined || !existsSync(file(name, 'box.json'))) fail(code, `sandbox '${name}' not found`);
   return JSON.parse(readFileSync(file(name, 'box.json'), 'utf8')) as Box;

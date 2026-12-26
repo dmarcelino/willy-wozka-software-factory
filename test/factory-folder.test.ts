@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Archon } from '../src/archon.ts';
@@ -7,6 +9,7 @@ import { readJournal, writeJournal } from '../src/journal.ts';
 import { exec } from '../src/exec.ts';
 import { activate, activeVersion, claimHome, claudeProgram, layoutOf, prepareHome, releaseDir, resolveHome } from '../src/layout.ts';
 import { takeLock } from '../src/lock.ts';
+import { sessionOf } from '../src/platform.ts';
 import { tempDir, writeProgram } from './helpers.ts';
 
 describe('folder', () => {
@@ -32,6 +35,17 @@ describe('folder', () => {
     expect(() => resolveHome({}, '/elsewhere/wozka')).toThrow('WOZKA_HOME');
   });
 
+  test('can hold credentials before it is installed, and is not taken when it holds something else', () => {
+    const layout = layoutOf(tempDir());
+    mkdirSync(join(layout.credentials, 'wozka-github'), { recursive: true });
+    claimHome(layout);
+    expect(existsSync(layout.releases)).toBe(true);
+    const other = layoutOf(tempDir());
+    mkdirSync(other.credentials);
+    writeFileSync(join(other.home, 'notes.txt'), '');
+    expect(() => claimHome(other)).toThrow('is not empty and is not a factory folder');
+  });
+
   test('is readable by the user only, and preparing it again changes nothing', async () => {
     const layout = await factory();
     for (const dir of [layout.home, layout.archonHome, layout.backups]) expect(lstatSync(dir).mode & 0o777).toBe(0o700);
@@ -47,23 +61,31 @@ describe('folder', () => {
       const layout = layoutOf(${JSON.stringify(layout.home)});
       for (let i = 0; i < 3000; i++) activate(layout, i % 2 ? '1.0.0' : '2.0.0');`;
     const child = Bun.spawn([process.execPath, '--no-env-file', '-e', script], { stdout: 'inherit', stderr: 'inherit' });
-    const readCurrent = (attempts = 5): string => {
+    // Moments at which the system fails to follow a link that is there: macOS 15 can answer EINVAL, and Linux ENOENT, when
+    // it follows the old link while that is thrown away. So a missing link is looked for by reading the link itself, and
+    // on Linux that never fails while there is one.
+    const passing = process.platform === 'linux' ? { link: [], file: ['ENOENT'] } : { link: ['EINVAL'], file: ['EINVAL'] };
+    const again = <T>(codes: string[], read: () => T, attempts = 5): T => {
       try {
-        return readFileSync(join(layout.current, 'wozka'), 'utf8');
+        return read();
       } catch (error) {
-        // macOS 15 can answer EINVAL at the moment of the switch. A missing link would be ENOENT.
-        if ((error as { code?: string }).code !== 'EINVAL' || attempts === 1) throw error;
-        return readCurrent(attempts - 1);
+        if (!codes.includes((error as { code?: string }).code ?? '') || attempts === 1) throw error;
+        return again(codes, read, attempts - 1);
       }
     };
+    const links = new Set<string>();
     const seen = new Set<string>();
     let ended = false;
     void child.exited.then(() => (ended = true));
     while (!ended) {
-      for (let i = 0; i < 200; i++) seen.add(readCurrent());
+      for (let i = 0; i < 200; i++) {
+        links.add(again(passing.link, () => readlinkSync(layout.current)));
+        seen.add(again(passing.file, () => readFileSync(join(layout.current, 'wozka'), 'utf8')));
+      }
       await Bun.sleep(0);
     }
     expect(await child.exited).toBe(0);
+    expect([...links].sort()).toEqual(['releases/1.0.0', 'releases/2.0.0']);
     expect([...seen].sort()).toEqual(['1.0.0', '2.0.0']);
   });
 
@@ -167,6 +189,8 @@ describe('launcher', () => {
       expect(Object.keys(env).sort()).toEqual([
         'ARCHON_CLAUDE_FIRST_EVENT_TIMEOUT_MS', 'ARCHON_HOME', 'ARCHON_TELEMETRY_DISABLED', 'CLAUDE_BIN_PATH', 'CODEX_BIN_PATH', 'DO_NOT_TRACK', ...Object.keys(gitEnvironment()).sort(),
         'HOME', 'HOST', 'LANG', 'LOGNAME', 'PATH', 'TMPDIR', 'USER', 'WOZKA_AUTHOR_EMAIL', 'WOZKA_AUTHOR_NAME', 'WOZKA_BIN', 'WOZKA_CODEX', 'WOZKA_GIT_LFS', 'WOZKA_SBX',
+        // On Linux those of the session that runs the tests: test/platform.test.ts says which.
+        ...Object.keys(sessionOf(process.env)).sort(),
       ]);
       expect(env).toMatchObject({
         CLAUDE_BIN_PATH: place.claude, WOZKA_SBX: '/made/up/sbx', WOZKA_BIN: dirname(place.claude), WOZKA_AUTHOR_NAME: '', WOZKA_AUTHOR_EMAIL: '', ARCHON_HOME: place.home, TMPDIR: place.tmp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', DO_NOT_TRACK: '1', ARCHON_TELEMETRY_DISABLED: '1',
@@ -177,6 +201,23 @@ describe('launcher', () => {
       for (const name of Object.keys(planted)) delete process.env[name];
       Object.assign(process.env, before);
     }
+  });
+
+  test("escape: the shell of a step does not read the developer's ~/.bashrc; control: one that takes itself for the first shell does", async () => {
+    const home = tempDir();
+    writeFileSync(join(home, '.bashrc'), 'export FROM_BASHRC=yes\n');
+    // As Archon starts it: with a pipe for its input, which is a socket. Bash then thinks of a remote sign-in.
+    const said = async (env: Record<string, string>) => {
+      const child = spawn('/bin/bash', ['-c', 'echo "<$FROM_BASHRC>"'], { env: { ...env, HOME: home }, stdio: ['pipe', 'pipe', 'inherit'] });
+      // Not before it has answered: on macOS, bash does not take a socket for one when the other side is closed.
+      const said = (await once(child.stdout, 'data')).join('').trim();
+      child.stdin.end();
+      return said;
+    };
+    const env = new Archon(standIn()).environment();
+    expect(await said(env)).toBe('<>');
+    const { SHLVL: _, ...first } = env;
+    expect(await said(first)).toBe('<yes>');
   });
 
   test('gives it the author of the commits, when there is one', () => {

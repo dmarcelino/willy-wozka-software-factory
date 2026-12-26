@@ -15,7 +15,7 @@ import { findTicket, type Ref } from '../src/state/tickets.ts';
 import { usageOf } from '../src/state/usage.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
 import { WORK_FAILED_COMMENT } from '../src/work/notices.ts';
-import { tempDir, writeProgram } from '../test/helpers.ts';
+import { LSOF, tempDir, writeProgram } from '../test/helpers.ts';
 import type { Sbx } from '../test/stand-ins.ts';
 import { ticketAtGitHub } from '../test/ticket-at-github.ts';
 import { REPO, TICKET, writeFiles } from '../test/ticket-factory.ts';
@@ -254,7 +254,7 @@ test('a cancel during a step of Codex: nothing listens while it works, nothing i
   await until(() => at.has('beat'));
   const pids = programs().map(line => line.split(' ')[0]!);
   expect(pids.length).toBeGreaterThan(0);
-  expect(Bun.spawnSync(['/usr/sbin/lsof', '-nP', '-a', '-iTCP', '-sTCP:LISTEN', '-p', pids.join(',')]).stdout.toString()).toBe('');
+  expect(Bun.spawnSync([LSOF, '-nP', '-a', '-iTCP', '-sTCP:LISTEN', '-p', pids.join(',')]).stdout.toString()).toBe('');
   expect(await at.engine.cancel(TICKET)).toMatchObject({ cancelled: true });
   const beats = at.said('beat').length;
   expect(await at.running()).toEqual([]);

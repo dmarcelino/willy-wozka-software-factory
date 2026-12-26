@@ -16,21 +16,21 @@ One token per site, for all its projects.
    - `read:jira-user`: find the accounts of the people in your configuration
    - `write:jira-work`: comment, change a status, link a pull request, and create an issue
 3. Choose a date on which it expires, at most a year ahead. The factory does not see that date. Once it has passed, Jira refuses each call, and the error says how to replace the token.
-4. Store it in the keychain of macOS. The command asks for the token, so it does not end up in the history of your shell:
+4. Store it. The command asks for the token, so it does not end up in the history of your shell:
 
 ```bash
-security add-generic-password -s wozka-jira -a acme.atlassian.net -w
+wozka credential set jira-token acme.atlassian.net
 ```
 
-To put another token in the place of one, add `-U` before `-w`. `-w` has to stay at the end. To remove it here, and then in your Atlassian account too:
+The same command puts another token in the place of one. The token is then in the keychain on macOS, and in the keyring or a private file on Linux: [credentials.md](credentials.md). To remove it here, and then in your Atlassian account too:
 
 ```bash
-security delete-generic-password -s wozka-jira -a acme.atlassian.net
+wozka credential remove jira-token acme.atlassian.net
 ```
 
 **Its reach.** The token reaches every project that your account reaches on that site. Jira offers no smaller one.
 
-**Where it goes.** The token is read from the keychain for each call. It goes to `https://api.atlassian.com` only, not even to the site itself, and never along a redirect (`test/jira-token.test.ts`). It is in no file, message or record of the factory, not in Archon's environment and not in a sandbox. A program that runs as you, outside a sandbox, can read the keychain. The factory cannot prevent that.
+**Where it goes.** The token is read from [where it is stored](credentials.md) for each call. It goes to `https://api.atlassian.com` only, not even to the site itself, and never along a redirect (`test/jira-token.test.ts`). It is in no message or record of the factory, in no file but a private one on Linux, not in Archon's environment and not in a sandbox. A program that runs as you, outside a sandbox, can read it there. The factory cannot prevent that.
 
 ## An example
 

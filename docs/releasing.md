@@ -14,15 +14,24 @@ No release has been made yet, so these steps have not been tried. Before the fir
    git push origin v0.2.0
    ```
 
-3. Wait for the `release` workflow. It runs all tests, builds Archon at the pinned commit, installs and updates the factory with the real Archon, and then creates the draft. When anything fails there is no draft.
-4. Open the draft on GitHub. It should have five files: `wozka-darwin-arm64`, `archon-package-darwin-arm64.tar.gz`, `install.sh`, `version.txt` and `checksums.txt`.
-5. To try the draft, download all five files into one folder and install from it into a scratch folder:
+3. Wait for the `release` workflow. On macOS, on Linux on x64 and on Linux on arm64 it runs the unit tests, builds Archon at the pinned commit, installs and updates the factory with the real Archon, and builds the files of that platform. On both Linux it also runs the tests of the credential store with a real keyring.
+4. Approve the job `sandbox`, which waits for that in the environment `sandbox-approval`. It installs the Linux files for x64 on a machine with a real sbx, and fails when a check of the installation fails or did not run. GitHub keeps the files for 7 days, so approve it within that time. Its log has numbers only: [testing.md](testing.md) says how to read the rest. After it, the workflow creates the draft. When anything fails on one platform there is no draft, for none of them.
+5. Open the draft on GitHub. It should have nine files:
+
+   | Platform | Program | Archon package |
+   |---|---|---|
+   | macOS on Apple silicon | `wozka-darwin-arm64` | `archon-package-darwin-arm64.tar.gz` |
+   | Linux on x64 | `wozka-linux-x64` | `archon-package-linux-x64.tar.gz` |
+   | Linux on arm64 | `wozka-linux-arm64` | `archon-package-linux-arm64.tar.gz` |
+
+   and `install.sh`, `version.txt` and `checksums.txt`.
+6. To try the draft, download all nine files into one folder and install from it into a scratch folder:
 
    ```bash
    WOZKA_HOME="$HOME/wozka-trial" WOZKA_RELEASE_URL="$HOME/Downloads/draft" bash "$HOME/Downloads/draft/install.sh"
    ```
 
-6. Run the sandbox suite on the same folder, on a Mac where sbx is ready ([testing.md](testing.md)). CI cannot do this, and nothing checks that you did. Do not publish a draft for which it fails.
+7. Run the sandbox suite on the same folder, on a Mac where sbx is ready ([testing.md](testing.md)). The workflow has no Mac with sbx, and nothing checks that you did this. Do not publish a draft for which it fails.
 
    ```bash
    git checkout v0.2.0
@@ -30,7 +39,9 @@ No release has been made yet, so these steps have not been tried. Before the fir
    WOZKA_SANDBOX_RELEASE="$HOME/Downloads/draft" bun run test:sandbox
    ```
 
-7. Publish the draft, as the latest release. From then on the installer and `wozka update` offer it.
+8. Publish the draft, as the latest release. From then on the installer and `wozka update` offer it.
+
+**Not tested on a sandbox: the files for Linux on arm64.** The workflow builds them there, and makes no draft unless the unit tests, the end-to-end tests and the tests of the keyring pass there. GitHub's arm64 runner cannot start a sandbox: it had no `/dev/kvm` on 26 December 2026. When it gets it, add it to the job `sandbox` in `.github/workflows/release.yml`, and to `RUNNERS` in `scripts/sandbox-ci.ts`.
 
 ## Withdraw a bad release
 
@@ -45,6 +56,8 @@ bun run build:archon --work /tmp/wozka-build --out /tmp/wozka-build/archon-packa
 bun run build:release --archon-package /tmp/wozka-build/archon-package.tar.gz --out dist
 WOZKA_E2E_WORK=/tmp/wozka-build WOZKA_E2E_PACKAGE=/tmp/wozka-build/archon-package.tar.gz bun run test:e2e
 ```
+
+This makes a release for the platform of the machine alone, which is enough to try it there and for the sandbox suite. A release for every platform needs the parts of each: the workflow makes them with `bun run build:release platform` on each platform, and puts them together with `bun run build:release complete`, which refuses a folder in which one is missing.
 
 The package holds Archon and its providers for Claude and for Codex, all built from the pinned commit. The build fails when the packed Archon does not accept one of them. Nothing of Claude Code or Codex itself is in it.
 
@@ -70,6 +83,6 @@ The package holds Archon and its providers for Claude and for Codex, all built f
 
 2. Set `version` to `0.176.0`, and `sha512.arm64` and `sha512.x64` to what follows `sha512-` in the two answers. When Archon has the same version, its `bun.lock` holds the same values.
 3. Run `bun test test/codex-talk.test.ts`. It compares the factory's lists of messages with the source of the pinned Archon, and only when the checkout of `build:archon` is in `.scratch/archon-build/work`. Without that, the comparison is reported as skipped. It says nothing about the new Codex.
-4. Run `sandbox/codex.test.ts` on a Mac where sbx is ready ([testing.md](testing.md#the-sandbox-suite)). It installs the new version with its checksum, has it work through the factory's lists, and looks at what it sends and where. A message that the new version sends and the factory does not know is left out without a word, so read the changes of Codex's app-server too.
+4. Run `sandbox/codex.test.ts` on a machine where sbx is ready ([testing.md](testing.md#the-sandbox-suite)). It installs the new version with its checksum, has it work through the factory's lists, and looks at what it sends and where. A message that the new version sends and the factory does not know is left out without a word, so read the changes of Codex's app-server too.
 
 A ticket whose sandbox has Codex gets a new sandbox at its next run, around the same worktree. The others keep theirs (`test/ticket-codex.test.ts`, "another version in the release…").
