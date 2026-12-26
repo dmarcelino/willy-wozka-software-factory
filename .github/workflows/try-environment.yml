@@ -1,0 +1,16 @@
+# A test, never to be merged: does GitHub refuse a pull request that names the environment `sandbox`?
+# It asks for no secret, so nothing is given away when GitHub does not.
+name: try-environment
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: sandbox
+    steps:
+      - run: echo "GitHub did not refuse this job"
