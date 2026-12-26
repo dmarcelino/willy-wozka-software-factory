@@ -33,7 +33,7 @@ For a secret of the first kind, sbx's proxy SHALL put the value into requests to
 - **THEN** that site does not receive the value
 
 ### Requirement: Passed into the sandbox
-A secret of the second kind SHALL be in the environment of agent steps and shells, under the name the caller gives. It SHALL NOT be in the settings of the sandbox, in the arguments of a program on the host, or in a file the factory writes.
+A secret of the second kind SHALL be in the environment of agent steps and shells, under the name the caller gives. It SHALL NOT be in the settings of the sandbox or in the arguments of a program on the host. It SHALL NOT be in a file the factory writes, other than the private file of the credential store on Linux.
 
 #### Scenario: Using it
 - **WHEN** a test in an agent step reads the variable
@@ -43,11 +43,11 @@ A secret of the second kind SHALL be in the environment of agent steps and shell
 - **WHEN** another program on the host lists running programs with their arguments, or reads the sandbox's settings in sbx
 - **THEN** the value is not there
 
-### Requirement: Values stay in the keychain
-The factory SHALL read values from the operating system's keychain by name, when a sandbox starts. The state store, messages and logs SHALL hold names only.
+### Requirement: Values stay in the credential store
+The factory SHALL read values from the credential store of the platform by name, when a sandbox starts. The state store, messages and logs SHALL hold names only.
 
 #### Scenario: The secret is missing
-- **WHEN** the keychain has no secret of that name
+- **WHEN** the credential store has no secret of that name
 - **THEN** the sandbox does not start, and the error shows the name and how to add it
 
 #### Scenario: The value has changed
