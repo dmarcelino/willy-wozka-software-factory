@@ -14,9 +14,38 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The unit tests on each platform, in three parts that together are all of them: the runner with macOS needs about an
+  # hour for them in one job. Runs code from this repo. No secrets, read only.
+  unit:
+    strategy:
+      # A failure on one platform says nothing about the others, so they go on.
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        part: [1, 2, 3]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      # The tests of Git LFS need it. The images of GitHub have it.
+      - run: git-lfs version || if [ "$RUNNER_OS" = macOS ]; then brew install git-lfs; else sudo apt-get update -qq && sudo apt-get install -y -qq git-lfs; fi
+      - run: bun install --frozen-lockfile
+      # Four files at a time: the runner has few cores. A developer's machine runs eight: docs/testing.md.
+      - run: bun run test:ci --shard=${{ matrix.part }}/3
+
   # Once on each platform. Runs code from this repo and the install scripts of Archon's dependencies. No secrets, read only.
   build:
     strategy:
+      # A failure on one platform says nothing about the others, so they go on.
+      fail-fast: false
       matrix:
         runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
@@ -34,16 +63,14 @@ jobs:
       - name: Check that the tag is the version in package.json
         if: github.ref_type == 'tag'
         run: test "$GITHUB_REF_NAME" = "v$(bun --print 'require("./package.json").version')"
-      # The tests of Git LFS need it. The images of GitHub have it.
       - run: git-lfs version || if [ "$RUNNER_OS" = macOS ]; then brew install git-lfs; else sudo apt-get update -qq && sudo apt-get install -y -qq git-lfs; fi
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
-      # Four files at a time: the runner has few cores. A developer's machine runs eight: docs/testing.md.
-      - run: bun run test:ci
       - name: Build the Archon package
         run: bun run build:archon --work "$RUNNER_TEMP/archon" --out "$RUNNER_TEMP/archon-package.tar.gz"
       - name: Install, update and escape tests with the real Archon
-        run: bun run test:e2e
+        # Three files at a time, because one after the other takes too long on the runner with macOS.
+        run: bun run test:e2e --parallel=3
         env:
           WOZKA_E2E_WORK: ${{ runner.temp }}/archon
           WOZKA_E2E_PACKAGE: ${{ runner.temp }}/archon-package.tar.gz
@@ -61,6 +88,8 @@ jobs:
   # The credential store against the real gnome-keyring and secret-tool, with a keyring made for the test.
   keyring:
     strategy:
+      # A failure on one platform says nothing about the others, so they go on.
+      fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
@@ -115,11 +144,11 @@ jobs:
           retention-days: 7
 
   # Installs those files on a real sbx, with every check. For a tag only: a pull request has the job "release" of
-  # sandbox.yml. Waits for the maintainer. x64 only: nobody has looked yet whether GitHub's arm64 runner can start a
-  # sandbox, which needs /dev/kvm. The steps are those of sandbox.yml, which says more about them.
+  # sandbox.yml. Waits for the maintainer. x64 only: GitHub's arm64 runner has no /dev/kvm, so it cannot start a sandbox.
+  # The steps are those of sandbox.yml, which says more about them.
   sandbox:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, keyring, assemble]
+    needs: [unit, build, keyring, assemble]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: sandbox-approval
@@ -159,15 +188,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq "docker-sbx=$version-1~ubuntu.24.04~noble" > /dev/null
           sbx version
-      # The factory starts no agent without a credential for Claude. This one is made up, and WOZKA_TEST_CLAUDE below says so.
-      - name: Start its service, with every site blocked and a made-up credential for Claude
+      - name: Start its service, with every site blocked
         run: |
           sbx settings set telemetry.disabled true > /dev/null 2>&1
           (setsid nohup sbx daemon start > /dev/null 2>&1 < /dev/null &)
           for _ in $(seq 30); do if sbx daemon status > /dev/null 2>&1; then break; fi; sleep 1; done
           sbx daemon status > /dev/null
           sbx policy init deny-all
-          sbx secret set anthropic --token made-up --no-input > /dev/null 2>&1 < /dev/null
       # The only step that gets the token. sbx keeps the sign-in until the sign-out below.
       - name: Sign in to Docker
         env:
@@ -176,6 +203,9 @@ jobs:
         run: |
           if [ -z "$DOCKER_USER" ] || [ -z "$DOCKER_PAT" ]; then echo "The environment has no DOCKER_USER or no DOCKER_PAT: docs/testing.md"; exit 1; fi
           if printf '%s' "$DOCKER_PAT" | sbx login --username "$DOCKER_USER" --password-stdin --no-input > /dev/null 2>&1; then echo "signed in"; else echo "The sign-in failed. Has the token ended? docs/testing.md"; exit 1; fi
+      # The factory starts no agent without a credential for Claude, and sbx stores none before the sign-in. This one is made up, and WOZKA_TEST_CLAUDE below says so.
+      - name: Store a made-up credential for Claude
+        run: sbx secret set anthropic --token made-up --no-input < /dev/null
       - name: Install the release
         env:
           WOZKA_TEST_CLAUDE: none
@@ -196,7 +226,7 @@ jobs:
   # The only job that may write releases. It runs nothing from this repo and does not check it out.
   draft:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, keyring, assemble, sandbox]
+    needs: [unit, build, keyring, assemble, sandbox]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

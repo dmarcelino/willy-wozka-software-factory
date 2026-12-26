@@ -65,8 +65,8 @@ For each step that posts, the factory SHALL ask GitHub for a token of the app's 
 - **THEN** the token used for it cannot post in the second
 - **AND** control: a token asked for without that limit can
 
-### Requirement: The key is kept in the keychain only
-The factory SHALL read the app's private key from the operating system's keychain when a step needs it. The key and the app's tokens SHALL NOT be in the arguments of a program, in a file of the factory, in the state store, in a message or log, in Archon's environment or in a sandbox.
+### Requirement: The key is kept in the credential store only
+The factory SHALL read the app's private key from the credential store of the platform when a step needs it. The key and the app's tokens SHALL NOT be in the arguments of a program, in the state store, in a message or log, in Archon's environment or in a sandbox. They SHALL NOT be in a file of the factory, other than the key in the private file of the credential store on Linux.
 
 #### Scenario: Escape: looking for them during a run
 - **WHEN** a workflow's shell step prints its environment, and an agent looks through its sandbox
@@ -79,15 +79,15 @@ The factory SHALL read the app's private key from the operating system's keychai
 
 #### Scenario: Escape: a secret for tests
 - **WHEN** a caller names a secret for a sandbox
-- **THEN** no name leads to the key of an app
+- **THEN** no name leads to the key of an app, also not when the key is in a private file
 - **AND** control: a secret stored for sandboxes is found by its name
 
 ### Requirement: A command stores the key
-`wozka app-key <id> <file>` SHALL read the private key that GitHub gave the developer, ask GitHub with it which app it belongs to, and store it in the keychain only when that is the app with this id. It SHALL say the app's name, its owner and what is left to do. It SHALL NOT change or remove the file, and SHALL say that the developer should.
+`wozka app-key <id> <file>` SHALL read the private key that GitHub gave the developer, ask GitHub with it which app it belongs to, and store it in the credential store of the platform only when that is the app with this id. It SHALL say the app's name, its owner, where the key is now and what is left to do. It SHALL NOT change or remove the file, and SHALL say that the developer should.
 
 #### Scenario: Stored
 - **WHEN** the developer runs `wozka app-key 123456 ~/Downloads/acme-wozka.pem` with the key of that app
-- **THEN** the key is in the keychain, and the output names the app, the line for `config.yaml` when it is missing, and the file to remove
+- **THEN** the key is in the credential store, and the output names the app, the line for `config.yaml` when it is missing, and the file to remove
 
 #### Scenario: The key of another app
 - **WHEN** the key belongs to an app with another id

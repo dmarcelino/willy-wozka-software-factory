@@ -22,6 +22,15 @@ const said = async (at: TicketFactory, ...args: string[]) => {
   return { code, text: text.replaceAll('\r\n', '\n') };
 };
 const running = async (at: TicketFactory) => (await at.driver.list()).filter(box => box.running).map(({ name }) => name);
+/** Waits until a call of the driver has made its mark, and throws what it said when it ends before that. */
+const marked = async (mark: string, call: ReturnType<TicketFactory['drive']>) => {
+  let ended: Awaited<typeof call> | undefined;
+  void call.then(result => void (ended = result), () => {});
+  while (!existsSync(mark)) {
+    if (ended !== undefined) throw new Error(`It ended with ${ended.code} before it made its mark:\n${ended.stderr}`);
+    await Bun.sleep(50);
+  }
+};
 const opened = async () => {
   const at = await ticketFactory();
   await at.open();
@@ -198,7 +207,7 @@ describe('a run goes first', () => {
     const at = await opened();
     const mark = join(tempDir(), 'mark');
     const step = at.drive('use', '-', { folder: at.folder(), mark, holdMs: 4000 });
-    while (!existsSync(mark)) await Bun.sleep(50);
+    await marked(mark, step);
     expect(await said(at, '12')).toEqual({ code: 1, text: expect.stringContaining('An agent is working') });
     expect(await running(at)).toEqual([at.name()]);
     expect(await step).toMatchObject({ code: 0, stderr: '', stdout: expect.stringContaining('end ') });
@@ -237,7 +246,7 @@ describe('a run goes first', () => {
     const at = await opened();
     const mark = join(tempDir(), 'mark');
     const run = at.drive('run', '-', { mark });
-    while (!existsSync(mark)) await Bun.sleep(50);
+    await marked(mark, run);
     expect(await said(at, '12')).toEqual({ code: 1, text: expect.stringContaining('A run of ticket github.com/acme/webshop/12 is active') });
     rmSync(mark);
     expect(await run).toMatchObject({ code: 0, stderr: '' });
@@ -267,7 +276,7 @@ describe('a run goes first', () => {
       const open = shell(at, '12');
       await Bun.sleep(wait);
       const run = at.drive('run', '-', { mark });
-      while (!existsSync(mark)) await Bun.sleep(50);
+      await marked(mark, run);
       // The run has begun, so whatever the shell was doing, it is over or refused.
       const { code, text } = await open.ended;
       expect([code, text]).toEqual([1, expect.stringMatching(/is active|An agent is working|has started, so the shell was closed/)]);

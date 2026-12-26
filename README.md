@@ -4,7 +4,7 @@ A software factory for developer machines: a ticket goes in, a pull request come
 
 **It is not usable yet.** What exists so far is the `wozka` program that installs and updates itself together with its own Archon. It does not work on tickets.
 
-It is made for macOS on Apple silicon, and for Linux on x64 and arm64. On Linux it has not run yet in this form: [what was tested there](#what-was-tested-on-linux).
+It is made for macOS on Apple silicon, and for Linux on x64 and arm64. On Linux it was tested on GitHub's runners only, and on arm64 without sandboxes: [what was tested there](#what-was-tested-on-linux).
 
 ## Install
 
@@ -46,17 +46,20 @@ Sign out and in again, or restart the machine, for that to count. `ls -l /dev/kv
 
 ### What was tested on Linux
 
-The factory as it is now has not run on Linux yet. What follows is from a trial on Ubuntu 24.04 in December 2026, with the code from before it was made for Linux and small changes to let the tests start.
+On 26 December 2026, on Ubuntu 24.04, on GitHub's runners:
 
-| | x64, on a runner of GitHub | arm64, in a virtual machine on a Mac |
+| | x64 | arm64 |
 |---|---|---|
-| Unit tests | Ran. 279 of 4089 failed | Ran. 307 of 4089 failed |
-| Tests in real sandboxes | Ran, but for the test of a release. 77 passed, 3 failed, 3 that need a model were skipped | Two of the files ran: `sandbox/sbx.test.ts` passed, and in `sandbox/ticket.test.ts` 10 tests passed and 7 failed |
-| Tests with the real Archon (`e2e/`), and its build | Did not run | Did not run |
+| Unit tests | 4,367 passed, 8 skipped | 4,367 passed, 8 skipped |
+| Tests with the real Archon (`e2e/`), and its build | 132 passed, 3 skipped | 132 passed, 3 skipped |
+| Tests with the real programs of the keyring | 8 passed, 7 skipped | 8 passed, 7 skipped |
+| Tests in real sandboxes, with the installation of a release | 81 passed, 5 skipped | **Did not run**: that runner has no KVM |
 
-The causes of the failures were found. In the unit tests they are differences between macOS and Linux and one test that took too long, and none is the processor. In the sandboxes they are the sign-in to Claude, which was made up on x64, a file that others could write, the slowness of the virtual machine on arm64, and a [known gap](docs/sandboxes.md) of sbx. The factory was changed for what differs on Linux, and those changes were tested on macOS only. The sandbox tests in CI run on x64 only, so for arm64 the trial above is all there is.
+None failed in that run. In the run before it, one unit test about `wozka shell` did not end on x64, and the cause is not known. The skipped tests in sandboxes need the real sign-in to Claude or a model, and that runner has neither.
 
-Also not tried: a desktop session with its keyring, a Linux computer that is not a virtual machine, Ubuntu after 24.04, and other distributions.
+For sandboxes on arm64 there is only a trial in a virtual machine, with the code from before the factory was made for Linux: `sandbox/sbx.test.ts` passed, and in `sandbox/ticket.test.ts` 10 tests passed and 7 failed, because the machine was slow.
+
+Not tried: an agent with a real model on Linux, a desktop session with its keyring, a Linux computer that is not a virtual machine, Ubuntu after 24.04, and other distributions.
 
 ## Commands
 

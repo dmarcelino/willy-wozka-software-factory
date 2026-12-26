@@ -97,7 +97,7 @@ The list SHALL NOT be able to open the loopback address, a name for the host or 
 - **THEN** a program can connect to it, and to no other address in that network
 
 ### Requirement: Tested at every start
-Before an agent or a shell gets a sandbox, the factory SHALL confirm that the rules in force are the ones it set, and SHALL try from inside the sandbox to reach a site that is not on the list, the claude.ai connectors and a service on the host. When one is not shown to be blocked, nothing SHALL run and the sandbox SHALL be stopped.
+Before an agent or a shell gets a sandbox, the factory SHALL confirm that the rules in force are the ones it set, and SHALL try from inside the sandbox to reach a site that is not on the list, the claude.ai connectors and a service on the host. When one is not shown to be blocked, nothing SHALL run and the sandbox SHALL be stopped. The factory SHALL say that a site could be reached only when an answer came or sbx's log shows the attempt as allowed.
 
 #### Scenario: Everything is blocked
 - **WHEN** all attempts are shown to be blocked
@@ -114,6 +114,15 @@ Before an agent or a shell gets a sandbox, the factory SHALL confirm that the ru
 #### Scenario: The attempt was not made
 - **WHEN** sbx's log does not show an attempt
 - **THEN** the step fails, as when it got through
+
+#### Scenario: No answer in time
+- **WHEN** an attempt through sbx's proxy ends without any answer
+- **THEN** it is made again, and when it never gets an answer, the step fails and says that this was not tested
+
+#### Scenario: Escape: allowed, but slow
+- **WHEN** an attempt ends without an answer and sbx's log shows it as allowed
+- **THEN** the step fails at once and names what could be reached
+- **AND** control: with the log showing it as blocked, it is made again
 
 ### Requirement: Closed until the list is in force
 From its creation until its list is complete and confirmed, a sandbox SHALL have the block for every site, and no agent SHALL run in it.

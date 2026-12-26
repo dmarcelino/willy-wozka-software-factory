@@ -375,8 +375,11 @@ describe('escapes of a run', () => {
     expect(at.said('seen')).toBe('<>');
     expect(readdirSync(elsewhere)).toEqual([]);
     const control = await at.control('own', (folder, source) => ['--cwd', folder, '--no-worktree', '--workflow-source', source, '--detach']);
-    // Archon's process in the background took ARCHON_HOME from the file, and looked for its run elsewhere.
-    expect(control.said).toContain('Detached workflow child cannot find the run');
+    // Archon's process in the background took ARCHON_HOME from the file, and looked for its run elsewhere. Archon passes that
+    // on when it comes within half a second. After that it is only in the log that it names.
+    const log = /^Child output: (.+)$/m.exec(control.said)?.[1];
+    const all = () => control.said + (log !== undefined && existsSync(log) ? readFileSync(log, 'utf8') : '');
+    await until(() => all().includes('Detached workflow child cannot find the run'));
   });
 
   test('a planted configuration: no step runs, the run is refused and names the file and wozka approve; without the engine it runs', async () => {

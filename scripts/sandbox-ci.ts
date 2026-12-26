@@ -11,7 +11,7 @@ import { ROOT } from './pins.ts';
 
 /**
  * Where the suite runs. For arm64, add 'ubuntu-24.04-arm' here, and every job runs there a second time. It is not here
- * because nobody has looked yet whether that runner can start a sandbox, which needs /dev/kvm.
+ * because that runner cannot start a sandbox: it has no /dev/kvm (looked at on 26 December 2026).
  */
 export const RUNNERS = ['ubuntu-24.04'];
 

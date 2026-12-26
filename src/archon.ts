@@ -80,6 +80,9 @@ export class Archon {
       LANG: 'en_US.UTF-8',
       PATH: this.place.runGit === undefined ? SYSTEM_PATH : `${this.place.runGit}${delimiter}${SYSTEM_PATH}`,
       TMPDIR: this.place.tmp,
+      // For the bash of a step, which takes itself for the shell of a remote sign-in without it, and then reads the
+      // developer's `~/.bashrc`: Archon gives it a socket as its input. On macOS the shell in between sets it.
+      SHLVL: '1',
       ARCHON_HOME: this.place.home,
       // Its server would otherwise listen on every network of the machine, without a sign-in.
       HOST: '127.0.0.1',

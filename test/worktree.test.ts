@@ -984,10 +984,11 @@ describe('removal', () => {
       expect(existsSync(at.folder())).toBe(false);
       expect(rights()).toEqual(before);
       expect(readFileSync(join(outside, 'inner/file'), 'utf8')).toBe('of-another');
-      // Control: with a program that follows links, the same link reaches it.
+      // Control: with a program that follows links, the same link reaches it. The one of Ubuntu follows a link that is its
+      // argument, and has no -L.
       const link = join(tempDir(), 'to-folder');
       symlinkSync(outside, link);
-      expect(Bun.spawnSync(['/bin/chmod', '-R', '-L', 'u+rwX', link]).exitCode).toBe(0);
+      expect(Bun.spawnSync(['/bin/chmod', '-R', ...(process.platform === 'darwin' ? ['-L'] : []), 'u+rwX', link]).exitCode).toBe(0);
       expect(rights()).not.toEqual(before);
     } finally {
       for (const path of ['', 'inner']) chmodSync(join(outside, path), 0o700);

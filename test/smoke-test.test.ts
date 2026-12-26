@@ -14,7 +14,8 @@ import { describeLfs } from './lfs-server.ts';
 import { fillStandIn, type StandIn, withSbxOfTheSystem } from './releases.ts';
 import { type Sbx, type SbxStandIn, standInSbx } from './stand-ins.ts';
 
-setDefaultTimeout(30_000);
+// The runner of GitHub with macOS needed 28 seconds for one of these, and once more than 30.
+setDefaultTimeout(120_000);
 
 function releaseWith(options: StandIn = {}, factory = '1.0.0') {
   const manifest = exampleManifest();

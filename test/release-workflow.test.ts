@@ -16,7 +16,7 @@ interface Job {
   if?: string;
   needs?: string | string[];
   'runs-on': string;
-  strategy?: { matrix: { runner: string[] } };
+  strategy?: { matrix: { runner: string[]; part?: number[] } };
   environment?: string;
   permissions?: Record<string, string>;
   steps: Step[];
@@ -38,16 +38,24 @@ const LINUX = ['ubuntu-24.04', 'ubuntu-24.04-arm'];
 
 describe('the release workflow', () => {
   test('builds and tests on every platform, and tries the keyring on both Linux', () => {
-    expect(Object.keys(workflow.jobs)).toEqual(['build', 'keyring', 'assemble', 'sandbox', 'draft']);
+    expect(Object.keys(workflow.jobs)).toEqual(['unit', 'build', 'keyring', 'assemble', 'sandbox', 'draft']);
     // Which platform a runner has is known by GitHub only, so this compares how many there are.
     expect(runners(job('build'))).toEqual(['macos-15', ...LINUX]);
     expect(runners(job('build'))).toHaveLength(PLATFORM_NAMES.length);
     expect(runners(job('keyring'))).toEqual(LINUX);
     expect(runners(job('keyring'))).toHaveLength(PLATFORM_NAMES.filter(name => PLATFORMS[name].os === 'linux').length);
+    expect(runners(job('unit'))).toEqual(runners(job('build')));
     const commands = job('build').steps.map(step => step.run ?? '').join('\n');
-    const order = ['bun run typecheck', 'bun run test:ci', 'bun run build:archon', 'bun run test:e2e', 'bun run build:release platform'];
+    const order = ['bun run typecheck', 'bun run build:archon', 'bun run test:e2e', 'bun run build:release platform'];
     expect(order.map(command => commands.indexOf(command))).toEqual(order.map(command => commands.indexOf(command)).toSorted((a, b) => a - b));
     for (const command of order) expect(commands).toContain(command);
+  });
+
+  test('runs every part of the unit tests', () => {
+    const parts = job('unit').strategy!.matrix.part!;
+    expect(parts).toEqual(parts.map((_, index) => index + 1));
+    const tests = job('unit').steps.flatMap(step => (step.run?.includes('test:ci') ? [step.run] : []));
+    expect(tests).toEqual([`bun run test:ci --shard=\${{ matrix.part }}/${parts.length}`]);
   });
 
   test('runs for a tag of a version and a pull request, and only a tag gets the sandbox and the draft', () => {
@@ -58,7 +66,7 @@ describe('the release workflow', () => {
   test('makes no draft unless every other job has passed', () => {
     const others = Object.keys(workflow.jobs).filter(name => name !== 'draft');
     expect(needs('draft').toSorted()).toEqual(others.toSorted());
-    expect(needs('sandbox').toSorted()).toEqual(['assemble', 'build', 'keyring']);
+    expect(needs('sandbox').toSorted()).toEqual(['assemble', 'build', 'keyring', 'unit']);
     expect(needs('assemble')).toEqual(['build']);
     // A job that may fail counts as passed, and a condition like always() would run the draft after a failure.
     expect(JSON.stringify(workflow)).not.toContain('continue-on-error');

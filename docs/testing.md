@@ -10,7 +10,7 @@ There are five suites. They differ in what they need.
 | `bun run test:github` | `github/` | A repo on GitHub made for tests, and a token for it. Skipped unless you name the repo | No |
 | `bun run test:jira` | `jira/` | A Jira project made for tests, and a token for its site. Skipped unless you name the project | No |
 
-`bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`), because most of its time goes to waiting for programs to end. CI runs the same tests four files at a time with `bun run test:ci`, because its runner has few cores. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
+`bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`), because most of its time goes to waiting for programs to end. CI runs the same tests four files at a time with `bun run test:ci`, because its runner has few cores. There they are split over three jobs for each platform (`--shard`), which together run every file, and `bun run test:e2e` runs three files at a time. A test that sets no limit of its own may take 30 seconds there, and 5 on your machine, because the runner with macOS is slow. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
 
 The slowest files start first. `test/timings.json` holds each file's duration from a local run, and both commands read it. A file it does not name still runs.
 
@@ -38,7 +38,7 @@ On Linux the factory keeps credentials in the keyring of your session. The unit 
 WOZKA_TEST_KEYRING=1 bun --no-env-file test --preload ./test/cleanup.ts ./test/keyring.test.ts
 ```
 
-They need `dbus-daemon`, `gnome-keyring-daemon`, `busctl` and `secret-tool` in `/usr/bin`. They start a bus and a keyring of their own in a temporary folder, with made-up values, and refuse any other bus, so your own keyring is not used. The job `keyring` of `.github/workflows/release.yml` runs them on GitHub's Linux runners. All of this came with the change `linux-support`. **They have not run with the real programs yet.**
+They need `dbus-daemon`, `gnome-keyring-daemon`, `busctl` and `secret-tool` in `/usr/bin`. They start a bus and a keyring of their own in a temporary folder, with made-up values, and refuse any other bus, so your own keyring is not used. The job `keyring` of `.github/workflows/release.yml` runs them on GitHub's Linux runners. They passed there on 25 December 2026, on x64 and on arm64.
 
 ## The sandbox suite
 
@@ -102,16 +102,11 @@ WOZKA_TEST_CODEX_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./sa
 
 `.github/workflows/sandbox.yml` runs the suite on GitHub's Linux runner, for each commit of `main` and for each pull request from a branch of this repo. A pull request from a fork does not start it.
 
-**This workflow has not run yet.** It needs what the maintainer makes [below](#what-the-maintainer-makes-once), and its jobs fail or wait until then.
+It needs what the maintainer makes [below](#what-the-maintainer-makes-once), and its jobs fail or wait until then.
 
-What did run on Linux, on 25 December 2026, was a trial from a branch that is not merged:
+It first ran all files on 26 December 2026, for a pull request, on x64: 81 tests passed, none failed and 5 were skipped. Of those, two need the real sign-in to Claude, two a model of Claude and one a model of OpenAI.
 
-| Where | What ran |
-|---|---|
-| GitHub's runner, x64 | All files but `release.test.ts`: 77 tests passed, 3 failed, 3 were skipped. Two of the failed ones need the real sign-in to Claude. The third wrote a file that other accounts could change. All three were changed since and have not run on Linux again |
-| A virtual machine, arm64 | `sbx.test.ts` passed. `ticket.test.ts` had 10 passed and 7 failed: the machine was slow, and the factory's time limits were too short for it |
-
-On arm64 the workflow does not run. A sandbox needs `/dev/kvm`, and nobody has looked yet whether GitHub's arm64 runner has it. If it does, add that runner to `RUNNERS` in `scripts/sandbox-ci.ts`, and every job runs there too.
+On arm64 the workflow does not run. A sandbox needs `/dev/kvm`, and GitHub's arm64 runner did not have it on 26 December 2026. When it gets it, add that runner to `RUNNERS` in `scripts/sandbox-ci.ts`, and every job runs there too. Until then there is only a trial of 25 December 2026 in a virtual machine, with the code from before the factory was made for Linux: `sbx.test.ts` passed, and `ticket.test.ts` had 10 passed and 7 failed, because the machine was slow and the factory's time limits were too short for it.
 
 **The jobs.** `scripts/sandbox-ci.ts` lists them: each long file has a job of its own, and the short ones share one. When you add a file to `sandbox/`, add it to `JOBS` there. The workflow and a unit test fail until you do. `release.test.ts` gets a release that a job without the token builds first.
 
@@ -136,7 +131,7 @@ Read the diff first, above all:
 - `sandbox/`, and `scripts/sandbox-ci.ts`: what they start, and what they print.
 - `test/` and `src/`, which the suite uses too.
 
-GitHub shows the waiting run on the pull request, under "Review deployments". Whether one approval covers all jobs of a run is **(unverified)**: GitHub's documentation does not say it, and the first run shows it.
+GitHub shows the waiting run on the pull request, under "Review deployments". One approval starts all jobs of that run, as the run of 26 December 2026 showed.
 
 ### Read an encrypted log
 
@@ -171,7 +166,7 @@ It asks for a new password for the private half, `sandbox-log.key`. Put that fil
 | Secret `DOCKER_USER` | The name of the Docker account | The same |
 | Secret `DOCKER_PAT` | The token `sandbox-main` | The token `sandbox-approval` |
 
-Make them secrets of the environment, not of the repo: every branch can read a secret of the repo. The rule for `main` is what refuses a pull request that names the environment `sandbox` in its workflow. That it does is **(unverified)** until such a pull request was tried.
+Make them secrets of the environment, not of the repo: every branch can read a secret of the repo. The rule for `main` is what refuses a pull request that names the environment `sandbox` in its workflow. Such a pull request was tried on 26 December 2026: GitHub refused its job before the first step.
 
 **4. Look at the rules** before you add the secrets. This prints no secret:
 

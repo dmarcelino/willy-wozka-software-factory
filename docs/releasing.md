@@ -41,7 +41,7 @@ No release has been made yet, so these steps have not been tried. Before the fir
 
 8. Publish the draft, as the latest release. From then on the installer and `wozka update` offer it.
 
-**Not tested on a sandbox: the files for Linux on arm64.** The workflow builds them there, and makes no draft unless the unit tests, the end-to-end tests and the tests of the keyring pass there. It has not run in this form yet. Nobody has looked yet whether GitHub's arm64 runner can start a sandbox. If it can, add it to the job `sandbox` in `.github/workflows/release.yml`, and to `RUNNERS` in `scripts/sandbox-ci.ts`.
+**Not tested on a sandbox: the files for Linux on arm64.** The workflow builds them there, and makes no draft unless the unit tests, the end-to-end tests and the tests of the keyring pass there. GitHub's arm64 runner cannot start a sandbox: it had no `/dev/kvm` on 26 December 2026. When it gets it, add it to the job `sandbox` in `.github/workflows/release.yml`, and to `RUNNERS` in `scripts/sandbox-ci.ts`.
 
 ## Withdraw a bad release
 

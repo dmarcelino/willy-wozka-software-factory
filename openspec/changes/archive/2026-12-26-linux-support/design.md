@@ -215,7 +215,7 @@ On GitHub, the two environments, the tokens and the certificate have to be there
 
 ## Open Questions
 
-- Whether one approval on GitHub covers all jobs of a matrix that wait for the same environment. If not, the maintainer approves each. The first run of a pull request shows it, and `docs/testing.md` then says it.
+- Whether one approval on GitHub covers all jobs of a matrix that wait for the same environment. If not, the maintainer approves each. The first run of a pull request shows it, and `docs/testing.md` then says it. Answered on 26 December 2026: one approval started all five jobs.
 
 ## Decisions during implementation
 
@@ -278,3 +278,101 @@ The change's own choices were taken as written when the unattended run started o
 **Answer of the maintainer, 2026-12-25:** the certificate for the logs, the two tokens of Docker and the two environments (task 5.4) are made before the pull request is opened, not after it.
 
 **Task 5.4, looked at with `gh api` on 2026-12-25:** both environments have the branches, tags and reviewer of decision 11, administrators cannot go past the rules, both have the two secrets, and the repo itself has none. A test text could be encrypted with the certificate. Whether the tokens work shows in the first run only.
+
+**First run on GitHub's runners (task 5.2), 2026-12-25.** On x64, 4,355 of 4,366 unit tests passed, 8 were skipped and 3 failed. The same three failed on arm64 before that job was cancelled. With the real programs of the keyring, 7 tests passed on x64 and one failed. The build of Archon and of a release passed on x64. The end-to-end tests did not run yet. The causes were all in the tests: two did not expect the variables of the session, a control used an option that Ubuntu's `chmod` does not have, and one expected `secret-tool` to cut a value at 8,191 bytes, which did it at 8,192. The factory refuses more than 8,000, so nothing changes there.
+
+**D28. A failure on one platform no longer ends the jobs of the others.** In the first run, one failed test ended the jobs on macOS and on arm64, so their results were lost. The jobs `build` and `keyring` of `release.yml` now go on. A draft still needs all of them. I rejected the default, because each round then shows the problems of one platform only. **Common** while Linux is new. To undo: "revert D28" removes two lines.
+
+**Second run on GitHub's runners (task 5.2), 2026-12-26.** The unit tests passed on arm64: 4,358 passed and 8 were skipped. On x64, 4,357 passed, 8 were skipped and one failed. The tests with the real keyring passed on both: 8 passed, and the 7 that need the stand-ins were skipped. The end-to-end tests ran on arm64 for the first time. 113 passed and 4 failed before the job was ended at its limit of 45 minutes. The job on macOS was ended there too, during the unit tests. The causes:
+
+- *A link that is there cannot be followed for a moment.* While `current` gets a new target, a program that reads through it can get "no such file" on Linux. The likely cause is in the kernel: it empties the old link when it throws it away, and a reader can still be following it. A read of the link itself holds on to it. The test now reads the link itself too, where a missing one is never excused, and it allows the error only when it reads through the link. A switch that removes the link first still fails the test. A developer meets this only when they start `wozka` in the same moment as the switch of an update (**Rare**), and starting it again works.
+- *A test of the keyring found the bus of the runner's own session*, through `XDG_RUNTIME_DIR`. The test now sets both variables.
+- *Three controls with `BASH_ENV`* did not see their script run. This was a problem in the factory: D29.
+- *The time limit*: D30.
+
+**D29. The shell of a host step gets `SHLVL=1`.** Archon starts the bash of a step with a socket as its input. When no shell is above it, bash then takes itself for a remote sign-in, reads the developer's `~/.bashrc` and leaves out `BASH_ENV`. On macOS a shell in between counts itself, so this does not happen. On Ubuntu that shell (dash) does not count, so a variable that `~/.bashrc` exports, such as a token, could reach a step. The spec `engine-environment` says that only named variables are passed on. The factory now sets `SHLVL`, the number of shells above, to 1. A test starts bash in the same way, with a control without the variable. I rejected `BASH_ENV` or another `HOME`, because steps need the real `HOME`, and changing the three controls, because they had found a real difference. **Always** on Ubuntu for a step, but it matters only when `~/.bashrc` exports something before it checks for a terminal. To undo: "revert D29" removes the variable and its test.
+
+**D30. The unit tests run in three jobs for each platform.** The runner with macOS takes about 2.4 times as long as the one with Linux for the same tests, so by my estimate all of them need about an hour there, and the end-to-end tests about as long. Neither has run to its end there yet. The limit is 45 minutes. A new job `unit` now runs a third of the files on each platform with `bun run test:ci --shard`, still four at a time, and the end-to-end tests run three files at a time in the job `build`. Every test still runs on every platform, and the sandbox job and the draft wait for the new job too. I rejected a higher limit alone, because a developer then waits about two hours for a result, and fewer tests on macOS, because the spec wants all of them. **Always**. To undo: "revert D30" puts the unit tests back in the job `build`, with a much higher limit.
+
+**Third run on GitHub's runners (task 5.2), 2026-12-26.** GitHub's arm64 runner has no `/dev/kvm`, so it cannot start a sandbox. The x64 runner has it, and it opens for a user in the group `kvm`. The sandbox suite therefore stays on x64 (D19, D22). The numbers, each time as passed, failed and skipped:
+
+| | x64 | arm64 | macOS |
+|---|---|---|---|
+| Unit tests | 4,359, 1, 8 | 4,360, 0, 8 | 2,228, 46, 2, in two of the three parts. The other part did not run: GitHub had no free machine with macOS for it |
+| End-to-end tests | 130, 2, 3 | 131, 1, 3 | 122, 9, 4 |
+| Tests with the real keyring | 8, 0, 7 | 8, 0, 7 | |
+
+The failures of the second run did not come back. The causes of the new ones:
+
+- *A step was given up, and its sandbox ran on:* two problems in the factory on every platform, which a slow computer shows. D31 and D32.
+- *The limit of a test:* 45 tests on macOS took longer than Bun's 5 seconds. D33.
+- *Two tests measured time in a way that depends on the speed of the computer.* One wanted two runs to take less than 4 seconds together. It now looks whether each began before the other ended. The other compared a time with the moment at which its file was read, and now with the moment of the call.
+
+**D31. A new sandbox keeps the last answer about plugins.** Archon asks Claude Code for its plugins before each step, and gives the step up for good when it gets no answer in a minute. While another step has the sandbox, the factory answers with what it was told last. That answer was lost when a sandbox was made again, for example because an agent had changed the `.git` file. A step beside it that then worked for longer than a minute made the first step fail for good, although Archon would have tried it again. The answer now goes over to the new sandbox, until Claude Code there is asked. I rejected asking in every new sandbox, because that makes each start slower. I rejected a longer wait, because Archon sets the limit. The problem is older than this change. **Rare**: two steps side by side, and a sandbox that was made again for the longer one. To undo: "revert D31" removes one line and its test.
+
+**D32. A cancel ends the call that starts the agent before it stops the sandbox.** The factory stopped the sandbox while the call `sbx exec` for the agent could still be on its way. That call then started the sandbox again, and the agent worked on without anybody waiting for it, also after the check of the `.git` file. Now a call that nothing came from yet is ended first, for Claude Code and for Codex. A call that something came from has already started the agent, and is left alone, because it can still pass on the use of tokens. The tests make that call slow, and fail without the change. A request that sbx itself already has when the call ends is not covered by them. I rejected ending every call, because the last numbers of a step would be lost. The problem is older than this change. **Rare**: a cancel, or a kill of Archon, in the moment in which the agent starts. To undo: "revert D32" removes `hangUp` and its tests.
+
+**D33. A unit test may take 30 seconds in CI when it sets no limit of its own.** Bun's limit is 5 seconds. The runner with macOS needs longer for tests that start many programs, and 45 of them were ended at 5 seconds. `bun run test:ci` now has the limit 30 seconds. On a developer's machine it stays 5. I rejected a limit in each of the test files, because it would also hide a slow test on a developer's machine. **Always** on the runner with macOS. To undo: "revert D33" removes the option in `package.json`.
+
+**Fourth run on GitHub's runners (task 5.2), 2026-12-26.** The unit tests and the tests with the real keyring passed on both Linux platforms. The end-to-end tests did not yet, so task 5.2 stays open. The numbers, each time as passed, failed and skipped:
+
+| | x64 | arm64 | macOS |
+|---|---|---|---|
+| Unit tests | 4,364, 0, 8 | 4,364, 0, 8 | 1,374, 0, 2, in one of the three parts. The other two did not run: GitHub had no free machine with macOS for them |
+| End-to-end tests | 126, 6, 3 | 131, 1, 3 | 124, 7, 4 |
+| Tests with the real keyring | 8, 0, 7 | 8, 0, 7 | |
+
+No step was given up because of the question about plugins any more (D31). The failures had two causes, both in the tests:
+
+- *Archon looked too early.* In six tests a step plants a repo and waits until Archon looks at the worktree. Archon looks once, a fixed pause after another step failed. That pause was 4 seconds. The step that plants needs about 3 seconds to begin on a fast computer, and longer on GitHub's runners. So Archon had looked before, and the test had nothing to show. In none of these failures did a planted program run on the host. With a delay of 6 seconds the tests failed in the same way on a developer's machine. The pause is now 20 seconds, and with the same delay they pass. The same early look caused the long waits of the third run, in which D31 showed itself.
+- *A message came later than half a second.* The control of the test with an `.env` file reads what Archon says about its process in the background. Archon passes that on only when it comes within half a second. After that it is only in a log file, and the test now looks there too.
+
+I rejected a step on the host that Archon tries again at the right moment, because the factory refuses such a step beside an agent step.
+
+**Fifth run on GitHub's runners (tasks 5.2 and 5.5), 2026-12-26.** The end-to-end tests passed on x64 and on macOS. On arm64 one failed, so task 5.2 stays open. The numbers, each time as passed, failed and skipped:
+
+| | x64 | arm64 | macOS |
+|---|---|---|---|
+| Unit tests | 4,363, 1, 8 | 4,364, 0, 8 | 4,369, 1, 2 |
+| End-to-end tests | 132, 0, 3 | 131, 1, 3 | 131, 0, 4 |
+| Tests with the real keyring | 8, 0, 7 | 8, 0, 7 | |
+
+The six tests with the early look and the control with the `.env` file passed on all three. The failures had these causes:
+
+- *Two triages with the same folder name*, on arm64: see D34.
+- *Two passes in the same millisecond*, on macOS. A test counts the searches of a pass over a Jira project. When a pass starts in the millisecond in which the last one ended, the factory searches once more, as it does when its clock was behind Jira's. That is harmless. With a clock that stands still the test failed in the same way. It now has a clock of its own.
+- *A run that begins while a shell starts*, on x64: **the cause is not known.** The test waited for a file that the run makes, until its limit of 60 seconds. It would wait like that also when the run had ended with an error. It did not come back in more than 90 tries on a developer's machine. The test now ends when the run ends, and shows what the run said.
+
+The five jobs of the sandbox suite ran no test. One approval started all of them. Each then ended when it stored the made-up credential for Claude, because the workflow did that before the sign-in to Docker. Decision 11 has the sign-in first, and so had the trial. Both workflows now have that order, and a test checks it.
+
+**D34. The folder of a triage's copy has a name of its own.** Each copy was in a folder with the name `code`. Archon names a project after its folder, and takes `code-2` when `code` is taken. Of two triages that start at the same moment, both can find `code` free. Archon then refuses one of them, and that triage fails. The folder is now `code-` and the last part of the sandbox's name, such as `code-0123456789ab`. With real starts of Archon in pairs, 7 of 108 failed with the same name, and none of 200 with different names. I rejected starting a refused run again, because the factory would have to recognize a text of Archon's. I rejected letting only one triage start at a time, because every other one would wait. A copy from an older version is made again at the next triage of its ticket, and Archon's entry for the old folder then stays in its list. The problem is older than this change. **Rare**: two triages that start at the same moment. To undo: "revert D34" names the folder `code` again.
+
+**Sixth run on GitHub's runners (task 5.2), 2026-12-26.** The unit tests, the build of Archon, the end-to-end tests and the tests with the real keyring passed on both Linux platforms, so task 5.2 is done. With it are the tests of task 4.3, and the two steps of task 6.2 that read a token from a private file and from the keyring. The numbers, each time as passed, failed and skipped:
+
+| | x64 | arm64 | macOS |
+|---|---|---|---|
+| Unit tests | 4,367, 0, 8 | 4,367, 0, 8 | Did not run: GitHub had no free machine with macOS for the three parts |
+| End-to-end tests | 132, 0, 3 | 132, 0, 3 | 131, 0, 4 |
+| Tests with the real keyring | 8, 0, 7 | 8, 0, 7 | |
+
+On a developer's machine with macOS the unit tests of the same code passed: 4,374, 0, 1. The test in which a run begins while a shell starts passed on both Linux platforms. Why it failed once in the fifth run is still not known.
+
+**The sandbox suite on GitHub's runner (tasks 5.5, 6.1 and 6.3), 2026-12-26.** It ran for the pull request on x64, with the code of the sixth run. It waited for the maintainer's approval, as it did for each commit before, and one approval started all five jobs. No test failed:
+
+| File | Passed | Skipped | Seconds |
+|---|---|---|---|
+| `ticket.test.ts` | 16 | 2 | 650 |
+| `tools.test.ts` | 4 | 0 | 372 |
+| `superproject.test.ts` | 13 | 0 | 306 |
+| `release.test.ts` | 1 | 0 | 146 |
+| `sbx.test.ts` | 24 | 0 | 93 |
+| `shell.test.ts` | 2 | 0 | 64 |
+| `instructions.test.ts` | 4 | 1 | 55 |
+| `codex.test.ts` | 13 | 1 | 45 |
+| `agent-step.test.ts` | 2 | 1 | 33 |
+| `spec.test.ts` | 1 | 0 | 31 |
+| `jira.test.ts` | 1 | 0 | 15 |
+
+Of the 5 skipped tests, two need the real sign-in to Claude, two a model of Claude, and one a model of OpenAI. Task 5.5 names only tests that need Claude. The one with OpenAI's model runs nowhere unless a developer asks for it, because it costs money. The escape of task 6.1 passed here and on the maintainer's machine. The test of a release passes only when no check was left out, so task 6.3 is done too. On arm64 the suite did not run, and the README, `docs/testing.md` and `docs/releasing.md` say so.
+
+A pull request that names the environment `sandbox` was tried too, with a workflow that asks for no secret. GitHub refused its job before the first step: "not allowed to deploy to sandbox due to environment protection rules". The pull request was closed and its branch deleted. With that, task 5.5 is done.

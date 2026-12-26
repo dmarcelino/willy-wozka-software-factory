@@ -237,7 +237,7 @@ describe('a triage start', () => {
     expect(answer).toBe('{"workflow":"build","why":"why.md"}\n');
     // The copy: the repo's files, and no .git.
     expect(readFileSync(at.mark('ls'), 'utf8')).toBe('README.md\nsrc\n');
-    expect(readFileSync(at.mark('cwd'), 'utf8').trim()).toEndWith('/code');
+    expect(readFileSync(at.mark('cwd'), 'utf8').trim()).toMatch(/\/code-[0-9a-f]{12}$/);
     expect(findWorktree(at.store, OTHER)).toBeUndefined();
     expect(findSandbox(at.store, OTHER, 'work')).toBeUndefined();
     expect(await running(at)).not.toContain(findSandbox(at.store, OTHER, 'triage')!.name);
