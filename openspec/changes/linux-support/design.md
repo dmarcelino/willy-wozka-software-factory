@@ -313,3 +313,18 @@ The failures of the second run did not come back. The causes of the new ones:
 **D32. A cancel ends the call that starts the agent before it stops the sandbox.** The factory stopped the sandbox while the call `sbx exec` for the agent could still be on its way. That call then started the sandbox again, and the agent worked on without anybody waiting for it, also after the check of the `.git` file. Now a call that nothing came from yet is ended first, for Claude Code and for Codex. A call that something came from has already started the agent, and is left alone, because it can still pass on the use of tokens. The tests make that call slow, and fail without the change. A request that sbx itself already has when the call ends is not covered by them. I rejected ending every call, because the last numbers of a step would be lost. The problem is older than this change. **Rare**: a cancel, or a kill of Archon, in the moment in which the agent starts. To undo: "revert D32" removes `hangUp` and its tests.
 
 **D33. A unit test may take 30 seconds in CI when it sets no limit of its own.** Bun's limit is 5 seconds. The runner with macOS needs longer for tests that start many programs, and 45 of them were ended at 5 seconds. `bun run test:ci` now has the limit 30 seconds. On a developer's machine it stays 5. I rejected a limit in each of the test files, because it would also hide a slow test on a developer's machine. **Always** on the runner with macOS. To undo: "revert D33" removes the option in `package.json`.
+
+**Fourth run on GitHub's runners (task 5.2), 2026-12-26.** The unit tests and the tests with the real keyring passed on both Linux platforms. The end-to-end tests did not yet, so task 5.2 stays open. The numbers, each time as passed, failed and skipped:
+
+| | x64 | arm64 | macOS |
+|---|---|---|---|
+| Unit tests | 4,364, 0, 8 | 4,364, 0, 8 | 1,374, 0, 2, in one of the three parts. The other two did not run: GitHub had no free machine with macOS for them |
+| End-to-end tests | 126, 6, 3 | 131, 1, 3 | 124, 7, 4 |
+| Tests with the real keyring | 8, 0, 7 | 8, 0, 7 | |
+
+No step was given up because of the question about plugins any more (D31). The failures had two causes, both in the tests:
+
+- *Archon looked too early.* In six tests a step plants a repo and waits until Archon looks at the worktree. Archon looks once, a fixed pause after another step failed. That pause was 4 seconds. The step that plants needs about 3 seconds to begin on a fast computer, and longer on GitHub's runners. So Archon had looked before, and the test had nothing to show. In none of these failures did a planted program run on the host. With a delay of 6 seconds the tests failed in the same way on a developer's machine. The pause is now 20 seconds, and with the same delay they pass. The same early look caused the long waits of the third run, in which D31 showed itself.
+- *A message came later than half a second.* The control of the test with an `.env` file reads what Archon says about its process in the background. Archon passes that on only when it comes within half a second. After that it is only in a log file, and the test now looks there too.
+
+I rejected a step on the host that Archon tries again at the right moment, because the factory refuses such a step beside an agent step.
