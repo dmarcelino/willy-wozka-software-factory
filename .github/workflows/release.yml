@@ -109,14 +109,6 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq dbus-daemon gnome-keyring libsecret-tools > /dev/null
       - run: bun install --frozen-lockfile
-      # Without a secret. It decides whether the sandbox suite can run on arm64: docs/testing.md.
-      - name: Say whether this runner could start a sandbox
-        run: |
-          if [ ! -c /dev/kvm ]; then echo "no /dev/kvm"; exit 0; fi
-          ls -l /dev/kvm
-          sudo usermod -aG kvm "$USER"
-          # A new session, so that it is in that group.
-          sudo -u "$USER" bash -c 'if (exec 3<>/dev/kvm) 2> /dev/null; then echo "/dev/kvm opens"; else echo "/dev/kvm does not open"; fi'
       - run: dbus-run-session -- bun --no-env-file test --preload ./test/cleanup.ts ./test/keyring.test.ts
         env:
           WOZKA_TEST_KEYRING: '1'
@@ -152,8 +144,8 @@ jobs:
           retention-days: 7
 
   # Installs those files on a real sbx, with every check. For a tag only: a pull request has the job "release" of
-  # sandbox.yml. Waits for the maintainer. x64 only: nobody has looked yet whether GitHub's arm64 runner can start a
-  # sandbox, which needs /dev/kvm. The steps are those of sandbox.yml, which says more about them.
+  # sandbox.yml. Waits for the maintainer. x64 only: GitHub's arm64 runner has no /dev/kvm, so it cannot start a sandbox.
+  # The steps are those of sandbox.yml, which says more about them.
   sandbox:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [unit, build, keyring, assemble]
