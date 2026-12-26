@@ -184,17 +184,21 @@ describe('a step that reads the token where the developer stored it on Linux', (
     const { place, env, set } = standInKeyring('open');
     set(GITHUB_TOKEN.service, REPO, TOKEN);
     const at = await factory({ credentials: { os: 'linux', ...place } });
-    const before = process.env.DBUS_SESSION_BUS_ADDRESS;
+    const { DBUS_SESSION_BUS_ADDRESS: bus, XDG_RUNTIME_DIR: runtime } = process.env;
     try {
       delete process.env.DBUS_SESSION_BUS_ADDRESS;
+      // The factory looks there too, and the session that runs the tests can have a bus in it.
+      process.env.XDG_RUNTIME_DIR = tempDir();
       expect((await push(at)).code).not.toBe(0);
       expect(at.said('why.json')).toContain('No keyring could be reached from here');
       process.env.DBUS_SESSION_BUS_ADDRESS = env.DBUS_SESSION_BUS_ADDRESS!;
       expect(await push(at)).toMatchObject({ code: 0 });
       expect(await at.onGitHub('cart.ts')).toBe('one\n');
     } finally {
-      if (before === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS;
-      else process.env.DBUS_SESSION_BUS_ADDRESS = before;
+      for (const [name, value] of Object.entries({ DBUS_SESSION_BUS_ADDRESS: bus, XDG_RUNTIME_DIR: runtime })) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
     }
   });
 });
