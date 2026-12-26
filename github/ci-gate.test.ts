@@ -13,17 +13,22 @@ const WORKFLOW = 'Wozka gate';
 /** How long GitHub may take to start and end a run. */
 const WAIT_MS = 4 * 60_000;
 
-/** The conclusion of the job `e2e` in the newest run for a commit and an event, once `count` runs of that event have ended. */
+/**
+ * The conclusion of the job `e2e` in the newest run for a commit and an event, once `count` runs of that event have ended.
+ * GitHub can list the jobs of a run some seconds after it says that the run ended, so a run without the job is asked again.
+ */
 async function conclusionOf(sha: string, event: 'push' | 'pull_request', count = 1): Promise<string | null> {
+  let without: number | undefined;
   for (const until = Date.now() + WAIT_MS; Date.now() < until; await Bun.sleep(5_000)) {
     const { workflow_runs: all } = (await asDeveloper('GET', `/actions/runs?head_sha=${sha}&event=${event}&per_page=100`)) as { workflow_runs: { id: number; name: string; status: string }[] };
     const runs = all.filter(({ name }) => name === WORKFLOW).sort((a, b) => a.id - b.id);
     if (runs.length < count || runs.some(({ status }) => status !== 'completed')) continue;
     const { jobs } = (await asDeveloper('GET', `/actions/runs/${runs.at(-1)!.id}/jobs`)) as { jobs: { name: string; conclusion: string | null }[] };
     const job = jobs.find(({ name }) => name === 'e2e');
-    if (job === undefined) throw new Error(`The run ${runs.at(-1)!.id} of "${WORKFLOW}" has no job e2e: docs/testing.md`);
-    return job.conclusion;
+    if (job !== undefined) return job.conclusion;
+    without = runs.at(-1)!.id;
   }
+  if (without !== undefined) throw new Error(`The run ${without} of "${WORKFLOW}" has no job e2e: docs/testing.md`);
   throw new Error(`GitHub ended no ${count === 1 ? '' : `${count} `}run of "${WORKFLOW}" for ${event} in time. Is the workflow of docs/testing.md on the default branch?`);
 }
 

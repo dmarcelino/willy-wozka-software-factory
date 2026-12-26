@@ -23,7 +23,7 @@ The machine configuration SHALL be the file `config.yaml` in the factory's folde
 - **AND** control: `wozka config set interval 60` changes it
 
 ### Requirement: What it holds so far
-The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, or with a Jira `tracker` and a list `repos` of that form, with a `repo` an optional list `submodules` of that form, an optional `tracker` with `jira` and `project`, an optional list `people`, an optional list `inform`, an optional `tickets`, an optional `status` with `started` and `review`, and an optional `triage` with `rules` and `default`. It MAY hold `jira`, with the `email` of the account for each Jira site, `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, `budget` with `five_hour`, `weekly` and `runs`, `author` with `name` and `email`, `codex`, and `apps`, with the `id` and an optional `spec_pull_requests` of the GitHub App for each owner. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, a budget of 80 percent of the five-hour limit, 80 percent of the weekly limit and 100 runs in 24 hours, no author, no app, no Codex, the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`, no triage rules, and the default workflow `story`.
+The file SHALL hold a list `projects`, each with one `repo` of the form `github.com/<owner>/<name>`, or with a Jira `tracker` and a list `repos` of that form, with a `repo` an optional list `submodules` of that form, an optional `tracker` with `jira` and `project`, an optional list `people`, an optional list `inform`, an optional `tickets`, an optional `status` with `started` and `review`, an optional `triage` with `rules` and `default`, and an optional `ci_secrets`. It MAY hold `jira`, with the `email` of the account for each Jira site, `trigger` with `label` and `mode`, `labels` with `approved`, `interval` in seconds, `limits` with `runs` and `comments`, each with `hour` and `day`, `parallel`, `budget` with `five_hour`, `weekly` and `runs`, `author` with `name` and `email`, `codex`, and `apps`, with the `id` and an optional `spec_pull_requests` of the GitHub App for each owner. Defaults: the trigger label `wozka`, the mode `label+assignee`, the approval label `approved`, 30 seconds, per ticket 5 runs an hour, 20 runs a day, 10 comments an hour and 40 comments a day, 5 runs at a time, a budget of 80 percent of the five-hour limit, 80 percent of the weekly limit and 100 runs in 24 hours, no author, no app, no Codex, the statuses "In Progress" for `started` and "In Review", "Review" or "Code Review" for `review`, no triage rules, the default workflow `story`, and no accepted risk for secrets in CI.
 
 #### Scenario: Only a repo
 - **WHEN** the file names one project with `repo: github.com/acme/webshop` and nothing else
@@ -88,6 +88,14 @@ The file SHALL hold a list `projects`, each with one `repo` of the form `github.
 #### Scenario: A file without Codex
 - **WHEN** the file does not hold `codex`
 - **THEN** it means what it meant before, and nothing is sent to OpenAI
+
+#### Scenario: Secrets in CI accepted
+- **WHEN** a project holds `ci_secrets: accepted`
+- **THEN** runs start in its repos also when their CI gives secrets to the factory's branches without a gate
+
+#### Scenario: A file without it
+- **WHEN** a project does not hold `ci_secrets`
+- **THEN** no run starts in a repo of it whose CI gives secrets to the factory's branches without a gate
 
 ### Requirement: Mistakes are refused, not guessed
 A key the factory does not know, a value of the wrong kind, a repo named twice, an empty label, the same name for the trigger and the approval label, an interval under 10 seconds or over one day (86,400 seconds), a mode other than `label+assignee` and `label`, a limit that is not a whole number of at least 1, an hourly limit above the daily one, a `parallel` that is not a whole number of at least 1, an `author` without both a name and an email address on one line each, a status name that is empty, longer than 100 characters or holds a line break, or a triage rule without exactly one `when` of the kind `label`, `jira_type` or `component`, or without a `workflow` or a `repo`, or a workflow name that is not a plain name SHALL be refused with the key and where it is, such as the project's repo. Nothing SHALL be watched then.
@@ -380,3 +388,10 @@ A change of `codex` SHALL wait for the developer's `yes`, because it lets the co
 #### Scenario: Switched off during a run
 - **WHEN** the developer removes `codex` while a run is at work, and its next step is for Codex
 - **THEN** that step fails and names the key, and nothing is sent to OpenAI
+
+### Requirement: Mistakes about secrets in CI are refused
+A `ci_secrets` with another value than `accepted`, or outside a project, SHALL be refused with the key, the project and the one value that is allowed.
+
+#### Scenario: Another value
+- **WHEN** a project holds `ci_secrets: true`
+- **THEN** the file is refused, and the message names the project and says to write `accepted` or to remove the key

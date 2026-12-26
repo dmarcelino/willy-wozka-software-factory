@@ -246,7 +246,7 @@ A job that needs a gated job is held back with it, unless its own condition lets
 
 A job that runs only once a pull request was merged, by `if: github.event.pull_request.merged`, needs no gate: the factory merges nothing, so a person agreed.
 
-The gate was not tried on GitHub yet: what this section says of GitHub Actions is from its documentation. [testing.md](testing.md#the-tests-with-github) has the test for it (`github/ci-gate.test.ts`).
+The gate by branch and label was tried on GitHub on 26 December 2026, with the job above in a private repo: it was skipped for a push to a branch of the factory and for its pull request, ran with its secret once `ci-ok` was added, and was skipped again after the next push (`github/ci-gate.test.ts`, [testing.md](testing.md#the-tests-with-github)). The rest of what this section says of GitHub Actions, environments with reviewers included, is from its documentation.
 
 ### What the check does not see
 

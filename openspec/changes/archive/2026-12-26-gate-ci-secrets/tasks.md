@@ -31,7 +31,7 @@ Decisions are those in `proposal.md` and `design.md`. When a trial shows that th
 ## 5. On the real GitHub
 
 - [x] 5.1 Write `github/ci-gate.test.ts`: it pushes to a branch `wozka/contract-…`, opens a pull request, adds the label, pushes again, and each time reads whether the job was skipped or ran. It runs with `WOZKA_TEST_GITHUB_CI_GATE=1` only. The workflow has to be on the default branch of the repo for tests, and a person has to add it, because the token cannot: write it in `docs/testing.md`, with a made-up secret. Done when the test exists, is reported as skipped without the variable, and leaves no branch behind
-- [ ] 5.2 Ask the maintainer once to add that workflow and the made-up secret to the repo for tests, and to give the token "Actions: Read". Then run it. Done when it passed and `docs/github.md` says when the gate was tried. Without that, the docs say that the gate was not tried on GitHub
+- [x] 5.2 Ask the maintainer once to add that workflow and the made-up secret to the repo for tests, and to give the token "Actions: Read". Then run it. Done when it passed and `docs/github.md` says when the gate was tried. Without that, the docs say that the gate was not tried on GitHub
 
 ## 6. Together
 
