@@ -10,7 +10,7 @@ There are five suites. They differ in what they need.
 | `bun run test:github` | `github/` | A repo on GitHub made for tests, and a token for it. Skipped unless you name the repo | No |
 | `bun run test:jira` | `jira/` | A Jira project made for tests, and a token for its site. Skipped unless you name the project | No |
 
-`bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`), because most of its time goes to waiting for programs to end. CI runs the same tests four files at a time with `bun run test:ci`, because its runner has few cores. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
+`bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`), because most of its time goes to waiting for programs to end. CI runs the same tests four files at a time with `bun run test:ci`, because its runner has few cores. There they are split over three jobs for each platform (`--shard`), which together run every file, and `bun run test:e2e` runs three files at a time. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
 
 The slowest files start first. `test/timings.json` holds each file's duration from a local run, and both commands read it. A file it does not name still runs.
 
@@ -38,7 +38,7 @@ On Linux the factory keeps credentials in the keyring of your session. The unit 
 WOZKA_TEST_KEYRING=1 bun --no-env-file test --preload ./test/cleanup.ts ./test/keyring.test.ts
 ```
 
-They need `dbus-daemon`, `gnome-keyring-daemon`, `busctl` and `secret-tool` in `/usr/bin`. They start a bus and a keyring of their own in a temporary folder, with made-up values, and refuse any other bus, so your own keyring is not used. The job `keyring` of `.github/workflows/release.yml` runs them on GitHub's Linux runners. All of this came with the change `linux-support`. **They have not run with the real programs yet.**
+They need `dbus-daemon`, `gnome-keyring-daemon`, `busctl` and `secret-tool` in `/usr/bin`. They start a bus and a keyring of their own in a temporary folder, with made-up values, and refuse any other bus, so your own keyring is not used. The job `keyring` of `.github/workflows/release.yml` runs them on GitHub's Linux runners. They passed there on 25 December 2026, on x64 and on arm64.
 
 ## The sandbox suite
 

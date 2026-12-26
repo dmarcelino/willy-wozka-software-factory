@@ -14,6 +14,33 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The unit tests on each platform, in three parts that together are all of them: the runner with macOS needs about an
+  # hour for them in one job. Runs code from this repo. No secrets, read only.
+  unit:
+    strategy:
+      # A failure on one platform says nothing about the others, so they go on.
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        part: [1, 2, 3]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      # The tests of Git LFS need it. The images of GitHub have it.
+      - run: git-lfs version || if [ "$RUNNER_OS" = macOS ]; then brew install git-lfs; else sudo apt-get update -qq && sudo apt-get install -y -qq git-lfs; fi
+      - run: bun install --frozen-lockfile
+      # Four files at a time: the runner has few cores. A developer's machine runs eight: docs/testing.md.
+      - run: bun run test:ci --shard=${{ matrix.part }}/3
+
   # Once on each platform. Runs code from this repo and the install scripts of Archon's dependencies. No secrets, read only.
   build:
     strategy:
@@ -36,16 +63,14 @@ jobs:
       - name: Check that the tag is the version in package.json
         if: github.ref_type == 'tag'
         run: test "$GITHUB_REF_NAME" = "v$(bun --print 'require("./package.json").version')"
-      # The tests of Git LFS need it. The images of GitHub have it.
       - run: git-lfs version || if [ "$RUNNER_OS" = macOS ]; then brew install git-lfs; else sudo apt-get update -qq && sudo apt-get install -y -qq git-lfs; fi
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
-      # Four files at a time: the runner has few cores. A developer's machine runs eight: docs/testing.md.
-      - run: bun run test:ci
       - name: Build the Archon package
         run: bun run build:archon --work "$RUNNER_TEMP/archon" --out "$RUNNER_TEMP/archon-package.tar.gz"
       - name: Install, update and escape tests with the real Archon
-        run: bun run test:e2e
+        # Three files at a time, because one after the other takes too long on the runner with macOS.
+        run: bun run test:e2e --parallel=3
         env:
           WOZKA_E2E_WORK: ${{ runner.temp }}/archon
           WOZKA_E2E_PACKAGE: ${{ runner.temp }}/archon-package.tar.gz
@@ -84,6 +109,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq dbus-daemon gnome-keyring libsecret-tools > /dev/null
       - run: bun install --frozen-lockfile
+      # Without a secret. It decides whether the sandbox suite can run on arm64: docs/testing.md.
+      - name: Say whether this runner could start a sandbox
+        run: |
+          if [ ! -c /dev/kvm ]; then echo "no /dev/kvm"; exit 0; fi
+          ls -l /dev/kvm
+          sudo usermod -aG kvm "$USER"
+          # A new session, so that it is in that group.
+          sudo -u "$USER" bash -c 'if (exec 3<>/dev/kvm) 2> /dev/null; then echo "/dev/kvm opens"; else echo "/dev/kvm does not open"; fi'
       - run: dbus-run-session -- bun --no-env-file test --preload ./test/cleanup.ts ./test/keyring.test.ts
         env:
           WOZKA_TEST_KEYRING: '1'
@@ -123,7 +156,7 @@ jobs:
   # sandbox, which needs /dev/kvm. The steps are those of sandbox.yml, which says more about them.
   sandbox:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, keyring, assemble]
+    needs: [unit, build, keyring, assemble]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: sandbox-approval
@@ -200,7 +233,7 @@ jobs:
   # The only job that may write releases. It runs nothing from this repo and does not check it out.
   draft:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, keyring, assemble, sandbox]
+    needs: [unit, build, keyring, assemble, sandbox]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
