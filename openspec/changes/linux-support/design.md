@@ -346,3 +346,13 @@ The six tests with the early look and the control with the `.env` file passed on
 The five jobs of the sandbox suite ran no test. One approval started all of them. Each then ended when it stored the made-up credential for Claude, because the workflow did that before the sign-in to Docker. Decision 11 has the sign-in first, and so had the trial. Both workflows now have that order, and a test checks it.
 
 **D34. The folder of a triage's copy has a name of its own.** Each copy was in a folder with the name `code`. Archon names a project after its folder, and takes `code-2` when `code` is taken. Of two triages that start at the same moment, both can find `code` free. Archon then refuses one of them, and that triage fails. The folder is now `code-` and the last part of the sandbox's name, such as `code-0123456789ab`. With real starts of Archon in pairs, 7 of 108 failed with the same name, and none of 200 with different names. I rejected starting a refused run again, because the factory would have to recognize a text of Archon's. I rejected letting only one triage start at a time, because every other one would wait. A copy from an older version is made again at the next triage of its ticket, and Archon's entry for the old folder then stays in its list. The problem is older than this change. **Rare**: two triages that start at the same moment. To undo: "revert D34" names the folder `code` again.
+
+**Sixth run on GitHub's runners (task 5.2), 2026-12-26.** The unit tests, the build of Archon, the end-to-end tests and the tests with the real keyring passed on both Linux platforms, so task 5.2 is done. With it are the tests of task 4.3, and the two steps of task 6.2 that read a token from a private file and from the keyring. The numbers, each time as passed, failed and skipped:
+
+| | x64 | arm64 | macOS |
+|---|---|---|---|
+| Unit tests | 4,367, 0, 8 | 4,367, 0, 8 | Did not run: GitHub had no free machine with macOS for the three parts |
+| End-to-end tests | 132, 0, 3 | 132, 0, 3 | 131, 0, 4 |
+| Tests with the real keyring | 8, 0, 7 | 8, 0, 7 | |
+
+On a developer's machine with macOS the unit tests of the same code passed: 4,374, 0, 1. The test in which a run begins while a shell starts passed on both Linux platforms. Why it failed once in the fifth run is still not known.
