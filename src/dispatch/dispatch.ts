@@ -24,7 +24,7 @@ import { ensureIssue, needsTicket, type WorkToTicket } from '../jira/required.ts
 import { coveredBy, prepareReviewFix } from '../review/input.ts';
 import { PR_FIX_WORKFLOW } from '../pull/notices.ts';
 import { REVIEW_FIX_WORKFLOW } from '../review/notices.ts';
-import { endClosed, tellHeldBack, triage, type Triaged, type TriageOptions } from '../triage/triage.ts';
+import { endClosed, tellHeldBack, tellTextChanged, triage, type Triaged, type TriageOptions } from '../triage/triage.ts';
 import { judgeApproval, tellStaleApproval } from '../spec/approval.ts';
 import { prepareSpec, readsSpec, SPEC_FIX_WORKFLOW, STORY_BUILD_WORKFLOW } from '../spec/input.ts';
 import { beginDeveloperSpecIn, isDeveloperSpec, isTerminalTicket } from '../spec/developer.ts';
@@ -86,6 +86,8 @@ type Step =
   /** The newest of the events is an approval for an earlier version of the spec: told, and they are done. */
   | { kind: 'stale-approval'; event: RecordedEvent; events: RecordedEvent[] }
   | { kind: 'held-back' }
+  /** The record of the ticket waits for a confirmation of its title and text: told once, and nothing else happens. */
+  | { kind: 'unconfirmed' }
   | { kind: 'work-failed'; run: RunRecord }
   /** A pull request ticket whose CI chose `workflow`: its pull request is recorded, and the run is admitted for `event`. */
   | { kind: 'pull'; event: RecordedEvent; covers: number[]; workflow: string; pull: PullRecord; ci: CiRead }
@@ -263,8 +265,13 @@ export class Dispatcher {
   private wantsDecision(ticket: Ref, events: RecordedEvent[]): boolean {
     const { store } = this.options;
     if (!isPullTicket(this.options, ticket) || findTicket(store, ticket)?.stage !== 'triage') return false;
-    if (closingOfPull(ticket, events).length > 0 || waitingOf(store, ticket) !== undefined) return false;
+    if (closingOfPull(ticket, events).length > 0 || waitingOf(store, ticket) !== undefined || this.isUnconfirmed(ticket)) return false;
     return events.some(({ kind }) => kind === 'triggered' || kind === 'comment');
+  }
+
+  /** Whether the title and text of the ticket wait for a confirmation: only a close or a merge does anything then. */
+  private isUnconfirmed(ticket: Ref): boolean {
+    return readRecord(this.options, ticket)?.unconfirmed !== undefined;
   }
 
   /** The table of design decision 3 of triage-and-routing, and for a pull request ticket design decision 2 of existing-pull-requests. */
@@ -276,10 +283,12 @@ export class Dispatcher {
     if (stage === undefined || stage === 'ended') return undefined;
     const latest = latestRun(store, ticket);
     const waiting = waitingOf(store, ticket);
-    if (isPullTicket(this.options, ticket)) return this.pullStep(ticket, events, stage, latest, waiting, decided);
+    const unconfirmed: Step | undefined = record?.unconfirmed === undefined ? undefined : { kind: 'unconfirmed' };
+    if (isPullTicket(this.options, ticket)) return this.pullStep(ticket, events, stage, latest, waiting, decided, unconfirmed);
     if (stage === 'triage' || stage === 'questions') {
       const closed = events.find(({ kind }) => kind === 'ticket-closed');
       if (closed !== undefined) return { kind: 'close', event: closed };
+      if (unconfirmed !== undefined) return unconfirmed;
       const asked = events.filter(({ kind }) => kind === 'comment' || (kind === 'triggered' && stage === 'triage'));
       if (asked.length > 0) {
         // The trigger, when it waits, or else the newest comment. The record is the same: the newest.
@@ -297,11 +306,12 @@ export class Dispatcher {
     const spec = findSpec(store, ticket);
     if (isDeveloperSpec(spec) || isTerminalTicket(ticket)) {
       const developer = this.developerStep(ticket, events, stage, latest, waiting, spec, unopened);
-      if (developer !== undefined) return developer;
+      if (developer !== undefined) return unconfirmed !== undefined && developer.kind !== 'end' ? unconfirmed : developer;
     }
     const { closing, current, stale } = closingOf(store, ticket, events, stage, spec, unopened);
     // What was merged is taken back only once a run that waits has ended: its work is in the same worktree.
     if (closing !== undefined && !(isOnlyMerged(closing) && waiting !== undefined && waiting.workflow !== TRIAGE_WORKFLOW)) return closing;
+    if (unconfirmed !== undefined) return unconfirmed;
     const old = ofAnotherRepo(store, ticket, current);
     if (old !== undefined) return { kind: 'done', ...old, ready: false };
     if (stage === 'spec-approval') return this.specStep(ticket, current, latest, waiting, spec);
@@ -332,10 +342,11 @@ export class Dispatcher {
    * someone who cannot start work is done, and a fork's pull request that is asked for a change is told that the factory
    * cannot push to a fork.
    */
-  private pullStep(ticket: Ref, events: RecordedEvent[], stage: Stage, latest: RunRecord | undefined, waiting: { run: RunRecord; workflow: string } | undefined, decided: PullDecision | undefined): Step | undefined {
+  private pullStep(ticket: Ref, events: RecordedEvent[], stage: Stage, latest: RunRecord | undefined, waiting: { run: RunRecord; workflow: string } | undefined, decided: PullDecision | undefined, unconfirmed: Step | undefined): Step | undefined {
     const at = lineName(ticket);
     const closes = closingOfPull(ticket, events);
     if (closes.length > 0) return { kind: 'end', events: closes, pull: true };
+    if (unconfirmed !== undefined) return unconfirmed;
     if (stage === 'triage' || stage === 'questions') {
       // Admitted, and killed before the ticket moved on: the same run, continued.
       if (waiting !== undefined && waiting.workflow !== TRIAGE_WORKFLOW) return { kind: 'continue', ...waiting };
@@ -430,7 +441,7 @@ export class Dispatcher {
     const { store } = this.options;
     const asked = events.filter(({ kind }) => kind === 'approval' || kind === 'review' || kind === 'comment' || kind === 'triggered');
     const closing = events.some(({ kind }) => kind === 'merged' || kind === 'closed' || kind === 'ticket-closed');
-    if (asked.length === 0 || closing || findTicket(store, ticket)?.stage !== 'spec-approval' || waitingOf(store, ticket) !== undefined) return events;
+    if (asked.length === 0 || closing || findTicket(store, ticket)?.stage !== 'spec-approval' || waitingOf(store, ticket) !== undefined || this.isUnconfirmed(ticket)) return events;
     const taken = await takeSpecCommits(this.options, ticket);
     if (taken.result === 'taken') this.options.out(`${lineName(ticket)}: took the commits a person pushed to its spec branch, up to ${taken.commit.slice(0, 7)}`);
     if (taken.result === 'moved') this.sayOnce(`${keyOf(ticket)} not-taken moved`, taken.line);
@@ -504,6 +515,19 @@ export class Dispatcher {
     if (step.kind === 'held-back') {
       const record = readRecord(this.options, ticket);
       if (record !== undefined) await tellHeldBack(this.options, ticket, record);
+      return;
+    }
+    if (step.kind === 'unconfirmed') {
+      const record = readRecord(this.options, ticket);
+      if (record?.unconfirmed === undefined) return;
+      const { action, unconfirmed } = record;
+      const why = unconfirmed.by === undefined
+        ? 'It was changed after it was handed over, and GitHub does not show whether that was its title or text, or by whom.'
+        : 'Its title or text was changed after it was handed over, and not only by people who can start work.';
+      this.sayOnce(`${keyOf(ticket)} unconfirmed ${action.key}`, `${at}: waits. ${why} Nothing starts until someone who can start work has read it and comments there.`);
+      const notPosted = await tellTextChanged(this.options, ticket, record);
+      // Not posted: the next pass tries again.
+      if (notPosted !== undefined) this.sayOnce(`${keyOf(ticket)} unconfirmed ${action.key} not posted`, notPosted);
       return;
     }
     if (step.kind === 'work-failed') {

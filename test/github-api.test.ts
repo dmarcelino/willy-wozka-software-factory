@@ -3,12 +3,12 @@ import { createPrivateKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
-import { commentFingerprint, developerPoster, GitHub, type GitHubError, MAX_PROJECT_ITEMS } from '../src/github/api.ts';
+import { commentFingerprint, developerPoster, GitHub, type GitHubError, MAX_PROJECT_ITEMS, MAX_TEXT_EDITS } from '../src/github/api.ts';
 import { Git } from '../src/git.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { newUpstream } from './git-repos.ts';
 import { readCi } from '../src/github/ci.ts';
-import { describeGitHub, describeGitHubApp, describeGitHubCi, describeGitHubProjects, type GitHubPlace } from './github-contract.ts';
+import { describeGitHub, describeGitHubApp, describeGitHubCi, describeGitHubEditsOfOthers, describeGitHubProjects, type GitHubPlace } from './github-contract.ts';
 import { type StandInApp, type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 
 setDefaultTimeout(60_000);
@@ -41,6 +41,7 @@ describe('the stand-in for GitHub', () => {
       assign: async (number, login) => gitHub.act.assign(number, login, 'ana'),
       comment: async (number, body) => gitHub.act.comment(number, body, 'ana').id,
       edit: async (id, body) => gitHub.act.edit(id, body),
+      editText: async (number, fields) => gitHub.act.editIssue(number, fields, 'ana'),
       close: async number => gitHub.act.close(number, 'ana'),
       async review(number, comment) {
         const made = await gitHub.act.review(number, 'ana', 'COMMENTED', { comments: [comment] });
@@ -51,6 +52,7 @@ describe('the stand-in for GitHub', () => {
     },
   });
   describeGitHub(place);
+  describeGitHubEditsOfOthers(() => ({ ...place(), other: { editText: async (number, fields) => gitHub.act.editIssue(number, fields, 'bob'), id: async () => gitHub.people.get('bob')!.id } }));
 
   describe('with a GitHub App', () => {
     let app: StandInApp;
@@ -388,6 +390,122 @@ describe('Projects, by GraphQL', () => {
     const error = await refusal(as().moveItem({ project: 'P', item: 'a', field: 'F', option: 'o2' }));
     expect(error.refused).toBe(true);
     expect(error.message).toContain('"Projects: write"');
+  });
+});
+
+describe('who edited a text, by GraphQL', () => {
+  let gitHub: StandInGitHub;
+  beforeEach(async () => void (gitHub = await standInGitHub()));
+  afterEach(() => gitHub.stop());
+  const as = (tokens = async (): Promise<string | undefined> => TOKEN) => new GitHub({ repo: REPO, tokens, address: gitHub.address });
+  const failure = (call: Promise<unknown>): Promise<GitHubError> => call.then(() => { throw new Error('It did not fail'); }, (error: GitHubError) => error);
+  let sent: { operationName: string; variables: unknown; query: string }[] = [];
+  const answer = (given: unknown, status = 200, headers: Record<string, string> = {}) => {
+    sent = [];
+    gitHub.intercept = (request, body) => {
+      if (new URL(request.url).pathname !== '/api/graphql') return undefined;
+      sent.push(JSON.parse(body));
+      return Response.json(given, { status, headers });
+    };
+  };
+  const CREATED = '2026-01-05T08:00:00Z';
+  const edit = (second: number, editor: unknown = { __typename: 'User', login: 'bob', databaseId: 502 }) => ({ editedAt: `2026-01-05T08:00:${String(second).padStart(2, '0')}Z`, editor });
+  const created = { editedAt: CREATED, editor: { __typename: 'User', login: 'eve', databaseId: 503 } };
+  const shown = (nodes: unknown[], totalCount = nodes.length) => ({ data: { repository: { issueOrPullRequest: { __typename: 'Issue', createdAt: CREATED, userContentEdits: { totalCount, nodes } } } } });
+
+  test('an issue and a pull request: nobody at first, then several editors, newest first and without the created text', async () => {
+    const numbers = [gitHub.act.issue({ by: 'eve' }).number, gitHub.act.pull({ head: 'cart', by: 'eve' }).number];
+    for (const number of numbers) {
+      expect(await as().textEdits(number)).toEqual({ edits: [], more: false });
+      gitHub.act.editIssue(number, { body: 'One' }, 'bob');
+      const first = gitHub.now();
+      gitHub.act.editIssue(number, { body: 'Two' }, 'ana');
+      expect(await as().textEdits(number)).toEqual({
+        edits: [{ by: { id: gitHub.person('ana').id, login: 'ana', bot: false }, at: gitHub.now() }, { by: { id: gitHub.person('bob').id, login: 'bob', bot: false }, at: first }], more: false,
+      });
+    }
+    // Asked by name, as a query, for that repo and number.
+    answer(shown([]));
+    await as().textEdits(12);
+    expect(sent).toMatchObject([{ operationName: 'TextEdits', variables: { owner: 'acme', name: 'webshop', number: 12 }, query: expect.stringMatching(/^query TextEdits\(/) }]);
+  });
+
+  test('an editor GitHub does not name, or gives without a numeric id, is nobody; a bot is marked', async () => {
+    const number = gitHub.act.issue({}).number;
+    gitHub.act.editIssue(number, { body: 'One' }, null);
+    gitHub.act.editIssue(number, { body: 'Two' }, 'ci-bot[bot]');
+    expect((await as().textEdits(number))!.edits.map(({ by }) => by && by.bot)).toEqual([true, null]);
+    answer(shown([edit(9, { __typename: 'EnterpriseUserAccount', login: 'ana' }), edit(8, { __typename: 'User', login: 'ana', databaseId: '501' }), edit(7, null), created]));
+    expect((await as().textEdits(12))!.edits.map(({ by }) => by)).toEqual([null, null, null]);
+  });
+
+  test('more edits than are read: said, and the oldest one read is no created text', async () => {
+    const number = gitHub.act.issue({ by: 'ana' }).number;
+    for (let n = 0; n < MAX_TEXT_EDITS - 1; n++) gitHub.act.editIssue(number, { body: `Text ${n}` }, 'ana');
+    // With the created text these are as many as one answer holds.
+    const all = (await as().textEdits(number))!;
+    expect([all.edits.length, all.more]).toEqual([MAX_TEXT_EDITS - 1, false]);
+    gitHub.act.editIssue(number, { body: 'One more' }, 'ana');
+    const some = (await as().textEdits(number))!;
+    expect([some.edits.length, some.more]).toEqual([MAX_TEXT_EDITS, true]);
+  });
+
+  test('only the oldest entry can be the created text: an edit in the second of the creation stays', async () => {
+    answer(shown([edit(0), created]));
+    expect((await as().textEdits(12))!.edits).toEqual([{ by: { id: 502, login: 'bob', bot: false }, at: CREATED }]);
+  });
+
+  test('a refusal, in the answer or by its status, is an answer: not shown', async () => {
+    const number = gitHub.act.issue({}).number;
+    gitHub.refuseEdits = true;
+    expect(await as().textEdits(number)).toBeUndefined();
+    answer({ data: null, errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by personal access token' }] });
+    expect(await as().textEdits(12)).toBeUndefined();
+    answer({ message: 'Resource not accessible by personal access token' }, 403);
+    expect(await as().textEdits(12)).toBeUndefined();
+  });
+
+  test('an error at GitHub that is no refusal fails, so that it is asked again: with and without data', async () => {
+    const errors = [{ message: 'Something went wrong while executing your query' }];
+    for (const given of [{ data: null, errors }, { data: { repository: { issueOrPullRequest: null } }, errors }, { data: null, errors: [{ type: 'SERVICE_UNAVAILABLE', message: 'Try again' }] }]) {
+      answer(given);
+      const error = await failure(as().textEdits(12));
+      expect([error.name, error.waitUntil]).toEqual(['Error', undefined]);
+      expect(error.message).toContain(given.errors[0]!.message);
+    }
+    answer({ message: 'Validation failed' }, 422);
+    expect(await failure(as().textEdits(12))).toMatchObject({ status: 422 });
+    // Refusals, each by its type and by its status.
+    for (const type of ['FORBIDDEN', 'NOT_FOUND', 'INSUFFICIENT_SCOPES']) {
+      answer({ data: null, errors: [{ type, message: 'No' }] });
+      expect(await as().textEdits(12)).toBeUndefined();
+    }
+    for (const status of [401, 403, 404]) {
+      answer({ message: 'No' }, status);
+      expect(await as().textEdits(12)).toBeUndefined();
+    }
+  });
+
+  test('an answer without the edits, or with one that cannot be read: not shown, never taken for "no edit"', async () => {
+    const item = (more: object) => ({ data: { repository: { issueOrPullRequest: { __typename: 'Issue', createdAt: CREATED, ...more } } } });
+    const without = [{ data: { repository: null } }, { data: { repository: { issueOrPullRequest: null } } }, item({}), item({ userContentEdits: null }), item({ userContentEdits: { nodes: [] } }), shown([null]), shown([{ editor: null }]), shown([{ ...edit(1), editedAt: 'yesterday' }])];
+    for (const given of without) {
+      answer(given);
+      expect(await as().textEdits(12)).toBeUndefined();
+    }
+  });
+
+  test('no answer, and a request to wait, fail: neither is a refusal', async () => {
+    answer({ message: 'Bad gateway' }, 502);
+    expect(await failure(as().textEdits(12))).toMatchObject({ status: 502 });
+    answer({ errors: [{ type: 'RATE_LIMITED', message: 'API rate limit exceeded' }] }, 200, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '4102444800' });
+    expect(await failure(as().textEdits(12))).toMatchObject({ waitUntil: 4102444800 * 1000 });
+    answer({ message: 'You have exceeded a secondary rate limit' }, 403, { 'retry-after': '60' });
+    expect((await failure(as().textEdits(12))).waitUntil).toBeGreaterThan(Date.now());
+    gitHub.intercept = undefined;
+    expect(await failure(as(async () => undefined).textEdits(12))).toMatchObject({ sent: false });
+    await gitHub.stop();
+    expect((await failure(as().textEdits(12))).message).toContain('no answer from GitHub');
   });
 });
 

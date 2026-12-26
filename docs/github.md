@@ -53,6 +53,7 @@ A token in your shell (`GITHUB_TOKEN`), of `gh` or in your git settings is not u
 | `GET /repos/{repo}/issues/comments?since=…&sort=updated&direction=asc` | Comments of the whole repo since the last one read, also on pull requests, conditionally |
 | `GET /repos/{repo}/pulls/{number}/reviews` | Reviews of each open pull request of a ticket, conditionally |
 | `GET /repos/{repo}/issues/{number}`, `…/events`, `…/comments` | Only when something new concerns a ticket: for the trigger rule and the [vouched thread](poller.md#the-vouched-thread). The record reads the issue's events at the trigger and at each comment of someone who can start work, for who added each label |
+| `POST /graphql`, the operation `TextEdits` | Who edited the text of an issue or a pull request, and when, up to 100 edits. It is a query and changes nothing. GitHub's REST API does not tell this. Asked when the first record of a ticket is taken, and again at each action that can end [the wait for a confirmation](poller.md#the-gap-of-the-first-record). Who changed the title is in the issue's events, as `renamed` |
 | `GET /repos/{repo}/pulls/{number}` | The head commit of a pull request when it is approved |
 | `GET /repos/{repo}/collaborators/{login}/permission` | Whether the author of a review has write access |
 | `GET /repos/{repo}` | The repo's id, once per run of the command, when GitHub names a next page by it. Its default branch, for [secrets in CI](#secrets-in-ci) |
@@ -86,6 +87,18 @@ The step `status` also reads, and writes only the Status of the ticket's own iss
 | The rights of a person, with a fine-grained token | Answered: a collaborator of a personal account's repo has `write`, and the review counted |
 | `x-poll-interval` | Not tried |
 | A pull request whose branch is deleted | Closed by GitHub a few seconds later, not at once |
+
+**Who edited a text** (26 December 2026, `github/contract.test.ts`, with a fine-grained token that has the rights above and no other for this):
+
+| Fact | Found |
+|---|---|
+| The edits of an issue and of a pull request | Shown, each with its time and the numeric id of its editor, newest first |
+| A text that was never edited | No entry. With the first edit GitHub adds one for the text as it was created, with the time of the creation. The factory leaves that one out |
+| An edit by another account, and a later one by the owner of the token | Both listed, each with its own editor |
+| A change of the title | No edit of the text. It is the event `renamed` in the list of the issue, with who did it, also for a pull request |
+| The issue's `updated_at` after a comment, and after a label | The same second as the comment and the label |
+
+Not tried: an edit by an app or a bot, an editor whose account is gone, more than 100 edits, and a token that GitHub refuses the edits. The factory takes an editor that GitHub does not name for someone who cannot start work, and without the edits it goes by `updated_at`. In 12 edits the list and the event were there at the first look, about a second after the change. A reaction, and a mention in another issue, do not change `updated_at`. A deleted comment does, and leaves no event.
 
 ## What the review loop and the close write
 

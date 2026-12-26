@@ -117,7 +117,7 @@ export interface IssueProjects {
 /** At most this many Projects of one issue are read. */
 export const MAX_PROJECT_ITEMS = 20;
 
-// Three operations, by name, so that the stand-in for GitHub answers them. Archived items are left out. The items of an
+// The operations of GraphQL, by name, so that the stand-in for GitHub answers them. Archived items are left out. The items of an
 // issue and of a pull request are read alike.
 const projectsQuery = (operation: string, field: 'issue' | 'pullRequest') => `query ${operation}($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -137,6 +137,39 @@ const projectsQuery = (operation: string, field: 'issue' | 'pullRequest') => `qu
 const ISSUE_PROJECTS = projectsQuery('IssueProjects', 'issue');
 const PULL_REQUEST_PROJECTS = projectsQuery('PullRequestProjects', 'pullRequest');
 
+/** An edit of the text of an issue or a pull request. */
+export interface TextEdit {
+  /** Null when GitHub names nobody, as for an account that is gone. */
+  by: Account | null;
+  at: string;
+}
+
+/** Who edited the text of an issue or a pull request, and when, as GitHub lists it: newest first. */
+export interface TextEdits {
+  /** Without the entry for the text it was created with. */
+  edits: TextEdit[];
+  /** There were more edits than were read. */
+  more: boolean;
+}
+
+/** At most this many edits of one text are read. */
+export const MAX_TEXT_EDITS = 100;
+
+// The kinds of accounts that GitHub gives a numeric id. An editor of another kind stays unnamed.
+const TEXT_EDITS = `query TextEdits($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issueOrPullRequest(number: $number) {
+      __typename
+      ... on Issue { createdAt userContentEdits(first: ${MAX_TEXT_EDITS}) { ...edits } }
+      ... on PullRequest { createdAt userContentEdits(first: ${MAX_TEXT_EDITS}) { ...edits } }
+    }
+  }
+}
+fragment edits on UserContentEditConnection {
+  totalCount
+  nodes { editedAt editor { __typename login ... on User { databaseId } ... on Bot { databaseId } } }
+}`;
+
 const MOVE_ITEM = `mutation MoveItem($project: ID!, $item: ID!, $field: ID!, $option: String!) {
   updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) {
     projectV2Item { id }
@@ -155,6 +188,9 @@ const REFUSALS: readonly string[] = ['FORBIDDEN', 'INSUFFICIENT_SCOPES'];
 
 /** GitHub refused a GraphQL operation in its answer, so it certainly did not do it. */
 export class GraphQLRefused extends GitHubError {
+  /** GitHub's name for the kind of error, such as `FORBIDDEN`. An error inside GitHub often has none. */
+  type?: string | undefined;
+
   override get refused(): boolean {
     return true;
   }
@@ -352,6 +388,27 @@ export class GitHub {
     return { items, unseen, more: connection.totalCount > shown };
   }
 
+  /**
+   * Who edited the text of an issue or a pull request. A change of its title is no such edit. Undefined when GitHub
+   * refuses to show it, or its answer does not have it. Throws when GitHub gives no answer, asks to wait, or says that
+   * something went wrong: the next try can bring an answer then.
+   */
+  async textEdits(number: number): Promise<TextEdits | undefined> {
+    const what = `Reading who edited the text of #${positive(number)} of ${this.options.repo}`;
+    const [owner, name] = this.fullName.split('/') as [string, string];
+    let answer: { data: unknown; errors: GraphQLError[] };
+    try {
+      answer = await this.graphql('TextEdits', TEXT_EDITS, { owner, name, number }, what, 'Issues: read');
+    } catch (error) {
+      if (error instanceof GraphQLRefused ? isRefusal(error.type) : error instanceof GitHubError && error.waitUntil === undefined && REFUSED.includes(error.status ?? 0)) return undefined;
+      throw error;
+    }
+    const edits = textEditsOf((answer.data as any)?.repository?.issueOrPullRequest);
+    const wrong = edits === undefined ? answer.errors.find(({ type }) => !isRefusal(type)) : undefined;
+    if (wrong !== undefined) throw graphQLError(what, wrong, 'Issues: read');
+    return edits;
+  }
+
   /** Sets the field `Status` of one item of a Project to one of its options. */
   async moveItem({ project, item, field, option }: { project: string; item: string; field: string; option: string }): Promise<void> {
     const what = `Setting the Status of an item of a Project of ${this.options.repo}`;
@@ -361,8 +418,8 @@ export class GitHub {
   }
 
   /** One GraphQL operation. GitHub answers most refusals with 200 and a list of errors, which is returned. */
-  private async graphql(operation: string, query: string, variables: Record<string, unknown>, what: string): Promise<{ data: unknown; errors: GraphQLError[] }> {
-    const { answer, headers } = await this.call('POST', '/graphql', { what, right: 'Projects: read', outside: true, body: { query, variables, operationName: operation } });
+  private async graphql(operation: string, query: string, variables: Record<string, unknown>, what: string, right = 'Projects: read'): Promise<{ data: unknown; errors: GraphQLError[] }> {
+    const { answer, headers } = await this.call('POST', '/graphql', { what, right, outside: true, body: { query, variables, operationName: operation } });
     const { data, errors = [] } = objectOf(answer, what) as { data?: unknown; errors?: unknown };
     if (!Array.isArray(errors)) throw unreadable(what);
     const listed = errors.map(error => (typeof error === 'object' && error !== null ? error : { message: String(error) }) as GraphQLError);
@@ -373,7 +430,7 @@ export class GitHub {
       throw new GitHubError(`${what} failed: GitHub got too many requests. Try again after ${new Date(wait).toISOString()}.`, undefined, true, wait, what);
     }
     if (data === undefined || data === null) {
-      if (listed.length > 0) throw graphQLError(what, listed[0]!, 'Projects: read');
+      if (listed.length > 0) throw graphQLError(what, listed[0]!, right);
       throw unreadable(what);
     }
     return { data, errors: listed };
@@ -842,12 +899,37 @@ function statusFieldOf(field: unknown): StatusField | undefined {
   return { id, options: read.map(({ id: option, name }) => ({ id: option, name })) };
 }
 
+/** The errors of GraphQL, and the answers by status, that say no: the token may not see it, or GitHub shows it as not there. */
+const isRefusal = (type: string | undefined): boolean => type === 'NOT_FOUND' || REFUSALS.includes(type ?? '');
+const REFUSED = [401, 403, 404];
+
+const EDIT_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/;
+
+/** The edits of a text in a GraphQL answer, or undefined when a part of them is not there. */
+function textEditsOf(item: unknown): TextEdits | undefined {
+  const { createdAt, userContentEdits: connection } = (item ?? {}) as Record<string, any>;
+  if (typeof createdAt !== 'string' || typeof connection?.totalCount !== 'number' || !Array.isArray(connection.nodes)) return undefined;
+  const edits: TextEdit[] = [];
+  for (const node of connection.nodes as unknown[]) {
+    const { editedAt: at, editor } = (node ?? {}) as Record<string, any>;
+    if (typeof at !== 'string' || !EDIT_TIME.test(at)) return undefined;
+    const { databaseId: id, login, __typename: kind } = (editor ?? {}) as Record<string, unknown>;
+    edits.push({ at, by: typeof id === 'number' && Number.isSafeInteger(id) && id > 0 && typeof login === 'string' ? { id, login, bot: kind === 'Bot' } : null });
+  }
+  const more = connection.totalCount > edits.length;
+  // With the first edit GitHub lists the text as it was created too: the oldest entry, with the time of the creation.
+  if (!more && edits.at(-1)?.at === createdAt) edits.pop();
+  return { edits, more };
+}
+
 /** An error of a GraphQL answer as a refusal, with GitHub's message. */
 function graphQLError(what: string, error: GraphQLError, right: string): GitHubError {
   const said = visible(shorten(error.message ?? error.type ?? '', 500));
   const kind = error.type === undefined ? '' : ` (${visible(error.type)})`;
-  const hinted = error.type === 'FORBIDDEN' || error.type === 'NOT_FOUND' || error.type === 'INSUFFICIENT_SCOPES' ? ` The token may lack the right "${right}".` : '';
-  return new GraphQLRefused(`${what} failed: GitHub refused it${kind}${said === '' ? '' : `, "${said}"`}.${hinted}`, undefined, true, undefined, what);
+  const hinted = isRefusal(error.type) ? ` The token may lack the right "${right}".` : '';
+  const refused = new GraphQLRefused(`${what} failed: GitHub refused it${kind}${said === '' ? '' : `, "${said}"`}.${hinted}`, undefined, true, undefined, what);
+  refused.type = error.type;
+  return refused;
 }
 
 export const unreadable = (what: string): GitHubError => new GitHubError(`${what}: GitHub gave an answer that cannot be read`, undefined, true, undefined, what);

@@ -169,7 +169,9 @@ describe('the poller is the only source of events, and only reads', () => {
     const { ref } = await at.ticket();
     at.gitHub.act.comment(Number(ref.key), 'The blue one', 'ana');
     expect(await at.kinds()).toEqual([`comment #${ref.key} by ana`]);
-    expect(at.gitHub.requests.filter(request => !request.startsWith('GET ') && !request.includes('.git/'))).toEqual([]);
+    // GraphQL is always a POST: the one question asked there reads.
+    expect(at.gitHub.asked).toEqual(['query TextEdits']);
+    expect(at.gitHub.requests.filter(request => !request.startsWith('GET ') && !request.includes('.git/') && request !== 'POST /api/graphql')).toEqual([]);
     expect(newEvents(at.store).map(({ kind }) => kind)).toEqual(['triggered', 'comment']);
   });
 });

@@ -74,12 +74,20 @@ export interface Issue {
 }
 export interface IssueEvent {
   id: number;
-  event: 'labeled' | 'unlabeled' | 'assigned' | 'unassigned' | 'closed' | 'reopened' | 'merged' | 'ready_for_review' | 'convert_to_draft';
+  event: 'labeled' | 'unlabeled' | 'assigned' | 'unassigned' | 'closed' | 'reopened' | 'merged' | 'ready_for_review' | 'convert_to_draft' | 'renamed';
   actor: Person | null;
   number: number;
   label?: string;
   assignee?: Person;
+  /** For `renamed`: the title before and after. */
+  rename?: { from: string; to: string };
   created_at: string;
+}
+/** An edit of the text of an issue or a pull request. GitHub names no editor whose account is gone. */
+export interface TextEdit {
+  number: number;
+  by: Person | null;
+  at: string;
 }
 export interface Review {
   id: number;
@@ -116,7 +124,11 @@ export interface Acts {
   assign(number: number, login: string, by: string | null, actorOnly?: boolean): void;
   comment(number: number, body: string, by: string): Posted;
   edit(commentId: number, body: string): void;
-  editIssue(number: number, fields: { title?: string; body?: string }): void;
+  /**
+   * Changes the text, the title or both, as `by`: `bob` by default, who cannot start work, or null for somebody GitHub does
+   * not name. `at` is GitHub's time of it, for a change in the past or in the second of something else.
+   */
+  editIssue(number: number, fields: { title?: string; body?: string }, by?: string | null, at?: string): void;
   /** A review with its text and its comments on lines. */
   review(number: number, by: string, state?: Review['state'], more?: { body?: string; comments?: { path: string; line: number; body: string }[] }): Promise<Review>;
   /** A reply in the thread of a review comment, as a person writes it on GitHub's page: in a review of its own. */
@@ -269,6 +281,8 @@ export interface StandInGitHub {
   issues: Issue[];
   comments: Posted[];
   events: IssueEvent[];
+  /** The edits of texts, oldest first, without the entry GitHub adds for the text as it was created. */
+  edits: TextEdit[];
   reviews: Review[];
   reviewComments: ReviewComment[];
   /** Deletes the branch of a pull request when it is merged, as a repo with "Automatically delete head branches" does. */
@@ -300,6 +314,8 @@ export interface StandInGitHub {
   addToBoard(board: Board, issue: number, option?: string, repo?: string): BoardItem;
   /** Answers the list of an issue's Projects with one refusal for the whole list, as GitHub may for a token without the right. */
   refuseProjects: boolean;
+  /** Refuses the question who edited a text, as GitHub may for a token without the right. */
+  refuseEdits: boolean;
   /** The repo's id, as GitHub names it in the addresses of next pages: `/repositories/<id>/…`. */
   readonly repoId: number;
   /** Where the next pages of a list are named instead, such as `http://…/api/repos/acme/other`, until it is undefined again. */
@@ -308,6 +324,8 @@ export interface StandInGitHub {
   environments: Map<string, string[]>;
   /** Every request, like `POST /api/repos/acme/webshop/pulls`. */
   requests: string[];
+  /** What was asked by GraphQL, such as `query TextEdits` or `mutation MoveItem`. Each is a `POST` in `requests`, also one that only reads. */
+  asked: string[];
   /** The status of each answer of the API, like `304 GET /api/repos/acme/webshop/issues/events`. */
   answered: string[];
   /** Answers this request in another way, until it is undefined again. Undefined as its result leaves the request alone. */
@@ -337,8 +355,9 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   await git.text(['config', 'http.receivepack', 'true']);
   const commitOf = async (ref: string) => (await git.run(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { accept: [0, 1] })).stdout.trim();
 
-  const [pulls, comments, files, requests, answered]: [Pull[], Posted[], StandInGitHub['files'], string[], string[]] = [[], [], new Map(), [], []];
+  const [pulls, comments, files, requests, asked, answered]: [Pull[], Posted[], StandInGitHub['files'], string[], string[], string[]] = [[], [], new Map(), [], [], []];
   const [issues, events, reviews, reviewComments]: [Issue[], IssueEvent[], Review[], ReviewComment[]] = [[], [], [], []];
+  const edits: TextEdit[] = [];
   let deleteMerged = false;
   const protectedBranches = new Set<string>();
   const environments = new Map<string, string[]>();
@@ -404,6 +423,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   const shownEvent = (event: IssueEvent, ofRepo = true) => ({
     id: event.id, event: event.event, actor: event.actor && userOf(event.actor), created_at: event.created_at, ...(ofRepo && { issue: shownIssue(thread(event.number)) }),
     ...(event.label !== undefined && { label: { name: event.label, color: 'ededed' } }),
+    ...(event.rename !== undefined && { rename: event.rename }),
     ...(event.assignee !== undefined && { assignee: userOf(event.assignee), ...(event.actor !== null && !(event as { actorOnly?: boolean }).actorOnly && { assigner: userOf(event.actor) }) }),
   });
   const shownComment = (comment: Posted) => ({
@@ -467,8 +487,13 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       comment.body = body;
       comment.updated_at = tick();
     },
-    editIssue(n, fields) {
-      Object.assign(thread(n), fields, { updated_at: tick() });
+    editIssue(n, fields, by = 'bob', at = tick()) {
+      const item = thread(n);
+      const { title, body } = fields;
+      const editor = by === null ? null : who(by);
+      if (body !== undefined && body !== item.body) edits.push({ number: n, by: editor, at });
+      if (title !== undefined && title !== item.title) events.push({ id: ++eventId, event: 'renamed', actor: editor, number: n, rename: { from: item.title, to: title }, created_at: at });
+      Object.assign(item, fields, { updated_at: at > item.updated_at ? at : item.updated_at });
     },
     async review(n, by, state = 'COMMENTED', { body = '', comments: lines = [] } = {}) {
       const pull = pulls.find(pull => pull.number === n)!;
@@ -893,8 +918,9 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     throw new Error(`The stand-in for GitHub has no answer for ${call}`);
   }
 
-  // GraphQL: only the factory's two operations, by name, and what of them the factory reads.
-  function graphql({ operationName: operation, variables: given = {} }: Record<string, any>): Response {
+  // GraphQL: only the factory's operations, by name, and what of them the factory reads.
+  function graphql({ operationName: operation, variables: given = {}, query }: Record<string, any>): Response {
+    asked.push(/^\s*\w+ \w+/.exec(String(query))?.[0].trim() ?? 'unknown');
     const error = (type: string, message: string, path: (string | number)[]) => ({ type, message, path, locations: [] });
     if (operation === 'IssueProjects' || operation === 'PullRequestProjects') {
       // The items of an issue, or of a pull request: GitHub knows a number as one or the other.
@@ -926,6 +952,21 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
         };
       });
       return Response.json({ data: { repository: { [field]: { projectItems: { totalCount: found.length, nodes } } } }, ...(errors.length > 0 && { errors }) });
+    }
+    if (operation === 'TextEdits') {
+      const item = `${given.owner}/${given.name}`.toLowerCase() === name.toLowerCase() ? [...issues, ...pulls].find(one => one.number === given.number) : undefined;
+      if (item === undefined) {
+        return Response.json({ data: { repository: { issueOrPullRequest: null } }, errors: [error('NOT_FOUND', `Could not resolve to an issue or pull request with the number of ${given.number}.`, ['repository', 'issueOrPullRequest'])] });
+      }
+      const shown = { __typename: 'head' in item ? 'PullRequest' : 'Issue', createdAt: item.created_at };
+      if (made.refuseEdits) {
+        return Response.json({ data: { repository: { issueOrPullRequest: { ...shown, userContentEdits: null } } }, errors: [error('FORBIDDEN', 'Resource not accessible by personal access token', ['repository', 'issueOrPullRequest', 'userContentEdits'])] });
+      }
+      const own = edits.filter(edit => edit.number === item.number);
+      // Newest first. With the first edit GitHub adds an entry for the text as it was created.
+      const all = own.length === 0 ? [] : [...own.reverse(), { number: item.number, by: item.user, at: item.created_at }];
+      const nodes = all.slice(0, 100).map(({ by, at }) => ({ editedAt: at, editor: by && { __typename: by.type, login: by.type === 'Bot' ? by.login.replace(/\[bot\]$/, '') : by.login, databaseId: by.id } }));
+      return Response.json({ data: { repository: { issueOrPullRequest: { ...shown, userContentEdits: { totalCount: all.length, nodes } } } } });
     }
     if (operation === 'MoveItem') {
       const board = boards.find(other => other.id === given.project && !other.hidden);
@@ -1030,7 +1071,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   });
   const origin = `http://127.0.0.1:${server.port}`;
   const made: StandInGitHub = {
-    dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, issues, comments, events, reviews, reviewComments, people, person, act, boards, board, addToBoard,
+    dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, issues, comments, events, edits, reviews, reviewComments, people, person, act, boards, board, addToBoard,
     protectedBranches, environments,
     get isPublic() {
       return isPublic;
@@ -1065,7 +1106,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     set oldestFirst(value) {
       oldestFirst = value;
     },
-    files, requests, answered, intercept: undefined, refuseProjects: false, ci, apps, app, appTokenTail: '', elsewhere,
+    files, requests, asked, answered, intercept: undefined, refuseProjects: false, refuseEdits: false, ci, apps, app, appTokenTail: '', elsewhere,
     stop: async () => {
       await Promise.all([server.stop(true), store.stop(true)]);
     },

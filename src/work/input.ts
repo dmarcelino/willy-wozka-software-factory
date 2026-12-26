@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, unlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Layout } from '../layout.ts';
-import { readRecord, type ThreadRecord } from '../poller/thread.ts';
+import { assertConfirmed, readRecord, type ThreadRecord } from '../poller/thread.ts';
 import { isTerminalTicket } from '../spec/developer.ts';
 import { type RoutedBy, routedRun } from '../state/runs.ts';
 import { isJiraTicket } from '../state/jira.ts';
@@ -38,8 +38,9 @@ export interface WorkInput {
   workflow: { name: string; by: RoutedBy | null };
 }
 
-/** The input of a run for work from the ticket's vouched record, with the caps of triage. */
+/** The input of a run for work from the ticket's vouched record, with the caps of triage. Throws for a record whose text waits for a confirmation. */
 export function workInput(record: ThreadRecord, repo: string, workflow: WorkInput['workflow']): WorkInput {
+  assertConfirmed(record);
   return capped({
     ticket: { repo, ...(isJiraTicket(record.ticket) ? { number: null, key: record.ticket.key } : { number: Number(record.ticket.key), key: null }) },
     title: record.title,
@@ -53,7 +54,7 @@ export function workInput(record: ThreadRecord, repo: string, workflow: WorkInpu
 
 /**
  * Empties `.wozka/in/` of the worktree and writes the ticket into it, for a run of `workflow`. Throws when the ticket has
- * no vouched record. A developer's spec from the terminal has no ticket text: its folder is only emptied, so that no
+ * no vouched record, or one whose text waits for a confirmation. A developer's spec from the terminal has no ticket text: its folder is only emptied, so that no
  * `ticket.json` is there, also not one written in the worktree before, and the spec is the whole request. With
  * `continuing`, `continued.json` says that an earlier run was cut off, whatever ended it. Nothing may run in the
  * ticket's sandbox meanwhile.

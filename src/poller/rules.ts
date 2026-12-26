@@ -1,5 +1,5 @@
 import type { TriggerMode } from '../config/machine.ts';
-import type { Account, Rights } from '../github/api.ts';
+import type { Account, Rights, TextEdits } from '../github/api.ts';
 import type { EventKind, Via } from '../state/events.ts';
 import type { ThreadKind } from '../state/threads.ts';
 import type { CommentItem, IssueEventItem, IssueItem, ReviewItem } from './items.ts';
@@ -100,6 +100,46 @@ export function threadEventOf(event: IssueEventItem, thread: ThreadKind, who: Wh
     return { result: 'event', kind: 'ticket-closed', key: `ticket-closed-${event.id}`, ...base, via: 'close' };
   }
   return NONE;
+}
+
+/** What GitHub says of who changed the title and the text of a ticket. */
+export interface TextHistory {
+  /** Undefined when GitHub does not show who edited the text. */
+  edits: TextEdits | undefined;
+  /** The events of the issue or pull request: `renamed` is a change of its title. */
+  events: readonly IssueEventItem[];
+  /** There were more events than were read. */
+  moreEvents: boolean;
+  /** GitHub's time of the last change of any kind. */
+  updatedAt: string;
+}
+
+/** A change that nobody who can start work is known to have made. */
+export interface TextChange {
+  at: string;
+  /** Null when GitHub names nobody. Missing when GitHub did not show who changed what: then it may not be a change of the title or text at all. */
+  by?: Account | null | undefined;
+}
+
+/**
+ * The first change that speaks against taking the title and text as vouched by an action at `since`, or undefined when
+ * they can be taken. Each change in the second of the action or later has to be by someone who can start work: GitHub's
+ * times do not say which of two in one second came first.
+ */
+export function textChanges({ edits, events, moreEvents, updatedAt }: TextHistory, since: string, who: Who): TextChange | undefined {
+  const from = Date.parse(since);
+  const mayVouch = (by: Account | null) => by !== null && !by.bot && !isApp(who, by) && canStart(who, by);
+  const titles = events.filter(({ event }) => event === 'renamed').map(({ actor: by, at }) => ({ by, at }));
+  const others = [...(edits?.edits ?? []), ...titles].filter(({ at, by }) => Date.parse(at) >= from && !mayVouch(by)).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  if (others.length > 0) return { at: others[0]!.at, by: others[0]!.by };
+  // Without the edits, or with events that were not read, which can hold a change of the title, any later change counts.
+  if ((moreEvents || edits === undefined) && Date.parse(updatedAt) > from) return { at: updatedAt };
+  if (edits === undefined) return undefined;
+  if (!edits.more) return undefined;
+  // What was not read is older than what was, as long as GitHub lists the newest first.
+  const times = edits.edits.map(({ at }) => Date.parse(at));
+  const newestFirst = times.every((time, index) => index === 0 || times[index - 1]! >= time);
+  return newestFirst && times.length > 0 && times.at(-1)! < from ? undefined : { at: updatedAt };
 }
 
 export interface CommentPlace {

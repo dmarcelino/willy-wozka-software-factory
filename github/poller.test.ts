@@ -6,13 +6,11 @@ import { runCli } from '../src/cli.ts';
 import { layoutOf } from '../src/layout.ts';
 import { openStore } from '../src/state/store.ts';
 import { tempDir } from '../test/helpers.ts';
-import { asDeveloper, asHolder, credentials, describeReal, named } from './place.ts';
+import { asDeveloper, asHolder, credentials, describeReal, named, SECOND } from './place.ts';
 
 // GitHub's lists can take a while to show an action.
 setDefaultTimeout(15 * 60_000);
 
-/** The second account's token, kept for these tests alone. */
-export const SECOND = 'wozka-github-test-second';
 const TRIGGER = 'wozka-contract-trigger';
 const APPROVED = 'wozka-contract-approved';
 

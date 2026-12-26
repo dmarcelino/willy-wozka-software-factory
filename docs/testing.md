@@ -213,7 +213,7 @@ They write to GitHub, so they only run when you name a repo, and are reported as
 WOZKA_TEST_GITHUB=github.com/acme/factory-tests bun run test:github
 ```
 
-They push branches named `wozka/contract-...`, open pull requests and comment on them. Afterwards they delete the branches, which closes the pull requests. When that fails, the error names what is left. For the facts the poller relies on, they also open issues titled `Contract: ...`, label them `wozka-contract`, assign them to you and comment on them. A token cannot delete an issue, so they are closed afterwards.
+They push branches named `wozka/contract-...`, open pull requests and comment on them. Afterwards they delete the branches, which closes the pull requests. When that fails, the error names what is left. For the facts the poller relies on, they also open issues titled `Contract: ...`, label them `wozka-contract`, assign them to you, comment on them, and change their title and text. A token cannot delete an issue, so they are closed afterwards.
 
 `github/start.test.ts` runs `wozka start` from source on that repo. It makes two issues, starts one, checks that GitHub was not changed by it, and closes both.
 
@@ -222,6 +222,8 @@ They push branches named `wozka/contract-...`, open pull requests and comment on
 ```bash
 security add-generic-password -s wozka-github-test-second -a github.com/acme/factory-tests -w
 ```
+
+One test in `github/contract.test.ts` uses that token too: the other account changes the title and the text of an issue, and GitHub has to name it as the editor. Without the token it is reported as skipped.
 
 GitHub's lists can take minutes to show an action, so these tests take a while. On a repo of a personal account every collaborator has write access, and the review then counts: the escape test of a review by someone with read access needs a repo of an organization.
 
@@ -348,7 +350,9 @@ The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `
 
 `test/stand-in-github.ts` is a server in the place of GitHub, for git, Git LFS and the API. It asks for a token as GitHub does. It shows no page, so it cannot tell whether GitHub loads an image, notifies somebody or closes an issue. When the factory starts to use another call, add it to `test/github-contract.ts` first, and run the tests with GitHub.
 
-For ticket statuses it keeps Projects: `gitHub.board('Team board', ['Todo', 'In Progress'])` adds one with a Status field of those options, and `gitHub.addToBoard(board, 12, 'Todo')` puts issue 12 on it. It answers GraphQL only for the factory's operations, by their name: the Projects of an issue, of a pull request, and the move. How GitHub answers a token without the Projects right is **(unverified)**, so it can give both forms: a Project with `hidden: true` has its item left out with an error of type `FORBIDDEN`, and `gitHub.refuseProjects = true` refuses the whole list. The number of a pull request is answered as no issue, and that of an issue as no pull request. `item.shownAs` makes GitHub's answer hold another number than the one asked for.
+For ticket statuses it keeps Projects: `gitHub.board('Team board', ['Todo', 'In Progress'])` adds one with a Status field of those options, and `gitHub.addToBoard(board, 12, 'Todo')` puts issue 12 on it. It answers GraphQL only for the factory's operations, by their name: the Projects of an issue, of a pull request, the move, and who edited a text. How GitHub answers a token without the Projects right is **(unverified)**, so it can give both forms: a Project with `hidden: true` has its item left out with an error of type `FORBIDDEN`, and `gitHub.refuseProjects = true` refuses the whole list. The number of a pull request is answered as no issue, and that of an issue as no pull request. `item.shownAs` makes GitHub's answer hold another number than the one asked for.
+
+It keeps who edited a text and who changed a title: `gitHub.act.editIssue(12, { title, body }, 'eve')` does both as that person, by default as `bob`, who cannot start work, and as nobody GitHub names with `null`. A fourth argument is the time, for an edit in the second of something else. `gitHub.refuseEdits = true` refuses the question who edited, in the form that GitHub gives for a missing right on Projects; how it refuses this one is **(unverified)**.
 
 For the poller it also keeps made-up people (`ana` holds the token and is the developer, `bob` has write access, `eve` read access, `ci-bot[bot]` is a bot), issues, their events, comments and reviews. A test acts as any of them with `gitHub.act`, for example `gitHub.act.label(12, 'wozka', 'bob')`. Its lists have pages, tags and "not modified" answers as GitHub's do, and its clock moves one second per action, so times never tie.
 

@@ -16,8 +16,8 @@ import { REPO, writeFiles } from './ticket-factory.ts';
 
 setDefaultTimeout(120_000);
 
-/** What the factory may send that changes something on GitHub, besides git. Any other call that writes can open a gate. */
-const WRITES = [/^POST \/pulls$/, /^POST \/issues\/\d+\/comments$/, /^POST \/pulls\/\d+\/comments\/\d+\/replies$/, /^GraphQL (?:IssueProjects|PullRequestProjects|MoveItem)$/];
+/** What the factory may send that is no `GET`, besides git. Of GraphQL only `MoveItem` changes something. Any other call that writes can open a gate. */
+const WRITES = [/^POST \/pulls$/, /^POST \/issues\/\d+\/comments$/, /^POST \/pulls\/\d+\/comments\/\d+\/replies$/, /^GraphQL (?:IssueProjects|PullRequestProjects|MoveItem|TextEdits)$/];
 const notAllowed = (calls: readonly string[]) => calls.filter(call => !call.startsWith('GET ') && !WRITES.some(allowed => allowed.test(call)));
 
 /** A call with the developer's token that the factory never makes. What the stand-in answers does not matter. */
@@ -73,7 +73,7 @@ describe('from the trigger to a round of review', () => {
     const at = await ticketInReview();
     // It came to all of it.
     const kinds = new Set(at.calls.filter(call => !call.startsWith('GET ')).map(call => call.replace(/\d+/g, '<n>')));
-    expect([...kinds].sort()).toEqual(['GraphQL IssueProjects', 'GraphQL MoveItem', 'POST /issues/<n>/comments', 'POST /pulls', 'POST /pulls/<n>/comments/<n>/replies']);
+    expect([...kinds].sort()).toEqual(['GraphQL IssueProjects', 'GraphQL MoveItem', 'GraphQL TextEdits', 'POST /issues/<n>/comments', 'POST /pulls', 'POST /pulls/<n>/comments/<n>/replies']);
     expect(at.workflows(at.ref).map(({ workflow: name }) => name)).toEqual(['triage', 'bugfix', 'review-fix']);
     expect(notAllowed(at.calls)).toEqual([]);
 

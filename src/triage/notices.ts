@@ -50,4 +50,19 @@ export const notApprovedComment = (repos: readonly string[]): string => NOT_APPR
 
 export const HELD_BACK_COMMENT = 'Text from people who cannot start work on this ticket is held back, and the factory does not read it, until someone who can start work comments.';
 
+const textChanged = (what: string): string =>
+  `The title or the text of this ticket was changed after it was handed to the factory, ${what}. Nothing starts until someone who can start work has read it as it is now and comments here.`;
+
+export const TEXT_CHANGED_COMMENT = textChanged('and not only by people who can start work here');
+
+/** When GitHub did not show who changed what: a new label counts as a change then too. */
+export const PERHAPS_CHANGED_COMMENT = textChanged('or something else on it was, which the factory cannot tell apart');
+
+/** On a pull request a comment that is exactly `approved` is an approval, and confirms no text. */
+export const APPROVED_IS_NO_CONFIRMATION = 'On a pull request, a comment that says only "approved" does not count for this.';
+
+/** `shown`: GitHub showed who changed it. */
+export const textChangedComment = ({ shown, pullRequest }: { shown: boolean; pullRequest: boolean }): string =>
+  `${shown ? TEXT_CHANGED_COMMENT : PERHAPS_CHANGED_COMMENT}${pullRequest ? ` ${APPROVED_IS_NO_CONFIRMATION}` : ''}`;
+
 const names = (all: readonly string[]): string => all.map(name => `\`${name}\``).join(', ');
