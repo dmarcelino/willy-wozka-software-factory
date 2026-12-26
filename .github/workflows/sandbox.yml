@@ -119,15 +119,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq "docker-sbx=$version-1~ubuntu.24.04~noble" > /dev/null
           sbx version
-      # The factory starts no agent without a credential for Claude. This one is made up, and WOZKA_TEST_CLAUDE below says so.
-      - name: Start its service, with every site blocked and a made-up credential for Claude
+      - name: Start its service, with every site blocked
         run: |
           sbx settings set telemetry.disabled true > /dev/null 2>&1
           (setsid nohup sbx daemon start > /dev/null 2>&1 < /dev/null &)
           for _ in $(seq 30); do if sbx daemon status > /dev/null 2>&1; then break; fi; sleep 1; done
           sbx daemon status > /dev/null
           sbx policy init deny-all
-          sbx secret set anthropic --token made-up --no-input > /dev/null 2>&1 < /dev/null
       # The only step that gets the token. sbx keeps the sign-in until the sign-out below.
       - name: Sign in to Docker
         env:
@@ -136,6 +134,9 @@ jobs:
         run: |
           if [ -z "$DOCKER_USER" ] || [ -z "$DOCKER_PAT" ]; then echo "The environment has no DOCKER_USER or no DOCKER_PAT: docs/testing.md"; exit 1; fi
           if printf '%s' "$DOCKER_PAT" | sbx login --username "$DOCKER_USER" --password-stdin --no-input > /dev/null 2>&1; then echo "signed in"; else echo "The sign-in failed. Has the token ended? docs/testing.md"; exit 1; fi
+      # The factory starts no agent without a credential for Claude, and sbx stores none before the sign-in. This one is made up, and WOZKA_TEST_CLAUDE below says so.
+      - name: Store a made-up credential for Claude
+        run: sbx secret set anthropic --token made-up --no-input < /dev/null
       - name: Run the tests
         env:
           FILES: ${{ matrix.job.files }}

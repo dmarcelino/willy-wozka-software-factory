@@ -190,6 +190,17 @@ describe('the workflow', () => {
     expect(asked).not.toContain('github.token');
   });
 
+  // sbx did not store it before the sign-in: the first run of the workflow ended there.
+  test.each(['sandbox.yml', 'release.yml'])('%s stores the made-up credential for Claude after the sign-in, before a test runs', file => {
+    const jobs = Object.values((Bun.YAML.parse(readFileSync(join(ROOT, '.github', 'workflows', file), 'utf8')) as Workflow).jobs);
+    const signing = jobs.filter(job => job.steps.some(step => step.name === 'Sign in to Docker'));
+    expect(signing).toHaveLength(1);
+    const place = (part: string) => signing[0]!.steps.findIndex(({ run }) => run?.includes(part));
+    expect(place('sbx login')).toBeGreaterThan(-1);
+    expect(place('sbx secret set anthropic')).toBeGreaterThan(place('sbx login'));
+    expect(place('scripts/sandbox-ci.ts run')).toBeGreaterThan(place('sbx secret set anthropic'));
+  });
+
   test('the sign-out always runs, after the tests', () => {
     const signOut = steps[at('Sign out')]!;
     expect(signOut).toMatchObject({ if: 'always()' });
