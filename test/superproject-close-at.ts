@@ -62,11 +62,11 @@ export async function inReview(changes: Record<string, string> = CHANGES, how: S
 
   const [out, err]: [string[], string[]] = [[], []];
   const dispatcherOf = (more: Partial<DispatchOptions> = {}) =>
-    new Dispatcher({ ...options, engine: at.engine, say: line => err.push(line), out: line => out.push(line), err: line => err.push(line), stopRuns: () => at.engine.stop(), cleanUp: () => at.engine.cleanUp(), ...more });
+    new Dispatcher({ ciAllows: () => true, ...options, engine: at.engine, say: line => err.push(line), out: line => out.push(line), err: line => err.push(line), stopRuns: () => at.engine.stop(), cleanUp: () => at.engine.cleanUp(), ...more });
   const dispatcher = dispatcherOf();
   /** What `wozka watch` is after a restart: an engine and a dispatcher of their own. */
   const restarted = () => {
-    const engine = new ArchonEngine({ ...options, archon: at.archon, sbx: at.sbx.program, pollMs: 100, graceMs: 5_000, warn: () => {}, raiseAgain: false });
+    const engine = new ArchonEngine({ ciAllowsRepo: () => true, ...options, archon: at.archon, sbx: at.sbx.program, pollMs: 100, graceMs: 5_000, warn: () => {}, raiseAgain: false });
     return dispatcherOf({ engine, stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
   };
   const start = async (by = dispatcher) => {

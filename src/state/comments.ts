@@ -17,7 +17,7 @@ export interface Announcement {
 
 /**
  * An announcement that is not counted, and is recorded while the ticket is paused: the notice of a pause, the comments
- * of the close stage, and each reply of a step that was counted once (`countRepliesStep`).
+ * of the close stage, and each reply or comment that was counted once (`countOnce`).
  */
 export const UNCOUNTED = 'uncounted';
 
@@ -71,15 +71,18 @@ export function confirmComment(store: Store, { ticket, thread, fingerprint, acco
  * with that fingerprint in the transaction that counts. Returns false when the step was counted already, as for a step
  * repeated after a kill, and the refusal when the ticket is paused or would go over a limit: then nothing is claimed.
  */
-export function countRepliesStep(store: Store, ticket: Ref, fingerprint: string, limits: Limits = DEFAULT_LIMITS): boolean | Paused {
+export const countRepliesStep = (store: Store, ticket: Ref, fingerprint: string, limits: Limits = DEFAULT_LIMITS): boolean | Paused => countOnce(store, ticket, 'replies', fingerprint, limits);
+
+/** The same for any comment that can take several tries, by the notice `kind` that says it was counted. */
+export function countOnce(store: Store, ticket: Ref, kind: 'replies' | 'text-changed-counted', fingerprint: string, limits: Limits): boolean | Paused {
   assertSha256(fingerprint);
   return store.transaction(db => {
     const id = ticketId(db, ticket);
-    if (db.query("SELECT 1 FROM notice WHERE ticket_id = ? AND kind = 'replies' AND fingerprint = ?").get(id, fingerprint) !== null) return false;
+    if (db.query("SELECT 1 FROM notice WHERE ticket_id = ? AND kind = ? AND fingerprint = ?").get(id, kind, fingerprint) !== null) return false;
     const refused = countIn(db, ticket, 'comment', limits);
     // Refused, the transaction still ends normally: a pause that the count caused is kept.
     if (refused !== undefined) return refused;
-    db.run("INSERT INTO notice (ticket_id, kind, fingerprint, said_at) VALUES (?, 'replies', ?, ?)", [id, fingerprint, now()]);
+    db.run("INSERT INTO notice (ticket_id, kind, fingerprint, said_at) VALUES (?, ?, ?, ?)", [id, kind, fingerprint, now()]);
     return true;
   });
 }

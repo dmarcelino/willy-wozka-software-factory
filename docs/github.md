@@ -12,6 +12,7 @@ A public repo can be read without one. Everything else needs a token for exactly
 2. Choose "Only select repositories", and only this repo.
 3. Under the permissions of the repository, give "Read and write" to **Contents**, **Pull requests** and **Issues**, and nothing more. GitHub adds reading "Metadata" by itself.
    Only for [ticket statuses](#ticket-statuses), and optional: under the permissions of the organization that owns your Projects, "Read and write" to **Projects**. GitHub grants it for every Project of that organization, not for one repo or one Project. Without it, everything else works, and the factory moves no status.
+   Only when an environment with required reviewers is [the gate of your CI](#secrets-in-ci), and optional, on a private repo: "Read-only" to **Actions**.
    Only for [pull requests you hand to the factory](#reading-ci), and optional, on a private repo: "Read-only" to **Commit statuses** and **Actions**. Without them, issues are worked on as before, and a pull request you hand over gets one comment that its CI cannot be read.
 4. Choose a date on which it expires. The factory does not see that date. Once it has passed, every fetch and push with the token fails, and the error says how to replace it.
 5. Store it. The command asks for the token, so it does not end up in the history of your shell:
@@ -52,9 +53,13 @@ A token in your shell (`GITHUB_TOKEN`), of `gh` or in your git settings is not u
 | `GET /repos/{repo}/issues/comments?since=…&sort=updated&direction=asc` | Comments of the whole repo since the last one read, also on pull requests, conditionally |
 | `GET /repos/{repo}/pulls/{number}/reviews` | Reviews of each open pull request of a ticket, conditionally |
 | `GET /repos/{repo}/issues/{number}`, `…/events`, `…/comments` | Only when something new concerns a ticket: for the trigger rule and the [vouched thread](poller.md#the-vouched-thread). The record reads the issue's events at the trigger and at each comment of someone who can start work, for who added each label |
+| `POST /graphql`, the operation `TextEdits` | Who edited the text of an issue or a pull request, and when, up to 100 edits. It is a query and changes nothing. GitHub's REST API does not tell this. Asked when the first record of a ticket is taken, and again at each action that can end [the wait for a confirmation](poller.md#the-gap-of-the-first-record). Who changed the title is in the issue's events, as `renamed` |
 | `GET /repos/{repo}/pulls/{number}` | The head commit of a pull request when it is approved |
 | `GET /repos/{repo}/collaborators/{login}/permission` | Whether the author of a review has write access |
-| `GET /repos/{repo}` | The repo's id, once per run of the command, when GitHub names a next page by it |
+| `GET /repos/{repo}` | The repo's id, once per run of the command, when GitHub names a next page by it. Its default branch, for [secrets in CI](#secrets-in-ci) |
+| `GET /repos/{repo}/contents` and `…/contents/.github/workflows` | Which files the root of the default branch has, and which workflows, conditionally, every 10 minutes: [secrets in CI](#secrets-in-ci) |
+| `GET /repos/{repo}/git/blobs/{sha}` | Each workflow, once for each content |
+| `GET /repos/{repo}/environments/{name}` | Whether an environment has required reviewers, when a job that uses secrets has no other gate. Needs "Read-only" for **Actions** on a private repo |
 
 **Next pages.** A list of more than one page names its next page in the answer, and the token goes along to it. The factory follows it only on GitHub's own address and for this repo: below `/repos/{repo}/`, or below `/repositories/{id}/` with this repo's own id, which is how GitHub names the next pages of `/issues/events`. It then asks for that page below `/repos/{repo}/`. Any other place is refused, and the list is read again in the next pass (`test/github-api.test.ts`, "the next page of a list").
 
@@ -82,6 +87,18 @@ The step `status` also reads, and writes only the Status of the ticket's own iss
 | The rights of a person, with a fine-grained token | Answered: a collaborator of a personal account's repo has `write`, and the review counted |
 | `x-poll-interval` | Not tried |
 | A pull request whose branch is deleted | Closed by GitHub a few seconds later, not at once |
+
+**Who edited a text** (26 December 2026, `github/contract.test.ts`, with a fine-grained token that has the rights above and no other for this):
+
+| Fact | Found |
+|---|---|
+| The edits of an issue and of a pull request | Shown, each with its time and the numeric id of its editor, newest first |
+| A text that was never edited | No entry. With the first edit GitHub adds one for the text as it was created, with the time of the creation. The factory leaves that one out |
+| An edit by another account, and a later one by the owner of the token | Both listed, each with its own editor |
+| A change of the title | No edit of the text. It is the event `renamed` in the list of the issue, with who did it, also for a pull request |
+| The issue's `updated_at` after a comment, and after a label | The same second as the comment and the label |
+
+Not tried: an edit by an app or a bot, an editor whose account is gone, more than 100 edits, and a token that GitHub refuses the edits. The factory takes an editor that GitHub does not name for someone who cannot start work, and without the edits it goes by `updated_at`. In 12 edits the list and the event were there at the first look, about a second after the change. A reaction, and a mention in another issue, do not change `updated_at`. A deleted comment does, and leaves no event.
 
 ## What the review loop and the close write
 
@@ -192,6 +209,56 @@ Tried with the real GitHub: a pull request of a personal account's private repo,
 **(unverified)** What GitHub answers for a Project of an organization when the token lacks the right, and that a token with the right moves a pull request's item. The [tests with GitHub](testing.md#the-tests-with-github) try it when you name an issue or a pull request on a Project.
 
 A Project's own workflows react to a change by the factory as to one of yours, for example "Item closed" or "Status changed" automations of the board.
+
+## Secrets in CI
+
+**Each push of the factory runs your repo's CI, before anybody has read the code.** The factory pushes to a branch of the repo itself, under your account, so GitHub gives the jobs the secrets of the repo, as it does for your own pushes. The code was written by an agent. One line in a test or a script can send every secret of the job away, and the sandbox does not help: CI runs on GitHub's machines.
+
+So `wozka watch` reads the workflows of GitHub Actions on the default branch of each repo it watches, and **starts no run in a repo with a job that uses secrets and that nothing holds back** ([poller.md](poller.md#ci-that-gives-secrets-away)). There are two ways out: a gate on each such job, or [accepting the risk](configuration.md#secrets-in-ci).
+
+A job uses secrets when it names one in an expression, such as `${{ secrets.DEPLOY_KEY }}`, or the `env` of its workflow does; when it hands secrets to another workflow; or when it may sign in to a cloud (`id-token: write`, or `write-all`). A condition on a step does not change that, because the whole job gets the secrets. `GITHUB_TOKEN` does not count, since every job has it. Give it read rights only, in the settings of the repo or with `permissions: { contents: read }` in the workflow: with more, the code of a branch can use them.
+
+### The gate
+
+Add the `if` to each job that uses secrets, and `labeled` to the types of `pull_request`. A person has to do it, on the default branch: the factory never changes a workflow.
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+jobs:
+  e2e:
+    if: ${{ !startsWith(github.head_ref || github.ref_name, 'wozka/') || (github.event.action == 'labeled' && github.event.label.name == 'ci-ok') }}
+```
+
+- **Nothing changes for other branches.** For a branch of the factory, which begins with `wozka/`, the job is skipped.
+- **Read the change, then add the label `ci-ok` to the pull request.** The job then runs for the commit that is there. Use another name if you like: the factory knows the label from the condition only, and never adds one.
+- **The approval is for one commit.** After the next push the job is skipped again. To approve that one too, take the label off and add it again.
+- **A skipped job looks like a passed one.** GitHub counts it as passed for a required check, so a reviewer can take the pull request for tested. Add the label before you ask for a review.
+- **`contains(github.event.pull_request.labels.*.name, 'ci-ok')` is no gate.** The label is still there after the next push, so code that nobody read would run. The factory refuses it.
+- **Whoever can add labels can open the gate.** On GitHub that takes the triage role or more. The factory's token could do it as well, so the gate holds back what an agent wrote. It is no protection from somebody who took over your machine.
+
+**An environment with required reviewers is a gate too**, and the better one where GitHub offers it: for public repos, and for private ones with GitHub Enterprise. Name it in the job, such as `environment: ci`; a name that an expression chooses does not count. On a private repo the factory can see the reviewers only when its token has "Read-only" for **Actions**; without it the job counts as one without a gate.
+
+A job that needs a gated job is held back with it, unless its own condition lets it run after a skipped job, as `always()` does.
+
+**A workflow for deployments** (`deployment`, `deployment_status`) runs on the commit that was deployed. When a host makes a preview of each pushed branch, that is a commit of the factory. The condition above is no gate there: GitHub names no branch when the deployment was made of a commit, and no label. Use an environment with required reviewers. `if: github.ref == 'refs/heads/main'` passes too, and then the job runs only for a deployment that names that branch.
+
+A job that runs only once a pull request was merged, by `if: github.event.pull_request.merged`, needs no gate: the factory merges nothing, so a person agreed.
+
+The gate by branch and label was tried on GitHub on 26 December 2026, with the job above in a private repo: it was skipped for a push to a branch of the factory and for its pull request, ran with its secret once `ci-ok` was added, and was skipped again after the next push (`github/ci-gate.test.ts`, [testing.md](testing.md#the-tests-with-github)). The rest of what this section says of GitHub Actions, environments with reviewers included, is from its documentation.
+
+### What the check does not see
+
+- **Pull requests you hand to the factory.** Their branch is not the factory's, so the gate by branch does not hold them back ([pull-requests.md](pull-requests.md#dependabot-and-ci-with-secrets)).
+- **A branch from before the gate.** For a push, GitHub takes the workflow from the branch that was pushed. The workflows of the factory merge the default branch before they push code, but `story` and `spec-fix` push the spec branch without that. So a spec branch from before the gate stays without one. Close the spec pull request to start over.
+- **A change of the workflows during a run.** The factory looks every 10 minutes and before a run starts. A run that is at work goes on, and pushes.
+- **Workflows that something else starts**, such as `workflow_run`, `issue_comment` or a schedule. They run the code of the default branch, unless they fetch that of the pull request. Look at yours.
+- **A merge queue** (`merge_group`). It runs the code of the pull requests in the queue, with the secrets. Somebody put them there, which counts as their approval: read the change first.
+- **A package that a branch publishes** (`registry_package`). The workflow runs on the commit of the package, so look at yours when CI publishes one for each branch.
+- **Secrets of an environment in a workflow that a job calls** without handing any over.
+- **Other CI systems.** `wozka watch` names their files when it finds one. Which secrets they give to a branch, only their own settings say.
+- **What a job can reach without a secret**, such as a network behind a runner of your own.
 
 ## Reading CI
 

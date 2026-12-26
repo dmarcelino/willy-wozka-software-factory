@@ -1,3 +1,4 @@
+import { CiGates, type OnlyRead } from '../ci/gates.ts';
 import { appAt, ConfigError, type MachineConfig, placeOf, type Project, readMachineConfig, reposIn } from '../config/machine.ts';
 import { lookForOutsideChange } from '../control/config-log.ts';
 import { newRequestLines } from '../control/requests.ts';
@@ -45,9 +46,10 @@ export interface WatchOptions {
   json?: boolean | undefined;
   /**
    * What starts runs after each pass, made with the store once it is open: docs/poller.md, "Runs". None with `--once`.
-   * Without it, the watcher only records events.
+   * Without it, the watcher only records events. `ciAllows` says for a ticket whether the CI of its repos lets a run start,
+   * and `ciAllowsRepo` for a repo that a run turns out to push to.
    */
-  dispatch?: ((store: Store) => Dispatch) | undefined;
+  dispatch?: ((store: Store, ciAllows: (ticket: Ref) => boolean, ciAllowsRepo: (repo: string) => boolean) => Dispatch) | undefined;
   /** Only tests take another clock and another wait. */
   now?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -89,6 +91,7 @@ interface Sources {
   repos: Watched[];
   jira: WatchedJira[];
   apps: Apps;
+  gates: CiGates;
 }
 
 /** What is known of the apps that post in the watched repos. */
@@ -153,6 +156,7 @@ export async function watch(options: WatchOptions): Promise<number> {
 /** The checks at the start: the tokens, whose they are, and the people. Undefined when it is not to go on. */
 async function start(options: WatchOptions, config: MachineConfig, store: Store): Promise<Sources | undefined> {
   const { gitHubFor, err, signal } = options;
+  const onlyRead: OnlyRead[] = [];
   const ready: { repo: string; superproject?: string | undefined; gitHub: GitHub; project: Project }[] = [];
   let owner: Account | undefined;
   for (const project of config.projects) {
@@ -167,17 +171,22 @@ async function start(options: WatchOptions, config: MachineConfig, store: Store)
         const found = await gitHub.checkToken();
         if (superproject === undefined) visibility = found.visibility;
         // Tickets only read the code of such a repo. One that still has a pull request there got it before that.
-        else if (found.visibility === 'public' && visibility !== 'public' && openPullRequestsIn(store, repo).length === 0) {
-          err(`${repo} is not watched: it is public and ${superproject} ${visibility === undefined ? 'could not be read' : 'is not, so tickets there only read its code'}.`);
-          continue;
+        else if (found.visibility === 'public' && visibility !== 'public') {
+          onlyRead.push({ repo, superproject, gitHub });
+          if (openPullRequestsIn(store, repo).length === 0) {
+            err(`${repo} is not watched: it is public and ${superproject} ${visibility === undefined ? 'could not be read' : 'is not, so tickets there only read its code'}.`);
+            continue;
+          }
         }
         theirs = await gitHub.tokenOwner();
       } catch (error) {
         if (signal.aborted) return undefined;
         const { message } = error as Error;
         // For a submodule that is no mistake: without a token, tickets only read its code.
-        if (superproject !== undefined && saysNoToken(repo, message)) err(`${repo} is not watched: it has no token, so tickets of ${superproject} only read its code.`);
-        else err(`${repo} is not watched: ${message}`);
+        if (superproject !== undefined && saysNoToken(repo, message)) {
+          onlyRead.push({ repo, superproject, gitHub });
+          err(`${repo} is not watched: it has no token, so tickets of ${superproject} only read its code.`);
+        } else err(`${repo} is not watched: ${message}`);
         continue;
       }
       if (owner !== undefined && theirs.id !== owner.id) {
@@ -222,7 +231,10 @@ async function start(options: WatchOptions, config: MachineConfig, store: Store)
     repos.push({ repo, superproject, gitHub, who: { developer: owner.id, people: ids, apps: apps.accounts }, memory: newMemory() });
   }
   const jira = await startJira(options, config, repos);
-  return jira && { repos, jira, apps };
+  if (jira === undefined) return undefined;
+  const gates = new CiGates({ repos, onlyRead, store, config, out: options.json ? err : options.out, err, signal, now: options.now });
+  await gates.look(config);
+  return signal.aborted ? undefined : { repos, jira, apps, gates };
 }
 
 /**
@@ -332,7 +344,7 @@ async function swept({ sweep, signal }: WatchOptions, store: Store): Promise<str
 }
 
 async function passes(options: WatchOptions, store: Store, config: MachineConfig, watched: Sources): Promise<number> {
-  const dispatcher = options.once ? undefined : options.dispatch?.(store);
+  const dispatcher = options.once ? undefined : options.dispatch?.(store, ticket => watched.gates.allows(ticket), repo => watched.gates.allowsRepo(repo));
   try {
     return await passesWith(options, store, config, watched, dispatcher);
   } finally {
@@ -341,7 +353,7 @@ async function passes(options: WatchOptions, store: Store, config: MachineConfig
   }
 }
 
-async function passesWith(options: WatchOptions, store: Store, config: MachineConfig, { repos, jira: projects, apps }: Sources, dispatcher: Dispatch | undefined): Promise<number> {
+async function passesWith(options: WatchOptions, store: Store, config: MachineConfig, { repos, jira: projects, apps, gates }: Sources, dispatcher: Dispatch | undefined): Promise<number> {
   const { out, err, signal, once, json, now = Date.now, sleep = abortableSleep } = options;
   const labels: Labels = { trigger: config.trigger.label, approved: config.labels.approved, mode: config.trigger.mode };
   const checkStop = () => {
@@ -441,6 +453,8 @@ async function passesWith(options: WatchOptions, store: Store, config: MachineCo
         failed(failure, site, `${site} ${project}`);
       }
       if (!signal.aborted) for (const line of pausedLines(store, { repos, jira: projects }, paused)) err(line);
+      // As late as can be: a run that starts in this pass is judged by what is on GitHub and in the configuration now.
+      if (!signal.aborted && dispatcher !== undefined) await gates.look(configNow(options.layout, config));
       if (!signal.aborted) await dispatcher?.pass(new Map(repos.map(({ repo, who }) => [repo.toLowerCase(), who])));
       if (once) break;
       await sleep(Math.max(0, started + config.interval * 1000 - now()), signal);

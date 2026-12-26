@@ -1,6 +1,6 @@
 // The commits and pushes of a ticket with several repos, and what its agents are given: docs/superprojects.md.
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { Git } from '../src/git.ts';
 import { closeSpec, commitWork, openPullRequest, pushWork, updateWork } from '../src/host-steps/host-steps.ts';
@@ -43,6 +43,17 @@ describe('one commit per changed repo', () => {
     expect(await own(at)).toEqual([0, 0, 0]);
     // Every change is still there to be put right.
     for (const path of PATHS) expect(await at.git(path).text(['status', '--porcelain'])).not.toBe('');
+  });
+
+  test('escape: a file of another CI system in a submodule', async () => {
+    const at = await superprojectAtGitHub();
+    at.write({ 'libs/api/orders.ts': 'mine\n', 'libs/api/.circleci/config.yml': 'x\n' });
+    await expect(commitIt(at)).rejects.toThrow('libs/api/.circleci/config.yml');
+    expect(await own(at)).toEqual([0, 0, 0]);
+    // Control: the names count from the root of each repo.
+    at.write({ 'docs/libs/.circleci/config.yml': 'x\n' });
+    rmSync(join(at.folder(), 'libs/api/.circleci'), { recursive: true });
+    expect(await commitIt(at)).toMatchObject({ result: 'committed' });
   });
 
   for (const count of [1, 2]) {

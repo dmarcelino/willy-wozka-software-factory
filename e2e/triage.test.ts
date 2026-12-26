@@ -49,10 +49,10 @@ async function triageFactory() {
   writeFiles(layout.commands, { 'triage.md': TRIAGE });
   writeFileSync(layout.config, `projects:\n  - repo: ${REPO}\ntrigger: { mode: label }\n`, { mode: 0o600 });
   const archon = { program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) };
-  const engine = new ArchonEngine({ ...made.options, archon, sbx: at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
+  const engine = new ArchonEngine({ ciAllowsRepo: () => true, ...made.options, archon, sbx: at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
   const out: string[] = [];
   const err: string[] = [];
-  const dispatcher = new Dispatcher({ ...made.options, engine, say: line => err.push(line), out: line => out.push(line), err: line => err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
+  const dispatcher = new Dispatcher({ ciAllows: () => true, ...made.options, engine, say: line => err.push(line), out: line => out.push(line), err: line => err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
   stops.push(() => dispatcher.stop());
   const reader: RepoReader = {
     repo: REPO, gitHub: new GitHub({ repo: REPO, tokens: async () => TOKEN, address: gitHub.address }), store, layout,

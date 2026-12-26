@@ -13,9 +13,11 @@ import { type RoutedBy, routeIn } from './runs.ts';
  * closed because its issue was. `spec-closed`: a spec pull request was told that the build is in the code pull request.
  * `stale-approval`: a spec pull request was told that an approval was for another commit. `not-taken`: a spec pull
  * request was told that the commits a person pushed to its spec branch were not taken. `no-transition`: the issue in Jira
- * was told that its workflow offers no transition for a stage, once per stage.
+ * was told that its workflow offers no transition for a stage, once per stage. `text-changed`: the ticket was told that its
+ * title or text waits for a confirmation, once per record that waits. `text-changed-counted`: that comment was counted for the
+ * circuit breaker (`countOnce`), however often posting it is tried.
  */
-export const NOTICE_KINDS = ['held-back', 'not-approved', 'work-failed', 'replies', 'pull-request-closed', 'closing-pull-request', 'spec-closed', 'stale-approval', 'ci-unreadable', 'fork', 'spec-check', 'spec-start', 'not-taken', 'no-transition'] as const;
+export const NOTICE_KINDS = ['held-back', 'not-approved', 'work-failed', 'replies', 'pull-request-closed', 'closing-pull-request', 'spec-closed', 'stale-approval', 'ci-unreadable', 'fork', 'spec-check', 'spec-start', 'not-taken', 'no-transition', 'text-changed', 'text-changed-counted'] as const;
 export type NoticeKind = (typeof NOTICE_KINDS)[number];
 
 const FINGERPRINT = /^(?:-|[0-9a-f]{64})$/;

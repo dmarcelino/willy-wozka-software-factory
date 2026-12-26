@@ -332,7 +332,7 @@ describe('The start of the build is said', () => {
     await at.dispatcher.stop();
     writeFileSync(at.mark('go'), '');
     const engine = new ArchonEngine({ ...at.engineOptions, raiseAgain: false });
-    const next = new Dispatcher({ ...at.options, out: () => {}, err: () => {}, stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp(), engine, who: at.who });
+    const next = new Dispatcher({ ciAllows: () => true, ...at.options, out: () => {}, err: () => {}, stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp(), engine, who: at.who });
     await at.poll();
     await next.pass();
     await next.settled();

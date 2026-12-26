@@ -16,6 +16,7 @@ import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { sweep } from '../sandbox/ticket-sandbox.ts';
 import { findSbx } from '../sbx.ts';
 import { openStore, type Store } from '../state/store.ts';
+import type { Ref } from '../state/tickets.ts';
 import { factoryIn } from './approvals.ts';
 import { type Command, command, UsageError } from './command.ts';
 
@@ -60,7 +61,7 @@ export const watchCommand = (
         appFor: async (repo, id, signal) => await findApp({ repo, id, signal, keys: elsewhere.appKeys ?? storedAppKeys(credentials), tokens: elsewhere.tokens ?? storedTokens(credentials), address: elsewhere.address }),
         jiraFor: (site, email, signal) => new Jira({ site, email, signal, tokens: elsewhere.jiraTokens ?? storedJiraTokens(credentials), address: elsewhere.jiraAddress }),
         sweep: elsewhere.sweep ?? (store => sweep({ layout, store, driver: new SbxDriver({ program: findSbx(env.PATH) }) })),
-        dispatch: elsewhere.dispatch ?? (store => dispatcherFor(layout, store, env, { out, err, tokens: elsewhere.tokens, appKeys: elsewhere.appKeys, address: elsewhere.address, jiraTokens: elsewhere.jiraTokens, jiraAddress: elsewhere.jiraAddress })),
+        dispatch: elsewhere.dispatch ?? ((store, ciAllows, ciAllowsRepo) => dispatcherFor(layout, store, env, { out, err, ciAllows, ciAllowsRepo, tokens: elsewhere.tokens, appKeys: elsewhere.appKeys, address: elsewhere.address, jiraTokens: elsewhere.jiraTokens, jiraAddress: elsewhere.jiraAddress })),
         ...(elsewhere.sleep !== undefined && { sleep: elsewhere.sleep }),
         ...(elsewhere.now !== undefined && { now: elsewhere.now }),
       });
@@ -77,16 +78,16 @@ function dispatcherFor(
   layout: Layout,
   store: Store,
   env: Readonly<Record<string, string | undefined>>,
-  { out, err, tokens, appKeys, address, jiraTokens, jiraAddress }: {
-    out: (line: string) => void; err: (line: string) => void; tokens: GitHubOptions['tokens'] | undefined; appKeys: AppKeys | undefined; address: string | undefined;
+  { out, err, ciAllows, ciAllowsRepo, tokens, appKeys, address, jiraTokens, jiraAddress }: {
+    out: (line: string) => void; err: (line: string) => void; ciAllows: (ticket: Ref) => boolean; ciAllowsRepo: (repo: string) => boolean; tokens: GitHubOptions['tokens'] | undefined; appKeys: AppKeys | undefined; address: string | undefined;
     jiraTokens: JiraOptions['tokens'] | undefined; jiraAddress: string | undefined;
   }
 ): Dispatcher {
   const sbx = findSbx(env.PATH);
   const shared = { layout, store, driver: new SbxDriver({ program: sbx }), gitLfs: findGitLfs(env.PATH), tokens: tokens ?? storedTokens(credentialStore(layout, env)), appKeys, address, jiraTokens, jiraAddress };
   const engine = new ArchonEngine({
-    ...shared, sbx, warn: err, raiseAgain: false,
+    ...shared, sbx, ciAllowsRepo, warn: err, raiseAgain: false,
     archon: { program: archonProgram(layout.current), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) },
   });
-  return new Dispatcher({ ...shared, engine, say: err, out, err, stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
+  return new Dispatcher({ ...shared, engine, say: err, out, err, ciAllows, stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
 }

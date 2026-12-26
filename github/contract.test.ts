@@ -1,12 +1,25 @@
 import { setDefaultTimeout } from 'bun:test';
 import { describe } from 'bun:test';
+import { GitHub } from '../src/github/api.ts';
 import { storedAppKeys } from '../src/github/app-key.ts';
-import { describeGitHub, describeGitHubApp, describeGitHubCi, describeGitHubProjects, describeGitHubPullProjects } from '../test/github-contract.ts';
-import { asDeveloper, credentials, describeReal, named, realGitHub, tokens } from './place.ts';
+import { describeGitHub, describeGitHubApp, describeGitHubCi, describeGitHubEditsOfOthers, describeGitHubProjects, describeGitHubPullProjects } from '../test/github-contract.ts';
+import { asDeveloper, asHolder, credentials, describeReal, named, realGitHub, SECOND, tokens } from './place.ts';
 
 setDefaultTimeout(120_000);
 
 describeReal('the real GitHub', () => describeGitHub(realGitHub));
+
+// An edit by somebody else needs the second account: docs/testing.md.
+const secondToken = named === '' ? undefined : await credentials.read(SECOND, named.toLowerCase(), 'the token of the second account');
+const ofOthers = () => describeGitHubEditsOfOthers(() => ({
+  ...realGitHub(),
+  other: {
+    editText: async (number, fields) => void (await asHolder(secondToken!, 'PATCH', `/issues/${number}`, fields)),
+    id: async () => (await new GitHub({ repo: named, tokens: async () => secondToken }).tokenOwner()).id,
+  },
+}));
+if (named === '' || secondToken !== undefined) describeReal('the real GitHub, edits of another account', ofOthers);
+else describe.skip('the real GitHub, edits of another account (no token of a second account)', ofOthers);
 
 // An issue of the repo for tests on a Project of the developer's: docs/testing.md.
 const projectIssue = Number(process.env.WOZKA_TEST_GITHUB_PROJECT_ISSUE ?? '');

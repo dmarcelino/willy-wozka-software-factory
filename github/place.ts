@@ -14,6 +14,9 @@ export const named = process.env.WOZKA_TEST_GITHUB ?? '';
 export const credentials = credentialStore(layoutOf(resolveHome(process.env)));
 export const tokens = storedTokens(credentials);
 
+/** The second account's token, kept for these tests alone. */
+export const SECOND = 'wozka-github-test-second';
+
 /** Reported as skipped unless the developer names a repo made for tests. */
 export function describeReal(name: string, tests: () => void): void {
   if (named === '') return describe.skip(name, tests);
@@ -49,6 +52,7 @@ const acts: IssueActs = {
   assign: async (number, login) => void (await asOwner('POST', `/issues/${number}/assignees`, { assignees: [login] })),
   comment: async (number, body) => (await asOwner('POST', `/issues/${number}/comments`, { body })).id,
   edit: async (id, body) => void (await asOwner('PATCH', `/issues/comments/${id}`, { body })),
+  editText: async (number, fields) => void (await asOwner('PATCH', `/issues/${number}`, fields)),
   close: async number => void (await asOwner('PATCH', `/issues/${number}`, { state: 'closed' })),
   async review(number, comment) {
     const made = await asOwner('POST', `/pulls/${number}/reviews`, { event: 'COMMENT', body: '', comments: [comment] });

@@ -4,7 +4,7 @@ The factory's agents are Claude Code. In a workflow of your own, a step can run 
 
 It is off until you switch it on, because a step of Codex sends code of your repo to OpenAI.
 
-**No real model of OpenAI has answered a step yet, and the sign-in with a ChatGPT plan was never tried with a real account.** What was tried: the real Codex in a real sandbox with a script in the place of the model, OpenAI's refusals of a made-up API key, and whole runs of the real Archon with scripts in the place of both agents. [What was not tried](#what-was-not-tried) has the list.
+**Experimental:** not tried yet with a real model of OpenAI. The sign-in with a ChatGPT plan was never tried with a real account. What was tried: the real Codex in a real sandbox with a script in the place of the model, OpenAI's refusals of a made-up API key, and whole runs of the real Archon with scripts in the place of both agents. [What was not tried](#what-was-not-tried) has the list.
 
 ## Switch it on
 

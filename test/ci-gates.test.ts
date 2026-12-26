@@ -1,0 +1,312 @@
+// No run starts in a repo whose CI would give secrets to code that nobody read: the spec ci-secrets, with the stand-ins for
+// GitHub. `ci-gates-watch.test.ts` has the same with `wozka watch` as it runs.
+import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { CiGates, LOOK_EVERY_MS } from '../src/ci/gates.ts';
+import { checkConfig } from '../src/config/machine.ts';
+import { GitHub } from '../src/github/api.ts';
+import { layoutOf } from '../src/layout.ts';
+import { chooseRepoIn, recordJiraTicketIn } from '../src/state/jira.ts';
+import { openStore, type Store } from '../src/state/store.ts';
+import { recordTicket, type Ref } from '../src/state/tickets.ts';
+import { recordWorktrees } from '../src/state/worktrees.ts';
+import { GATE, put, workflow } from './ci-at.ts';
+import { tempDir } from './helpers.ts';
+import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
+
+setDefaultTimeout(120_000);
+
+const [SHOP, API, APP] = ['github.com/acme/webshop', 'github.com/acme/api', 'github.com/acme/app'];
+const SITE = 'acme.atlassian.net';
+const FILE = '.github/workflows/test.yml';
+const WAYS_OUT = 'Add a gate to these jobs (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project';
+const REFUSED = (repo: string, project = repo) => `No run starts in ${repo}: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the job e2e. ${WAYS_OUT} ${project}`;
+const OPEN_AGAIN = (repo: string) => `${repo}: the check found no job in its CI that gives secrets to code that nobody read. Runs start there.`;
+
+let open: StandInGitHub[] = [];
+afterEach(async () => {
+  await Promise.all(open.map(one => one.stop()));
+  open = [];
+});
+
+/** The gates of these projects, each repo on a stand-in of its own, with a clock of the test's. */
+async function gatesOf(projects: Record<string, unknown>[], { onlyRead = [], unwatched = [], tokens = async () => TOKEN }: { onlyRead?: string[]; unwatched?: string[]; tokens?: (repo: string) => Promise<string | undefined> } = {}) {
+  const jira = projects.some(({ tracker }) => tracker !== undefined) ? { jira: { [SITE]: { email: 'ana@acme.example' } } } : {};
+  const configOf = (all: Record<string, unknown>[]) => checkConfig({ ...jira, projects: all });
+  let config = configOf(projects);
+  const gitHubs = new Map<string, StandInGitHub>();
+  for (const repo of config.projects.flatMap(({ repos, submodules = [] }) => [...repos, ...submodules])) {
+    const made = await standInGitHub({ repo });
+    open.push(made);
+    gitHubs.set(repo, made);
+  }
+  const store: Store = openStore(layoutOf(tempDir()));
+  const [out, err]: [string[], string[]] = [[], []];
+  const clock = { now: Date.parse('2026-01-05T08:00:00Z') };
+  const of = (repo: string) => ({ repo, gitHub: new GitHub({ repo, tokens: () => tokens(repo), address: gitHubs.get(repo)!.address }) });
+  const watched = [...gitHubs.keys()].filter(repo => !onlyRead.includes(repo) && !unwatched.includes(repo)).map(of);
+  const gates = new CiGates({ repos: watched, onlyRead: onlyRead.map(repo => ({ ...of(repo), superproject: SHOP })), store, config, out: line => out.push(line), err: line => err.push(line), signal: new AbortController().signal, now: () => clock.now });
+  return {
+    gates, store, out, err, clock, gitHub: (repo = SHOP) => gitHubs.get(repo)!,
+    set: (all: Record<string, unknown>[]) => void (config = configOf(all)),
+    look: () => gates.look(config),
+    /** 10 minutes later. */
+    later: async () => {
+      clock.now += LOOK_EVERY_MS;
+      await gates.look(config);
+    },
+    allows: (repo = SHOP, key = '12') => {
+      recordTicket(store, { tracker: repo, key });
+      return gates.allows({ tracker: repo, key });
+    },
+  };
+}
+
+describe('per repo', () => {
+  test('escape: a job with secrets refuses the repo, with one line; control: with GITHUB_TOKEN it does not', async () => {
+    const at = await gatesOf([{ repo: SHOP }, { repo: API }]);
+    await put(at.gitHub(), { [FILE]: workflow() });
+    await put(at.gitHub(API), { [FILE]: workflow({ secret: 'GITHUB_TOKEN' }) });
+    await at.look();
+    await at.look();
+    await at.later();
+    expect([at.allows(), at.allows(API)]).toEqual([false, true]);
+    expect([at.out, at.err]).toEqual([[], [REFUSED(SHOP)]]);
+  });
+
+  test('the message is the one of docs/poller.md', async () => {
+    const at = await gatesOf([{ repo: SHOP }]);
+    await put(at.gitHub(), { [FILE]: `${workflow()}  deploy-preview:\n    steps:\n      - run: "\${{ secrets.DEPLOY_KEY }}"\n` });
+    await at.look();
+    const docs = readFileSync(join(import.meta.dir, '..', 'docs', 'poller.md'), 'utf8');
+    expect(at.err).toEqual([expect.stringContaining('the jobs e2e and deploy-preview.')]);
+    expect(docs).toContain(`\n${at.err[0]}\n`);
+  });
+
+  test('why a condition or an environment is no gate, and a file that cannot be read', async () => {
+    const at = await gatesOf([{ repo: SHOP }]);
+    const lines: string[] = [];
+    const next = async (text: string) => {
+      await put(at.gitHub(), { [FILE]: text });
+      await at.later();
+      lines.push(at.err.at(-1)!.replace(`No run starts in ${SHOP}: its CI `, '').replace(` ${WAYS_OUT} ${SHOP}`, '').replace(' give secrets to code that an agent wrote, before anybody read it.', ':'));
+    };
+    await next(workflow({ more: "if: contains(github.event.pull_request.labels.*.name, 'ci-ok')" }));
+    await next(workflow({ more: "if: vars.CI == 'on'" }));
+    await next(workflow({ more: 'environment: ci' }));
+    at.gitHub().environments.set('ci', []);
+    await next(workflow({ more: 'environment: { name: ci }' }));
+    await next('on: [');
+    expect(lines).toEqual([
+      'would: In test.yml: the job e2e. The condition of e2e is still true after the next push.',
+      'may: In test.yml: the job e2e. Whether e2e runs could not be judged from its condition.',
+      'would: In test.yml: the job e2e. GitHub shows no environment ci: it is not there, or the token needs "Read-only" for Actions to see it.',
+      'would: In test.yml: the job e2e. The environment ci has no required reviewers.',
+      'may: test.yml could not be judged: it is no YAML that can be read.',
+    ]);
+    expect(at.allows()).toBe(false);
+  });
+
+  test('escape: names from the workflow cannot write to the terminal', async () => {
+    const at = await gatesOf([{ repo: SHOP }]);
+    await put(at.gitHub(), { [FILE]: workflow({ job: '"e2e\\e[2J\\nRuns start"' }) });
+    await at.look();
+    expect(at.err[0]).toContain('the job e2e\\u{1b}[2J\\u{a}Runs start.');
+  });
+
+  test('added and taken away while it runs: after 10 minutes, and not before', async () => {
+    const at = await gatesOf([{ repo: SHOP }]);
+    await at.look();
+    expect(at.allows()).toBe(true);
+    await put(at.gitHub(), { [FILE]: workflow() });
+    at.clock.now += LOOK_EVERY_MS - 1;
+    await at.look();
+    expect(at.allows()).toBe(true);
+    at.clock.now += 1;
+    await at.look();
+    expect(at.allows()).toBe(false);
+    await put(at.gitHub(), { [FILE]: workflow({ more: GATE }) });
+    await at.later();
+    expect(at.allows()).toBe(true);
+    expect([at.out, at.err]).toEqual([[OPEN_AGAIN(SHOP)], [REFUSED(SHOP)]]);
+  });
+
+  test('no answer for one of two repos: the other starts, and the first is asked at the next pass', async () => {
+    const at = await gatesOf([{ repo: SHOP }, { repo: API }]);
+    at.gitHub().intercept = () => new Response('{"message":"Oops"}', { status: 502 });
+    await at.look();
+    await at.look();
+    expect([at.allows(), at.allows(API)]).toEqual([false, true]);
+    expect(at.err).toEqual([expect.stringMatching(/^No run starts in github\.com\/acme\/webshop until its workflows are read\. .*502/)]);
+    at.gitHub().intercept = undefined;
+    await at.look();
+    expect(at.allows()).toBe(true);
+    expect(at.out).toEqual([OPEN_AGAIN(SHOP)]);
+  });
+
+  test('escape: an answer of before does not count when a later look gets none', async () => {
+    const at = await gatesOf([{ repo: SHOP }]);
+    await at.look();
+    at.gitHub().intercept = () => new Response('', { status: 500 });
+    await at.later();
+    expect(at.allows()).toBe(false);
+  });
+
+  test('GitHub asks to wait: it is not asked before', async () => {
+    const at = await gatesOf([{ repo: SHOP }]);
+    const until = Date.now() + 60_000;
+    at.clock.now = Date.now();
+    at.gitHub().intercept = () => new Response('{"message":"API rate limit exceeded"}', { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.ceil(until / 1000)) } });
+    await at.look();
+    at.gitHub().intercept = undefined;
+    at.gitHub().requests.length = 0;
+    await at.look();
+    expect([at.allows(), at.gitHub().requests]).toEqual([false, []]);
+    at.clock.now = until + 5_000;
+    await at.look();
+    expect(at.allows()).toBe(true);
+  });
+
+  test('another CI system is named once, and refuses nothing', async () => {
+    const at = await gatesOf([{ repo: SHOP }]);
+    await put(at.gitHub(), { '.circleci/config.yml': 'version: 2.1\n' });
+    await at.look();
+    await at.later();
+    expect(at.allows()).toBe(true);
+    expect(at.err).toEqual([`${SHOP}: which secrets .circleci/config.yml gives to code that nobody read cannot be seen from here. Look at the settings of that CI system (docs/github.md, "Secrets in CI").`]);
+  });
+});
+
+describe('accepted', () => {
+  test('for one project only, from the next pass, with the jobs named; and taken back', async () => {
+    const at = await gatesOf([{ repo: SHOP }, { repo: API }]);
+    for (const repo of [SHOP, API]) await put(at.gitHub(repo), { [FILE]: workflow() });
+    await at.look();
+    expect([at.allows(), at.allows(API)]).toEqual([false, false]);
+    at.set([{ repo: SHOP, ci_secrets: 'accepted' }, { repo: API }]);
+    await at.look();
+    expect([at.allows(), at.allows(API)]).toEqual([true, false]);
+    expect(at.err.at(-1)).toBe(`${SHOP}: you accepted that its CI gives secrets to code nobody read. In test.yml: the job e2e.`);
+    at.set([{ repo: SHOP }, { repo: API }]);
+    await at.look();
+    expect(at.allows()).toBe(false);
+    expect(at.err).toEqual([REFUSED(SHOP), REFUSED(API), expect.stringContaining('you accepted'), REFUSED(SHOP)]);
+  });
+
+  test('also when GitHub gives no answer', async () => {
+    const at = await gatesOf([{ repo: SHOP, ci_secrets: 'accepted' }]);
+    at.gitHub().intercept = () => new Response('', { status: 500 });
+    await at.look();
+    expect(at.allows()).toBe(true);
+    expect(at.err).toEqual([expect.stringContaining('its workflows could not be read')]);
+  });
+
+  test('a mistake about it is refused, with the project and what to write', () => {
+    const mistake = (project: object, top: object = {}) => {
+      try {
+        checkConfig({ projects: [{ repo: SHOP, ...project }], ...top });
+        return 'taken';
+      } catch (error) {
+        return (error as Error).message;
+      }
+    };
+    expect(mistake({ ci_secrets: true })).toBe(`The machine configuration: The project ${SHOP}: \`ci_secrets\` can only be \`accepted\`. Write that, or remove the key`);
+    for (const value of ['yes', 'Accepted', null, ['accepted'], '']) expect(mistake({ ci_secrets: value })).toContain('can only be `accepted`');
+    expect(mistake({}, { ci_secrets: 'accepted' })).toContain('`ci_secrets`');
+    expect(mistake({ ci_secrets: 'accepted' })).toBe('taken');
+  });
+});
+
+describe('a ticket in several repos', () => {
+  const superproject = [{ repo: SHOP, submodules: [API, APP] }];
+  const parts = (at: { store: Store }, readOnly: string[]) => {
+    recordTicket(at.store, { tracker: SHOP, key: '12' });
+    recordWorktrees(at.store, { tracker: SHOP, key: '12' }, [SHOP, API].map(repo => ({ repo, branch: 'wozka/12-cart', base: 'main', folder: 'x', ownBranch: true, path: repo === SHOP ? '' : 'api', readOnly: readOnly.includes(repo) })));
+  };
+
+  test('escape: the repo of a submodule that its tickets push to; the message names the project', async () => {
+    const at = await gatesOf(superproject);
+    await put(at.gitHub(APP), { [FILE]: workflow() });
+    await at.look();
+    expect([at.allows(SHOP), at.allows(API)]).toEqual([false, true]);
+    expect(at.err).toEqual([REFUSED(APP, SHOP)]);
+  });
+
+  test('control: a submodule that tickets only read; escape: once it has a token, they do not', async () => {
+    let token: string | undefined;
+    const at = await gatesOf(superproject, { onlyRead: [APP], tokens: async repo => (repo === APP ? token : TOKEN) });
+    await put(at.gitHub(APP), { [FILE]: workflow() });
+    await at.look();
+    await at.later();
+    expect([at.allows(), at.err]).toEqual([true, []]);
+    token = TOKEN;
+    await at.later();
+    expect(at.allows()).toBe(false);
+    expect(at.err).toEqual([`No run starts in ${APP}: it is not watched, so nobody looked at what its CI does with secrets. Start wozka watch again.`]);
+    // Public, while the superproject is not: with a token too, tickets only read it.
+    at.gitHub(APP).isPublic = true;
+    await at.later();
+    expect(at.allows()).toBe(true);
+    at.gitHub(SHOP).isPublic = true;
+    await at.later();
+    expect(at.allows()).toBe(false);
+  });
+
+  test('escape: for one repo, asked when a run starts: one that was only read is refused at once, and not after 10 minutes', async () => {
+    const at = await gatesOf(superproject, { onlyRead: [APP] });
+    await put(at.gitHub(API), { [FILE]: workflow() });
+    await at.look();
+    expect([SHOP, API, APP].map(repo => at.gates.allowsRepo(repo))).toEqual([true, false, false]);
+    expect(at.err.at(-1)).toBe(`No run starts in ${APP}: it is not watched, so nobody looked at what its CI does with secrets. Start wozka watch again.`);
+    at.set([{ ...superproject[0]!, ci_secrets: 'accepted' }]);
+    await at.look();
+    expect([API, APP].map(repo => at.gates.allowsRepo(repo))).toEqual([true, true]);
+  });
+
+  test('with a worktree, its parts count: one that is only read does not, and one of another repo is not asked', async () => {
+    const at = await gatesOf(superproject);
+    await put(at.gitHub(API), { [FILE]: workflow() });
+    await put(at.gitHub(APP), { [FILE]: workflow() });
+    await at.look();
+    parts(at, [API]);
+    expect([at.allows(SHOP, '12'), at.allows(SHOP, '13')]).toEqual([true, false]);
+    const other = await gatesOf(superproject);
+    await put(other.gitHub(API), { [FILE]: workflow() });
+    await other.look();
+    parts(other, []);
+    expect(other.allows(SHOP, '12')).toBe(false);
+  });
+
+  test('escape: a repo that is not watched, and one that is not in the configuration any more', async () => {
+    const at = await gatesOf(superproject, { unwatched: [API] });
+    await at.look();
+    expect([at.allows(), at.allows()]).toEqual([false, false]);
+    at.set([{ repo: API }]);
+    await at.look();
+    expect(at.allows()).toBe(false);
+    expect(at.err).toEqual([
+      `No run starts in ${API}: it is not watched, so nobody looked at what its CI does with secrets. Start wozka watch again.`,
+      `No run starts in ${SHOP}: it is not in the machine configuration any more.`,
+    ]);
+  });
+
+  test('a Jira ticket: before its repo is chosen only when every repo is refused, and then by its repo', async () => {
+    const at = await gatesOf([{ repos: [SHOP, API], tracker: { jira: SITE, project: 'PLAT' } }]);
+    await put(at.gitHub(API), { [FILE]: workflow() });
+    await at.look();
+    const ref = (key: string): Ref => {
+      const made = { tracker: SITE, key };
+      recordTicket(at.store, made);
+      at.store.transaction(db => recordJiraTicketIn(db, made, { issueId: key.slice(5) }));
+      return made;
+    };
+    const [one, two, three] = [ref('PLAT-1'), ref('PLAT-2'), ref('PLAT-3')];
+    at.store.transaction(db => chooseRepoIn(db, two, SHOP));
+    at.store.transaction(db => chooseRepoIn(db, three, API));
+    expect([one, two, three].map(ticket => at.gates.allows(ticket))).toEqual([true, true, false]);
+    await put(at.gitHub(SHOP), { [FILE]: workflow() });
+    await at.later();
+    expect(at.gates.allows(one)).toBe(false);
+  });
+});

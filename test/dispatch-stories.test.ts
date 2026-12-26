@@ -37,7 +37,7 @@ describe('a story', () => {
     expect(at.runs('story-build')).toEqual(['cancelled']);
     writeFileSync(at.mark('go'), '');
     const engine = new ArchonEngine({ ...at.engineOptions, raiseAgain: false });
-    const next = new Dispatcher({ ...at.options, out: () => {}, err: () => {}, stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp(), engine });
+    const next = new Dispatcher({ ciAllows: () => true, ...at.options, out: () => {}, err: () => {}, stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp(), engine });
     await at.poll();
     await next.pass();
     await next.settled();

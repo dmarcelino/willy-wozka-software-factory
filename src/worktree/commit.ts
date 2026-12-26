@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, type Stats, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { decidesCi } from '../ci/files.ts';
 import type { Author, Git } from '../git.ts';
 import type { Layout } from '../layout.ts';
 import { type KnownSecrets, type Pointer, searchCommits } from '../outgoing/secrets.ts';
@@ -251,8 +252,7 @@ async function assertAllowed(worktree: Git, folder: string, names: readonly stri
     if (found.length > 0) refused.push(`${why}:\n${found.map(name => `  ${visibleName(within(path, name))}`).join('\n')}`);
   };
   if (readOnly) refuse(names, `Files of ${repo}, which the factory only reads: it has no token for it, or it is public and the superproject is not`);
-  // `.github` itself is among the names only when it is no folder any more.
-  refuse(names.filter(name => /^\.github(?:\/workflows(?:\/|$)|$)/i.test(name)), 'Files that decide what CI runs. A person has to change these');
+  refuse(names.filter(decidesCi), 'Files that decide what CI runs. A person has to change these');
   refuse(names.filter(name => name.endsWith('/')), 'Git repos in a folder of the worktree');
   const submodules = (await worktree.text(['ls-files', '--stage', '-z'])).split('\0').filter(line => line.startsWith('160000 ')).map(line => line.slice(line.indexOf('\t') + 1));
   const changed = new Set(names);

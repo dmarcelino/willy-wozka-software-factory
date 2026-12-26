@@ -39,7 +39,15 @@ No release has been made yet, so these steps have not been tried. Before the fir
    WOZKA_SANDBOX_RELEASE="$HOME/Downloads/draft" bun run test:sandbox
    ```
 
-8. Publish the draft, as the latest release. From then on the installer and `wozka update` offer it.
+8. Take one small ticket through every real part, with the same folder. **This uses your Claude plan**, and needs a repo made for tests: [testing.md](testing.md#the-run-with-every-part-real).
+
+   ```bash
+   WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_MODEL=1 WOZKA_SANDBOX_RELEASE="$HOME/Downloads/draft" bun run test:real
+   ```
+
+   Publish the draft only when this passes. Nothing checks that you did it. When it fails, look for the reason first: the error names the last run and the folder with its logs. A model does not do the same twice, so then run it again. Do not publish while the reason is a fault of the factory: fix that, and make a new draft.
+
+9. Publish the draft, as the latest release. From then on the installer and `wozka update` offer it.
 
 **Not tested on a sandbox: the files for Linux on arm64.** The workflow builds them there, and makes no draft unless the unit tests, the end-to-end tests and the tests of the keyring pass there. GitHub's arm64 runner cannot start a sandbox: it had no `/dev/kvm` on 26 December 2026. When it gets it, add it to the job `sandbox` in `.github/workflows/release.yml`, and to `RUNNERS` in `scripts/sandbox-ci.ts`.
 

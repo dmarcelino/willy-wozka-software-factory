@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { type Budget, DEFAULT_BUDGET, readMachineConfig, readRunSettings } from '../config/machine.ts';
 import type { Layout } from '../layout.ts';
+import { readRecord } from '../poller/thread.ts';
 import { nameOf } from '../sandbox/shell.ts';
 import { isTerminalTicket } from '../spec/developer.ts';
 import { findSpec } from '../spec/records.ts';
@@ -22,7 +23,8 @@ import { watchRuns } from './watching.ts';
 
 // What the factory does and waits for, from this machine alone: design decision D11 of mcp-server-and-commands. No call to
 // GitHub or Jira is made, and nothing is made or changed. Everything is built field by field from the factory's own
-// records, which hold no text, so no title, text or comment of a ticket can be in it. The MCP server gives the same.
+// records. One of them holds text, the record of a ticket's thread: of it only whether it waits for a confirmation is read.
+// So no title, text or comment of a ticket can be in it. The MCP server gives the same.
 
 /** A run of a ticket. `result` says how it stands or ended, in fixed words. */
 export interface RunStatus {
@@ -115,7 +117,7 @@ export interface TicketStatus extends TicketLine {
 }
 
 export function factoryStatus(layout: Layout): FactoryStatus {
-  const now: Now = { watching: watchRuns(layout), budget: budgetOf(layout) };
+  const now: Now = { layout, watching: watchRuns(layout), budget: budgetOf(layout) };
   const found = withStore(layout, store => ({ plan: planStatus(store, now.budget), tickets: openTickets(store).map(ticket => lineOf(store, ticket, now)) }));
   return {
     watching: now.watching,
@@ -131,7 +133,7 @@ export function factoryStatus(layout: Layout): FactoryStatus {
 
 /** One ticket, by its key or its full name, also one that has ended. Throws when the factory has none of that name. */
 export function ticketStatus(layout: Layout, name: string): TicketStatus {
-  const now: Now = { watching: watchRuns(layout), budget: budgetOf(layout) };
+  const now: Now = { layout, watching: watchRuns(layout), budget: budgetOf(layout) };
   const found = withStore(layout, store => {
     const ticket = named(allTickets(store), name);
     const issue = isJiraTicket(ticket) ? undefined : issueOf(store, ticket);
@@ -158,6 +160,7 @@ const shownUsage = (usage: readonly Usage[]): Usage[] => usage.map(used => ({ ..
 
 /** What the status of every ticket goes by. */
 interface Now {
+  layout: Layout;
   watching: boolean;
   budget: Budget;
 }
@@ -273,7 +276,7 @@ const STARTS: Readonly<Record<Stage, readonly EventKind[]>> = {
 };
 
 /** The same without its pause. */
-function nextOf(store: Store, ticket: Ticket, { run, watching, budget, isPull }: Now & { run: RunRecord | undefined; isPull: boolean }): Waits {
+function nextOf(store: Store, ticket: Ticket, { layout, run, watching, budget, isPull }: Now & { run: RunRecord | undefined; isPull: boolean }): Waits {
   const { stage } = ticket;
   const watch = (text: string): Waits => ({ for: 'watch', text: `wozka watch, ${watching ? '' : 'which is not running, '}to ${text}` });
   if (stage === 'ended') return { for: 'nothing', text: 'nothing: it has ended' };
@@ -287,7 +290,9 @@ function nextOf(store: Store, ticket: Ticket, { run, watching, budget, isPull }:
   const fresh = newOf(store, ticket);
   const startsRun = fresh.some(({ kind }) => STARTS[stage].includes(kind));
   const act = watch('act on what is new on it');
-  if (fresh.some(({ kind }) => kind === 'merged' || kind === 'closed' || kind === 'ticket-closed' || kind === 'ready')) return act;
+  if (fresh.some(({ kind }) => kind === 'merged' || kind === 'closed' || kind === 'ticket-closed')) return act;
+  if (isUnconfirmed(store, layout, ticket)) return { for: 'comment', text: 'a comment of someone who can start work, because its text was changed after it was handed over' };
+  if (fresh.some(({ kind }) => kind === 'ready')) return act;
   const actOrStart = startsRun ? start('act on what is new on it') : act;
   // While it waits for a limit, a new comment starts nothing either.
   if (run !== undefined && run.state !== 'succeeded' && mayContinue(run, run.workflow)) return start(`go on with its run of ${run.workflow}`, run);
@@ -323,6 +328,15 @@ function nextOf(store: Store, ticket: Ticket, { run, watching, budget, isPull }:
       return run?.state === 'succeeded' && run.workflow !== 'triage' ? { for: 'review', text: 'its pull request to be marked ready for review' } : start('start its work');
     case 'review':
       return fresh.length > 0 ? actOrStart : { for: 'review', text: 'a review or the merge of its pull request' };
+  }
+}
+
+/** Whether the ticket's text waits for a confirmation. Of its record nothing else is read here, and one that cannot be read stops no status. */
+function isUnconfirmed(store: Store, layout: Layout, ticket: Ref): boolean {
+  try {
+    return readRecord({ store, layout }, ticket)?.unconfirmed !== undefined;
+  } catch {
+    return false;
   }
 }
 

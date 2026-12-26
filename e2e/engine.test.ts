@@ -57,7 +57,7 @@ async function engineFactory(files: Record<string, string> = {}, more: Partial<A
   const bin = tempDir();
   writeProgram(join(bin, 'wozka'), `#!/bin/sh\nexport WOZKA_HOME='${layout.home}' WOZKA_TEST_GITHUB_AT='${made.place}'\nexec '${process.execPath}' --no-env-file '${join(import.meta.dir, '..', 'test', 'host-step-main.ts')}' "$@"\n`);
   const place = { program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout), bin };
-  const options: ArchonEngineOptions = { ...made.options, archon: place, sbx: at.sbx.program, pollMs: 200, graceMs: 30_000, ...more };
+  const options: ArchonEngineOptions = { ciAllowsRepo: () => true, ...made.options, archon: place, sbx: at.sbx.program, pollMs: 200, graceMs: 30_000, ...more };
   const engine = new ArchonEngine(options);
   let n = 0;
   const event = (ticket: Ref = TICKET) => {

@@ -11,7 +11,7 @@ import type { Store } from '../state/store.ts';
 import { threadsOf } from '../state/threads.ts';
 import { type Ref, ticketId } from '../state/tickets.ts';
 import { commentOf, type IssueEventItem, issueEventOf, issueOf, reviewCommentOf, reviewOf } from './items.ts';
-import { approvalReviewKey, canStart, isApp, mayBeOwn, ownCommentId, ownReviewCommentId, ownReviewId, type Who } from './rules.ts';
+import { approvalReviewKey, canStart, isApp, mayBeOwn, ownCommentId, ownReviewCommentId, ownReviewId, textChanges, type Who } from './rules.ts';
 
 // The thread of a ticket as someone who can start work vouched for it: docs/poller.md. A file per ticket in the
 // factory's folder, outside every worktree and sandbox. Agents are to read this, and not GitHub (piece 14).
@@ -121,6 +121,12 @@ export interface ThreadRecord {
   text: string;
   /** Says when the title and text may not be what was vouched for. */
   textNote?: string | undefined;
+  /**
+   * The title or text may have been changed since the action by someone who cannot start work, so both are empty: nothing
+   * starts until someone who can start work acts again. `by` is null when GitHub names nobody, and missing when GitHub did
+   * not show who changed what. A record from before this was kept never waits.
+   */
+  unconfirmed?: { at: string; by?: Person | null | undefined } | undefined;
   comments: VouchedComment[];
   heldBack: HeldBack[];
   /**
@@ -190,6 +196,26 @@ export class OtherRepoFailed extends Error {
     super(failure.message);
   }
 }
+
+/** Who edited the text of one ticket could not be asked. The other tickets of the repo are read on. */
+export class EditsFailed extends Error {
+  constructor(readonly failure: GitHubError) {
+    super(failure.message);
+  }
+}
+
+/**
+ * GitHub can show a changed text a moment before it lists who changed it. So after a change that nothing it lists speaks
+ * against, a text is taken only once it shows none for this long, by its own clock.
+ */
+export const SETTLE_MS = 60_000;
+
+/** Whether the next record of the ticket has to ask GitHub who edited its text: there is no earlier text that was taken. */
+export const asksWhoEdited = (options: { store: Store; layout: Pick<Layout, 'tickets'> }, ticket: Ref): boolean => {
+  if (isTerminalTicket(ticket)) return false;
+  const record = readRecord(options, ticket);
+  return record === undefined || record.unconfirmed !== undefined;
+};
 
 /** Where the record of a ticket is: its own folder, named by the ticket's number in the state store. */
 export function recordPath(options: { store: Store; layout: Pick<Layout, 'tickets'> }, ticket: Ref): string {
@@ -286,20 +312,38 @@ export const person = (account: Person | null | undefined): Person | null => (ac
 /**
  * Reads the ticket's issue and the comments of each of its threads, in every repo that has one, and writes the record for this action. Comments
  * of others after the action, and edits of others after it, are held back. A changed text is taken only when GitHub
- * shows no change to the issue after the action.
+ * shows no change to the issue after the action. Without an earlier text, the title and text are taken only when each change of
+ * them since the action was by someone who can start work: otherwise the record waits for the next action. Returns undefined,
+ * and writes nothing, when the ticket was changed so shortly before that GitHub may not list the change yet.
  */
-export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vouch): Promise<ThreadRecord> {
+export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vouch): Promise<ThreadRecord | undefined> {
   const { gitHub, store, repo, who, checkStop = () => {} } = options;
   const previous = readRecord(options, ticket);
-  // A colleague's review vouches for itself only: the cut-off for the text of others stays where it was.
-  const vouchedAt = action.kind !== 'review' || canStartOnGitHub(who, action.by) ? action.at : (previous?.vouchedAt ?? previous?.action.at ?? action.at);
+  // A record that waits has no text to keep: the next one is taken as the first is.
+  const earlier = previous?.unconfirmed === undefined ? previous : undefined;
+  // A colleague's review vouches for itself only: the cut-off for the text of others stays where it was. Without an earlier
+  // text it is the last action of someone who can start work, which can have come in the same pass as the review.
+  const before = earlier === undefined ? lastOfStarter(store, ticket, who) : undefined;
+  const vouchedAt = action.kind !== 'review' || canStartOnGitHub(who, action.by) ? action.at : (before ?? previous?.vouchedAt ?? previous?.action.at ?? action.at);
   checkStop();
   // A spec from the terminal has no issue: its record holds only the threads the factory opened, and no title or text.
   const terminal = isTerminalTicket(ticket);
   const issue = terminal ? undefined : issueOf(await gitHub.issue(Number(ticket.key)));
   checkStop();
   const events = issue === undefined ? undefined : await gitHub.list(`/issues/${issue.number}/events?per_page=100`, { pages: LABEL_PAGES });
-  const labels = issue === undefined ? [] : labelsOf(issue.labels, events!.modified ? events!.items.map(item => issueEventOf(item, issue)) : [], who);
+  const happened = issue !== undefined && events!.modified ? events!.items.map(item => issueEventOf(item, issue)) : [];
+  const labels = issue === undefined ? [] : labelsOf(issue.labels, happened, who);
+  let change: ReturnType<typeof textChanges>;
+  if (issue !== undefined && earlier === undefined) {
+    checkStop();
+    // After the text: an edit made between the two calls is then known, although the text read is the one before it.
+    const edits = await gitHub.textEdits(issue.number).catch(error => {
+      throw error instanceof GitHubError ? new EditsFailed(error) : error;
+    });
+    change = textChanges({ edits, events: happened, moreEvents: !events!.modified || events!.more, updatedAt: issue.updatedAt }, vouchedAt, who);
+    const changed = Date.parse(issue.updatedAt);
+    if (change === undefined && changed > Date.parse(vouchedAt) && ((events!.modified ? events!.date : undefined) ?? Date.now()) - changed < SETTLE_MS) return undefined;
+  }
   // Each repo numbers its own threads. A ticket on GitHub has threads in its own repo and in those of its submodules only.
   const found: OnGitHub[] = [];
   for (const [name, numbers] of byRepo([...(terminal ? [] : [{ tracker: repo, key: ticket.key }]), ...threadsOf(store, ticket)])) {
@@ -311,11 +355,12 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
   let textNote: string | undefined;
   if (issue === undefined) {
     textNote = 'A spec from the terminal has no issue: there is no title or text, and the spec is the whole request.';
-  } else if (previous === undefined) {
-    textNote = AS_READ;
-  } else if ((previous.title !== title || previous.text !== text) && issue.updatedAt > vouchedAt) {
+  } else if (change !== undefined) {
+    heldBack.push({ what: 'text', repo, thread: issue.number, ...(change.by !== undefined && { by: person(change.by) }), at: change.at });
+    [title, text] = ['', ''];
+  } else if (earlier !== undefined && (earlier.title !== title || earlier.text !== text) && issue.updatedAt > vouchedAt) {
     heldBack.push({ what: 'text', repo, thread: issue.number, at: issue.updatedAt });
-    ({ title, text } = previous);
+    ({ title, text } = earlier);
   }
   // What the start itself could not rule out stays said.
   if (previous?.action.key === START) textNote = previous.textNote;
@@ -325,10 +370,21 @@ export async function takeRecord(options: RecordOptions, ticket: Ref, action: Vo
   const record: ThreadRecord = {
     version: 3, ticket: { tracker: ticket.tracker, key: ticket.key }, takenAt: new Date().toISOString(),
     action: { key: action.key, kind: action.kind, by: person(seen ?? action.by), at: action.at, tracker }, vouchedAt,
-    title, text, ...(textNote !== undefined && { textNote }), comments, heldBack, labels, pullRequest: issue?.isPull ?? false, reviews, reviewComments,
+    title, text, ...(textNote !== undefined && { textNote }), ...(change !== undefined && { unconfirmed: { at: change.at, ...(change.by !== undefined && { by: person(change.by) }) } }), comments, heldBack, labels, pullRequest: issue?.isPull ?? false, reviews, reviewComments,
   };
   writeRecord(recordPath(options, ticket), record);
   return record;
+}
+
+/** GitHub's time of the last trigger, comment or review of the ticket by someone who can start work. */
+function lastOfStarter(store: Store, ticket: Ref, who: Who): string | undefined {
+  const own = eventsOf(store, ticket).filter(event => vouches(event) && (event.kind !== 'review' || (event.actor !== null && canStart(who, { id: event.actor }))));
+  return own.map(({ happenedAt }) => happenedAt).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
+}
+
+/** Throws for a record whose title and text wait for a confirmation: an agent would get an empty ticket. A second check, as the dispatcher starts nothing for one. */
+export function assertConfirmed({ ticket, unconfirmed }: Pick<ThreadRecord, 'ticket' | 'unconfirmed'>): void {
+  if (unconfirmed !== undefined) throw new Error(`The title or text of ticket ${ticket.key} of ${ticket.tracker} was changed after it was handed over, and nobody who can start work confirmed it since. No agent gets it.`);
 }
 
 /** The last event of a ticket that a record is taken for: a trigger, a comment or a review, unless it was set aside. */

@@ -543,6 +543,8 @@ function engineFor(layout: Layout, store: Store, env: Record<string, string | un
   const sbx = findSbx(env.PATH);
   return new ArchonEngine({
     layout, store, driver: new SbxDriver({ program: sbx }), gitLfs: findGitLfs(env.PATH), sbx, warn: err, raiseAgain: false,
+    // It only forgets folders here. What starts runs is `wozka watch`, which looks at the CI of each repo.
+    ciAllowsRepo: () => false,
     archon: { program: archonProgram(layout.current), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) },
   });
 }

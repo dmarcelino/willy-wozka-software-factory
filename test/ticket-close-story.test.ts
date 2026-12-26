@@ -319,8 +319,9 @@ describe('a pull request ticket ends without a start over', () => {
     await at.pass();
     expect(at.stage(at.ref)).toBe('ended');
     expect(await at.headOf('deps/lodash')).toBe(head);
-    // Fetches only: nothing written, deleted or posted.
-    expect(at.gitHub.requests.filter(call => !call.startsWith('GET') && !call.endsWith('/git-upload-pack'))).toEqual([]);
+    // Fetches only: nothing written, deleted or posted. GraphQL is always a POST: the one question asked there reads.
+    expect(at.gitHub.asked).toEqual(['query TextEdits']);
+    expect(at.gitHub.requests.filter(call => !call.startsWith('GET') && !call.endsWith('/git-upload-pack') && call !== 'POST /api/graphql')).toEqual([]);
     // Control.
     const issue = await reviewed();
     issue.gitHub.act.merge(issue.pull, 'ana');

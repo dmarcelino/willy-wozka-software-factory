@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ThreadRecord, VouchedComment } from '../poller/thread.ts';
+import { assertConfirmed, type ThreadRecord, type VouchedComment } from '../poller/thread.ts';
 import { isJiraTicket } from '../state/jira.ts';
 import type { RoutedBy } from '../state/runs.ts';
 import type { ReposInput } from '../work/input.ts';
@@ -68,8 +68,9 @@ export interface TriageInput {
   notes: string[];
 }
 
-/** The input for a triage of `record`, with its caps. `repo` is the one of its code, or those to choose from. `superproject` says what else is in the copy. */
+/** The input for a triage of `record`, with its caps. `repo` is the one of its code, or those to choose from. `superproject` says what else is in the copy. Throws for a record whose text waits for a confirmation. */
 export function triageInput(record: ThreadRecord, repo: string | readonly InputRepo[], workflows: readonly ListedWorkflow[], decided?: TriageInput['decided'], superproject?: ReposInput): TriageInput {
+  assertConfirmed(record);
   const comments = record.comments.map(commentOf);
   const input: TriageInput = {
     ticket: {

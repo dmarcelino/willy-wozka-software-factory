@@ -2,7 +2,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { Account } from '../src/github/api.ts';
 import type { CommentItem, IssueEventItem, IssueItem, ReviewItem } from '../src/poller/items.ts';
-import { commentDecision, type CommentPlace, isApprovalText, type Labels, mayBeOwn, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from '../src/poller/rules.ts';
+import { commentDecision, type CommentPlace, isApprovalText, type Labels, mayBeOwn, reviewDecision, reviewNeedsRights, type TextHistory, textChanges, threadEventOf, triggerOf, wantsTriggerLook, type Who } from '../src/poller/rules.ts';
 
 const ana: Account = { id: 501, login: 'ana', bot: false };
 const rui: Account = { id: 502, login: 'rui-acme', bot: false };
@@ -22,6 +22,68 @@ const issue = (more: Partial<IssueItem> = {}): IssueItem => ({
 });
 const labelled = (by: Account | null = ana, label = 'wozka') => event('labeled', { actor: by, label });
 const assigned = (by: Account | null = ana, to: Account = ana, assigner: Account | undefined = by ?? undefined) => event('assigned', { actor: by, assignee: to, assigner });
+
+describe('who changed the title and text since the action', () => {
+  // The action is at second 10.
+  const since = at(10);
+  const edit = (second: number, by: Account | null) => ({ at: at(second), by });
+  const renamed = (second: number, actor: Account | null) => event('renamed', { actor, at: at(second) });
+  const changes = (more: Partial<TextHistory> = {}, of: Who = who) => textChanges({ edits: { edits: [], more: false }, events: [], moreEvents: false, updatedAt: since, ...more }, since, of);
+  const edits = (...all: ReturnType<typeof edit>[]) => ({ edits: { edits: all, more: false }, updatedAt: at(50) });
+
+  test('no edit and no change of the title since: taken, whoever changed it before, and whatever else happened since', () => {
+    expect(changes()).toBeUndefined();
+    expect(changes({ ...edits(edit(9, bob)), events: [renamed(8, bob), event('labeled', { actor: bob, label: 'ui', at: at(20) })] })).toBeUndefined();
+  });
+
+  test('all since by people who can start work: taken', () => {
+    expect(changes({ ...edits(edit(30, ana), edit(20, rui)), events: [renamed(25, rui)] })).toBeUndefined();
+  });
+
+  test('one since by somebody else, a bot, the app of the factory, or nobody named: the first such change', () => {
+    for (const by of [bob, bot, null]) {
+      expect(changes(edits(edit(20, by)))).toEqual({ at: at(20), by });
+      expect(changes({ events: [renamed(20, by)] })).toEqual({ at: at(20), by });
+    }
+    // Hidden behind later ones by the developer.
+    expect(changes(edits(edit(40, ana), edit(30, bob), edit(20, bot), edit(15, ana)))).toEqual({ at: at(20), by: bot });
+    // On the list by a mistake: a bot and an app still vouch for nothing.
+    expect(changes(edits(edit(20, bot)), { ...who, people: new Set([bot.id]) })).toEqual({ at: at(20), by: bot });
+    expect(changes(edits(edit(20, bob)), { ...who, people: new Set([bob.id]), apps: new Set([bob.id]) })).toEqual({ at: at(20), by: bob });
+    expect(changes(edits(edit(20, bob)), { ...who, people: new Set([bob.id]) })).toBeUndefined();
+  });
+
+  test('in the second of the action: counts as after it', () => {
+    expect(changes(edits(edit(10, bob)))).toEqual({ at: since, by: bob });
+    expect(changes({ events: [renamed(10, bob)] })).toEqual({ at: since, by: bob });
+    expect(changes(edits(edit(10, ana)))).toBeUndefined();
+  });
+
+  test('more edits than were read: waits when the oldest one read is not before the action, and is taken when it is', () => {
+    const many = (...all: ReturnType<typeof edit>[]) => ({ edits: { edits: all, more: true }, updatedAt: at(50) });
+    expect(changes(many(edit(30, ana), edit(20, ana)))).toEqual({ at: at(50) });
+    expect(changes(many(edit(30, ana), edit(10, ana)))).toEqual({ at: at(50) });
+    expect(changes(many())).toEqual({ at: at(50) });
+    expect(changes(many(edit(30, ana), edit(9, bob)))).toBeUndefined();
+    // Not newest first: what was not read can be newer.
+    expect(changes(many(edit(9, bob), edit(30, ana)))).toEqual({ at: at(50) });
+    expect(changes(many(edit(30, bob), edit(20, ana)))).toEqual({ at: at(30), by: bob });
+  });
+
+  test('more events than were read: waits when anything changed after the action, as a change of the title can be missing', () => {
+    expect(changes({ moreEvents: true })).toBeUndefined();
+    expect(changes({ moreEvents: true, updatedAt: at(11) })).toEqual({ at: at(11) });
+    expect(changes({ moreEvents: true, events: [renamed(20, bob)] })).toEqual({ at: at(20), by: bob });
+  });
+
+  test('without the edits: taken only when nothing changed after the action', () => {
+    expect(changes({ edits: undefined })).toBeUndefined();
+    expect(changes({ edits: undefined, updatedAt: at(11) })).toEqual({ at: at(11) });
+    // A change of the title is known all the same.
+    expect(changes({ edits: undefined, updatedAt: at(20), events: [renamed(20, bob)] })).toEqual({ at: at(20), by: bob });
+    expect(changes({ edits: undefined, events: [renamed(10, bob)] })).toEqual({ at: since, by: bob });
+  });
+});
 
 describe('label plus assignee triggers', () => {
   test('labelled and assigned by the developer, in either order: one trigger with the later of the two', () => {

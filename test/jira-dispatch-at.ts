@@ -23,7 +23,7 @@ export async function jiraDispatchAt(wanted: Parameters<typeof jiraTriageAt>[0] 
   await poll();
   const out: string[] = [];
   const err: string[] = [];
-  const dispatcher = new Dispatcher({ ...at.options, out: line => out.push(line), err: line => err.push(line), stopRuns: () => at.engine.stop(), cleanUp: () => at.engine.cleanUp() });
+  const dispatcher = new Dispatcher({ ciAllows: () => true, ...at.options, out: line => out.push(line), err: line => err.push(line), stopRuns: () => at.engine.stop(), cleanUp: () => at.engine.cleanUp() });
   /** A pass of the poller and of the dispatcher, until what it started has ended. */
   const pass = async () => {
     await poll();

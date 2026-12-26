@@ -1,6 +1,6 @@
 # Testing
 
-There are five suites. They differ in what they need.
+There are six suites. They differ in what they need.
 
 | Command | Folder | Needs | Runs in CI |
 |---|---|---|---|
@@ -9,6 +9,7 @@ There are five suites. They differ in what they need.
 | `bun run test:sandbox` | `sandbox/` | sbx ready, and the files of a release | In a workflow of its own, on Linux: [below](#the-sandbox-suite-in-ci) |
 | `bun run test:github` | `github/` | A repo on GitHub made for tests, and a token for it. Skipped unless you name the repo | No |
 | `bun run test:jira` | `jira/` | A Jira project made for tests, and a token for its site. Skipped unless you name the project | No |
+| `bun run test:real` | `real/` | Everything real: the files of a release, sbx, your Claude plan, and a repo on GitHub made for tests. [Below](#the-run-with-every-part-real) | No |
 
 `bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`), because most of its time goes to waiting for programs to end. CI runs the same tests four files at a time with `bun run test:ci`, because its runner has few cores. There they are split over three jobs for each platform (`--shard`), which together run every file, and `bun run test:e2e` runs three files at a time. A test that sets no limit of its own may take 30 seconds there, and 5 on your machine, because the runner with macOS is slow. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
 
@@ -200,6 +201,31 @@ One more test is a short conversation in which Claude Code asks for the status, 
 WOZKA_TEST_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./e2e/mcp-clients.test.ts
 ```
 
+## The run with every part real
+
+One small ticket goes from its trigger to its end, with an installed release, the real Archon, sbx, Claude and GitHub, and no stand-in. **It uses your Claude plan**: a triage, and a whole run of the workflow that it chooses. In two runs on 26 December 2026, each took under 5 minutes, installation included. Together, the triage and the workflow `trivial` of a run used about 1,400 tokens of output, 30,000 written to the cache and 290,000 read from it. It is run before a release is published: [releasing.md](releasing.md#make-a-release). No other command and no job of CI starts it. Both runs passed, on a Mac, with a release built there.
+
+```bash
+WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_MODEL=1 WOZKA_SANDBOX_RELEASE="$HOME/Downloads/draft" bun run test:real
+```
+
+It needs:
+
+- A repo on GitHub made for tests, with at least one commit, whose CI [gives no secrets to code that nobody read](github.md#secrets-in-ci), and [a token](github.md#the-token) for it, stored with `wozka credential set`. It refuses a repo that your own factory watches.
+- The files of a release in one folder: those of a draft, or [built locally](releasing.md#build-one-locally).
+- Both limits of your Claude plan under 80% used, which is the default of [the budget](usage.md). A run that a limit stops goes on by itself when the limit resets within the 60 minutes. Otherwise the test fails.
+- sbx, ready as for [the sandbox suite](#the-sandbox-suite), and signed in to Claude: `sbx run claude`.
+
+It looks at all of that first. When something is missing it fails, names everything that is missing, and has made nothing.
+
+Then it installs the release into a factory folder of its own, starts `wozka watch` from it, and opens an issue that asks for one new file with one line. The issue gets a trigger label made for this run, and is assigned to you. The test passes when triage chose a workflow, the pull request holds that line and changes no other file, and closing the issue closed the pull request and left no branch, worktree or sandbox. It waits at most 60 minutes for the pull request, and asks your machine every 15 seconds. It asks GitHub again after a short fault, and does not try the ticket again by itself.
+
+At the end it prints the workflow that triage chose, and the time and tokens of each run. When it failed, the error names the last run, its result, and a folder with the logs of `wozka watch` and Archon. Remove that folder when you have read them.
+
+**What it leaves:** the closed issue and the closed pull request, because a token cannot delete them. The rest it removes, also after a failure or Ctrl-C: the branches, the label, the sandboxes and the factory folder. What it cannot remove, the error names. When the test itself was killed, nothing is removed, and `wozka watch` can still run: `pgrep -fl 'wozka watch'` shows it. In the repo, look for the label `wozka-real-...` and its issue. On your machine, delete the folder `wozka-real-...` in the temporary folder (`$TMPDIR`, or `/tmp`). On Linux without a keyring it holds a copy of your GitHub token in a file.
+
+`test/real-ready.test.ts`, `test/real-ticket.test.ts` and `test/real-stopped.test.ts` run the same code (`real/run.ts`) with the stand-ins for GitHub, sbx and Archon: a good ticket, tickets that go wrong, and what is left after each. It cannot show how the real ones behave.
+
 ## The tests with GitHub
 
 They write to GitHub, so they only run when you name a repo, and are reported as skipped otherwise. Make a repo for this alone, with at least one commit, and [a token](github.md#the-token) for it.
@@ -208,7 +234,7 @@ They write to GitHub, so they only run when you name a repo, and are reported as
 WOZKA_TEST_GITHUB=github.com/acme/factory-tests bun run test:github
 ```
 
-They push branches named `wozka/contract-...`, open pull requests and comment on them. Afterwards they delete the branches, which closes the pull requests. When that fails, the error names what is left. For the facts the poller relies on, they also open issues titled `Contract: ...`, label them `wozka-contract`, assign them to you and comment on them. A token cannot delete an issue, so they are closed afterwards.
+They push branches named `wozka/contract-...`, open pull requests and comment on them. Afterwards they delete the branches, which closes the pull requests. When that fails, the error names what is left. For the facts the poller relies on, they also open issues titled `Contract: ...`, label them `wozka-contract`, assign them to you, comment on them, and change their title and text. A token cannot delete an issue, so they are closed afterwards.
 
 `github/start.test.ts` runs `wozka start` from source on that repo. It makes two issues, starts one, checks that GitHub was not changed by it, and closes both.
 
@@ -217,6 +243,8 @@ They push branches named `wozka/contract-...`, open pull requests and comment on
 ```bash
 security add-generic-password -s wozka-github-test-second -a github.com/acme/factory-tests -w
 ```
+
+One test in `github/contract.test.ts` uses that token too: the other account changes the title and the text of an issue, and GitHub has to name it as the editor. Without the token it is reported as skipped.
 
 GitHub's lists can take minutes to show an action, so these tests take a while. On a repo of a personal account every collaborator has write access, and the review then counts: the escape test of a review by someone with read access needs a repo of an organization.
 
@@ -266,6 +294,32 @@ WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_CI_RIGHTS=read
 ```
 
 Without `WOZKA_TEST_GITHUB_CI_LOG` that test is reported as skipped. A commit pushed to the default branch after the run moves its head away from the failed job: start the workflow again.
+
+For [the gate of CI](github.md#the-gate), put this workflow on the default branch of that repo yourself, because the token cannot, and give the repo a secret `WOZKA_GATE_TEST` with a made-up value. The token also needs "Read-only" for **Actions**. The test pushes to a branch `wozka/contract-...`, opens a pull request, adds the label `ci-ok`, pushes again, and reads each time whether the job was skipped:
+
+```yaml
+# .github/workflows/wozka-gate.yml
+name: Wozka gate
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+permissions: {}
+jobs:
+  e2e:
+    if: ${{ !startsWith(github.head_ref || github.ref_name, 'wozka/') || (github.event.action == 'labeled' && github.event.label.name == 'ci-ok') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: test -n "$KEY"
+        env:
+          KEY: ${{ secrets.WOZKA_GATE_TEST }}
+```
+
+```bash
+WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_CI_GATE=1 bun run test:github
+```
+
+Without `WOZKA_TEST_GITHUB_CI_GATE` that test is reported as skipped. It takes some minutes, which count for the repo's use of GitHub Actions.
 
 For [your app](github-app.md), make a GitHub App for these tests alone, install it on that repo only, and store its key with `wozka app-key`. The tests post a comment and a reply as the app, open a draft pull request with it and approve that as you, and have the app add a label. They take the App ID:
 
@@ -317,7 +371,9 @@ The unit tests use stand-ins for other programs: `test/stand-in-archon.sh` and `
 
 `test/stand-in-github.ts` is a server in the place of GitHub, for git, Git LFS and the API. It asks for a token as GitHub does. It shows no page, so it cannot tell whether GitHub loads an image, notifies somebody or closes an issue. When the factory starts to use another call, add it to `test/github-contract.ts` first, and run the tests with GitHub.
 
-For ticket statuses it keeps Projects: `gitHub.board('Team board', ['Todo', 'In Progress'])` adds one with a Status field of those options, and `gitHub.addToBoard(board, 12, 'Todo')` puts issue 12 on it. It answers GraphQL only for the factory's operations, by their name: the Projects of an issue, of a pull request, and the move. How GitHub answers a token without the Projects right is **(unverified)**, so it can give both forms: a Project with `hidden: true` has its item left out with an error of type `FORBIDDEN`, and `gitHub.refuseProjects = true` refuses the whole list. The number of a pull request is answered as no issue, and that of an issue as no pull request. `item.shownAs` makes GitHub's answer hold another number than the one asked for.
+For ticket statuses it keeps Projects: `gitHub.board('Team board', ['Todo', 'In Progress'])` adds one with a Status field of those options, and `gitHub.addToBoard(board, 12, 'Todo')` puts issue 12 on it. It answers GraphQL only for the factory's operations, by their name: the Projects of an issue, of a pull request, the move, and who edited a text. How GitHub answers a token without the Projects right is **(unverified)**, so it can give both forms: a Project with `hidden: true` has its item left out with an error of type `FORBIDDEN`, and `gitHub.refuseProjects = true` refuses the whole list. The number of a pull request is answered as no issue, and that of an issue as no pull request. `item.shownAs` makes GitHub's answer hold another number than the one asked for.
+
+It keeps who edited a text and who changed a title: `gitHub.act.editIssue(12, { title, body }, 'eve')` does both as that person, by default as `bob`, who cannot start work, and as nobody GitHub names with `null`. A fourth argument is the time, for an edit in the second of something else. `gitHub.refuseEdits = true` refuses the question who edited, in the form that GitHub gives for a missing right on Projects; how it refuses this one is **(unverified)**.
 
 For the poller it also keeps made-up people (`ana` holds the token and is the developer, `bob` has write access, `eve` read access, `ci-bot[bot]` is a bot), issues, their events, comments and reviews. A test acts as any of them with `gitHub.act`, for example `gitHub.act.label(12, 'wozka', 'bob')`. Its lists have pages, tags and "not modified" answers as GitHub's do, and its clock moves one second per action, so times never tie.
 

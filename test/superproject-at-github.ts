@@ -137,7 +137,7 @@ export async function superprojectEngine(how: SuperprojectAtGitHub = {}, more: P
   await initRepo(archon.launch);
   mkdirSync(join(archon.home, 'steps'), { recursive: true });
   const said: string[] = [];
-  const engine = new ArchonEngine({ ...at.options, archon, sbx: at.sbx.program, pollMs: 100, graceMs: 5_000, warn: line => void said.push(line), ...more });
+  const engine = new ArchonEngine({ ciAllowsRepo: () => true, ...at.options, archon, sbx: at.sbx.program, pollMs: 100, graceMs: 5_000, warn: line => void said.push(line), ...more });
   mkdirSync(at.layout.workflows, { recursive: true });
   writeFileSync(join(at.layout.workflows, 'build.yaml'), 'name: build\ndescription: For a test.\nnodes:\n  - id: work\n    bash: echo\n');
   let n = 0;

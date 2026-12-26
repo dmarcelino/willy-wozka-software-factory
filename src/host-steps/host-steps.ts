@@ -24,7 +24,7 @@ import { claimNotice, Paused, pauseOf } from '../state/breaker.ts';
 import { isJiraTicket, issueOf, type JiraIssueRef } from '../state/jira.ts';
 import { claimTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
 import { repoOf } from '../state/repo.ts';
-import { type Announcement, announceComment, confirmComment, countRepliesStep, isOwnIn, type PendingAnnouncement, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../state/comments.ts';
+import { type Announcement, announceComment, confirmComment, countOnce, countRepliesStep, isOwnIn, type PendingAnnouncement, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../state/comments.ts';
 import { isDeveloperSpec, isTerminalTicket } from '../spec/developer.ts';
 import { closeSpecIn, findSpec, recordSpecPullIn, recordSpecPushedAtIn } from '../spec/records.ts';
 import { coveredBy } from '../review/input.ts';
@@ -698,6 +698,20 @@ export async function postOnIssue(options: HostStepOptions, ticket: Ref, text: s
   if (isJiraTicket(ticket)) return { id: await postAt(options, ticket, issueDesk(options, ticket), { text, what, secrets: [], uncounted }) };
   const repo = repoOf(options.store, ticket);
   return { id: await postText(options, ticket, { gitHub: gitHubFor(options, repo), poster: await posterFor(options, repo), place: repo, number: Number(ticket.key), text, what, secrets: [], uncounted }) };
+}
+
+/**
+ * The same for a comment that is tried again until it is posted: counted once for `fingerprint`, and not for each try. A try
+ * whose answer was lost posts no second one: `postAt` finds the first.
+ */
+export async function postOnIssueCountedOnce(options: HostStepOptions, ticket: Ref, text: string, what: string, kind: 'text-changed-counted', fingerprint: string): Promise<{ id: string }> {
+  assertIssue(ticket, 'issue');
+  const counted = countOnce(options.store, ticket, kind, fingerprint, readLimits(options.layout.config));
+  if (counted instanceof Paused) throw new Paused(counted.ticket, counted.reason, counted.justNow, await noticePause(options, ticket));
+  // Counted before: a pause since then still holds.
+  const pause = counted ? undefined : pauseOf(options.store, ticket);
+  if (pause !== undefined) throw new Paused(ticket, pause.reason, false);
+  return await postOnIssue(options, ticket, text, what, { uncounted: true });
 }
 
 /**

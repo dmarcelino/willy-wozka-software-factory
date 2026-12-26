@@ -1,7 +1,7 @@
 import { DEFAULT_WORKFLOW, placeOf, projectAt, readMachineConfig, type TriageSettings } from '../config/machine.ts';
 import { type Engine, EngineRefused, type StartResult, TRIAGE_WORKFLOW, type TriagePlace } from '../engine/engine.ts';
 import { NotApproved } from '../guard/guard.ts';
-import { type HostStepOptions, postOnIssue } from '../host-steps/host-steps.ts';
+import { type HostStepOptions, postOnIssue, postOnIssueCountedOnce } from '../host-steps/host-steps.ts';
 import { readRecord, type ThreadRecord } from '../poller/thread.ts';
 import { endTriage, triageCopyOf } from '../sandbox/ticket-sandbox.ts';
 import { finishEventIn, type RecordedEvent } from '../state/events.ts';
@@ -9,12 +9,12 @@ import { isJiraTicket } from '../state/jira.ts';
 import { claimTicketNotice, forgetTicketNotice, routeTicketIn } from '../state/notices.ts';
 import { repoIfChosen } from '../state/repo.ts';
 import type { RoutedBy } from '../state/runs.ts';
-import { findTicket, moveTicketIn, type Ref, type Stage } from '../state/tickets.ts';
+import { findTicket, lineName, moveTicketIn, type Ref, type Stage } from '../state/tickets.ts';
 import { visibleName } from '../visible.ts';
 import { type Answer, AnswerRefused, readAnswer } from './answer.ts';
 import { type Choice, choose, decide, isFailed, repoOfRules } from './choice.ts';
 import { listedWorkflows, triageInput, writeInput } from './input.ts';
-import { chosenComment, failedComment, type FailureShown, HELD_BACK_COMMENT, NOT_APPROVED_COMMENT, notApprovedComment, questionsComment } from './notices.ts';
+import { chosenComment, failedComment, type FailureShown, HELD_BACK_COMMENT, NOT_APPROVED_COMMENT, notApprovedComment, questionsComment, textChangedComment } from './notices.ts';
 
 // One triage of a ticket, from its input to its route: docs/triage.md. The engine runs the workflow `triage`; this
 // writes what it reads, reads what it answers, chooses, tells the ticket, and records the route with the end of the run.
@@ -160,6 +160,26 @@ export async function tellHeldBack(options: TriageOptions, ticket: Ref, record: 
   if (record.heldBack.length === 0 || !claimTicketNotice(options.store, ticket, 'held-back')) return;
   if (!(await tell(options, ticket, HELD_BACK_COMMENT, 'the notice of held-back text'))) forgetTicketNotice(options.store, ticket, 'held-back');
 }
+
+/**
+ * Says once for each record that waits for a confirmation that nothing starts until then. Names nobody. Returns what to say
+ * in `wozka watch` when it could not be posted.
+ */
+export async function tellTextChanged(options: HostStepOptions, ticket: Ref, { action, unconfirmed, pullRequest }: ThreadRecord): Promise<string | undefined> {
+  if (unconfirmed === undefined) return undefined;
+  const fingerprint = fingerprintOf(action);
+  if (!claimTicketNotice(options.store, ticket, 'text-changed', fingerprint)) return undefined;
+  const what = 'the notice that its text was changed';
+  try {
+    await postOnIssueCountedOnce(options, ticket, textChangedComment({ shown: unconfirmed.by !== undefined, pullRequest: pullRequest === true }), what, 'text-changed-counted', fingerprint);
+    return undefined;
+  } catch (error) {
+    forgetTicketNotice(options.store, ticket, 'text-changed', fingerprint);
+    return `${lineName(ticket)}: ${what} could not be posted. ${(error as Error).message}`;
+  }
+}
+
+const fingerprintOf = ({ key }: ThreadRecord['action']): string => new Bun.CryptoHasher('sha256').update(key).digest('hex');
 
 async function tellNotApproved(options: TriageOptions, ticket: Ref, error: NotApproved): Promise<void> {
   const all = [error, ...(error.others ?? [])];

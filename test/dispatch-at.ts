@@ -10,8 +10,10 @@ export async function dispatchAt(config = '', more: Parameters<typeof triageAt>[
   const at = await triageAt(config, { raiseAgain: false, ...more });
   const out: string[] = [];
   const err: string[] = [];
+  /** Whether the CI of the repo lets runs start: the answer of src/ci/gates.ts. */
+  const ci = { allows: true };
   const dispatcherOf = (options = at.options, stopRuns = () => at.engine.stop(), cleanUp = () => at.engine.cleanUp()) =>
-    new Dispatcher({ ...options, out: line => out.push(line), err: line => err.push(line), stopRuns, cleanUp });
+    new Dispatcher({ ciAllows: () => ci.allows, ...options, out: line => out.push(line), err: line => err.push(line), stopRuns, cleanUp });
   const dispatcher = dispatcherOf();
   /** A pass of the poller, then of the dispatcher, without waiting for its runs. */
   const start = async (by = dispatcher) => {
@@ -29,5 +31,5 @@ export async function dispatchAt(config = '', more: Parameters<typeof triageAt>[
   const started = (number: number) => existsSync(`${at.mark('started')}-${number}`);
   const workflows = (ref: Ref) =>
     at.store.transaction(db => db.query('SELECT workflow, state FROM run WHERE ticket_id = (SELECT id FROM ticket WHERE tracker = ? AND key = ?) ORDER BY id').all(ref.tracker, ref.key) as { workflow: string; state: string }[]);
-  return { ...at, poll: at.pass, out, err, dispatcher, dispatcherOf, start, pass, holding, started, workflows };
+  return { ...at, poll: at.pass, out, err, ci, dispatcher, dispatcherOf, start, pass, holding, started, workflows };
 }

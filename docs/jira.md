@@ -4,6 +4,8 @@ The factory can take its tickets from Jira Cloud. The code, the pull requests, t
 
 Everything the factory writes in Jira appears under your account, because the token is yours. Agents cannot reach Jira or the token.
 
+**Experimental:** not tried yet with a real Jira site and a token.
+
 **What was tried.** The client was written from Atlassian's documentation and from what a public Jira site shows without a sign-in. Nothing was tried yet with a token and a real project. `bun run test:jira` does that ([testing.md](testing.md#the-jira-suite)). Until it has run, take what this page says about Jira's own behaviour for what is documented, not for what was seen.
 
 ## The token

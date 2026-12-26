@@ -36,7 +36,7 @@ async function attempt({ systemGit }: { systemGit: boolean }) {
   // Archon as the engine starts it, with a trace. For the control, without the factory's folder on its PATH.
   const archon = writeProgram(join(tempDir(), 'archon'), `#!/bin/sh\nexport GIT_TRACE2_EVENT='${trace}'\n${systemGit ? `export PATH='${SYSTEM_PATH}'\n` : ''}exec '${join(layout.current, 'archon', 'archon')}' "$@"\n`);
   writeFiles(layout.workflows, { 'own.yaml': workflow('own', sideBySide(leadAway(program), marks, trace)) });
-  const engine = new ArchonEngine({ ...made.options, archon: { program: archon, home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) }, sbx: sbx.program, pollMs: 200 });
+  const engine = new ArchonEngine({ ciAllowsRepo: () => true, ...made.options, archon: { program: archon, home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) }, sbx: sbx.program, pollMs: 200 });
   recordEvent(store, { tracker: REPO, key: 'comment-1', ticket: TICKET, thread: TICKET.key, kind: 'comment', actor: 501, happenedAt: made.gitHub.now(), via: 'comment', comment: 'comment-1' });
   const result = await engine.start({ event: eventsOf(store, TICKET).find(({ key }) => key === 'comment-1')!.id, workflow: 'own', wish: { repo: REPO, title: 'Cart' } });
   const time = (name: string) => Number(readFileSync(join(marks, name), 'utf8'));

@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util';
 import { SETTINGS } from '../config/keys.ts';
-import { ACTIONS, applyPlan, type ConfigAction, differenceOf, type LookUpOptions, lookUpPeople, type Plan, planChange } from '../control/config-change.ts';
+import { ACTIONS, applyPlan, type ConfigAction, differenceOf, lookAtCi, type LookUpOptions, lookUpPeople, type Plan, planChange } from '../control/config-change.ts';
 import { shownConfig, type ShownSetting } from '../control/settings.ts';
 import { TERMINAL } from '../control/source.ts';
 import { countsLine, watchRuns } from '../control/watching.ts';
@@ -83,9 +83,11 @@ export const config = configCommand();
 /** Shows the difference to the file and whom it adds. Also before a request is confirmed. */
 export async function showPlan(plan: Plan, options: LookUpOptions, { out }: Pick<CliContext, 'out'>, file = 'config.yaml'): Promise<void> {
   const found = await lookUpPeople(plan, options);
+  const ci = await lookAtCi(plan, options);
   const columns = process.stdout.columns || 80;
   out(`${plan.before === undefined ? 'This makes the file' : 'This changes'} ${file}:\n`);
   for (const line of differenceOf(plan)) out(margin('│ ', line, columns).join('\n'));
+  if (ci.length > 0) out(`\nIts CI and secrets:\n${ci.flatMap(line => margin('  ', line, columns)).join('\n')}`);
   if (found.length > 0) out(`\nWho can then start work there:\n${found.flatMap(line => margin('  ', line, columns)).join('\n')}`);
 }
 

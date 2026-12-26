@@ -23,9 +23,11 @@ export async function pullAt(more: Parameters<typeof triageAt>[1] = {}) {
   for (const name of PULL_WORKFLOWS) at.workflow(name, worker(name));
   const out: string[] = [];
   const err: string[] = [];
+  /** Whether the CI of the repo lets runs start: the answer of src/ci/gates.ts. */
+  const ci = { allows: true };
   const who = new Map([[REPO.toLowerCase(), { developer: at.gitHub.people.get('ana')!.id, people: new Set([at.gitHub.people.get('rui-acme')!.id]) }]]);
   const dispatcherOf = (more: Partial<ConstructorParameters<typeof Dispatcher>[0]> = {}) =>
-    new Dispatcher({ ...at.options, out: line => out.push(line), err: line => err.push(line), stopRuns: () => at.engine.stop(), cleanUp: () => at.engine.cleanUp(), who, ...more });
+    new Dispatcher({ ciAllows: () => ci.allows, ...at.options, out: line => out.push(line), err: line => err.push(line), stopRuns: () => at.engine.stop(), cleanUp: () => at.engine.cleanUp(), who, ...more });
   const dispatcher = dispatcherOf();
   const start = async (by = dispatcher) => {
     await at.pass();
@@ -74,7 +76,7 @@ export async function pullAt(more: Parameters<typeof triageAt>[1] = {}) {
   const commentsOn = (number: number) => at.comments(number);
   const headOf = async (branch: string) => (await at.gitHub.git.text(['rev-parse', `refs/heads/${branch}`])).trim();
   return {
-    ...at, poll: at.pass, out, err, who, dispatcher, dispatcherOf, start, pass, pushed, pull, trigger, copying, copied, hasCopy, workflows, stage, events, folder, commentsOn, headOf,
+    ...at, poll: at.pass, out, err, ci, who, dispatcher, dispatcherOf, start, pass, pushed, pull, trigger, copying, copied, hasCopy, workflows, stage, events, folder, commentsOn, headOf,
     record: (ref: Ref) => findPull(at.store, ref),
   };
 }

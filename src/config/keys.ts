@@ -72,6 +72,8 @@ export const SETTINGS: readonly Setting[] = [
   ofProject('status.review', 'text-or-yaml', 'use', { list: true, security: false }),
   ofProject('triage.rules', 'yaml', 'use', { list: true }),
   ofProject('triage.default', 'text', 'use'),
+  // It lets code that nobody read run in CI with the secrets of the repo.
+  ofProject('ci_secrets', 'text', 'use'),
 ];
 
 /** Whether a change of it waits for the developer. A new setting does, until somebody decides otherwise. */

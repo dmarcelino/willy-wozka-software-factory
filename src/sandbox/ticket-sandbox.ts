@@ -624,7 +624,7 @@ const answerFolder = (layout: Layout, name: string): string => join(copies(layou
 const inputFolder = (layout: Layout, name: string): string => join(copies(layout), name, TRIAGE_INPUT);
 
 /** The start of the names of this factory's sandboxes. It knows them by that also when its state store is lost. */
-function prefixOf({ home }: Layout): string {
+export function prefixOf({ home }: Layout): string {
   const path = existsSync(home) ? realpathSync(home) : home;
   return `wozka-${createHash('sha256').update(path).digest('hex').slice(0, 8)}-`;
 }

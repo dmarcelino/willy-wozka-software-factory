@@ -57,11 +57,21 @@ A commit SHALL hold a link as a link, and SHALL NOT hold content from outside th
 - **THEN** the commit holds the link and the deletion of the files, and nothing from the developer's folder
 
 ### Requirement: Some changes are never committed
-The factory SHALL refuse a commit, change nothing and name the files when the worktree has a change in `.github/workflows/`, a changed or deleted submodule that has no worktree of the ticket's, a changed `.gitmodules` file in a repo with submodules, a git repo in one of its folders that is no worktree of the ticket's own, or a Git LFS pointer to a file that is not there.
+The factory SHALL refuse a commit, change nothing and name the files when the worktree has a change in `.github/workflows/` or `.github/actions/`, a change to a file by which another CI system that the factory knows decides what it runs, a changed or deleted submodule that has no worktree of the ticket's, a changed `.gitmodules` file in a repo with submodules, a git repo in one of its folders that is no worktree of the ticket's own, or a Git LFS pointer to a file that is not there.
 
 #### Scenario: A workflow of CI
 - **WHEN** an agent changed `.github/workflows/test.yml` and other files
 - **THEN** nothing is committed, and the refusal names that file
+
+#### Scenario: Escape: an action of the repo
+- **WHEN** an agent changed `.github/actions/setup/action.yml`, which a workflow with secrets uses
+- **THEN** nothing is committed, and the refusal names that file
+- **AND** control: a change to `scripts/setup.sh` is committed
+
+#### Scenario: Escape: another CI system
+- **WHEN** an agent added `.gitlab-ci.yml`, or changed `.CircleCI/config.yml` in another spelling
+- **THEN** nothing is committed, and the refusal names that file
+- **AND** control: `docs/gitlab-ci.yml` is committed
 
 #### Scenario: A repo inside the worktree
 - **WHEN** an agent left a cloned repo in the folder `vendor/tool`

@@ -12,6 +12,7 @@ const { home, place, sbx, archon, request, ticket, pollMs, graceMs, timeLimitMs,
 const layout = layoutOf(home);
 const store = openStore(layout);
 const engine = new ArchonEngine({
+  ciAllowsRepo: () => true,
   layout,
   store,
   driver: new SbxDriver({ program: sbx, resolve: async () => ['203.0.113.1'] }),

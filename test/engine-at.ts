@@ -29,7 +29,7 @@ export async function engineAt(more: Partial<ArchonEngineOptions> = {}) {
   const archon = { program: join(release, 'archon', 'archon'), home: join(tempDir(), 'archon'), launch: tempDir(), tmp: tempDir(), claude: '/made/up/bin/claude' };
   await initRepo(archon.launch);
   mkdirSync(join(archon.home, 'steps'), { recursive: true });
-  const options: ArchonEngineOptions = { ...made.options, archon, sbx: made.at.sbx.program, pollMs: 100, graceMs: 5_000, ...more };
+  const options: ArchonEngineOptions = { ciAllowsRepo: () => true, ...made.options, archon, sbx: made.at.sbx.program, pollMs: 100, graceMs: 5_000, ...more };
   const engine = new ArchonEngine(options);
   const workflow = (name: string, text: string) => writeFiles(layout.workflows, { [`${name}.yaml`]: text });
   workflow('build', BUILD);

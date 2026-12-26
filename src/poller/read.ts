@@ -10,7 +10,7 @@ import { findThread, findThreadIn, openPullRequestsIn, recordThreadIn, setThread
 import { openTickets, type Ref, recordTicketIn } from '../state/tickets.ts';
 import { type CommentItem, commentOf, headOf, type IssueEventItem, issueEventOf, type IssueItem, issueOf, pullAsIssueOf, type ReviewItem, reviewOf } from './items.ts';
 import { canStart, commentDecision, type Decision, type Labels, mayBeOwn, ownCommentId, ownReviewId, reviewDecision, reviewNeedsRights, threadEventOf, triggerOf, wantsTriggerLook, type Who } from './rules.ts';
-import { holdBack, lastVouching, OtherRepoFailed, type RepoSide, takeRecord, waitsForRecord } from './thread.ts';
+import { asksWhoEdited, EditsFailed, holdBack, lastVouching, OtherRepoFailed, type RepoSide, takeRecord, waitsForRecord } from './thread.ts';
 
 // One pass over one repo: docs/poller.md. It reads GitHub's lists, records what counts as events, and keeps where it
 // stopped in the same transaction. It never writes to GitHub.
@@ -95,17 +95,38 @@ async function vouchFor(pass: Pass): Promise<void> {
   for (const ticket of openTickets(reader.store).filter(({ tracker }) => tracker.toLowerCase() === reader.repo.toLowerCase())) {
     const last = lastVouching(reader.store, ticket);
     if (last === undefined || !waitsForRecord(reader, ticket)) continue;
+    if (!due(pass, EDITS) && asksWhoEdited(reader, ticket)) continue;
     const known = last.tracker === reader.repo ? pass.vouch.get(last.key)?.by : undefined;
     const by = known ?? (last.actor === null ? null : { id: last.actor, login: undefined });
     try {
-      await takeRecord(reader, ticket, { key: last.key, kind: last.kind === 'triggered' ? 'triggered' : last.kind === 'review' ? 'review' : 'comment', by, at: last.happenedAt, tracker: last.tracker });
+      const taken = await takeRecord(reader, ticket, { key: last.key, kind: last.kind === 'triggered' ? 'triggered' : last.kind === 'review' ? 'review' : 'comment', by, at: last.happenedAt, tracker: last.tracker });
+      if (taken === undefined) sayOnce(pass, `settles ${ticket.key} ${last.key}`, `${reader.repo} #${ticket.key}: was changed just after it was handed over. Its text is taken once GitHub shows no change of it for a minute.`);
     } catch (error) {
+      if (error instanceof EditsFailed) {
+        editsFailed(pass, ticket, last.key, error.failure);
+        continue;
+      }
       // One submodule that gives no answer must not keep the records of the other tickets waiting.
       if (!(error instanceof OtherRepoFailed)) throw error;
       failed ??= error;
     }
   }
   if (failed !== undefined) throw failed;
+}
+
+/** The question who edited a text, by GraphQL, in the list of what GitHub asked to wait with. */
+const EDITS = 'edits';
+
+/**
+ * The first record of this ticket is not taken, and the next pass asks again. GitHub counts GraphQL by itself, so when that
+ * is used up, only this question waits. Asked by status to wait, as after too many calls of any kind, the whole repo does.
+ */
+function editsFailed(pass: Pass, ticket: Ref, action: string, failure: GitHubError): void {
+  const { reader } = pass;
+  if (failure.waitUntil === undefined) return sayOnce(pass, `edits ${ticket.key} ${action} ${failure.message}`, `${reader.repo} #${ticket.key}: ${failure.message} It is asked again in the next pass.`);
+  if (failure.status !== undefined) throw failure;
+  reader.memory.notBefore.set(`${reader.repo} ${EDITS}`, failure.waitUntil);
+  reader.say(`${reader.repo}: GitHub asks to wait until ${new Date(failure.waitUntil).toISOString()} before it says who edited a text. The first record of a ticket waits for that.`);
 }
 
 interface Pass {

@@ -1,7 +1,7 @@
 // What the factory takes for granted about GitHub. `github-api.test.ts` tries it with the stand-in, and `github/contract.test.ts` with GitHub itself.
 import { expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
-import { commentFingerprint, developerPoster, GitHub, type GitHubError } from '../src/github/api.ts';
+import { commentFingerprint, developerPoster, GitHub, type GitHubError, type TextEdits } from '../src/github/api.ts';
 import { appClient, type AppOptions, findApp, signedToken } from '../src/github/app.ts';
 import type { AppKeys } from '../src/github/app-key.ts';
 import { readCi } from '../src/github/ci.ts';
@@ -34,6 +34,8 @@ export interface IssueActs {
   assign(number: number, login: string): Promise<void>;
   comment(number: number, body: string): Promise<number>;
   edit(commentId: number, body: string): Promise<void>;
+  /** Changes the title or the text of an issue or a pull request. */
+  editText(number: number, fields: { title?: string; body?: string }): Promise<void>;
   /** Closes the issue, which is all a token can do to remove it. */
   close(number: number): Promise<void>;
   /** A review of the owner's own pull request, with one comment on a line: its id and that of the comment. */
@@ -45,7 +47,7 @@ export interface IssueActs {
 }
 
 /** A call of the factory's own git on a repo with one new commit on the default branch of the place. */
-async function cloned({ url, repo, tokens, protocol }: GitHubPlace) {
+export async function cloned({ url, repo, tokens, protocol }: GitHubPlace) {
   const dir = tempDir();
   const clone = `${dir}/clone.git`;
   await initRepo(clone, { bare: true });
@@ -303,6 +305,25 @@ export function describeGitHub(place: () => GitHubPlace): void {
     })).toBe(two);
   }));
 
+  // What `wozka watch` reads to see what CI does with secrets: src/ci/read.ts.
+  test('the default branch, its root with a tag, a folder that is not there, and a file by its hash', async () => {
+    const { git, main } = await cloned(place());
+    expect(await gitHub().defaultBranch()).toBe(main);
+    const root = await gitHub().folder('', main);
+    if (!root.modified || !Array.isArray(root.entries)) throw new Error('The root was not read');
+    const listed = (await git.text(['ls-tree', '-z', 'start'])).split('\0').filter(line => line !== '').map(line => /^(\d+) \S+ (\S+)\t(.*)$/s.exec(line)!.slice(1));
+    expect(root.entries.map(({ name, sha }) => `${name} ${sha}`).sort()).toEqual(listed.map(([, sha, name]) => `${name} ${sha}`).sort());
+    expect(await gitHub().folder('', main, root.etag)).toEqual({ modified: false });
+    expect(await gitHub().folder('no-such-folder/inside', main)).toMatchObject({ modified: true, entries: 'none' });
+    const file = root.entries.find(({ type, size }) => type === 'file' && size > 0 && size < 100_000)!;
+    expect(await gitHub().folder(file.name, main)).toMatchObject({ modified: true, entries: 'other' });
+    expect(await gitHub().fileText(file.sha)).toBe(await git.text(['cat-file', 'blob', file.sha]));
+  });
+
+  test('an environment that is not there, or that the token may not see: hidden', async () => {
+    expect(await gitHub().environmentWaits('wozka contract/none')).toBe('hidden');
+  });
+
   test('GET /user, /users and the rights: the owner of the token is found by login with the same id', async () => {
     const owner = await gitHub().tokenOwner();
     expect(owner.bot).toBe(false);
@@ -381,6 +402,111 @@ export function describeGitHub(place: () => GitHubPlace): void {
       expect(ours[1]).toMatchObject({ body: 'One, edited', user: { id: (await gitHub().tokenOwner()).id } });
       expect(ours[1]!.updated_at >= ours[1]!.created_at).toBe(true);
       for (const item of items) expect(item.updated_at >= since).toBe(true);
+    } finally {
+      await acts.close(number);
+    }
+  });
+
+  describeEdits(place, gitHub, withBranch);
+}
+
+/** Asks who edited a text until `found` says it has what it waits for. GitHub can show an edit a few seconds late. */
+async function waitForEdits(gitHub: GitHub, number: number, found: (edits: TextEdits) => boolean): Promise<TextEdits> {
+  for (const until = Date.now() + 60_000; ; await Bun.sleep(2000)) {
+    const edits = await gitHub.textEdits(number);
+    if (edits === undefined) throw new Error('GitHub does not show this token who edited a text');
+    if (found(edits) || Date.now() > until) return edits;
+  }
+}
+
+/** Who edited a text, for the first record of a ticket. */
+function describeEdits(place: () => GitHubPlace, gitHub: () => GitHub, withBranch: (work: (branch: string) => Promise<void>) => Promise<void>): void {
+  /** GitHub gives times to the second, and the stand-in's clock moves by itself. */
+  const nextSecond = () => (place().address === undefined ? Bun.sleep(1500) : undefined);
+  const eventsOf = async (number: number, found: (items: Record<string, any>[]) => boolean) => await waitForList(gitHub(), `/issues/${number}/events?per_page=100`, found);
+
+  test('GraphQL TextEdits of an issue: none at first, then who edited and when, newest first and without the created text; a change of the title is the event renamed', async () => {
+    const { acts } = place();
+    const owner = await gitHub().tokenOwner();
+    const number = await acts.issue('Contract: edits');
+    try {
+      expect(await gitHub().textEdits(number)).toEqual({ edits: [], more: false });
+      const { created_at: created } = await gitHub().issue(number);
+      await nextSecond();
+      await acts.editText(number, { body: 'Edited once.' });
+      await nextSecond();
+      await acts.editText(number, { body: 'Edited twice.' });
+      await nextSecond();
+      await acts.editText(number, { title: 'Contract: edits, renamed' });
+      const { edits, more } = await waitForEdits(gitHub(), number, ({ edits }) => edits.length >= 2);
+      expect(more).toBe(false);
+      expect(edits.map(({ by }) => by)).toEqual([{ id: owner.id, login: owner.login, bot: false }, { id: owner.id, login: owner.login, bot: false }]);
+      expect(edits[0]!.at > edits[1]!.at).toBe(true);
+      expect(edits[1]!.at > String(created)).toBe(true);
+      const renamed = (await eventsOf(number, items => items.some(({ event }) => event === 'renamed'))).filter(({ event }) => event === 'renamed');
+      expect(renamed).toHaveLength(1);
+      expect(renamed[0]).toMatchObject({ actor: { id: owner.id } });
+      expect(renamed[0]!.created_at > edits[0]!.at).toBe(true);
+      // Both count as a change of the issue.
+      expect(String((await gitHub().issue(number)).updated_at) >= renamed[0]!.created_at).toBe(true);
+    } finally {
+      await acts.close(number);
+    }
+  });
+
+  test('GraphQL TextEdits of a pull request: as of an issue', () => withBranch(async branch => {
+    const { main, commit, push } = await cloned(place());
+    await push(await commit('start', 'edits'), branch);
+    const { number } = await gitHub().createPullRequest({ branch, base: main, title: Outgoing.title('Contract: edits'), text: Outgoing.comment('For a test.', place().repo), draft: true });
+    expect(await gitHub().textEdits(number)).toEqual({ edits: [], more: false });
+    await nextSecond();
+    await place().acts.editText(number, { body: 'Edited.' });
+    const { edits } = await waitForEdits(gitHub(), number, ({ edits }) => edits.length > 0);
+    expect(edits.map(({ by }) => by?.id)).toEqual([(await gitHub().tokenOwner()).id]);
+    await nextSecond();
+    await place().acts.editText(number, { title: 'Contract: edits, renamed' });
+    expect((await eventsOf(number, items => items.some(({ event }) => event === 'renamed'))).some(({ event, actor }) => event === 'renamed' && actor.id === edits[0]!.by!.id)).toBe(true);
+  }));
+
+  test('GET /issues after a comment and after a label: the time of the last change is that of the comment, and of the label', async () => {
+    const { acts } = place();
+    const number = await acts.issue('Contract: times');
+    try {
+      for (const body of ['One', 'Two', 'Three']) {
+        await nextSecond();
+        const id = await acts.comment(number, body);
+        const comments = await waitForList(gitHub(), `/issues/${number}/comments?per_page=100`, items => items.some(item => item.id === id));
+        expect((await gitHub().issue(number)).updated_at).toBe(comments.find(item => item.id === id)!.created_at);
+      }
+      await nextSecond();
+      await acts.label(number, 'wozka-contract');
+      const labeled = (await eventsOf(number, items => items.some(({ event }) => event === 'labeled'))).find(({ event }) => event === 'labeled')!;
+      expect((await gitHub().issue(number)).updated_at).toBe(labeled.created_at);
+    } finally {
+      await acts.close(number);
+    }
+  });
+}
+
+/** Another account than the owner of the token, which may change issues of the repo. */
+export interface OtherPlace extends GitHubPlace {
+  other: { editText: IssueActs['editText']; id: () => Promise<number> };
+}
+
+export function describeGitHubEditsOfOthers(place: () => OtherPlace): void {
+  test('GraphQL TextEdits and the event renamed name the other account that edited, also behind a later edit by the owner of the token', async () => {
+    const { acts, other, repo, tokens, address } = place();
+    const gitHub = new GitHub({ repo, tokens, address });
+    const [owner, theirs] = [(await gitHub.tokenOwner()).id, await other.id()];
+    const number = await acts.issue('Contract: edits of another account');
+    try {
+      await other.editText(number, { body: 'Edited by the other account.', title: 'Contract: renamed by the other account' });
+      if (address === undefined) await Bun.sleep(1500);
+      await acts.editText(number, { body: 'Edited by the owner of the token.' });
+      const { edits } = await waitForEdits(gitHub, number, ({ edits }) => edits.length >= 2);
+      expect(edits.map(({ by }) => by?.id)).toEqual([owner, theirs]);
+      const events = await waitForList(gitHub, `/issues/${number}/events?per_page=100`, items => items.some(({ event }) => event === 'renamed'));
+      expect(events.filter(({ event }) => event === 'renamed').map(({ actor }) => actor.id)).toEqual([theirs]);
     } finally {
       await acts.close(number);
     }

@@ -87,7 +87,7 @@ Both are in `src/worktree/`, and no other code of the factory calls them than th
 
 It refuses, names the files and changes nothing when the worktree has
 
-- a change in `.github/workflows/`. Those files decide what CI runs with the secrets of the repo, so a person has to change them. What came along with a merge of the base branch is no change
+- a change to a file that decides what CI runs, such as one in `.github/workflows/` or `.circleci/`: [the list](#files-that-decide-what-ci-runs). CI has the secrets of the repo, so a person has to change them. What came along with a merge of the base branch is no change
 - a git repo in one of its folders, or anything in the folder of a submodule that has no worktree of the ticket. Git would start programs that its settings name
 - a submodule whose folder is gone or has another name, or a change to `.gitmodules` in a repo with submodules
 - a pointer of Git LFS to a file that is not there, under a name that the repo keeps in LFS
@@ -107,6 +107,33 @@ Git itself stays out of a submodule's folder too. The factory marks each submodu
 | `moved` | The branch on GitHub has commits that the worktree does not have. Nothing was pushed | Has to decide. What happens then is still open |
 
 It refuses the base branch of the ticket, and the branch that is the default on GitHub at that moment.
+
+### Files that decide what CI runs
+
+The factory commits no change to these, in any spelling, from the root of each repo (`src/ci/files.ts`):
+
+| CI system | Files |
+|---|---|
+| GitHub Actions | `.github/workflows/`, `.github/actions/` |
+| GitLab CI | `.gitlab-ci.yml`, `.gitlab/ci/` |
+| CircleCI | `.circleci/` |
+| Azure Pipelines | `azure-pipelines.yml`, `azure-pipelines.yaml`, `.azure-pipelines/` |
+| Jenkins | `Jenkinsfile` |
+| Travis CI | `.travis.yml` |
+| AppVeyor | `appveyor.yml`, `.appveyor.yml` |
+| Cirrus CI | `.cirrus.yml`, `.cirrus.star` |
+| Bitbucket Pipelines | `bitbucket-pipelines.yml` |
+| Buildkite | `.buildkite/`, `buildkite.yml`, `buildkite.yaml`, `buildkite.json`, `buildkite/pipeline.yml`, `buildkite/pipeline.yaml`, `buildkite/pipeline.json` |
+| Drone | `.drone.yml`, `.drone.star`, `.drone.jsonnet` |
+| Woodpecker | `.woodpecker/`, `.woodpecker.yaml`, `.woodpecker.yml` |
+| Semaphore | `.semaphore/` |
+| TeamCity | `.teamcity/` |
+| AWS CodeBuild | `buildspec.yml` |
+| Google Cloud Build | `cloudbuild.yaml`, `cloudbuild.yml`, `cloudbuild.json` |
+
+These are the names that a system looks for by itself. Several let you choose another file in their settings, and the factory cannot see that choice.
+
+Scripts, tests and actions in other folders can be changed: they are the work itself. CI runs them for the factory's branches, with the secrets that it gives to those: [github.md](github.md#secrets-in-ci) says how to keep them back.
 
 ## The git of a run
 

@@ -16,7 +16,8 @@ At its start it:
 4. looks up [the GitHub App](github-app.md) of each owner that the configuration names one for: says once which app posts in which repos, or why it cannot and what to do. Those repos are read all the same, and no run starts there until the app can be used (`test/watch.test.ts`, "the apps are checked at the start"). An app that is added later, or that could not be looked up, is looked up before the next pass, so that the rule that [an app decides nothing](#the-rules) knows its account;
 5. looks up each login on the projects' lists. A login GitHub does not know stops the start, before anything is read;
 6. does the same for each Jira site and project: [The start with Jira](#the-start-with-jira);
-7. runs the sweeper of the sandboxes once, and prints what it removed and what it could not.
+7. looks at [what the CI of each repo does with secrets](#ci-that-gives-secrets-away);
+8. runs the sweeper of the sandboxes once, and prints what it removed and what it could not.
 
 Then it reads every repo, every 30 seconds unless the configuration names another interval, from 10 seconds to a day. After the repos it reads the Jira projects. The interval counts from the start of a pass. A list for which GitHub asks for a longer interval (`x-poll-interval`) is read no more often than that, and a repo for which GitHub says to wait (403 or 429 with a time) is skipped until then.
 
@@ -34,6 +35,7 @@ After each pass, `src/dispatch/dispatch.ts` turns the new events into runs, thro
 
 | The ticket is in | Its new events | What starts |
 |---|---|---|
+| any but `ended`, and its title and text [wait for a confirmation](#a-text-that-waits-for-a-confirmation) | any but a merge or a close | nothing: one comment asks for the confirmation, and the events stay new. Before every other row, also of the tables below, but those for a merge or a close |
 | `triage` | a trigger or comments | a [triage](triage.md) for the newest; it answers the others too |
 | `questions` | comments | a triage again, with the answers |
 | `triage` or `questions` | a close of its issue | nothing: the ticket ends, and its triage sandbox is removed |
@@ -141,6 +143,10 @@ Lines for runs, without a text of the ticket or of an agent:
 | out | `github.com/acme/webshop #12: bugfix ended: it waits for the five-hour limit of the Claude plan, and goes on by itself after 2026-01-05 15:00 UTC` (or `the weekly limit of the Claude plan`; `a limit of Claude` for one that holds this ticket only) |
 | err | `No run starts until 2026-01-05 15:00 UTC, because of the weekly limit of the Claude plan (budget.weekly). Runs that are at work go on, and the events wait.` (or `the five-hour limit of the Claude plan (budget.five_hour)`, `the cap on runs in 24 hours (budget.runs)`): once for each hold while `wozka watch` runs (`test/watch.test.ts`, "held during a pass") |
 | out | `Runs start again.`: at the first pass after a hold that was said |
+| err | `github.com/acme/webshop #12: waits. Its title or text was changed after it was handed over, and not only by people who can start work. Nothing starts until someone who can start work has read it and comments there.` (or `It was changed after it was handed over, and GitHub does not show whether that was its title or text, or by whom.`) |
+| err | `github.com/acme/webshop #12: the notice that its text was changed could not be posted. <why>` |
+| err | `github.com/acme/webshop #12: was changed just after it was handed over. Its text is taken once GitHub shows no change of it for a minute.` |
+| err | `github.com/acme/webshop: GitHub asks to wait until <time> before it says who edited a text. The first record of a ticket waits for that.` |
 | err | `github.com/acme/webshop #12: triage failed. <the reason>`: the factory's own reason, or the first line of the engine's message |
 | err | `github.com/acme/webshop #12: bugfix failed. <the reason>` (or `interrupted. It reached the time limit.`): the first line of the engine's message |
 | err | `github.com/acme/webshop #12: bugfix refused: files wait for your approval. See it, and approve it, with: wozka approve github.com/acme/webshop` |
@@ -172,6 +178,54 @@ Lines for runs, without a text of the ticket or of an agent:
 
 Ctrl-C, SIGTERM or SIGHUP ends the runs too: the watcher starts no more, the engine stops the runs it holds, and the watcher ends with code 0 once each is recorded as cancelled (`test/watch.test.ts`, "Ctrl-C during a triage"). A line names the tickets it waits for. A second signal ends the watcher at once, with code 128 plus the signal's number (130 for Ctrl-C): its runs stay recorded as running, and the next start ends them as left behind and continues them (`test/watch.test.ts`, "a second Ctrl-C").
 
+### A text that waits for a confirmation
+
+When somebody who cannot start work changed the title or text of an issue or pull request on GitHub after it was handed over, or GitHub does not show that nobody did, its first record [waits for a confirmation](#the-gap-of-the-first-record). Until a new record no longer waits:
+
+- **No run starts for the ticket**, triage included, and none is continued. For a pull request no CI is read. Its events stay new.
+- **A close or a merge still ends the ticket**, by its rows in the tables above.
+- **The ticket gets one comment** for each record that waits, and not the notice of held-back text beside it. It quotes nothing and names nobody. It counts for the [circuit breaker](#the-circuit-breaker) once, however often it is tried. When it cannot be posted, `wozka watch` says so once, and each pass tries again.
+- **`wozka watch` names the ticket** on standard error, once for each record that waits, and again after a restart.
+- **`wozka status` shows** that the ticket waits for `a comment of someone who can start work, because its text was changed after it was handed over`, also with `--json` and while `wozka watch` does not run. A pause of the ticket, or a merge or a close that is new on it, is shown instead.
+
+The comment, when GitHub shows that somebody who cannot start work, a bot, or somebody it does not name made a change:
+
+```text
+The title or the text of this ticket was changed after it was handed to the factory, and not only by people who can start work here. Nothing starts until someone who can start work has read it as it is now and comments here.
+```
+
+The comment, when GitHub does not show who changed what, or there is more of it than the factory reads:
+
+```text
+The title or the text of this ticket was changed after it was handed to the factory, or something else on it was, which the factory cannot tell apart. Nothing starts until someone who can start work has read it as it is now and comments here.
+```
+
+On a pull request both end with one more sentence, because a comment that is exactly `approved` is an approval there and confirms no text:
+
+```text
+On a pull request, a comment that says only "approved" does not count for this.
+```
+
+So read the issue, and then comment on it, whatever the comment says. Adding the label again does not do it either: a ticket is triggered once. Once a pass has taken the new record and it does not wait, the events that waited start what they call for: for an issue a triage for the trigger, which reads your comment too.
+
+As a second check, the input of a triage and that of a run for work refuse a record that waits, with an error, so that no agent gets an empty ticket. The tests are in `test/dispatch-unconfirmed.test.ts`, and one from the trigger on Friday to the triage on Monday in `test/watch.test.ts`, "escape: an issue rewritten over the weekend starts nothing and is told once".
+
+## CI that gives secrets away
+
+Each push of the factory runs the repo's CI before anybody has read the code: [github.md](github.md#secrets-in-ci) says why that matters, and shows a gate. So `wozka watch` reads the workflows of GitHub Actions on the default branch of each repo it watches, at its start and again every 10 minutes. No run starts, and none is continued, in a repo with a job that uses secrets and has no gate. It says so once, and again when something about it changes:
+
+```text
+No run starts in github.com/acme/webshop: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the jobs e2e and deploy-preview. Add a gate to these jobs (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project github.com/acme/webshop
+```
+
+- **The repo is read as usual.** Its events are recorded and stay new, and merges and closes still end tickets. Once the gate is on the default branch, the waiting tickets start within 10 minutes and one pass, without a restart. Once you [accept the risk](configuration.md#secrets-in-ci), they start at the next pass.
+- **A run that is at work goes on**, and pushes.
+- **What cannot be told counts as no gate**: a condition that the factory cannot judge, a workflow that it cannot read, and a repo for which GitHub gives no answer. That last one is asked again in each pass, also when there was an answer before.
+- **A ticket in several repos** starts only when none of the repos it can push to is refused. A submodule that it only reads does not count. Which ones it can push to is checked again when a run starts: a submodule that got its token after `wozka watch` started was never looked at, so the run is refused until you start `wozka watch` again. A [Jira ticket](#jira) whose repo is not chosen yet is triaged unless every repo of its project is refused, because triage pushes nothing.
+- **Another CI system**, such as CircleCI, refuses nothing: the factory cannot see which secrets it gives to a branch. A line names its files, so that you can look.
+
+`wozka config` and `wozka requests confirm` say the same of a repo that a change adds, before they ask. Of a submodule that tickets only read, they say that nothing waits for it. The code is in `src/ci/`: `judge.ts` decides on texts alone, `read.ts` reads them, and `gates.ts` keeps the answers (`test/ci-gates.test.ts` and `test/ci-gates-watch.test.ts`).
+
 ## What is read
 
 | List | How |
@@ -179,6 +233,7 @@ Ctrl-C, SIGTERM or SIGHUP ends the runs too: the watcher starts no more, the eng
 | The repo's issue events, `/issues/events` | Up to 10 pages of 100. GitHub lists them newest first, though it does not promise to: reading then stops at the page that reaches what was read before, and the first page is asked with GitHub's tag, so an unchanged list costs nothing. In another order every page is read in each pass |
 | The repo's comments, `/issues/comments` | Since the last comment read, oldest first, up to 10 calls of 100. Where reading stopped is kept after each call |
 | The reviews of each open pull request of a ticket | With GitHub's tag, per pull request |
+| Who edited the text of an issue or a pull request | One question to GitHub's GraphQL API, for up to 100 edits. Only for a record [without an earlier text](#the-gap-of-the-first-record) |
 | An issue, its events, its comments, a pull request | Only when something new concerns it: for the trigger rule, the head commit of an approval, and the vouched thread. For the trigger rule a pull request is read in the place of its issue, so that the same call gives its head commit |
 
 Where reading stopped is kept per list, in the same transaction as the events read up to there. A restart, or a page read twice, gives no second event: each event has a key made of GitHub's ids, such as `comment-1234`, and is recorded once.
@@ -225,7 +280,7 @@ Each event says what caused it: `via` is `label`, `assignment`, `comment`, `revi
 
 - **It only reads.** Nothing is labelled, assigned or posted. A repo or Jira project that is not in the configuration gets no call ("escape: a repo that is not configured gets no call").
 - **It is the same trigger.** The key, the thread and the person of the event are those the poller records, and a pull request gets its head commit. So a label added afterwards starts nothing, and a start and the poller at the same moment give one ticket ("started once"). The event says that it came by `terminal`, or by `mcp` for a session through the MCP server.
-- **It vouches for the ticket as it stood.** The event has GitHub's or Jira's time from the moment of the start. The next pass of `wozka watch` takes [the record](#the-vouched-thread), and only then the triage starts. What people who cannot start work write in between is held back ("escape: a comment in the very second of the start is held back too"). On GitHub that time is one second early, because GitHub's times have no fractions: a comment in the very second of the start is held back too, whether it came just before or just after. GitHub does not say later what a title or text was before a change, so the start keeps both as it read them, in the place of the record. A change of either after the start is then held back, however late the first pass is ("escape: a title and text changed after the start are held back"). When the issue changed in the moment of the start itself, `textNote` says that a change cannot be seen, and later ones are still held back ("changed while the start reads it"). When the start is killed right after it recorded the event, they are not kept, and [the gap of the first record](#the-gap-of-the-first-record) stays open as after a label. In Jira the history shows such a change, and it is held back ("escape: a comment and a changed description after the start are held back").
+- **It vouches for the ticket as it stood.** The event has GitHub's or Jira's time from the moment of the start. The next pass of `wozka watch` takes [the record](#the-vouched-thread), and only then the triage starts. What people who cannot start work write in between is held back ("escape: a comment in the very second of the start is held back too"). On GitHub that time is one second early, because GitHub's times have no fractions: a comment in the very second of the start is held back too, whether it came just before or just after. GitHub does not say later what a title or text was before a change, so the start keeps both as it read them, in the place of the record. A change of either after the start is then held back, however late the first pass is ("escape: a title and text changed after the start are held back"). When the issue changed in the moment of the start itself, `textNote` says that a change cannot be seen, and later ones are still held back ("changed while the start reads it"). When the start is killed right after it recorded the event, they are not kept, and [the first record](#the-gap-of-the-first-record) looks at who edited, as after a label. In Jira the history shows such a change, and it is held back ("escape: a comment and a changed description after the start are held back").
 - **What is refused.** What is closed or done, a ticket that has ended, a pull request that the factory opened, and a Jira issue that is linked to open work. For a ticket that is open already, the command says its stage and changes nothing.
 
 ## The factory's own comments
@@ -258,15 +313,40 @@ What someone who cannot start work wrote or changed after the last action of som
 - A comment written after the action (`test/vouched-thread.test.ts`, "escape: a comment after the trigger is held back").
 - A review that does not count, such as one by someone with read access, and each of its comments, whenever it was written (`test/vouched-thread.test.ts`, "escape: a review with a comment by someone with read access is held back"). The poller adds such a review to the record when it reads it; its comments are added at the next record (`test/review-loop.test.ts`, "escape: a review comment of someone with read access is not in it").
 - An edit of an older comment after the action: the record keeps the text from before ("an old comment edited after the last action").
-- A changed title or text of the issue, when GitHub shows a change to the issue after the action: the record keeps the text from before ("changed after the developer's comment").
+- A changed title or text of the issue, when GitHub shows a change to the issue after the action: the record keeps the text from before ("changed after the developer's comment"). Without a text from before, as at the first record, the title and text stay empty and [the record waits](#the-gap-of-the-first-record).
 
-The next action of someone who can start work vouches for the thread as it then stands, and the held-back list starts again.
+The next action of someone who can start work vouches for the thread as it then stands, and the held-back list starts again. For a record that waits, the title and text are looked at once more, as below.
 
 ### The gap of the first record
 
-This is about a trigger on GitHub. Work [started from your machine](#started-from-your-machine) has it only for the moment of the start itself.
+This is about a trigger on GitHub. Work [started from your machine](#started-from-your-machine) has its text from the start itself, so its record keeps that text and does not wait, unless the start was killed before it kept it.
 
-GitHub's REST API does not say who changed an issue's text or when. The first record, at the trigger, takes the title and text as read just after it, and says so in `textNote`: a change between the trigger and that reading cannot be seen ("the first record takes the text as read"). Later records see that the issue changed after the action, though not by whom, and keep the text from before.
+A trigger can be days old when `wozka watch` first reads it. So before the first record takes the title and text, the factory looks at who changed them. It reads the issue or pull request first, then its events, which name who changed the title, and then asks GitHub who edited the text. An edit made between these calls is then known, although the text read is the older one. People are compared by their numeric user id.
+
+| What GitHub shows since the trigger | The first record |
+|---|---|
+| No edit of the text and no change of the title | Takes them |
+| Such changes, all by people who can start work | Takes them |
+| One by somebody else, by a bot or app, or by somebody GitHub does not name, also when a later one is by the developer | Waits |
+| More edits of the text than the factory reads, which is 100 entries of GitHub's list, and the oldest one read is not from before the trigger | Waits |
+| More than 1,000 events, so that a change of the title can be among those not read | Takes them only when GitHub shows no change of any kind after the trigger. Otherwise it waits |
+| Not who edited: GitHub refuses that, or its answer does not have it | Takes them only when GitHub shows no change of any kind after the trigger. Otherwise it waits |
+| None of this speaks against it, but something on it changed after the trigger, less than a minute ago | Is not taken yet. A later pass looks again |
+| No answer, an error at GitHub, or a request to wait | Is not taken. No run starts, and a later pass asks again |
+
+**Why a minute:** GitHub can show the new text before it lists who changed it, and says nowhere how long that takes. In 12 edits by a second account on 26 December 2026 the first look, about a second later, had both. By GitHub's own clock there has to be a minute without any change, so a ticket that is changed again and again waits that long after the last change. `wozka watch` says so once.
+
+**When GitHub does not answer** for one ticket, the others of the repo are read on. GitHub counts these questions apart from all other calls. When they are used up, only first records wait until the time GitHub names, and `wozka watch` says until when.
+
+A change in the same second as the trigger counts as after it, because GitHub's times do not say which came first. Where GitHub does not show the edits, only a change in a later second counts, because the trigger is a change itself. The tests are in `test/vouched-thread.test.ts`, "the first record looks at who edited".
+
+**A record that waits** has an empty title and text, says so in `unconfirmed`, and lists the change under what is held back, with its time and, when GitHub shows it, who made it. The text that was changed is not kept. Nothing starts for the ticket: [A text that waits for a confirmation](#a-text-that-waits-for-a-confirmation).
+
+**What ends it** is the next comment or review by someone who can start work that the poller records as such. It takes a new record by the same table, with that action in the place of the trigger. So when somebody else edits again after your comment and before the next pass, the record waits again. A comment of somebody else confirms nothing. Neither does a review by a colleague who cannot start work.
+
+**What is left of the gap** is a change from before the trigger that you did not see, such as one made while you had the page open. It counts as vouched for, because GitHub does not say what somebody saw. With the trigger by label and assignee, the later of the two is the trigger. The same holds for the comment that confirms: read the issue as it is then, and comment after that.
+
+Later records, once there is a text, do not ask who edited. They see that the issue changed after the action, though not by whom, and keep the text from before.
 
 ## Jira
 
@@ -339,6 +419,10 @@ A paused ticket gets no run and no comment. Its events wait, and are handled aft
 ## Known limits
 
 - **GitHub does not document the order of the repo's events.** In another order than newest first nothing is missed while fewer than 1,000 events happen between two passes, but each pass reads all of up to 10 pages (`test/poller.test.ts`, "were GitHub to list the events oldest first"). A contract test against the real GitHub checks the order: [testing.md](testing.md).
+- **A bot that edits issues**, such as one that keeps a list of tasks in their text, makes a ticket [wait for a confirmation](#a-text-that-waits-for-a-confirmation) when it edits after the trigger and before the first record. That is a false alarm, and one comment ends it, unless the bot edits again before the next pass.
+- **A repo whose edits GitHub does not show** can give a false alarm too. Any change of the issue after the trigger, or after the comment that confirms, then makes the ticket wait: a new label too. A comment ends it when GitHub shows no change after it until the next pass.
+- **An issue with more than 1,000 events** gives false alarms as well. The factory reads the first 1,000, and a change of the title can be among the others. So any change after the trigger, or after the comment that confirms, makes the ticket wait.
+- **An edit in the very second of the trigger can be missed** when GitHub does not list it yet at that moment and nothing changes afterwards. To wait a minute there would delay every ticket.
 - **An announcement that stays open** (the factory got no answer, and the comment never arrived) recognises, by its fingerprint, the next comment with that text in its thread as the factory's, whenever it comes. One for the app recognises only a comment of the app's. A comment of yours with exactly that text starts nothing then.
 - **Ctrl-C during a pass** keeps what was recorded, but a line may not have been printed for it. The events are in the state store either way.
 - **Two machines of one developer** that watch the same repo each record the same trigger, and would each take the ticket. The factory does not prevent this yet; watch a repo on one machine only.

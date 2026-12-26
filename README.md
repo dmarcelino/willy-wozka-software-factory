@@ -2,7 +2,17 @@
 
 A software factory for developer machines: a ticket goes in, a pull request comes out, and a human decides whether to merge it. It is built on [Archon](https://github.com/coleam00/Archon) (workflow engine) and [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) (sbx).
 
-**It is not usable yet.** What exists so far is the `wozka` program that installs and updates itself together with its own Archon. It does not work on tickets.
+**It is not ready for real work yet.** This is what is true on 26 December 2026:
+
+- In its tests, the factory takes a ticket from its trigger to a pull request, answers a review, builds a story from an approved spec, and cleans up when the ticket ends (`e2e/bugfix.test.ts`, `e2e/review.test.ts`, `e2e/story.test.ts`). There Archon is the real one, and scripts take the place of GitHub, sbx and Claude: [docs/testing.md](docs/testing.md).
+- Ten real tickets went the whole way with every part real, on 26 December 2026: four trivial changes, five bugfixes, one of them with a round of review, and one story. A person merged all ten pull requests. It was one small repo made for tests, on one Mac: [what the runs used](docs/usage.md#what-it-does). `bun run test:real` takes one more small ticket through all the real parts, and passed twice that day: [docs/testing.md](docs/testing.md#the-run-with-every-part-real).
+- No release was published: [docs/releasing.md](docs/releasing.md).
+
+These parts are optional, and none of them has done its work with the real service yet. Their pages say what was tried:
+
+- [Jira](docs/jira.md). **Experimental:** not tried yet with a real Jira site and a token.
+- [Your own GitHub App](docs/github-app.md). **Experimental:** not tried yet with a real GitHub App.
+- [Codex](docs/codex.md). **Experimental:** not tried yet with a real model of OpenAI.
 
 It is made for macOS on Apple silicon, and for Linux on x64 and arm64. On Linux it was tested on GitHub's runners only, and on arm64 without sandboxes: [what was tested there](#what-was-tested-on-linux).
 
@@ -91,7 +101,7 @@ Actions:
   remove <key> [value]  Remove one value of a list: a person by login, a project by its repo, a rule by its position. Without a value, the whole setting, which then has its default
 
 Settings: interval, trigger.label, trigger.mode, labels.approved, limits.runs.hour, limits.runs.day, limits.comments.hour, limits.comments.day, parallel, budget.five_hour, budget.weekly, budget.runs, codex, author, author.name, author.email, jira.<site>, apps.<owner>, projects.
-Settings of a project, with --project when there is more than one: repo, repos, submodules, tracker, tracker.jira, tracker.project, people, inform, tickets, tickets.required, tickets.type, tickets.components, tickets.fields.<id>, status.started, status.review, triage.rules, triage.default.
+Settings of a project, with --project when there is more than one: repo, repos, submodules, tracker, tracker.jira, tracker.project, people, inform, tickets, tickets.required, tickets.type, tickets.components, tickets.fields.<id>, status.started, status.review, triage.rules, triage.default, ci_secrets.
 
 A list or a map is written in YAML, such as "{ repo: github.com/acme/webshop }". Every change is checked first and shown as the difference it makes to config.yaml. Every setting but interval and status protects the factory: a change of it needs a terminal and your answer, and no option skips the question. More: docs/configuration.md.
 
@@ -300,6 +310,10 @@ The factory never changes sbx's settings or your rules. Three things it cannot s
 - A fixed SSH agent in sbx's settings (`ssh.agentSocketPath`) while forwarding is on.
 
 After changing one of these two settings, run `sbx daemon restart`. sbx shows the new value at once, but its service can keep using the old one until then. The factory cannot see when that restart is missing.
+
+## What runs outside a sandbox: your CI
+
+**Each push of the factory runs the repo's CI with its secrets, before anybody has read the code that an agent wrote.** So `wozka watch` starts no run in a repo where a job of GitHub Actions uses secrets and nothing holds it back until a person agreed. [docs/github.md](docs/github.md#secrets-in-ci) has a gate to copy, and says what the check does not see. Give CI's own `GITHUB_TOKEN` read rights only.
 
 ## Uninstall
 
