@@ -1,7 +1,7 @@
 // Tests with the real Archon. They need the work folder and the package of `bun run build:archon`:
 //   WOZKA_E2E_WORK=<folder> WOZKA_E2E_PACKAGE=<file.tar.gz> bun run test:e2e
 import { beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { archonFile, packArchon, providerFile, serverFile } from '../scripts/build-archon.ts';
@@ -225,7 +225,7 @@ describe('runs in the worktree of a ticket', () => {
 description: Adds a line to a file, and takes a moment.
 nodes:
   - id: step
-    bash: pwd -P >> runs.txt && sleep 2 && echo done >> runs.txt
+    bash: pwd -P >> runs.txt && touch began && sleep 2 && echo done >> runs.txt && touch ended
 `;
 
   /** A factory with its own data for Archon, and three tickets of one repo. */
@@ -265,15 +265,15 @@ nodes:
   test('two tickets run at the same time, each in its own', async () => {
     const { worktree, run, statuses } = await factory();
     const [first, second] = [await worktree('1'), await worktree('2')];
-    const started = performance.now();
     const results = await Promise.all([run(first.folder), run(second.folder)]);
-    const took = performance.now() - started;
     expect(results.map(({ code }) => code)).toEqual([0, 0]);
     expect(left(first.folder)).toBe(lines(first.folder));
     expect(left(second.folder)).toBe(lines(second.folder));
     expect(await statuses()).toEqual(['completed', 'completed']);
-    // One after the other would take at least twice the two seconds of a step.
-    expect(took).toBeLessThan(4_000);
+    // Each began before the other had ended, however slow the computer is.
+    const at = (folder: string, name: string) => statSync(join(folder, name)).mtimeMs;
+    expect(at(first.folder, 'began')).toBeLessThan(at(second.folder, 'ended'));
+    expect(at(second.folder, 'began')).toBeLessThan(at(first.folder, 'ended'));
   });
 
   test('a later ticket runs after the worktree of the first was removed', async () => {

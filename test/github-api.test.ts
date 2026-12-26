@@ -144,9 +144,11 @@ describe('calls', () => {
   test.each([
     [403, { 'retry-after': '120' }, 120],
     [429, {}, 60],
-    [403, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 900) }, 900],
+    [403, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': 'in 900 seconds' }, 900],
   ])('%i with %j says from when to try again, and the call is not repeated', async (status, headers, seconds) => {
-    answerWith(status, { message: 'slow down' }, headers as Record<string, string>);
+    // Counted from now, and not from when this file was read.
+    const reset = 'x-ratelimit-reset' in headers ? { 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + seconds) } : {};
+    answerWith(status, { message: 'slow down' }, { ...(headers as Record<string, string>), ...reset });
     const { message } = await refusal(poster().comment(12, text('x')));
     const until = Date.parse(/Try again after (\S+)\.$/.exec(message)![1]!);
     expect(Math.abs(until - Date.now() - seconds * 1000)).toBeLessThan(20_000);
