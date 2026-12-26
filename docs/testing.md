@@ -166,7 +166,7 @@ It asks for a new password for the private half, `sandbox-log.key`. Put that fil
 | Secret `DOCKER_USER` | The name of the Docker account | The same |
 | Secret `DOCKER_PAT` | The token `sandbox-main` | The token `sandbox-approval` |
 
-Make them secrets of the environment, not of the repo: every branch can read a secret of the repo. The rule for `main` is what refuses a pull request that names the environment `sandbox` in its workflow. That it does is **(unverified)** until such a pull request was tried.
+Make them secrets of the environment, not of the repo: every branch can read a secret of the repo. The rule for `main` is what refuses a pull request that names the environment `sandbox` in its workflow. Such a pull request was tried on 26 December 2026: GitHub refused its job before the first step.
 
 **4. Look at the rules** before you add the secrets. This prints no secret:
 

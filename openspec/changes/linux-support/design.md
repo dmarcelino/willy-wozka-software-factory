@@ -375,4 +375,4 @@ On a developer's machine with macOS the unit tests of the same code passed: 4,37
 
 Of the 5 skipped tests, two need the real sign-in to Claude, two a model of Claude, and one a model of OpenAI. Task 5.5 names only tests that need Claude. The one with OpenAI's model runs nowhere unless a developer asks for it, because it costs money. The escape of task 6.1 passed here and on the maintainer's machine. The test of a release passes only when no check was left out, so task 6.3 is done too. On arm64 the suite did not run, and the README, `docs/testing.md` and `docs/releasing.md` say so.
 
-Task 5.5 stays open for one point: that GitHub refuses a pull request that names the environment `sandbox`. Its rule allows only the branch `main`. A pull request that tries it was not made yet.
+A pull request that names the environment `sandbox` was tried too, with a workflow that asks for no secret. GitHub refused its job before the first step: "not allowed to deploy to sandbox due to environment protection rules". The pull request was closed and its branch deleted. With that, task 5.5 is done.
