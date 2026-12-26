@@ -215,7 +215,7 @@ On GitHub, the two environments, the tokens and the certificate have to be there
 
 ## Open Questions
 
-- Whether one approval on GitHub covers all jobs of a matrix that wait for the same environment. If not, the maintainer approves each. The first run of a pull request shows it, and `docs/testing.md` then says it.
+- Whether one approval on GitHub covers all jobs of a matrix that wait for the same environment. If not, the maintainer approves each. The first run of a pull request shows it, and `docs/testing.md` then says it. Answered on 26 December 2026: one approval started all five jobs.
 
 ## Decisions during implementation
 
@@ -328,3 +328,21 @@ No step was given up because of the question about plugins any more (D31). The f
 - *A message came later than half a second.* The control of the test with an `.env` file reads what Archon says about its process in the background. Archon passes that on only when it comes within half a second. After that it is only in a log file, and the test now looks there too.
 
 I rejected a step on the host that Archon tries again at the right moment, because the factory refuses such a step beside an agent step.
+
+**Fifth run on GitHub's runners (tasks 5.2 and 5.5), 2026-12-26.** The end-to-end tests passed on x64 and on macOS. On arm64 one failed, so task 5.2 stays open. The numbers, each time as passed, failed and skipped:
+
+| | x64 | arm64 | macOS |
+|---|---|---|---|
+| Unit tests | 4,363, 1, 8 | 4,364, 0, 8 | 4,369, 1, 2 |
+| End-to-end tests | 132, 0, 3 | 131, 1, 3 | 131, 0, 4 |
+| Tests with the real keyring | 8, 0, 7 | 8, 0, 7 | |
+
+The six tests with the early look and the control with the `.env` file passed on all three. The failures had these causes:
+
+- *Two triages with the same folder name*, on arm64: see D34.
+- *Two passes in the same millisecond*, on macOS. A test counts the searches of a pass over a Jira project. When a pass starts in the millisecond in which the last one ended, the factory searches once more, as it does when its clock was behind Jira's. That is harmless. With a clock that stands still the test failed in the same way. It now has a clock of its own.
+- *A run that begins while a shell starts*, on x64: **the cause is not known.** The test waited for a file that the run makes, until its limit of 60 seconds. It would wait like that also when the run had ended with an error. It did not come back in more than 90 tries on a developer's machine. The test now ends when the run ends, and shows what the run said.
+
+The five jobs of the sandbox suite ran no test. One approval started all of them. Each then ended when it stored the made-up credential for Claude, because the workflow did that before the sign-in to Docker. Decision 11 has the sign-in first, and so had the trial. Both workflows now have that order, and a test checks it.
+
+**D34. The folder of a triage's copy has a name of its own.** Each copy was in a folder with the name `code`. Archon names a project after its folder, and takes `code-2` when `code` is taken. Of two triages that start at the same moment, both can find `code` free. Archon then refuses one of them, and that triage fails. The folder is now `code-` and the last part of the sandbox's name, such as `code-0123456789ab`. With real starts of Archon in pairs, 7 of 108 failed with the same name, and none of 200 with different names. I rejected starting a refused run again, because the factory would have to recognize a text of Archon's. I rejected letting only one triage start at a time, because every other one would wait. A copy from an older version is made again at the next triage of its ticket, and Archon's entry for the old folder then stays in its list. The problem is older than this change. **Rare**: two triages that start at the same moment. To undo: "revert D34" names the folder `code` again.

@@ -136,7 +136,7 @@ Read the diff first, above all:
 - `sandbox/`, and `scripts/sandbox-ci.ts`: what they start, and what they print.
 - `test/` and `src/`, which the suite uses too.
 
-GitHub shows the waiting run on the pull request, under "Review deployments". Whether one approval covers all jobs of a run is **(unverified)**: GitHub's documentation does not say it, and the first run shows it.
+GitHub shows the waiting run on the pull request, under "Review deployments". One approval starts all jobs of that run, as the run of 26 December 2026 showed.
 
 ### Read an encrypted log
 
