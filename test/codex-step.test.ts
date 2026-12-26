@@ -200,6 +200,20 @@ describe('a step of Codex', () => {
   });
 });
 
+test('escape: a cancel before the call that starts Codex has come to sbx: it does not start the stopped sandbox again', async () => {
+  await at.open(TICKET, { codex: true });
+  const calling = join(tempDir(), 'calling');
+  const late = writeProgram(join(tempDir(), 'sbx'), `#!/bin/sh\ncase "$*" in *app-server*) touch '${calling}'; sleep 2 ;; esac\nexec '${at.sbx.program}' "$@"\n`);
+  const step = launch(at, { WOZKA_SBX: late });
+  void begin(step, at.folder(), 'SH{sleep 60}SH').catch(() => {});
+  await untilFile(calling);
+  step.child.kill('SIGTERM');
+  expect((await step.done).code).not.toBe(0);
+  expect(await running(at)).toEqual([]);
+  await Bun.sleep(3_000);
+  expect(await running(at)).toEqual([]);
+});
+
 test('escape: a program in the place of Codex that reads nothing cannot hold up a cancel', async () => {
   await at.open(TICKET, { codex: true });
   const planted = join(at.sbx.homeOf(at.name()), '.wozka', 'codex', 'bin', 'codex');

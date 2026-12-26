@@ -135,7 +135,7 @@ Archon starts `bin/claude` in the factory's folder in the place of Claude Code. 
 - Agents work in the mode `auto`, also when a workflow asks for the one that skips all permission checks. An organization can forbid that one.
 - Of Archon's environment, only a fixed list of variables gets in. A file outside the worktree in the arguments, such as a settings file, makes the step fail.
 - Two steps of one ticket take turns, whichever agents they are for.
-- When a run is cancelled or Archon is killed, the sandbox is stopped.
+- When a run is cancelled or Archon is killed, the sandbox is stopped. A call that was about to start the agent is ended first, or it would start the stopped sandbox again.
 - The tokens are recorded per ticket, run and model.
 
 **The Claude plan.** Before a step of a run, the factory asks Claude Code in the same sandbox how much of the plan is used, unless it did so in the last 5 minutes. A process of its own asks, in an empty folder, so no setting or hook of the repo takes part. It uses no model, and it gets no site, credential or variable that an agent's step does not have. A step that meets a limit is stopped, and Archon is not told: the engine ends the run, and it goes on later. What counts as a limit, and what the figures are worth, is in [usage.md](usage.md). A step that belongs to no run, as in the test of a new version, is not stopped. Tests: `test/plan-usage.test.ts`, `test/usage-steps.test.ts`, and with the real sbx `sandbox/agent-step.test.ts`, "the figures of the plan come back with their resets".

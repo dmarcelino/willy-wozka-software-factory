@@ -895,6 +895,8 @@ async function make(options: SandboxOptions, place: Place, { needs, sites, provi
   const commit = before?.commit ?? '';
   recordSandbox(store, ticket, { kind, name, tools, secrets, codex });
   if (kind === 'triage') changeSandbox(store, ticket, kind, { commit });
+  // Until Claude Code in the new one is asked. Archon gives a step up for good that gets no answer while another one works.
+  if (before !== undefined) changeSandbox(store, ticket, kind, { plugins: before.plugins });
   onStep?.('sandbox recorded');
   if (work === undefined) {
     // What an agent of an earlier sandbox wrote there is not for the next one.
