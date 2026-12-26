@@ -2,6 +2,7 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { sessionOf } from '../src/platform.ts';
 import { findSandbox } from '../src/state/sandboxes.ts';
 import { openStore } from '../src/state/store.ts';
 import { sandboxNames } from '../test/stand-ins.ts';
@@ -20,7 +21,7 @@ let program: string;
 beforeAll(async () => {
   at = await realFactory(sbx);
   program = await installProgram(at.layout);
-  writeFileSync(at.layout.config, `projects:\n  - repo: ${REPO}\nauthor:\n  name: Ana\n  email: ana@acme.example\n`);
+  writeFileSync(at.layout.config, `projects:\n  - repo: ${REPO}\nauthor:\n  name: Ana\n  email: ana@acme.example\n`, { mode: 0o644 });
 });
 afterAll(async () => {
   await at.call('spec', { args: ['drop', 'export-orders'] });
@@ -38,7 +39,7 @@ test('wozka spec start makes a sandbox that wozka shell opens, and a file writte
   expect(name).toBeDefined();
   expect(await sandboxNames(sbx)).toContain(name!);
 
-  const shell = inTerminal([program, 'shell', SPEC.key], '/', { HOME: process.env.HOME!, WOZKA_HOME: at.layout.home, PATH: `${dirname(sbx)}:/usr/bin:/bin`, TERM: 'xterm-256color' });
+  const shell = inTerminal([program, 'shell', SPEC.key], '/', { ...sessionOf(process.env), HOME: process.env.HOME!, WOZKA_HOME: at.layout.home, PATH: `${dirname(sbx)}:/usr/bin:/bin`, TERM: 'xterm-256color' });
   await shell.until('Leave it with: exit');
   shell.type('mkdir -p openspec/changes/export-orders && echo "# Proposal written in the sandbox" > openspec/changes/export-orders/proposal.md && exit 0');
   expect((await shell.ended).code).toBe(0);

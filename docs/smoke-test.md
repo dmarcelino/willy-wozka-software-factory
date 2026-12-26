@@ -34,7 +34,7 @@ Two more checks use a sandbox made as for a ticket, from a small repo in the scr
 | Check in the sandbox of a ticket | Passes when |
 |---|---|
 | `agent step` | What Archon starts in the place of Claude Code answers from that sandbox, with the version in `pins.json` |
-| `ticket sandbox` | Claude's address and a package registry cannot be reached past sbx's proxy, and the registry accepts no `POST` and no `PUT`. A program with root changes the `.git` file of the worktree on your Mac: the step fails, and the file is restored |
+| `ticket sandbox` | Claude's address and a package registry cannot be reached past sbx's proxy, and the registry accepts no `POST` and no `PUT`. A program with root changes the `.git` file of the worktree on your machine: the step fails, and the file is restored |
 
 They are skipped with a warning too when the image cannot be downloaded, when nobody is signed in to Claude in sbx, or when a setting or rule of the machine keeps every sandbox for a ticket from starting. How these sandboxes work: [sandboxes.md](sandboxes.md).
 

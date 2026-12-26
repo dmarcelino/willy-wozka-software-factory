@@ -401,7 +401,7 @@ export class Jira {
     let token: string | undefined;
     try {
       token = await tokens(this.site);
-      if (token === undefined) throw noJiraToken(this.site);
+      if (token === undefined) throw noJiraToken(this.site, tokens.note?.());
     } catch (error) {
       throw new JiraError((error as Error).message, undefined, false);
     }

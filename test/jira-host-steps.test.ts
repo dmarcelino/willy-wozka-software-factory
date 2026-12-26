@@ -120,7 +120,7 @@ describe('comments on a Jira issue', () => {
 
   test('without a token, or without the site in the configuration, nothing is sent, and the message says what to do', async () => {
     const at = await ticket();
-    expect(await messageOf(postOnIssue({ ...at.options, jiraTokens: async () => undefined }, JIRA_TICKET, 'Hello', 'a test'))).toContain('security add-generic-password');
+    expect(await messageOf(postOnIssue({ ...at.options, jiraTokens: async () => undefined }, JIRA_TICKET, 'Hello', 'a test'))).toContain('wozka credential set jira-token');
     expect(await messageOf(postOnIssue({ ...at.options, layout: { ...at.layout, config: `${at.layout.config}.none` } }, JIRA_TICKET, 'Hello', 'a test'))).toContain(`names no account for ${SITE}`);
     expect(at.writes()).toEqual([]);
     expect(at.jira.requests.some(({ token }) => token)).toBe(false);

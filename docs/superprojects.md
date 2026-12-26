@@ -64,11 +64,11 @@ Each repo is on the ticket's branch name. How the folders are made, updated and 
 
 ## The sandbox
 
-A ticket has one [sandbox](sandboxes.md) for all its repos. It holds the ticket's folder and nothing else of your Mac.
+A ticket has one [sandbox](sandboxes.md) for all its repos. It holds the ticket's folder and nothing else of your machine.
 
 **A git per repo.** In the folder of each repo, `git status` and `git diff` show the changes of that repo alone. The changes of a submodule do not show in the superproject.
 
-**What agents can change.** The `.git` file of each repo is hidden. In the superproject's folder only a program with root gets past that. In a submodule's folder any program can: it moves the folder away and makes another in its place. So before each start, after each step and after each shell, the factory stops the sandbox and looks at every repo, before any git on your Mac does:
+**What agents can change.** The `.git` file of each repo is hidden. In the superproject's folder only a program with root gets past that. In a submodule's folder any program can: it moves the folder away and makes another in its place. So before each start, after each step and after each shell, the factory stops the sandbox and looks at every repo, before any git on your machine does:
 
 | It finds | It does |
 |---|---|

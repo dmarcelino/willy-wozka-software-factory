@@ -4,10 +4,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Archon } from '../src/archon.ts';
 import { duringRun } from '../src/sandbox/ticket-sandbox.ts';
+import { type CredentialPlace, credentialStore } from '../src/credentials/store.ts';
+import { GITHUB_TOKEN } from '../src/github/token.ts';
 import { claudeProgram } from '../src/layout.ts';
 import { AUTHOR } from '../test/git-repos.ts';
 import { tempDir, writeProgram } from '../test/helpers.ts';
 import { TOKEN } from '../test/stand-in-github.ts';
+import { standInKeyring } from '../test/stand-in-keyring.ts';
 import { ticketAtGitHub } from '../test/ticket-at-github.ts';
 import { REPO, TICKET, writeFiles } from '../test/ticket-factory.ts';
 import { installAgents } from './agent-factory.ts';
@@ -30,14 +33,14 @@ const step = (id: string, args: string, then?: string) => host(id, `"$WOZKA_BIN/
 const FILES = { 'README.md': 'example\n', '.gitignore': 'started.jsonl\n*.json\nenv.txt\n' };
 
 /** A ticket, the real Archon, and the compiled factory. With `stand-in`, `$WOZKA_BIN` has one that knows the stand-in for GitHub. */
-async function factory({ bin = 'stand-in', author = AUTHOR }: { bin?: 'stand-in' | 'release'; author?: typeof AUTHOR | undefined } = {}) {
+async function factory({ bin = 'stand-in', author = AUTHOR, credentials }: { bin?: 'stand-in' | 'release'; author?: typeof AUTHOR | undefined; credentials?: CredentialPlace } = {}) {
   const made = await ticketAtGitHub({ files: FILES });
   stops.push(made.gitHub.stop);
   const { at } = made;
   const { status } = await installAgents(at.layout, at.sbx.program);
   const folder = tempDir();
   // The release has no way to be pointed at another server than GitHub.
-  writeProgram(join(folder, 'wozka'), `#!/bin/sh\nexport WOZKA_HOME='${at.layout.home}' WOZKA_TEST_GITHUB_AT='${made.place}'\nexec '${process.execPath}' --no-env-file '${join(import.meta.dir, '..', 'test', 'host-step-main.ts')}' "$@"\n`);
+  writeProgram(join(folder, 'wozka'), `#!/bin/sh\nexport WOZKA_HOME='${at.layout.home}' WOZKA_TEST_GITHUB_AT='${made.place}'${credentials === undefined ? '' : ` WOZKA_TEST_CREDENTIALS='${JSON.stringify(credentials)}'`}\nexec '${process.execPath}' --no-env-file '${join(import.meta.dir, '..', 'test', 'host-step-main.ts')}' "$@"\n`);
   const { layout } = at;
   const archon = new Archon({
     program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout), sbx: at.sbx.program,
@@ -154,5 +157,48 @@ describe('the compiled program', () => {
     expect(result.code).not.toBe(0);
     expect(said('why.json')).toContain('has no author for its commits');
     expect(await log()).toHaveLength(1);
+  });
+});
+
+describe('a step that reads the token where the developer stored it on Linux', () => {
+  const push = (at: Awaited<ReturnType<typeof factory>>) =>
+    at.workflow(agent('work', `echo one > cart.ts; ${WRITE('commit.md', 'Add a cart')}`) + step('commit', 'commit --text .wozka/out/commit.md', 'work') + step('push', 'push 2> why.json', 'commit'))
+      .catch((error: Error) => ({ code: 1, said: error.message }));
+
+  test('in a private file; control: without one the push is refused with the command that stores it', async () => {
+    // No keyring anywhere, also not that of the person who runs this.
+    const { place } = standInKeyring('no program');
+    const credentials = { os: 'linux', ...place };
+    const at = await factory({ credentials });
+    const without = await push(at);
+    expect(without.code).not.toBe(0);
+    expect(at.said('why.json')).toContain(`wozka credential set github-token ${REPO}`);
+    const store = credentialStore(at.at.layout, {}, credentials);
+    expect(await store.store(GITHUB_TOKEN.service, REPO, TOKEN, 'made-up token')).toMatchObject({ in: 'file' });
+    expect(await push(at)).toMatchObject({ code: 0 });
+    expect(await at.onGitHub('cart.ts')).toBe('one\n');
+  });
+
+  // Archon gets the address of the bus on Linux only.
+  test.skipIf(process.platform !== 'linux')("in the keyring, on a bus that only the user's session names; control: without its address the step finds no keyring", async () => {
+    const { place, env, set } = standInKeyring('open');
+    set(GITHUB_TOKEN.service, REPO, TOKEN);
+    const at = await factory({ credentials: { os: 'linux', ...place } });
+    const { DBUS_SESSION_BUS_ADDRESS: bus, XDG_RUNTIME_DIR: runtime } = process.env;
+    try {
+      delete process.env.DBUS_SESSION_BUS_ADDRESS;
+      // The factory looks there too, and the session that runs the tests can have a bus in it.
+      process.env.XDG_RUNTIME_DIR = tempDir();
+      expect((await push(at)).code).not.toBe(0);
+      expect(at.said('why.json')).toContain('No keyring could be reached from here');
+      process.env.DBUS_SESSION_BUS_ADDRESS = env.DBUS_SESSION_BUS_ADDRESS!;
+      expect(await push(at)).toMatchObject({ code: 0 });
+      expect(await at.onGitHub('cart.ts')).toBe('one\n');
+    } finally {
+      for (const [name, value] of Object.entries({ DBUS_SESSION_BUS_ADDRESS: bus, XDG_RUNTIME_DIR: runtime })) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
   });
 });

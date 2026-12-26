@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
-import { exec, flow } from '../src/exec.ts';
-import { tempDir, writeProgram } from './helpers.ts';
+import { flow } from '../src/exec.ts';
+import { tempDir } from './helpers.ts';
+import { inTerminal } from './terminal.ts';
 
 const place = { cwd: '/', env: { PATH: '/usr/bin:/bin' } };
 
@@ -92,9 +93,9 @@ test('a program in the terminal has the terminal, and its exit code comes back',
 const code = await inTerminal('/bin/sh', ['-c', 'if [ -t 0 ] && [ -t 1 ]; then read -r line; echo "terminal: $line"; exit 7; fi; exit 1'], { cwd: '/', env: {} });
 process.exit(code ?? 99);
 `);
-  // `script` gives the program a terminal, also in a test that has none.
-  const asked = writeProgram(join(tempDir(), 'asked'), `#!/bin/sh\n(sleep 1; echo hello) | /usr/bin/script -qe /dev/null ${process.execPath} --no-env-file ${script}\n`);
-  const result = await exec(asked, [], { cwd: '/', env: { PATH: '/usr/bin:/bin' }, timeoutMs: 20_000 });
-  expect(result.stdout).toContain('terminal: hello');
-  expect(result.code).toBe(7);
+  const terminal = inTerminal([process.execPath, '--no-env-file', script], '/', { PATH: '/usr/bin:/bin' });
+  terminal.type('hello');
+  const { code, text } = await terminal.ended;
+  expect(text).toContain('terminal: hello');
+  expect(code).toBe(7);
 });

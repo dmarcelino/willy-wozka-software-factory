@@ -2,11 +2,12 @@ import { constants } from 'node:os';
 import type { GitHubOptions } from '../github/api.ts';
 import { GitHub } from '../github/api.ts';
 import { findApp } from '../github/app.ts';
-import { type AppKeys, keychainAppKeys } from '../github/app-key.ts';
-import { keychainTokens } from '../github/token.ts';
+import { type AppKeys, storedAppKeys } from '../github/app-key.ts';
+import { storedTokens } from '../github/token.ts';
 import { Dispatcher } from '../dispatch/dispatch.ts';
 import { Jira, type JiraOptions } from '../jira/api.ts';
-import { keychainJiraTokens } from '../jira/token.ts';
+import { storedJiraTokens } from '../jira/token.ts';
+import { credentialStore } from '../credentials/store.ts';
 import { ArchonEngine } from '../engine/archon-engine.ts';
 import { findGitLfs } from '../git.ts';
 import { archonProgram, claudeProgram, type Layout } from '../layout.ts';
@@ -40,6 +41,7 @@ export const watchCommand = (
   async run({ values, context: { env, out, err } }) {
     if (values.json && !values.once) throw new UsageError('--json works only with --once', NAME);
     const layout = factoryIn(env);
+    const credentials = credentialStore(layout, env);
     const stopping = new AbortController();
     const exit = elsewhere.exit ?? ((code: number) => process.exit(code));
     // The first signal ends the runs and waits for them; a second ends the process at once.
@@ -54,9 +56,9 @@ export const watchCommand = (
       return await watch({
         layout, out, err, signal: stopping.signal, once: values.once, json: values.json,
         openStore: () => openStore(layout),
-        gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: elsewhere.tokens ?? keychainTokens(), address: elsewhere.address }),
-        appFor: async (repo, id, signal) => await findApp({ repo, id, signal, keys: elsewhere.appKeys ?? keychainAppKeys(), tokens: elsewhere.tokens ?? keychainTokens(), address: elsewhere.address }),
-        jiraFor: (site, email, signal) => new Jira({ site, email, signal, tokens: elsewhere.jiraTokens ?? keychainJiraTokens(), address: elsewhere.jiraAddress }),
+        gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: elsewhere.tokens ?? storedTokens(credentials), address: elsewhere.address }),
+        appFor: async (repo, id, signal) => await findApp({ repo, id, signal, keys: elsewhere.appKeys ?? storedAppKeys(credentials), tokens: elsewhere.tokens ?? storedTokens(credentials), address: elsewhere.address }),
+        jiraFor: (site, email, signal) => new Jira({ site, email, signal, tokens: elsewhere.jiraTokens ?? storedJiraTokens(credentials), address: elsewhere.jiraAddress }),
         sweep: elsewhere.sweep ?? (store => sweep({ layout, store, driver: new SbxDriver({ program: findSbx(env.PATH) }) })),
         dispatch: elsewhere.dispatch ?? (store => dispatcherFor(layout, store, env, { out, err, tokens: elsewhere.tokens, appKeys: elsewhere.appKeys, address: elsewhere.address, jiraTokens: elsewhere.jiraTokens, jiraAddress: elsewhere.jiraAddress })),
         ...(elsewhere.sleep !== undefined && { sleep: elsewhere.sleep }),
@@ -81,7 +83,7 @@ function dispatcherFor(
   }
 ): Dispatcher {
   const sbx = findSbx(env.PATH);
-  const shared = { layout, store, driver: new SbxDriver({ program: sbx }), gitLfs: findGitLfs(env.PATH), tokens: tokens ?? keychainTokens(), appKeys, address, jiraTokens, jiraAddress };
+  const shared = { layout, store, driver: new SbxDriver({ program: sbx }), gitLfs: findGitLfs(env.PATH), tokens: tokens ?? storedTokens(credentialStore(layout, env)), appKeys, address, jiraTokens, jiraAddress };
   const engine = new ArchonEngine({
     ...shared, sbx, warn: err, raiseAgain: false,
     archon: { program: archonProgram(layout.current), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) },

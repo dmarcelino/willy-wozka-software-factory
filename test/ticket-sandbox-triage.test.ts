@@ -32,7 +32,7 @@ describe('secrets', () => {
     at.options.keychain = async name => {
       asked.push(name);
       const value = values[name];
-      if (value === undefined) throw new Error(`The keychain has no secret ${name}`);
+      if (value === undefined) throw new Error(`There is no secret ${name}`);
       return value;
     };
     return { at, asked, values };

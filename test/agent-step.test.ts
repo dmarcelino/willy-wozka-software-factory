@@ -2,8 +2,12 @@ import { beforeEach, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import pins from '../pins.json';
+import { runAgentStep } from '../src/sandbox/agent-step.ts';
 import { claudeArguments, claudeEnvironment, continued, isTalk, Lines, Talk, usageIn } from '../src/sandbox/claude-talk.ts';
+import type { SandboxDriver } from '../src/sandbox/driver.ts';
+import { SbxDriver } from '../src/sandbox/sbx-driver.ts';
 import { openTriage } from '../src/sandbox/ticket-sandbox.ts';
 import { moveTicket } from '../src/state/tickets.ts';
 import { usageOf } from '../src/state/usage.ts';
@@ -14,7 +18,7 @@ import { commitWorktree } from '../src/worktree/commit.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { Git } from '../src/git.ts';
 import { AUTHOR, commit } from './git-repos.ts';
-import { tempDir } from './helpers.ts';
+import { tempDir, writeProgram } from './helpers.ts';
 import { isIdle, isResult, launchStep, type Message, prompt, type Step, TALK } from './step.ts';
 import { OTHER, REPO, TICKET, ticketFactory, type TicketFactory } from './ticket-factory.ts';
 
@@ -135,6 +139,23 @@ describe('a step', () => {
     expect((await long.done).code).toBe(0);
   });
 
+  test('the question about plugins is answered also when the sandbox was made again for the step that has it now', async () => {
+    expect((await launch(at, ['plugin', 'list', '--json']).done).code).toBe(0);
+    // It fails its check, and its sandbox goes.
+    expect((await step(at, "SH{echo 'gitdir: /planted' > .git}SH")).code).toBe(1);
+    const long = launch(at, TALK);
+    long.send(prompt('SH{touch long; while [ -e long ]; do sleep 0.1; done}SH'));
+    await untilFile(join(at.folder(), 'long'));
+    // Archon asks before it tries the first one again, and gives that step up for good after a minute.
+    const asked = launch(at, ['plugin', 'list', '--json']);
+    const answer = await Promise.race([asked.done, Bun.sleep(40_000)]);
+    rmSync(join(at.folder(), 'long'));
+    await long.until(isIdle);
+    long.child.stdin.end();
+    await Promise.all([long.done, asked.done]);
+    expect(answer?.stdout).toBe('[{"id": "example@stand-in"}]\n');
+  });
+
   test('anything that is no talk is passed on as it is', async () => {
     const { code, stdout } = await launch(at, ['--version']).done;
     expect([code, stdout]).toEqual([0, `${pins.claude.version} (Claude Code)\n`]);
@@ -209,6 +230,27 @@ describe('cancelling', () => {
     const size = readFileSync(join(at.folder(), 'beat')).length;
     await Bun.sleep(300);
     expect(readFileSync(join(at.folder(), 'beat')).length).toBe(size);
+  });
+
+  test.each([['--version'], TALK])('escape: before the call that starts the agent has come to sbx: it does not start the stopped sandbox again (%s)', async (...args) => {
+    const at = await ticketFactory();
+    await at.open();
+    at.sbx.change({ claude: writeProgram(join(tempDir(), 'claude'), '#!/bin/sh\nexec sleep 60\n') });
+    const late = new SbxDriver({ program: writeProgram(join(tempDir(), 'sbx'), `#!/bin/sh\nsleep 2\nexec '${at.sbx.program}' "$@"\n`) });
+    const stop = new AbortController();
+    const driver: SandboxDriver = Object.create(at.driver, {
+      flow: {
+        value: (...call: Parameters<SandboxDriver['flow']>) => {
+          stop.abort();
+          return late.flow(...call);
+        },
+      },
+    });
+    const code = await runAgentStep({ layout: at.layout, store: at.store, driver, args, env: {}, cwd: at.folder(), stop: stop.signal, input: Readable.from([]), output: async () => {}, error: () => {} });
+    expect(code).toBe(143);
+    expect(await running(at)).toEqual([]);
+    await Bun.sleep(3_000);
+    expect(await running(at)).toEqual([]);
   });
 
   test('when Archon itself is gone', async () => {

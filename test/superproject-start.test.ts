@@ -107,7 +107,7 @@ describe('the tokens', () => {
 
   test('a submodule that is not public without one: no run, and the message says how to add it', async () => {
     const at = await superprojectEngine({ noToken: [API] });
-    await refused(at, 'token', `There is no GitHub token for ${API}`, 'Then add it');
+    await refused(at, 'token', `There is no GitHub token for ${API}`, `wozka credential set github-token ${API}`);
     at.without.clear();
     await started(at);
   });

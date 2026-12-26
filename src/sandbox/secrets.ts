@@ -1,4 +1,4 @@
-import type { Keychain } from '../keychain.ts';
+import type { Secrets } from '../credentials/secrets.ts';
 import type { SecretName } from '../state/sandboxes.ts';
 import { type Site, siteName } from './sites.ts';
 
@@ -35,7 +35,7 @@ export interface Value extends SecretName {
 }
 
 /** Reads all values. One that is missing is an error before anything starts. */
-export async function valuesOf(secrets: readonly SecretName[], keychain: Keychain): Promise<Value[]> {
+export async function valuesOf(secrets: readonly SecretName[], keychain: Secrets): Promise<Value[]> {
   const values: Value[] = [];
   // One after the other, because macOS can ask about each.
   for (const secret of secrets) {

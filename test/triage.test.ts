@@ -2,7 +2,7 @@
 // stand-in GitHub, as in vouched-thread.test.ts. People: ana is the developer, bob can not start work.
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { BUILT_IN } from '../src/engine/built-in.ts';
 import { checkWorkflow, writeSource } from '../src/engine/workflows.ts';
 import { GitHub } from '../src/github/api.ts';
@@ -16,7 +16,7 @@ import { openStore } from '../src/state/store.ts';
 import { findTicket, type Ref } from '../src/state/tickets.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
 import { ANSWER_BYTES, AnswerRefused, readAnswer } from '../src/triage/answer.ts';
-import { openTriage } from '../src/sandbox/ticket-sandbox.ts';
+import { openTriage, triageCopyOf } from '../src/sandbox/ticket-sandbox.ts';
 import type { Instructions } from '../src/wozka-md/files.ts';
 import { BOT_COMMENT_CHARACTERS, INPUT_CHARACTERS, listedWorkflows, triageInput } from '../src/triage/input.ts';
 import { chosenComment, failedComment, HELD_BACK_COMMENT, NOT_APPROVED_COMMENT, questionsComment } from '../src/triage/notices.ts';
@@ -424,6 +424,23 @@ describe('Archon\'s folder of a triage copy goes with the copy', () => {
     return (existsSync(root) ? readdirSync(root) : []).flatMap(kind => readdirSync(join(root, kind)).map(name => `${kind}/${name}`));
   };
 
+  /** Archon names the project after the folder of the copy. */
+  const projectOf = (at: Awaited<ReturnType<typeof triageAt>>, ref: Ref) => `_folder/${basename(triageCopyOf(at.options, ref)!)}`;
+
+  // Of two triages that start at the same moment, Archon refuses one when their folders have the same name.
+  test('the folder of each copy has a name of its own', async () => {
+    const at = await triageAt();
+    at.ask('1. Which page?');
+    const refs = [at.issue(), at.issue()].map(({ number, ref }) => {
+      at.gitHub.act.label(number, 'wozka', 'ana');
+      return ref;
+    });
+    for (const ref of refs) await at.triageOf(ref);
+    const [one, other] = refs.map(ref => basename(triageCopyOf(at.options, ref)!));
+    expect(one).not.toBe(other);
+    expect(projects(at).sort()).toEqual([`_folder/${one}`, `_folder/${other}`].sort());
+  });
+
   test('routed: the copy and its project folder are removed', async () => {
     const at = await triageAt();
     at.answerWith('bugfix');
@@ -440,7 +457,7 @@ describe('Archon\'s folder of a triage copy goes with the copy', () => {
     const { number, ref } = at.issue();
     at.gitHub.act.label(number, 'wozka', 'ana');
     await at.triageOf(ref);
-    expect(projects(at)).toEqual(['_folder/code']);
+    expect(projects(at)).toEqual([projectOf(at, ref)]);
     at.gitHub.act.close(number, 'ana');
     await at.pass();
     await endClosed(at.options, eventsOf(at.store, ref).find(({ kind }) => kind === 'ticket-closed')!);
@@ -468,14 +485,13 @@ describe('Archon\'s folder of a triage copy goes with the copy', () => {
     at.gitHub.act.label(number, 'wozka', 'ana');
     await at.triageOf(ref);
     const first = findSandbox(at.store, ref, 'triage')!.name;
-    expect(projects(at)).toEqual(['_folder/code']);
+    expect(projects(at)).toEqual([projectOf(at, ref)]);
     await commit(at.at.upstream.dir, { 'README.md': 'moved\n' });
     await at.publish();
     at.gitHub.act.comment(number, 'The cart page', 'ana');
     await at.triageOf(ref);
     expect(findSandbox(at.store, ref, 'triage')!.name).not.toBe(first);
-    // The old project's name is taken in the stand-in's list, so the new one is numbered.
-    expect(projects(at)).toEqual(['_folder/code-2']);
+    expect(projects(at)).toEqual([projectOf(at, ref)]);
   });
 });
 

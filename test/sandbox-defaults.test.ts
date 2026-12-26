@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { sessionOf } from '../src/platform.ts';
 import { defaultsWarnings, readMachineDefaults } from '../src/sandbox-defaults.ts';
 import { checkSbx, runSbx } from '../src/sbx.ts';
 import { tempDir, writeProgram } from './helpers.ts';
@@ -94,7 +95,8 @@ test('every call to sbx opts out of its telemetry and passes on no SSH agent or 
     for (const call of [() => runSbx(program, ['ls']), () => checkSbx([], { ...process.env, PATH: dir })]) {
       await call();
       const names = readFileSync(join(dir, 'env'), 'utf8').trim().split('\n').filter(line => !/^(PWD|SHLVL|_|OLDPWD)=/.test(line)).map(line => line.split('=')[0]);
-      expect(names.sort()).toEqual(['HOME', 'PATH', 'SBX_NO_TELEMETRY']);
+      // On Linux those of the session that runs the tests too: test/platform.test.ts says which.
+      expect(names.sort()).toEqual(['HOME', 'PATH', 'SBX_NO_TELEMETRY', ...Object.keys(sessionOf(process.env)).sort()]);
       expect(readFileSync(join(dir, 'env'), 'utf8')).toContain('SBX_NO_TELEMETRY=1\n');
     }
   } finally {

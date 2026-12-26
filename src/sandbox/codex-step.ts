@@ -6,7 +6,7 @@ import { readCodex } from '../config/machine.ts';
 import type { Flow } from '../exec.ts';
 import { activeRun } from '../state/runs.ts';
 import { recordUsage } from '../state/usage.ts';
-import { ENDED, type StepOptions, untilEnded } from './agent-step.ts';
+import { ENDED, type InBox, startIn, type StepOptions, untilEnded } from './agent-step.ts';
 import { Lines } from './claude-talk.ts';
 import { codexArguments, CodexTalk, HELLO, NOT_STARTED, PLACEHOLDER, withoutKeys } from './codex-talk.ts';
 import type { SandboxDriver } from './driver.ts';
@@ -89,7 +89,9 @@ export async function runCodexStep(options: StepOptions): Promise<number> {
         };
         // Not awaited: a program in its place may never read, and a cancel has to end the step all the same.
         void greet().catch(end);
-        return await untilEnd(started, reading, talk, stop, options.lastWordsMs ?? 10_000);
+        const ended = await untilEnd(started, reading, talk, stop, options.lastWordsMs ?? 10_000);
+        if (stop.aborted) await started.hangUp();
+        return ended;
       },
       { codex: signIn, say: line => error(`${line}\n`) }
     );
@@ -124,7 +126,7 @@ export async function clearMachineSettings(driver: SandboxDriver, box: string): 
   if (code !== 0) throw new Error(`${NOT_STARTED.settings} ${stderr.slice(0, 300)}`);
 }
 
-async function start({ driver, error }: StepOptions, box: OpenSandbox, signIn: CodexSignIn, talk: CodexTalk, send: (line: string) => Promise<void>, end: () => void): Promise<Flow> {
+async function start({ driver, error }: StepOptions, box: OpenSandbox, signIn: CodexSignIn, talk: CodexTalk, send: (line: string) => Promise<void>, end: () => void): Promise<InBox> {
   await clearMachineSettings(driver, box.name);
   if (signIn === 'api-key') {
     // Before each start: an agent can change it, and gains nothing by that. sbx puts the developer's key into every request.
@@ -132,7 +134,7 @@ async function start({ driver, error }: StepOptions, box: OpenSandbox, signIn: C
     const { code, stderr } = await driver.exec(box.name, ['sh', '-c', script, 'sh', PLACEHOLDER], { folder: BOX_HOME });
     if (code !== 0) throw new Error(`The placeholder for the API key could not be written in the sandbox: ${stderr.slice(0, 300)}`);
   }
-  let codex: Flow;
+  let codex: InBox;
   const lines = new Lines(async line => {
     const { on, back } = talk.fromSandbox(line);
     if (on !== undefined) await send(on);
@@ -142,7 +144,7 @@ async function start({ driver, error }: StepOptions, box: OpenSandbox, signIn: C
   }, undefined, 'Codex');
   // By line, so that a key is seen whole.
   const errors = new Lines(line => error(`${withoutKeys(line)}\n`), undefined, 'Codex');
-  codex = driver.flow(box.name, [CODEX, ...codexArguments(box.folder, signIn)], {
+  codex = startIn(driver, box.name, [CODEX, ...codexArguments(box.folder, signIn)], {
     env: box.env,
     folder: box.folder,
     onOutput: chunk =>

@@ -131,7 +131,7 @@ const KINDS: { [K in PendingRequest['kind']]: (doing: Doing, request: Of<K>) => 
   async config({ layout, context, elsewhere, ask, stillThere }, { id, args, source }) {
     const plan = planChange(layout.config, args);
     if (plan === undefined) return context.out('The configuration is like that already. The request no longer waits.');
-    await showPlan(plan, elsewhere, context);
+    await showPlan(plan, { ...elsewhere, layout }, context);
     await ask('Do you want this change?');
     stillThere();
     // Refuses when the file is not the one the difference was made from.

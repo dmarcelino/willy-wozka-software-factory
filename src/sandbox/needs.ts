@@ -25,7 +25,7 @@ type Parts = readonly { repo: string; base: string }[];
  * `.wozka/sandbox.yaml` ask for. Throws a `NotApproved` that names every repo that asks for more than the developer
  * approved for that repo.
  */
-export async function needsFor({ layout, store }: { layout: Pick<Layout, 'repos'>; store: Store }, parts: Parts, ticket: Ref): Promise<{ needs: Needs; sites: Site[] }> {
+export async function needsFor({ layout, store }: { layout: Pick<Layout, 'repos' | 'credentials'>; store: Store }, parts: Parts, ticket: Ref): Promise<{ needs: Needs; sites: Site[] }> {
   const found: (RepoNeeds & { extras: Extras | undefined })[] = [];
   const refusals: NotApproved[] = [];
   for (const [index, { repo, base }] of parts.entries()) {

@@ -2,7 +2,7 @@ import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import pins from '../pins.json';
-import { exec } from '../src/exec.ts';
+import { exec, SYSTEM_PATH } from '../src/exec.ts';
 import { findGitLfs } from '../src/git.ts';
 import { layoutOf } from '../src/layout.ts';
 import { runSmokeTest, type SmokeCheck, SMOKE_CHECKS } from '../src/smoke-test.ts';
@@ -11,7 +11,7 @@ import { openTickets, recordTicket } from '../src/state/tickets.ts';
 import { SMOKE_TEST_TIMEOUT_MS } from '../src/transition.ts';
 import { exampleManifest, tempDir, writeProgram } from './helpers.ts';
 import { describeLfs } from './lfs-server.ts';
-import { fillStandIn, type StandIn } from './releases.ts';
+import { fillStandIn, type StandIn, withSbxOfTheSystem } from './releases.ts';
 import { type Sbx, type SbxStandIn, standInSbx } from './stand-ins.ts';
 
 setDefaultTimeout(30_000);
@@ -78,6 +78,20 @@ test('a factory or an Archon of another version fails', async () => {
   const options = releaseWith();
   options.manifest.archon.commit = 'c'.repeat(40);
   expect(failed(await runSmokeTest(options))).toEqual(['versions']);
+});
+
+test('the check of the versions starts no sbx that is in the folders of the system', async () => {
+  const options = releaseWith();
+  const program = join(options.release, 'wozka');
+  // Looks for sbx on its PATH before it answers, as the factory does.
+  writeProgram(program, `#!/bin/sh\n[ -n "$PATH" ] && command -v sbx >/dev/null && sbx version >/dev/null\necho '${JSON.stringify({ manifest: options.manifest })}'\n`);
+  const asked = withSbxOfTheSystem(program);
+  expect(await runSmokeTest(options, SMOKE_CHECKS.filter(({ name }) => name === 'versions'))).toMatchObject({ ok: true });
+  expect(asked()).toEqual([]);
+  expect(existsSync(join(options.scratch, '.sbx'))).toBe(false);
+  // Control: with a PATH it does.
+  await exec(program, ['version', '--json'], { cwd: options.scratch, env: { PATH: SYSTEM_PATH, HOME: options.scratch }, timeoutMs: 10_000 });
+  expect(asked()).toEqual(['version']);
 });
 
 test('output that cannot be read fails the check', async () => {

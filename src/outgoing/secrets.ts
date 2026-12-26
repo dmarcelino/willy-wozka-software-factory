@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs';
-import type { Keychain } from '../keychain.ts';
+import type { Secrets } from '../credentials/secrets.ts';
 import { valuesOf } from '../sandbox/secrets.ts';
 import type { SecretName } from '../state/sandboxes.ts';
 import { visibleName } from '../visible.ts';
@@ -10,7 +10,7 @@ import type { Outgoing } from './text.ts';
 export type KnownSecrets = readonly { name: string; value: Buffer }[];
 
 /** Throws when a value cannot be read: then nobody knows whether it is in a text. */
-export async function secretsIn(secrets: readonly SecretName[], keychain: Keychain): Promise<KnownSecrets> {
+export async function secretsIn(secrets: readonly SecretName[], keychain: Secrets): Promise<KnownSecrets> {
   return (await valuesOf(secrets.filter(({ site }) => site === undefined), keychain)).map(({ name, value }) => ({ name, value: Buffer.from(value) }));
 }
 

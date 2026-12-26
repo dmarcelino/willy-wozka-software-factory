@@ -4,11 +4,12 @@ import { type Content, copyOf, editText, isMap, lineDifference } from '../config
 import { type Form, isSecurity, type Setting, settingNamed, SETTINGS } from '../config/keys.ts';
 import { assertOwnFile, checkConfig, ConfigError, DEFAULT_STATUS, type ListedPerson, type MachineConfig, parseConfig, type Project } from '../config/machine.ts';
 import { GitHub } from '../github/api.ts';
-import { keychainTokens } from '../github/token.ts';
+import { credentialStore } from '../credentials/store.ts';
+import { storedTokens } from '../github/token.ts';
 import { Jira } from '../jira/api.ts';
 import type { JiraOptions } from '../jira/connect.ts';
 import { findPerson } from '../jira/people.ts';
-import { keychainJiraTokens } from '../jira/token.ts';
+import { storedJiraTokens } from '../jira/token.ts';
 import type { Layout } from '../layout.ts';
 import { waitForLock } from '../lock.ts';
 import { Told } from '../told.ts';
@@ -272,6 +273,7 @@ function addedPeople(before: MachineConfig | undefined, after: MachineConfig): A
 
 /** What a lookup needs. Only tests take another place for the tokens, and other servers. */
 export interface LookUpOptions extends Omit<JiraOptions, 'layout'> {
+  layout: Pick<Layout, 'credentials'>;
   tokens?: ((repo: string) => Promise<string | undefined>) | undefined;
   address?: string | undefined;
 }
@@ -281,7 +283,8 @@ export interface LookUpOptions extends Omit<JiraOptions, 'layout'> {
  * one is not found or cannot be looked up, with what to do about it: then nothing is asked and nothing is changed.
  */
 export async function lookUpPeople({ added, config }: Pick<Plan, 'added' | 'config'>, options: LookUpOptions): Promise<string[]> {
-  const { tokens = keychainTokens(), address, signal, jiraTokens = keychainJiraTokens(), jiraAddress } = options;
+  const store = credentialStore(options.layout);
+  const { tokens = storedTokens(store), address, signal, jiraTokens = storedJiraTokens(store), jiraAddress } = options;
   const lines: string[] = [];
   for (const { person, project } of added) {
     const login = person.github;

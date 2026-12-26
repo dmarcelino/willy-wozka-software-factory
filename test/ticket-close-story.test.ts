@@ -48,7 +48,7 @@ async function reviewed() {
     recordEvent(store, { tracker: REPO, key, ticket: TICKET, thread, kind, actor: gitHub.people.get('ana')!.id, happenedAt: gitHub.now(), via, ...((kind === 'review' || kind === 'comment') && { comment: key }), ...(kind === 'review' && { commit: 'c'.repeat(40) }) });
     return eventsOf(store, TICKET).find(event => event.key === key)!;
   };
-  const projects = () => ['_local', '_folder'].flatMap(kind => (existsSync(join(at.archon.home, 'workspaces', kind)) ? readdirSync(join(at.archon.home, 'workspaces', kind)).map(name => `${kind}/${name}`) : []));
+  const projects = () => ['_local', '_folder'].flatMap(kind => (existsSync(join(at.archon.home, 'workspaces', kind)) ? readdirSync(join(at.archon.home, 'workspaces', kind)).map(name => `${kind}/${name}`) : [])).sort();
   const onGitHub = async (branch: string) => (await gitHub.git.run(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { accept: [0, 1] })).code === 0;
   return { ...at, pull: pull.number, close, said, happens, projects, onGitHub, branch: at.branch, worktree: realpathSync(at.folder) };
 }
@@ -68,7 +68,7 @@ async function story({ built = false, theirs = false }: { built?: boolean; their
   await commitWork(options, TICKET, { author: AUTHOR, text: at.text('commit.md', 'Propose the export of orders') });
   const specBranch = `${at.branch}-spec`;
   if (theirs) {
-    const foreign = (await gitHub.git.text(['commit-tree', 'main^{tree}', '-p', 'main', '-m', 'Theirs'])).trim();
+    const foreign = (await gitHub.git.text(['commit-tree', 'main^{tree}', '-p', 'main', '-m', 'Theirs'], { author: AUTHOR })).trim();
     await gitHub.git.text(['update-ref', `refs/heads/${specBranch}`, foreign]);
   }
   expect(await pushWork(options, TICKET, { spec: true })).toMatchObject({ result: theirs ? 'moved' : 'pushed' });
@@ -285,7 +285,7 @@ describe('a pull request ticket ends without a start over', () => {
     at.trigger(made.number);
     return { ...at, ...made };
   }
-  const projectsOf = (home: string) => ['_local', '_folder'].flatMap(kind => (existsSync(join(home, 'workspaces', kind)) ? readdirSync(join(home, 'workspaces', kind)).map(name => `${kind}/${name}`) : []));
+  const projectsOf = (home: string) => ['_local', '_folder'].flatMap(kind => (existsSync(join(home, 'workspaces', kind)) ? readdirSync(join(home, 'workspaces', kind)).map(name => `${kind}/${name}`) : [])).sort();
 
   test('closed after a verdict: no comment, the ticket ended and not in questions, and what was removed is said', async () => {
     const at = await pullInReview();

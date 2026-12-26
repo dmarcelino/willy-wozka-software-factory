@@ -15,10 +15,11 @@ import { duringRun, openTriage } from '../src/sandbox/ticket-sandbox.ts';
 import { eventsOf, newEvents, recordEvent } from '../src/state/events.ts';
 import { latestRun } from '../src/state/runs.ts';
 import type { Ref } from '../src/state/tickets.ts';
-import { tempDir, writeProgram } from '../test/helpers.ts';
+import { LSOF, tempDir, writeProgram } from '../test/helpers.ts';
 import { ticketAtGitHub } from '../test/ticket-at-github.ts';
 import { OTHER, REPO, TICKET, ticketFactory, writeFiles } from '../test/ticket-factory.ts';
 import { installAgents } from './agent-factory.ts';
+import { serverFile } from '../scripts/build-archon.ts';
 import { PINS } from '../scripts/pins.ts';
 
 setDefaultTimeout(240_000);
@@ -168,8 +169,8 @@ describe('Archon\'s project folders', () => {
   const projects = (home: string) => {
     const found: { kind: string; name: string; isLink: boolean; source?: string }[] = [];
     const root = join(home, 'workspaces');
-    for (const kind of existsSync(root) ? readdirSync(root) : []) {
-      for (const name of readdirSync(join(root, kind))) {
+    for (const kind of existsSync(root) ? readdirSync(root).sort() : []) {
+      for (const name of readdirSync(join(root, kind)).sort()) {
         const path = join(root, kind, name);
         const isLink = lstatSync(path).isSymbolicLink();
         const source = !isLink && lstatSync(join(path, 'source'), { throwIfNoEntry: false })?.isSymbolicLink() ? readlinkSync(join(path, 'source')) : undefined;
@@ -338,8 +339,8 @@ describe('escapes of a run', () => {
         for (const [pid, ppid] of parents) if (!pids.has(pid!) && pids.has(ppid!)) grown = pids.add(pid!).size > 0;
       }
       if (roots.length === 0) return 'no process';
-      const tcp = Bun.spawnSync(['/usr/sbin/lsof', '-nP', '-a', '-iTCP', '-sTCP:LISTEN', '-p', [...pids].join(',')]).stdout.toString();
-      const udp = Bun.spawnSync(['/usr/sbin/lsof', '-nP', '-a', '-iUDP', '-p', [...pids].join(',')]).stdout.toString();
+      const tcp = Bun.spawnSync([LSOF, '-nP', '-a', '-iTCP', '-sTCP:LISTEN', '-p', [...pids].join(',')]).stdout.toString();
+      const udp = Bun.spawnSync([LSOF, '-nP', '-a', '-iUDP', '-p', [...pids].join(',')]).stdout.toString();
       return tcp + udp;
     };
     const archons = () => Bun.spawnSync(['/usr/bin/pgrep', '-f', `${at.layout.current}/archon/archon workflow run`]).stdout.toString().trim().split('\n').filter(Boolean);
@@ -352,7 +353,7 @@ describe('escapes of a run', () => {
     const unused = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
     const { port } = unused;
     await unused.stop(true);
-    const server = Bun.spawn([join(work, 'programs', 'archon-server-darwin-arm64'), '--cli-version', PINS.archon.version, '--port', String(port), '--no-wake'], {
+    const server = Bun.spawn([join(work, 'programs', serverFile()), '--cli-version', PINS.archon.version, '--port', String(port), '--no-wake'], {
       cwd: at.place.launch,
       env: { ...at.archon.environment(), ARCHON_CLI_COMMAND: JSON.stringify([at.place.program]) },
       stdout: 'ignore',
@@ -374,8 +375,11 @@ describe('escapes of a run', () => {
     expect(at.said('seen')).toBe('<>');
     expect(readdirSync(elsewhere)).toEqual([]);
     const control = await at.control('own', (folder, source) => ['--cwd', folder, '--no-worktree', '--workflow-source', source, '--detach']);
-    // Archon's process in the background took ARCHON_HOME from the file, and looked for its run elsewhere.
-    expect(control.said).toContain('Detached workflow child cannot find the run');
+    // Archon's process in the background took ARCHON_HOME from the file, and looked for its run elsewhere. Archon passes that
+    // on when it comes within half a second. After that it is only in the log that it names.
+    const log = /^Child output: (.+)$/m.exec(control.said)?.[1];
+    const all = () => control.said + (log !== undefined && existsSync(log) ? readFileSync(log, 'utf8') : '');
+    await until(() => all().includes('Detached workflow child cannot find the run'));
   });
 
   test('a planted configuration: no step runs, the run is refused and names the file and wozka approve; without the engine it runs', async () => {

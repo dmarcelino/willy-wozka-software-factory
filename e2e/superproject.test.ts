@@ -113,7 +113,7 @@ async function superprojectFactory(commands: Record<string, string>, platform: R
     const workspaces = join(layout.archonHome, 'workspaces');
     return {
       worktrees: worktreesOf(store, ref).length, folder: existsSync(join(layout.worktrees, ref.tracker, ref.key)), sandboxes: allSandboxes(store).length,
-      archon: (existsSync(workspaces) ? readdirSync(workspaces) : []).flatMap(kind => readdirSync(join(workspaces, kind))),
+      archon: (existsSync(workspaces) ? readdirSync(workspaces) : []).flatMap(kind => readdirSync(join(workspaces, kind))).sort(),
       branches: Promise.all(REPOS.map(async repo => await at.onGitHub(repo, branch))),
     };
   };

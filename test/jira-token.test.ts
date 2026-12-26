@@ -1,50 +1,39 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { macKeychain } from '../src/keychain.ts';
+import { SECRET, storedSecrets } from '../src/credentials/secrets.ts';
 import { Jira, JiraError } from '../src/jira/api.ts';
-import { jiraAuthorization, jiraTokenCommand, keychainJiraTokens, noJiraToken, replaceJiraCommand, SCOPES } from '../src/jira/token.ts';
+import { JIRA_TOKEN as KIND, jiraAuthorization, jiraTokenCommand, noJiraToken, SCOPES, storedJiraTokens } from '../src/jira/token.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
-import { tempDir, writeProgram } from './helpers.ts';
+import { emptyStore, PLACES } from './credential-stores.ts';
 import { JIRA_TOKEN, type StandInJira, standInJira } from './stand-in-jira.ts';
 
 const SITE = 'acme.atlassian.net';
 const messageOf = (call: Promise<unknown>) => call.then(() => '', (error: Error) => error.message);
 const refusal = (call: Promise<unknown>): Promise<JiraError> => call.then(() => { throw new Error('It was not refused'); }, (error: JiraError) => error);
 
-/** A keychain with these tokens in the place of the one of macOS. It answers as `security` does. */
-function keychain(entries: Record<string, string>, code = 44) {
-  const dir = tempDir();
-  for (const [account, value] of Object.entries(entries)) writeFileSync(join(dir, account.replaceAll('/', ':')), `password: "${value}"\n`);
-  const program = writeProgram(join(dir, 'security'), `#!/bin/sh
-echo "$*" >> '${dir}/calls'
-file='${dir}/'$(echo "$4/$6" | tr / :)
-[ -e "$file" ] || { echo 'security: not found' >&2; exit ${code}; }
-cat "$file" >&2
-`);
-  return { program, calls: () => (existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n') : []) };
-}
+describe.each(PLACES)('one token per site, in the %s', name => {
+  const holding = (entries: Record<string, string> = {}) => {
+    const at = emptyStore(name);
+    for (const [site, value] of Object.entries(entries)) at.set(KIND.service, site, value);
+    return { ...at, tokens: storedJiraTokens(at.store) };
+  };
 
-describe('one token per site', () => {
   test('two sites: each has the one that is stored for exactly it', async () => {
     const other = 'ATATT-of-the-other-site';
-    const { program, calls } = keychain({ [`wozka-jira/${SITE}`]: JIRA_TOKEN, 'wozka-jira/umbrella.atlassian.net': other });
-    const tokens = keychainJiraTokens(program);
+    const { tokens } = holding({ [SITE]: JIRA_TOKEN, 'umbrella.atlassian.net': other });
     expect([await tokens(SITE), await tokens('umbrella.atlassian.net'), await tokens('initech.atlassian.net')]).toEqual([JIRA_TOKEN, other, undefined]);
-    expect(calls()[0]).toBe(`find-generic-password -g -s wozka-jira -a ${SITE}`);
   });
 
   test('a site in another form is not looked up', async () => {
-    const { program, calls } = keychain({});
-    for (const site of ['acme.atlassian.net.attacker.example', '-w', 'github.com/acme/webshop']) expect(await messageOf(keychainJiraTokens(program)(site))).toContain('is not a Jira site');
-    expect(calls()).toEqual([]);
+    const at = holding();
+    at.refuse();
+    for (const site of ['acme.atlassian.net.attacker.example', '-w', 'github.com/acme/webshop']) expect(await messageOf(at.tokens(site))).toContain('is not a Jira site');
   });
 
   test('one in the shell is not used', async () => {
     const before = process.env.JIRA_API_TOKEN;
     process.env.JIRA_API_TOKEN = JIRA_TOKEN;
     try {
-      expect(await keychainJiraTokens(keychain({}).program)(SITE)).toBeUndefined();
+      expect(await holding().tokens(SITE)).toBeUndefined();
     } finally {
       if (before === undefined) delete process.env.JIRA_API_TOKEN;
       else process.env.JIRA_API_TOKEN = before;
@@ -52,30 +41,34 @@ describe('one token per site', () => {
   });
 
   test.each(['ATATT with spaces', 'ATATT-é-made-up', 'x7Qk'])('%j is refused, and not shown', async token => {
-    const message = await messageOf(keychainJiraTokens(keychain({ [`wozka-jira/${SITE}`]: token }).program)(SITE));
+    const message = await messageOf(holding({ [SITE]: token }).tokens(SITE));
     expect(message).toContain('so it was not used');
-    expect(message).toContain(replaceJiraCommand(SITE));
+    expect(message).toContain(jiraTokenCommand(SITE));
     expect(message).not.toContain(token);
   });
 
-  test('a keychain that refuses is an error, and not the same as no token', async () => {
-    expect(await messageOf(keychainJiraTokens(keychain({}, 128).program)(SITE))).toBe(`The Jira token for ${SITE} could not be read from the keychain (exit code 128)`);
+  test('a store that refuses is an error, and not the same as no token', async () => {
+    const { tokens, refuse, refused } = holding({ [SITE]: JIRA_TOKEN });
+    refuse();
+    expect(await messageOf(tokens(SITE))).toContain(refused);
   });
 
-  test('no name of a secret for a sandbox leads to a token', async () => {
-    const { program, calls } = keychain({ [`wozka-jira/${SITE}`]: JIRA_TOKEN });
-    for (const name of ['wozka-jira', SITE]) expect(await messageOf(macKeychain(program)(name))).toContain('The keychain has no secret');
-    for (const call of calls()) expect(call).toContain('-s wozka -a');
+  test("escape: a secret's name that leads to the token's file; control: a secret stored for sandboxes is found by its name", async () => {
+    const at = holding({ [SITE]: JIRA_TOKEN });
+    at.set(SECRET.service, 'npm-token', 'made-up-value');
+    const secrets = storedSecrets(at.store);
+    expect(await messageOf(secrets(`../${KIND.service}/${SITE}`))).toContain('cannot be the name of a secret');
+    for (const name of [KIND.service, SITE]) expect(await messageOf(secrets(name))).toContain('There is no secret');
+    expect(await secrets('npm-token')).toBe('made-up-value');
   });
+});
 
-  test('without one, the error names the site, the scopes and the command', () => {
-    const { message } = noJiraToken(SITE);
-    for (const part of [SITE, ...SCOPES]) expect(message).toContain(part);
-    expect(message).toEndWith(jiraTokenCommand(SITE));
-    expect(jiraTokenCommand(SITE)).toBe(`security add-generic-password -s wozka-jira -a ${SITE} -w`);
-    expect(replaceJiraCommand(SITE)).toBe(`security add-generic-password -s wozka-jira -a ${SITE} -U -w`);
-    expect(SCOPES).toEqual(['read:jira-work', 'read:jira-user', 'write:jira-work']);
-  });
+test('without one, the error names the site, the scopes and the command', () => {
+  const { message } = noJiraToken(SITE, ' More.');
+  for (const part of [SITE, ' More. ', ...SCOPES]) expect(message).toContain(part);
+  expect(message).toEndWith(jiraTokenCommand(SITE));
+  expect(jiraTokenCommand(SITE)).toBe(`wozka credential set jira-token ${SITE}`);
+  expect(SCOPES).toEqual(['read:jira-work', 'read:jira-user', 'write:jira-work']);
 });
 
 describe('where the token goes', () => {
@@ -173,7 +166,7 @@ describe('where the token goes', () => {
     expect(error).toMatchObject({ status: 401, refused: true });
     expect(error.message).toContain(`The Jira token for ${SITE} is not valid or has expired`);
     for (const scope of SCOPES) expect(error.message).toContain(scope);
-    expect(error.message).toEndWith(replaceJiraCommand(SITE));
+    expect(error.message).toEndWith(jiraTokenCommand(SITE));
     expect(error.message).not.toContain('ATATT-an-old-one');
   });
 

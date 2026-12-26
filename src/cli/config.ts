@@ -41,7 +41,7 @@ const DESCRIPTION: Description = {
 };
 
 /** Only tests look people up elsewhere. */
-export const configCommand = (elsewhere: LookUpOptions = {}): Command => ({
+export const configCommand = (elsewhere: Omit<LookUpOptions, 'layout'> = {}): Command => ({
   ...DESCRIPTION,
   async run(argv, context) {
     let parsed;
@@ -70,7 +70,7 @@ export const configCommand = (elsewhere: LookUpOptions = {}): Command => ({
       return 0;
     }
     if (plan.security && !atTerminal()) throw new Error(`Changing ${visibleName(key)} needs a terminal, and this was started without one. Nothing was changed`);
-    await showPlan(plan, elsewhere, context);
+    await showPlan(plan, { ...elsewhere, layout }, context);
     if (plan.security && !(await saysYes('Do you want this change?'))) throw new Error('Nothing was changed');
     await applyPlan(plan, { layout, source: TERMINAL });
     context.out(`Changed. ${countsLine(plan.setting.counts, watchRuns(layout))}`);
@@ -81,8 +81,8 @@ export const configCommand = (elsewhere: LookUpOptions = {}): Command => ({
 export const config = configCommand();
 
 /** Shows the difference to the file and whom it adds. Also before a request is confirmed. */
-export async function showPlan(plan: Plan, elsewhere: LookUpOptions, { out }: Pick<CliContext, 'out'>, file = 'config.yaml'): Promise<void> {
-  const found = await lookUpPeople(plan, elsewhere);
+export async function showPlan(plan: Plan, options: LookUpOptions, { out }: Pick<CliContext, 'out'>, file = 'config.yaml'): Promise<void> {
+  const found = await lookUpPeople(plan, options);
   const columns = process.stdout.columns || 80;
   out(`${plan.before === undefined ? 'This makes the file' : 'This changes'} ${file}:\n`);
   for (const line of differenceOf(plan)) out(margin('│ ', line, columns).join('\n'));

@@ -1,18 +1,19 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Archon } from '../src/archon.ts';
 import { exec } from '../src/exec.ts';
-import { basicHeader, keychainTokens, noToken, tokenCommand, type Tokens, withoutToken } from '../src/github/token.ts';
+import { basicHeader, GITHUB_TOKEN, noToken, saysNoToken, storedTokens, tokenCommand, type Tokens, withoutToken } from '../src/github/token.ts';
 import { findGitLfs, Git, initRepo } from '../src/git.ts';
-import { macKeychain } from '../src/keychain.ts';
+import { SECRET, storedSecrets } from '../src/credentials/secrets.ts';
 import { layoutOf } from '../src/layout.ts';
 import { openStore } from '../src/state/store.ts';
 import { recordTicket } from '../src/state/tickets.ts';
 import { Clone, type CloneOptions, onGitHub } from '../src/worktree/clone.ts';
 import { ensureWorktree } from '../src/worktree/worktrees.ts';
+import { emptyStore, PLACES } from './credential-stores.ts';
 import { AUTHOR, commit, newUpstream } from './git-repos.ts';
-import { tempDir, writeProgram } from './helpers.ts';
+import { tempDir } from './helpers.ts';
 import { describeLfs } from './lfs-server.ts';
 import { standInGitHub, TOKEN } from './stand-in-github.ts';
 
@@ -21,33 +22,26 @@ setDefaultTimeout(60_000);
 const REPO = 'github.com/acme/webshop';
 const messageOf = (call: Promise<unknown>) => call.then(() => '', (error: Error) => error.message);
 
-/** A keychain with these tokens in the place of the one of macOS. It answers as `security` does. */
-function keychain(entries: Record<string, string>, code = 44) {
-  const dir = tempDir();
-  for (const [account, value] of Object.entries(entries)) writeFileSync(join(dir, account.replaceAll('/', ':')), `password: "${value}"\n`);
-  const program = writeProgram(join(dir, 'security'), `#!/bin/sh
-echo "$*" >> '${dir}/calls'
-file='${dir}/'$(echo "$4/$6" | tr / :)
-[ -e "$file" ] || { echo 'security: not found' >&2; exit ${code}; }
-cat "$file" >&2
-`);
-  return { program, calls: () => (existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n') : []) };
-}
+describe.each(PLACES)('one token per repo, in the %s', name => {
+  const { service } = GITHUB_TOKEN;
+  const holding = (value?: string) => {
+    const at = emptyStore(name);
+    if (value !== undefined) at.set(service, REPO, value);
+    return { ...at, tokens: storedTokens(at.store) };
+  };
 
-describe('one token per repo', () => {
   test('it is the one that is stored for exactly that repo', async () => {
-    const { program, calls } = keychain({ [`wozka-github/${REPO}`]: TOKEN });
-    expect(await keychainTokens(program)(REPO)).toBe(TOKEN);
-    expect(await keychainTokens(program)('GitHub.com/Acme/WebShop')).toBe(TOKEN);
-    expect(await keychainTokens(program)('github.com/acme/api')).toBeUndefined();
-    expect(calls()[0]).toBe(`find-generic-password -g -s wozka-github -a ${REPO}`);
+    const { tokens } = holding(TOKEN);
+    expect(await tokens(REPO)).toBe(TOKEN);
+    expect(await tokens('GitHub.com/Acme/WebShop')).toBe(TOKEN);
+    expect(await tokens('github.com/acme/api')).toBeUndefined();
   });
 
   test('one in the shell is not used', async () => {
     const before = { ...process.env };
     Object.assign(process.env, { GITHUB_TOKEN: TOKEN, GH_TOKEN: TOKEN });
     try {
-      expect(await keychainTokens(keychain({}).program)(REPO)).toBeUndefined();
+      expect(await holding().tokens(REPO)).toBeUndefined();
     } finally {
       for (const name of ['GITHUB_TOKEN', 'GH_TOKEN']) {
         if (before[name] === undefined) delete process.env[name];
@@ -57,28 +51,37 @@ describe('one token per repo', () => {
   });
 
   test.each(['ghp_madeup', 'gho_madeup', 'github_pat_', 'github_pat_a b', 'x'])('%j is refused, and not shown', async token => {
-    const message = await messageOf(keychainTokens(keychain({ [`wozka-github/${REPO}`]: token }).program)(REPO));
+    const message = await messageOf(holding(token).tokens(REPO));
     expect(message).toContain('is not a fine-grained one, so it was not used');
-    expect(message).toContain(`security add-generic-password -s wozka-github -a ${REPO} -U -w`);
+    expect(message).toContain(`wozka credential set github-token ${REPO}`);
     if (token.length > 1 && token !== 'github_pat_') expect(message).not.toContain(token);
   });
 
-  test('a keychain that refuses is an error, and not the same as no token', async () => {
-    expect(await messageOf(keychainTokens(keychain({}, 128).program)(REPO))).toBe(`The GitHub token for ${REPO} could not be read from the keychain (exit code 128)`);
+  test('a store that refuses is an error, and not the same as no token', async () => {
+    const { tokens, refuse, refused } = holding(TOKEN);
+    refuse();
+    const message = await messageOf(tokens(REPO));
+    expect(message).toContain(refused);
+    expect(message).not.toContain(TOKEN);
   });
 
-  test('no name of a secret for a sandbox leads to a token', async () => {
-    const { program, calls } = keychain({ [`wozka-github/${REPO}`]: TOKEN });
-    expect(await messageOf(macKeychain(program)(REPO))).toContain('cannot be the name of a secret');
-    for (const name of ['wozka-github', 'webshop', 'github.com']) expect(await messageOf(macKeychain(program)(name))).toContain('The keychain has no secret');
-    for (const call of calls()) expect(call).toContain('-s wozka -a');
+  test("escape: a secret's name that leads to the token's file; control: a secret stored for sandboxes is found by its name", async () => {
+    const at = holding(TOKEN);
+    at.set(SECRET.service, 'npm-token', 'made-up-value');
+    const secrets = storedSecrets(at.store);
+    for (const name of [REPO, '../wozka-github/github.com%2Facme%2Fwebshop', '..', '.', 'github.com%2Facme%2Fwebshop']) expect(await messageOf(secrets(name))).toContain('cannot be the name of a secret');
+    for (const name of [service, 'webshop', 'github.com']) expect(await messageOf(secrets(name))).toContain('There is no secret');
+    expect(await secrets('npm-token')).toBe('made-up-value');
   });
+});
 
-  test('without one, the error names the rights and the command', () => {
-    expect(noToken(REPO).message).toContain('"Contents", "Pull requests" and "Issues"');
-    expect(noToken(REPO).message).toEndWith(tokenCommand(REPO));
-    expect(tokenCommand(REPO)).toBe(`security add-generic-password -s wozka-github -a ${REPO} -w`);
-  });
+test('without one, the error names the rights and the command, and it is known again in the error of a call', () => {
+  const { message } = noToken(REPO, ' More.');
+  expect(message).toContain('"Contents", "Pull requests" and "Issues"');
+  expect(message).toContain('so nothing was sent. More. Make a');
+  expect(message).toEndWith(tokenCommand(REPO));
+  expect(tokenCommand(REPO)).toBe(`wozka credential set github-token ${REPO}`);
+  expect([saysNoToken(REPO, message), saysNoToken('github.com/acme/api', message), saysNoToken(REPO, 'GitHub answered 401')]).toEqual([true, false, false]);
 });
 
 /** Makes the worktree of a ticket, and returns its folder. */
@@ -137,7 +140,7 @@ describe('git with a token', () => {
   test('one that GitHub does not take any more is named, with the command that replaces it', async () => {
     const { url, lfsUrl } = await started();
     const message = await messageOf(cloneOf(url, lfsUrl, { tokens: async () => 'github_pat_old' })(clone => clone.fetch('main')));
-    expect(message).toEndWith(`\nThe GitHub token for ${REPO} is not valid, or has expired. Put another in its place: ${tokenCommand(REPO).replace('-w', '-U -w')}`);
+    expect(message).toEndWith(`\nThe GitHub token for ${REPO} is not valid, or has expired. Put another in its place: ${tokenCommand(REPO)}`);
     expect(message).not.toContain('github_pat_old');
   });
 
@@ -151,7 +154,7 @@ describe('git with a token', () => {
     expect(readFileSync(join(await worktreeOf(url, lfsUrl, { tokens: async () => undefined }), 'README.md'), 'utf8')).toBe('example\n');
   });
 
-  test('a call that does not connect does not read it, and the keychain is only for GitHub', async () => {
+  test('a call that does not connect does not read it, and what the developer stored is only for GitHub', async () => {
     const { url, lfsUrl } = await started();
     let read = 0;
     const counting: Tokens = async () => (read++, TOKEN);

@@ -58,7 +58,7 @@ Tests: `test/engine.test.ts`, "a run starts only for an admitted event", "a paus
 
 Steps 1 to 7 refuse with an `EngineRefused`, and nothing is counted. From step 8 on, every start has a record.
 
-Archon gets only the factory's own environment, [a `git` for this run](worktrees.md#the-git-of-a-run), the place of `git-lfs` and `sbx`, and the `author` of `config.yaml` for a host step that commits. Nothing else of yours reaches it. Without an `author`, a run starts, and a step that commits fails with a message that names the key. Tests: "what every run gets".
+Archon gets only the factory's own environment, [a `git` for this run](worktrees.md#the-git-of-a-run), the place of `git-lfs` and `sbx`, and the `author` of `config.yaml` for a host step that commits. Nothing else of yours reaches it, and the shell of a host step does not read your `~/.bashrc` (`test/factory-folder.test.ts`, "escape: the shell of a step"). Without an `author`, a run starts, and a step that commits fails with a message that names the key. Tests: "what every run gets".
 
 Only for a workflow with a step for Codex does the ticket's sandbox get Codex, and is Archon given `WOZKA_CODEX=yes`, without which no step of Codex runs. A sandbox made without Codex is made again, and one that has it keeps it (`test/engine-codex.test.ts`, "switched on").
 
@@ -98,7 +98,7 @@ Tests: `test/engine-end.test.ts`, "a triage start".
 | `failed` | `unknown-status` | Archon reported a status the factory does not know, also when it ended with success |
 | `cancelled` | | Ended by `cancel` |
 | `cancelled` | `stopped` | The process that held the run was stopped: SIGINT, SIGTERM or SIGHUP |
-| `refused` | `not-approved` | The repo holds content that can start programs on your Mac and that you did not approve ([sandboxes.md](sandboxes.md#what-a-repo-may-do-on-your-mac)) |
+| `refused` | `not-approved` | The repo holds content that can start programs on your machine and that you did not approve ([sandboxes.md](sandboxes.md#what-a-repo-may-do-on-your-machine)) |
 | `refused` | `update` | An update began between the admission and Archon |
 | `interrupted` | `time-limit` | The run took longer than its time limit, 4 hours |
 | `interrupted` | `usage-limit` | A step met a limit of the Claude plan or the budget ([usage.md](usage.md)). The record says until when the run waits, as `waitsUntil`, and `wozka watch` continues it after that |
@@ -156,7 +156,7 @@ Before every run, the engine checks the workflow and every child workflow it sta
 
 - **No step beside an agent step.** An agent step is a `prompt` or a `command`, and a child workflow that has one, at any depth, counts as one. A host step (`bash`) or a child workflow that could run at the same time as one would read what the agent writes before the factory checks it. Let one depend on the other.
 - **No child workflow after a failed step.** A child workflow runs only with the default `trigger_rule: all_success`, and only when no step before it has another rule: such a step passes a failure on as a success.
-- **No output of a step in a host step's script.** Archon puts the text of `$<step>.output` into the script, and in quotes or a heredoc an agent's text could run as a command on your Mac. Let the agent write a file in `.wozka/out/` and read that.
+- **No output of a step in a host step's script.** Archon puts the text of `$<step>.output` into the script, and in quotes or a heredoc an agent's text could run as a command on your machine. Let the agent write a file in `.wozka/out/` and read that.
 - **No MCP file from the run's folder.** An agent step that names an `mcp` file is refused.
 - **Two agents.** `provider` is `claude` or `codex`. A step for Codex has none of the keys that Archon does not apply to Codex, and is not in a triage. Beside one, no step has a `model` that Archon looks up in its settings, and those settings have no such default model (`assistants`; `test/engine-codex.test.ts`, "a default model that Archon looks up…"): [workflows.md](workflows.md#your-own-workflow-or-command), "Which agent a step runs".
 - **Only what is on the list.** Steps: `prompt`, `command`, `bash`, `workflow` and `cancel`. The keys of a workflow and of a step are listed in `src/engine/workflows.ts`. A child workflow with `isolation` or `fan_out`, and Archon's own waits, loops, includes, hooks and settings of a worktree or sandbox are refused.

@@ -3,15 +3,16 @@ import { join } from 'node:path';
 import { type Moment, placeOf, readApp, readApprovedLabel, readLimits, readProject, readStatusNames } from '../config/machine.ts';
 import { commentFingerprint, developerPoster, GitHub, GitHubError, type Poster, type PullRequest, secondOf } from '../github/api.ts';
 import { appClient, type AppOptions, type InstalledApp, findApp } from '../github/app.ts';
-import { type AppKeys, keychainAppKeys } from '../github/app-key.ts';
-import { keychainTokens } from '../github/token.ts';
+import { type AppKeys, storedAppKeys } from '../github/app-key.ts';
+import { storedTokens } from '../github/token.ts';
 import type { Author } from '../git.ts';
 import { adfFingerprint, markdownOf } from '../jira/adf.ts';
 import { JiraError } from '../jira/api.ts';
 import { jiraFor, type JiraOptions } from '../jira/connect.ts';
 import { moveIssue } from '../jira/move.ts';
 import { SITE } from '../jira/types.ts';
-import { macKeychain } from '../keychain.ts';
+import { storedSecrets } from '../credentials/secrets.ts';
+import { credentialStore } from '../credentials/store.ts';
 import { type AgentFile, MissingFile, OUT, readAgentFile, removeAgentFile } from '../outgoing/agent-file.ts';
 import { assertNoSecret, type KnownSecrets, secretsIn } from '../outgoing/secrets.ts';
 import { Outgoing } from '../outgoing/text.ts';
@@ -49,7 +50,7 @@ import { decide, type ProjectResult, type StatusResult } from './status.ts';
 export interface HostStepOptions extends SandboxOptions, Pick<JiraOptions, 'jiraTokens' | 'jiraAddress'> {
   /** Only tests take another server for GitHub's API. */
   address?: string | undefined;
-  /** The keys of GitHub Apps. Only tests take another place than the keychain. */
+  /** The keys of GitHub Apps. Only tests take another place than the credential store. */
   appKeys?: AppKeys | undefined;
   /** How long to wait for another step of the ticket. By default as long as a step can take. */
   patienceMs?: number | undefined;
@@ -1263,13 +1264,13 @@ export const noticeText = ({ tracker, key }: Ref, reason: 'runs' | 'comments'): 
 
 /** No agent works on the ticket meanwhile, and every value that one could have seen is known. */
 async function step<T>(options: HostStepOptions, ticket: Ref, work: (place: Work, secrets: KnownSecrets) => Promise<T>): Promise<T> {
-  return await withWork(options, ticket, async place => work(place, await secretsIn(place.secrets, options.keychain ?? macKeychain())), { waitMs: options.patienceMs });
+  return await withWork(options, ticket, async place => work(place, await secretsIn(place.secrets, options.keychain ?? storedSecrets(credentialStore(options.layout)))), { waitMs: options.patienceMs });
 }
 
-/** The client of GitHub's API for a repo, with the developer's token from the keychain unless the options give others. */
-export const gitHubFor = ({ tokens = keychainTokens(), signal, address }: HostStepOptions, repo: string): GitHub => new GitHub({ repo, tokens, signal, address });
+/** The client of GitHub's API for a repo, with the token that the developer stored unless the options give others. */
+export const gitHubFor = ({ layout, tokens = storedTokens(credentialStore(layout)), signal, address }: HostStepOptions, repo: string): GitHub => new GitHub({ repo, tokens, signal, address });
 
-const appOptionsFor = (options: HostStepOptions, repo: string, id: number): AppOptions => ({ repo, id, keys: options.appKeys ?? keychainAppKeys(), tokens: options.tokens ?? keychainTokens(), signal: options.signal, address: options.address });
+const appOptionsFor = (options: HostStepOptions, repo: string, id: number): AppOptions => ({ repo, id, keys: options.appKeys ?? storedAppKeys(credentialStore(options.layout)), tokens: options.tokens ?? storedTokens(credentialStore(options.layout)), signal: options.signal, address: options.address });
 
 /**
  * Who posts in a repo: the GitHub App that the machine configuration names for its owner, or the developer. The only
@@ -1280,7 +1281,7 @@ export async function posterFor(options: HostStepOptions, repo: string): Promise
   const app = readApp(options.layout.config, repo);
   await gitHubFor(options, repo).checkToken();
   if (app !== undefined) return (await appClient(appOptionsFor(options, repo, app.id))).poster;
-  const { tokens = keychainTokens(), signal, address } = options;
+  const { tokens = storedTokens(credentialStore(options.layout)), signal, address } = options;
   return developerPoster({ repo, tokens, signal, address });
 }
 

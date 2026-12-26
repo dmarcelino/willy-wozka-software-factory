@@ -4,13 +4,13 @@ There are five suites. They differ in what they need.
 
 | Command | Folder | Needs | Runs in CI |
 |---|---|---|---|
-| `bun run test` | `test/` | Bun and the git of macOS. `git-lfs` for some tests | As `bun run test:ci` |
+| `bun run test` | `test/` | Bun and the git of your system. `git-lfs` for some tests | As `bun run test:ci` |
 | `bun run test:e2e` | `e2e/` | The Archon package: [releasing.md](releasing.md), "Build one locally" | Yes |
-| `bun run test:sandbox` | `sandbox/` | sbx ready, and the files of a release | No |
+| `bun run test:sandbox` | `sandbox/` | sbx ready, and the files of a release | In a workflow of its own, on Linux: [below](#the-sandbox-suite-in-ci) |
 | `bun run test:github` | `github/` | A repo on GitHub made for tests, and a token for it. Skipped unless you name the repo | No |
 | `bun run test:jira` | `jira/` | A Jira project made for tests, and a token for its site. Skipped unless you name the project | No |
 
-`bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`), because most of its time goes to waiting for programs to end. CI runs the same tests four files at a time with `bun run test:ci`, because its runner has few cores. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
+`bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`), because most of its time goes to waiting for programs to end. CI runs the same tests four files at a time with `bun run test:ci`, because its runner has few cores. There they are split over three jobs for each platform (`--shard`), which together run every file, and `bun run test:e2e` runs three files at a time. A test that sets no limit of its own may take 30 seconds there, and 5 on your machine, because the runner with macOS is slow. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
 
 The slowest files start first. `test/timings.json` holds each file's duration from a local run, and both commands read it. A file it does not name still runs.
 
@@ -26,11 +26,23 @@ A suite that cannot run fails and says what is missing. Some tests can be skippe
 
 - The tests of Git LFS, when there is no `git-lfs` on your `PATH`: those in `test/git.test.ts`, `test/clone.test.ts`, `test/worktree.test.ts`, `test/github-token.test.ts`, `test/commit-push.test.ts` and `test/smoke-test.test.ts` under a name with "LFS". In CI they fail instead.
 - The tests with Claude Code and Codex in `e2e/mcp-clients.test.ts`, unless you ask for them: [below](#the-tests-with-claude-code-and-codex).
+- The tests about a disk that sees no upper and lower case, in `test/worktree.test.ts`, on a disk that does see it, as on most Linux machines.
+- The test in `e2e/host-step.test.ts` in which a step reads its token from the keyring, on macOS.
 - Whether a sandbox gets the SSH agent of the developer can only be shown on a machine where sbx forwards it (`ssh.agentForwardingEnabled`, on by default).
+
+## The tests with the real keyring
+
+On Linux the factory keeps credentials in the keyring of your session. The unit tests use stand-ins for its programs. On Linux the same tests can run with the real ones:
+
+```bash
+WOZKA_TEST_KEYRING=1 bun --no-env-file test --preload ./test/cleanup.ts ./test/keyring.test.ts
+```
+
+They need `dbus-daemon`, `gnome-keyring-daemon`, `busctl` and `secret-tool` in `/usr/bin`. They start a bus and a keyring of their own in a temporary folder, with made-up values, and refuse any other bus, so your own keyring is not used. The job `keyring` of `.github/workflows/release.yml` runs them on GitHub's Linux runners. They passed there on 25 December 2026, on x64 and on arm64.
 
 ## The sandbox suite
 
-It needs a Mac with sbx installed, its service running (`sbx daemon start --detach`) and someone signed in (`sbx login`). Over SSH, macOS can keep the keychain closed in which sbx has its sign-in. Then the service does not start.
+It needs a machine with sbx installed, its service running (`sbx daemon start --detach`) and someone signed in (`sbx login`). On Linux your user also has to be in the group `kvm`, or sbx cannot start a sandbox. On a Mac over SSH, macOS can keep the keychain closed in which sbx has its sign-in. Then the service does not start.
 
 ```bash
 WOZKA_SANDBOX_RELEASE="$PWD/dist" bun run test:sandbox
@@ -53,8 +65,20 @@ bun --no-env-file test --preload ./test/cleanup.ts ./sandbox/ticket.test.ts
 | `jira.test.ts` | A triage with copies of two repos, and that the token of Jira is not in its sandbox |
 | `instructions.test.ts` | Files the factory writes while a sandbox is stopped: the instructions from `WOZKA.md`, and the instruction files of a pull request |
 | `superproject.test.ts` | Several repos in one folder: the hidden `.git` file and the git of each, and what an agent can do to them |
+| `spec.test.ts` | `wozka spec start`, and `wozka shell` in the sandbox it makes |
+| `release.test.ts` | The installer with the files of a release, and every check of the smoke test |
 
 The suite uses your own sbx, with someone signed in to Claude there (`sbx run claude`, once). It makes sandboxes named `wozka-check-...` and ones of factories in temporary folders, removes only those, and changes no settings or rules that hold for other sandboxes. It connects to a few public sites, so it needs the internet. The image sbx downloads for them stays. When a sandbox could not be removed, the error shows the command that does it.
+
+Two tests in `ticket.test.ts` need the real sign-in to Claude, without using a model. Without a sign-in they fail. When there is none on purpose, say so, and they are reported as skipped:
+
+```bash
+WOZKA_TEST_CLAUDE=none bun --no-env-file test --preload ./test/cleanup.ts ./sandbox/ticket.test.ts
+```
+
+sbx still needs some credential for Claude then, because the factory starts no agent without one. A made-up one will do: `sbx secret set anthropic --token made-up`. Do not do this where you are signed in to Claude, because it takes the place of your sign-in.
+
+One test depends on the general rules of your sbx. sbx has no name for the method `PROPFIND`. With "Balanced" it gets through to a package registry, which is a [known gap](sandboxes.md), and the test expects that. With "deny-all" it expects a block.
 
 ### Tests with a model
 
@@ -73,6 +97,97 @@ WOZKA_TEST_CODEX_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./sa
 ```
 
 `WOZKA_TEST_CODEX_SIGN_IN` says which sign-in you stored: `chatgpt`, the default, or `api-key`. When sbx has no OpenAI credential, the test fails and says so.
+
+## The sandbox suite in CI
+
+`.github/workflows/sandbox.yml` runs the suite on GitHub's Linux runner, for each commit of `main` and for each pull request from a branch of this repo. A pull request from a fork does not start it.
+
+**This workflow has not run yet.** It needs what the maintainer makes [below](#what-the-maintainer-makes-once), and its jobs fail or wait until then.
+
+What did run on Linux, on 25 December 2026, was a trial from a branch that is not merged:
+
+| Where | What ran |
+|---|---|
+| GitHub's runner, x64 | All files but `release.test.ts`: 77 tests passed, 3 failed, 3 were skipped. Two of the failed ones need the real sign-in to Claude. The third wrote a file that other accounts could change. All three were changed since and have not run on Linux again |
+| A virtual machine, arm64 | `sbx.test.ts` passed. `ticket.test.ts` had 10 passed and 7 failed: the machine was slow, and the factory's time limits were too short for it |
+
+On arm64 the workflow does not run. A sandbox needs `/dev/kvm`, and GitHub's arm64 runner did not have it on 26 December 2026. When it gets it, add that runner to `RUNNERS` in `scripts/sandbox-ci.ts`, and every job runs there too.
+
+**The jobs.** `scripts/sandbox-ci.ts` lists them: each long file has a job of its own, and the short ones share one. When you add a file to `sandbox/`, add it to `JOBS` there. The workflow and a unit test fail until you do. `release.test.ts` gets a release that a job without the token builds first.
+
+**What is not the same as on your machine.** The credential for Claude is made up, so the suite runs with `WOZKA_TEST_CLAUDE=none`. Tests with a model do not run. The general rules of sbx are "deny-all".
+
+**What the log shows.** Everybody can read the log of a public repo, and a failed test here can show a way out of a sandbox. So the log has one line per file:
+
+```text
+ticket.test.ts: 16 passed, 0 failed, 2 skipped, 466 seconds
+```
+
+"no result" means that the file ended before it could say how many tests passed. That counts as failed. So does an error outside of a test, and output that could not be encrypted, which is then not kept. All that the tests said is kept for 7 days as an artifact that only the maintainer can decrypt. A contributor who wants to know why a file failed can run it on their own machine, or ask the maintainer.
+
+### Before you approve a run
+
+A pull request waits in the environment `sandbox-approval` until the maintainer approves its run, also when they opened it themselves: the factory opens its pull requests under their account. A new commit starts a new run, which waits again. After the approval, code of the pull request runs on a runner that is signed in to Docker, and it can read that sign-in.
+
+Read the diff first, above all:
+
+- `.github/workflows/`: a changed workflow is the one that runs. Look for `secrets`, another `environment`, a new action, and a step that prints or uploads something.
+- `package.json` and `bun.lock`: new packages, new scripts, and scripts that run at an installation.
+- `sandbox/`, and `scripts/sandbox-ci.ts`: what they start, and what they print.
+- `test/` and `src/`, which the suite uses too.
+
+GitHub shows the waiting run on the pull request, under "Review deployments". One approval starts all jobs of that run, as the run of 26 December 2026 showed.
+
+### Read an encrypted log
+
+Download the artifact `encrypted-<job>-<runner>` from the page of the run, and unpack it. It holds one file per test file:
+
+```bash
+openssl cms -decrypt -binary -inform PEM -in ticket.cms -inkey sandbox-log.key
+```
+
+Do not paste what it says into an issue or a pull request before you know that it is harmless.
+
+### What the maintainer makes once
+
+**1. The key for the logs.** In the root of the repo:
+
+```bash
+openssl req -x509 -newkey rsa:4096 -keyout "$HOME/sandbox-log.key" -out .github/sandbox-log.pem -days 3650 -subj "/CN=sandbox-log"
+```
+
+It asks for a new password for the private half, `sandbox-log.key`. Put that file and its password into your password manager, and delete the file from the disk. It must not be in the repo, on GitHub or in a chat. `.github/sandbox-log.pem` is the public half: commit it. With it anybody can encrypt, and nobody can decrypt. When you lose the key, make a new pair. Old logs can then not be read any more.
+
+**2. Two tokens of Docker.** At Docker, under "Account settings", "Personal access tokens", make two tokens. Give each the access "Public repo read-only" and an end date. Call one `sandbox-main` and the other `sandbox-approval`, so that you can delete one without the other. They are used for nothing else.
+
+**3. Two environments.** On GitHub, under "Settings", "Environments", make these two. GitHub makes an environment by itself, **without any rule**, when a workflow names one that is not there. So one of them may be there already. Set and save the rules first, do step 4, and only then add the secrets:
+
+| Setting | `sandbox` | `sandbox-approval` |
+|---|---|---|
+| Deployment branches and tags | "Selected branches and tags", with a rule for the branch `main` only | "Selected branches and tags", with a rule for the branch `refs/pull/*/merge` and one for the tag `v*` |
+| Required reviewers | None | The maintainer |
+| "Prevent self-review" | Off | Off. The maintainer also approves runs that started under their own account |
+| "Allow administrators to bypass configured protection rules" | Off | Off |
+| Secret `DOCKER_USER` | The name of the Docker account | The same |
+| Secret `DOCKER_PAT` | The token `sandbox-main` | The token `sandbox-approval` |
+
+Make them secrets of the environment, not of the repo: every branch can read a secret of the repo. The rule for `main` is what refuses a pull request that names the environment `sandbox` in its workflow. That it does is **(unverified)** until such a pull request was tried.
+
+**4. Look at the rules** before you add the secrets. This prints no secret:
+
+```bash
+gh api repos/{owner}/{repo}/environments --jq '.environments[] | {name, protection_rules, deployment_branch_policy, can_admins_bypass}'
+for name in sandbox sandbox-approval; do gh api "repos/{owner}/{repo}/environments/$name/deployment-branch-policies" --jq '.branch_policies[] | {type, name}'; done
+```
+
+### Replace a token
+
+Do this before its end date, and at once when somebody could have read it. Code that was merged or approved can read the token of its environment. When a token has ended, the step "Sign in to Docker" fails and says so.
+
+1. Make a new token at Docker, with the same access and a new end date.
+2. Put it into `DOCKER_PAT` of that one environment on GitHub.
+3. Delete the old one at Docker.
+4. Start the last run of the workflow again.
 
 ## The tests with Claude Code and Codex
 
@@ -102,7 +217,7 @@ They push branches named `wozka/contract-...`, open pull requests and comment on
 
 `github/start.test.ts` runs `wozka start` from source on that repo. It makes two issues, starts one, checks that GitHub was not changed by it, and closes both.
 
-`github/poller.test.ts` runs `wozka watch --once` from source on that repo, in a factory folder of its own. It labels, assigns, comments on and merges a pull request of its own as you, and needs a second GitHub account that is not you, with access to the repo, for the escape tests: a label, an assignment, a comment, an approval label and a review by that account. Put a token of that account in the keychain for these tests alone. GitHub lists, among the limits of fine-grained tokens, that they cannot contribute to a repo where their owner is only a collaborator. So unless the repo belongs to an organization the second account is a member of, it has to be a classic token with the `repo` scope; give it a short expiry:
+`github/poller.test.ts` runs `wozka watch --once` from source on that repo, in a factory folder of its own. It labels, assigns, comments on and merges a pull request of its own as you, and needs a second GitHub account that is not you, with access to the repo, for the escape tests: a label, an assignment, a comment, an approval label and a review by that account. Store a token of that account for these tests alone. GitHub lists, among the limits of fine-grained tokens, that they cannot contribute to a repo where their owner is only a collaborator. So unless the repo belongs to an organization the second account is a member of, it has to be a classic token with the `repo` scope; give it a short expiry. The tests read it from the keychain of macOS, so they run on a Mac only:
 
 ```bash
 security add-generic-password -s wozka-github-test-second -a github.com/acme/factory-tests -w
@@ -190,7 +305,7 @@ These say what your project has. What you do not name is reported as skipped:
 | `WOZKA_TEST_JIRA_SECOND` | The address of a second account that can see the project, for the escape tests about other people |
 | `WOZKA_TEST_JIRA_SECOND_EDITS`, `WOZKA_TEST_JIRA_SECOND_SHOWN` | `yes` or `no`: whether that account can edit issues, and whether it shows you its address |
 
-The token of the second account is kept for these tests alone:
+The token of the second account is kept for these tests alone, in the keychain of macOS. So the tests about other people run on a Mac only:
 
 ```bash
 security add-generic-password -s wozka-jira-test-second -a acme.atlassian.net -w
@@ -236,13 +351,13 @@ The stand-in for sbx isolates nothing. It runs commands on your machine.
 
 ## Look at what a new Archon reads from a repo
 
-Archon reads files of the repo it works in, on your Mac. The [check of `.archon/`](sandboxes.md#what-a-repo-may-do-on-your-mac) covers only what is known, so do this whenever `pins.json` gets another commit of Archon:
+Archon reads files of the repo it works in, on your machine. The [check of `.archon/`](sandboxes.md#what-a-repo-may-do-on-your-machine) covers only what is known, so do this whenever `pins.json` gets another commit of Archon:
 
 1. Run the end-to-end tests. `e2e/repo-guard.test.ts` fails when a file below has another effect than before.
 2. Look through Archon's changes since the old commit for a file that it newly reads from the folder of a run, and for a new way to name one. Searches for `.archon`, `cwd`, `readFile` and `Bun.file` are a start.
 3. Add what you find to this table, with what protects from it and a test. The test shows first that the file has an effect without the protection.
 
-| File in the repo | What protects your Mac | Test |
+| File in the repo | What protects your machine | Test |
 |---|---|---|
 | `.archon/` | The approval | `e2e/repo-guard.test.ts`, "what an agent leaves in the worktree" and "with the guard" |
 | `.archon/` on the base branch, read by Archon itself | Runs are in place, so Archon does not read it | The same file, "a run in place does not read the base branch" |
@@ -250,7 +365,7 @@ Archon reads files of the repo it works in, on your Mac. The [check of `.archon/
 | A folder that `commands.folder` in the settings names | The setting is approved. What is in the folder are prompts | The same file, "a folder outside it that the settings name…" |
 | `.env` files | Runs are not detached | The same file, ".env files have no effect" and "a run in the background does read them…" |
 | The program for Claude Code, named in the settings | The factory names its own | The same file, "settings do not replace the program…" |
-| `.claude/settings.json` and others for Claude Code | It runs in the sandbox, and no answer from there runs on your Mac | `e2e/agent-step.test.ts`, "…does not run on this machine" and its control |
+| `.claude/settings.json` and others for Claude Code | It runs in the sandbox, and no answer from there runs on your machine | `e2e/agent-step.test.ts`, "…does not run on this machine" and its control |
 | `.wozka/sandbox.yaml` | The approval | `test/ticket-sandbox.test.ts`, "a repo that asks for more" |
 | `.git` | Checked after each step | `e2e/agent-step.test.ts`, "an agent that changed the .git file…" |
 | `.gitattributes`, `.lfsconfig` | The settings of the factory's git | `test/worktree.test.ts` and `test/git.test.ts`, the tests that name them |

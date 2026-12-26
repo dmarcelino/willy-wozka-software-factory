@@ -20,14 +20,15 @@ export const leadAway = (program: string) => `mkdir planted && cd planted && ${r
 /**
  * Of the steps `a` and `b`, the first to get the sandbox fails its check and is tried again while the second works. The
  * second does `plant`, and works until Archon has looked at the worktree, which it sees in the trace of git: for up to a
- * minute, because on a busy computer the other step is tried again only after more than 15 seconds. Writes in
+ * minute. Archon looks when it tries the other one again, and only then, so the pause before that has to be longer than the
+ * second one takes to begin: about 3 seconds on a fast computer, and more than 4 on a runner of GitHub. Writes in
  * `marks` when that began and ended, and when the host step after both ran.
  */
 export function sideBySide(plant: string, marks: string, trace: string): string {
   const looks = `grep -c ${LOOKS} '${trace}'`;
   const second = `(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; ${plant}) && ${NOW} > ${marks}/begin; before=$(${looks}); for i in $(seq 1 600); do [ "$(${looks})" -gt "$before" ] && break; sleep 0.1; done; sleep 0.7; ${NOW} > ${marks}/end`;
   const script = `if mkdir ${marks}/first 2>/dev/null; then rm -f .git; echo x > .git; elif mkdir ${marks}/second 2>/dev/null; then ${second}; fi`;
-  const more = '    retry: { max_attempts: 2, delay_ms: 4000, on_error: all }\n';
+  const more = '    retry: { max_attempts: 2, delay_ms: 20000, on_error: all }\n';
   return agent('a', script, { more }) + agent('b', script, { more }) + host('c', `${NOW} > ${marks}/host`, 'a', 'b');
 }
 

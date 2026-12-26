@@ -1,7 +1,8 @@
 import type { Layout } from '../layout.ts';
 import { readProject, reposIn } from '../config/machine.ts';
 import { type Account, GitHub } from '../github/api.ts';
-import { keychainTokens, noToken } from '../github/token.ts';
+import { credentialStore } from '../credentials/store.ts';
+import { noToken, storedTokens } from '../github/token.ts';
 import { GitError } from '../git.ts';
 import type { Store } from '../state/store.ts';
 import type { Ref } from '../state/tickets.ts';
@@ -32,7 +33,7 @@ const sameRepo = (a: string, b: string): boolean => a.toLowerCase() === b.toLowe
  */
 export async function checkRepos(options: SubmoduleOptions, ticket: Ref | undefined, repo: string): Promise<Submodule[]> {
   const { layout, store } = options;
-  const tokens = options.tokens ?? keychainTokens();
+  const tokens = options.tokens ?? storedTokens(credentialStore(layout));
   const gitHubOf = (name: string) => new GitHub({ repo: name, tokens, signal: options.signal, address: options.address });
   const superproject = await gitHubOf(repo).checkToken();
 
@@ -51,7 +52,7 @@ export async function checkRepos(options: SubmoduleOptions, ticket: Ref | undefi
     const hasToken = (await tokens(name)) !== undefined;
     if (!hasToken) {
       // Without signing in: only a public repo answers.
-      if (recorded === false || !(await isPublic(options, name))) throw noToken(name);
+      if (recorded === false || !(await isPublic(options, name))) throw noToken(name, tokens.note?.());
       found.push({ repo: name, readOnly: true });
       continue;
     }

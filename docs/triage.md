@@ -120,7 +120,7 @@ Each a comment on the issue, on GitHub or in Jira, from the texts in `src/triage
 | Triage asks | The questions, under a line that says the factory needs answers before it starts. The ticket goes to the stage `questions` | Each time |
 | A workflow is chosen | The workflow, the repo when the ticket's project in Jira has several, and the label, the rule, triage's reason, or that the default was taken. The ticket goes to `spec`, and its triage sandbox is removed | Each routing |
 | Triage failed | That triage did not finish, and that a comment from someone who can start work tries again. Two forcing labels are named, and so are the workflows that can be chosen when the one chosen cannot be | Each failed triage. The reason is in `wozka watch` only |
-| A repo has files you have not approved | That the factory waits for you to approve the repo's files on your Mac; in Jira it names the repo. `wozka watch` names the command | Once per ticket and content |
+| A repo has files you have not approved | That the factory waits for you to approve the repo's files on your machine; in Jira it names the repo. `wozka watch` names the command | Once per ticket and content |
 | Text is held back | That text from people who cannot start work is held back until someone who can comments. Nothing of it is named | Once per ticket |
 
 A comment that GitHub or Jira refuses, or that the [circuit breaker](poller.md#the-circuit-breaker) stops, is said in `wozka watch`, and the triage's outcome stays as it was.

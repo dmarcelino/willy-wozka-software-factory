@@ -73,7 +73,7 @@ async function inReview() {
   const branchOnGitHub = async () => (await at.gitHub.git.run(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { accept: [0, 1, 128] })).code === 0;
   const archonProjects = () => {
     const root = join(at.layout.archonHome, 'workspaces');
-    return (existsSync(root) ? readdirSync(root) : []).flatMap(kind => readdirSync(join(root, kind)).map(name => `${kind}/${name}`));
+    return (existsSync(root) ? readdirSync(root) : []).flatMap(kind => readdirSync(join(root, kind)).map(name => `${kind}/${name}`)).sort();
   };
   return { ...at, number, ref, pull, worktree, branch, folder, fixWith, workflows, reviewed, onPull, branchOnGitHub, archonProjects };
 }

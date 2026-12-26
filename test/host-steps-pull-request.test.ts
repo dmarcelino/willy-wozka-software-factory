@@ -213,7 +213,7 @@ describe('a commit', () => {
     expect(said).toContain('the secret TEST_DB is in .wozka/out/commit.md');
     expect(said).not.toContain('made-up-value');
     delete made.values.TEST_DB;
-    expect(await messageOf(commit(made, made.text('commit.md', 'x')))).toContain('The keychain has no secret TEST_DB');
+    expect(await messageOf(commit(made, made.text('commit.md', 'x')))).toContain('There is no secret TEST_DB');
     expect(await made.log()).toEqual(FIRST);
   });
 });
@@ -277,7 +277,7 @@ describe('a push', () => {
     await commit(made, made.text('commit.md', 'x'));
     made.gitHub.requests.length = 0;
     const said = await messageOf(pushWork({ ...made.options, tokens: async () => undefined }, TICKET));
-    expect(said).toContain(`security add-generic-password -s wozka-github -a ${REPO} -w`);
+    expect(said).toContain(`wozka credential set github-token ${REPO}`);
     expect(said).toContain('"Contents", "Pull requests" and "Issues"');
     expect(made.gitHub.requests).toEqual([]);
   });

@@ -4,7 +4,7 @@ A software factory for developer machines: a ticket goes in, a pull request come
 
 **It is not usable yet.** What exists so far is the `wozka` program that installs and updates itself together with its own Archon. It does not work on tickets.
 
-It runs on macOS on Apple silicon.
+It is made for macOS on Apple silicon, and for Linux on x64 and arm64. On Linux it has not run yet in this form: [what was tested there](#what-was-tested-on-linux).
 
 ## Install
 
@@ -18,15 +18,53 @@ The installer needs no `sudo` and asks nothing. It checks every file against its
 
 You also need [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/install/) (sbx). The factory warns when your version is missing or is not one it was tested with.
 
-The programs are not signed with an Apple developer certificate. Installed with the command above, macOS runs them without asking. A copy downloaded with a browser does not start: macOS rejects it (tried with Chrome on macOS 27.2). Use the installer.
+On macOS, the programs are not signed with an Apple developer certificate. Installed with the command above, macOS runs them without asking. A copy downloaded with a browser does not start: macOS rejects it (tried with Chrome on macOS 27.2). Use the installer.
+
+### On Ubuntu
+
+On x64 the factory needs a processor with AVX2. `grep -c avx2 /proc/cpuinfo` shows 0 when yours has none, and the installer then stops before it downloads anything.
+
+Ubuntu 24.04 is the only Linux that was tried. On another distribution, or an Ubuntu before 24.04, the installer warns and goes on.
+
+sbx comes from Docker's package source, and this part needs `sudo`. The version named here is the one the factory was tested with:
+
+```bash
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" | sudo tee /etc/apt/sources.list.d/docker.list
+sudo apt-get update
+sudo apt-get install docker-sbx=0.56.0-1~ubuntu.24.04~noble
+```
+
+sbx runs its sandboxes with KVM. Your user can use it only as a member of the group `kvm`:
+
+```bash
+sudo usermod -aG kvm "$USER"
+```
+
+Sign out and in again, or restart the machine, for that to count. `ls -l /dev/kvm` shows whether the machine has KVM: without that file no sandbox starts. Then sign in to Docker with `sbx login`, and start the service with `sbx daemon start --detach`. `sbx diagnose` shows what is still missing.
+
+### What was tested on Linux
+
+The factory as it is now has not run on Linux yet. What follows is from a trial on Ubuntu 24.04 in December 2026, with the code from before it was made for Linux and small changes to let the tests start.
+
+| | x64, on a runner of GitHub | arm64, in a virtual machine on a Mac |
+|---|---|---|
+| Unit tests | Ran. 279 of 4089 failed | Ran. 307 of 4089 failed |
+| Tests in real sandboxes | Ran, but for the test of a release. 77 passed, 3 failed, 3 that need a model were skipped | Two of the files ran: `sandbox/sbx.test.ts` passed, and in `sandbox/ticket.test.ts` 10 tests passed and 7 failed |
+| Tests with the real Archon (`e2e/`), and its build | Did not run | Did not run |
+
+The causes of the failures were found. In the unit tests they are differences between macOS and Linux and one test that took too long, and none is the processor. In the sandboxes they are the sign-in to Claude, which was made up on x64, a file that others could write, the slowness of the virtual machine on arm64, and a [known gap](docs/sandboxes.md) of sbx. The factory was changed for what differs on Linux, and those changes were tested on macOS only. The sandbox tests in CI run on x64 only, so for arm64 the trial above is all there is.
+
+Also not tried: a desktop session with its keyring, a Linux computer that is not a virtual machine, Ubuntu after 24.04, and other distributions.
 
 ## Commands
 
 `wozka help` lists the commands. `wozka help <command>` shows what one of them does and accepts.
 
-`wozka shell <ticket>` opens a shell in the sandbox of a ticket. Use it to look at, run and test what an agent made, and `--port 3000` to see a running application in your browser. Do not open the ticket's folder in an editor or terminal of your Mac while an agent works. Why, and how the sandboxes work: [docs/sandboxes.md](docs/sandboxes.md).
+`wozka shell <ticket>` opens a shell in the sandbox of a ticket. Use it to look at, run and test what an agent made, and `--port 3000` to see a running application in your browser. Do not open the ticket's folder in an editor or terminal of your machine while an agent works. Why, and how the sandboxes work: [docs/sandboxes.md](docs/sandboxes.md).
 
-A repo can have files that start programs on your Mac, or ask for more than a sandbox gets by default. The factory starts nothing for such a repo until you approve exactly those files:
+A repo can have files that start programs on your machine, or ask for more than a sandbox gets by default. The factory starts nothing for such a repo until you approve exactly those files:
 
 | Command | Does |
 |---|---|
@@ -34,7 +72,7 @@ A repo can have files that start programs on your Mac, or ask for more than a sa
 | `wozka approvals` | Lists what you approved |
 | `wozka revoke github.com/acme/webshop` | Takes back everything you approved of a repo |
 
-Read before you type `yes`: what is in `.archon/` can run with your rights, outside the sandbox. More in [docs/sandboxes.md](docs/sandboxes.md#what-a-repo-may-do-on-your-mac).
+Read before you type `yes`: what is in `.archon/` can run with your rights, outside the sandbox. More in [docs/sandboxes.md](docs/sandboxes.md#what-a-repo-may-do-on-your-machine).
 
 ### `wozka config`
 
@@ -66,14 +104,18 @@ Options:
   -h, --help         Show this help
 ```
 
+### `wozka credential`
+
+`wozka credential set github-token github.com/acme/webshop` stores a token for GitHub, and asks for it without showing it. Tokens for Jira and secrets for tests are stored the same way, and `wozka credential remove` removes one. On macOS they are in the keychain. Where they are on Linux: [docs/credentials.md](docs/credentials.md).
+
 ### `wozka app-key`
 
-Everything the factory writes on GitHub appears under your account. With a GitHub App of your own, its comments and replies appear under the app's name instead. That is optional. `wozka app-key 123456 key.pem` stores the app's private key in the keychain. How to make the app, what it may do, and what was not tried with the real GitHub: [docs/github-app.md](docs/github-app.md).
+Everything the factory writes on GitHub appears under your account. With a GitHub App of your own, its comments and replies appear under the app's name instead. That is optional. `wozka app-key 123456 key.pem` stores the app's private key where the factory keeps its credentials. How to make the app, what it may do, and what was not tried with the real GitHub: [docs/github-app.md](docs/github-app.md).
 
 ```
 Store the private key of the GitHub App that posts for the factory
 
-Reads the file with the private key that GitHub gave you, asks GitHub with it whether it is the key of that app, and stores it in the keychain, in the place of another for the same app. It changes no setting, and leaves the file as it is: remove it afterwards. See docs/github-app.md.
+Reads the file with the private key that GitHub gave you, asks GitHub with it whether it is the key of that app, and stores it in the keychain of macOS, or as docs/credentials.md says on Linux, in the place of another for the same app. It changes no setting, and leaves the file as it is: remove it afterwards. See docs/github-app.md.
 
 Usage: wozka app-key <id> <file> [options]
 
@@ -149,7 +191,7 @@ Options:
 
 ### `wozka mcp`
 
-`wozka mcp` lets an AI tool on your Mac, such as Claude Code or Codex, use the factory. You do not run it yourself: add it to the AI tool once. How, what its tools do, and what it does not protect from: [docs/mcp.md](docs/mcp.md).
+`wozka mcp` lets an AI tool on your machine, such as Claude Code or Codex, use the factory. You do not run it yourself: add it to the AI tool once. How, what its tools do, and what it does not protect from: [docs/mcp.md](docs/mcp.md).
 
 ```
 Let an AI tool on this machine, such as Claude Code, use the factory
@@ -167,7 +209,7 @@ Options:
 
 ### `wozka requests`
 
-An AI tool that uses the factory cannot change what protects it, approve what a repo may do on your Mac, end a pause, or drop a spec. It can only ask. `wozka requests` lists what was asked for, and `wozka watch` names it too. You confirm or reject each request in your terminal. More: [docs/mcp.md](docs/mcp.md#requests).
+An AI tool that uses the factory cannot change what protects it, approve what a repo may do on your machine, end a pause, or drop a spec. It can only ask. `wozka requests` lists what was asked for, and `wozka watch` names it too. You confirm or reject each request in your terminal. More: [docs/mcp.md](docs/mcp.md#requests).
 
 ```
 See what an AI tool asked for through the MCP server, and confirm or reject it
@@ -238,7 +280,7 @@ cd ~/.wozka/launch && ARCHON_HOME=~/.wozka/archon-home DO_NOT_TRACK=1 ~/.wozka/c
 
 Agents work in a sandbox, one per ticket:
 
-- It can connect to Claude, or during a step of Codex to OpenAI in its place, and read from the package registries of the repo's stack. Nothing else, also when your own sbx rules allow it. This includes servers on your Mac and the connectors of your claude.ai account. The full list: [docs/sandboxes.md](docs/sandboxes.md).
+- It can connect to Claude, or during a step of Codex to OpenAI in its place, and read from the package registries of the repo's stack. Nothing else, also when your own sbx rules allow it. This includes servers on your machine and the connectors of your claude.ai account. The full list: [docs/sandboxes.md](docs/sandboxes.md).
 - No SSH agent, no skills of yours, no MCP servers, and no tool to add one.
 - Of your files, only the ticket's own copy of the code.
 

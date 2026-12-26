@@ -39,7 +39,7 @@ export function isInstructionPath(name: string): boolean {
 const PATHSPECS = [...ANY_FOLDER.map(name => `:(glob,icase)**/${name}`), ...[...ROOT_FILES, ...ROOT_FOLDERS].map(name => `:(icase)${name}`)];
 
 export interface InstructionOptions extends CloneOptions {
-  layout: Pick<Layout, 'repos' | 'worktrees' | 'tmp'>;
+  layout: Pick<Layout, 'repos' | 'worktrees' | 'tmp' | 'credentials'>;
   store: Store;
 }
 

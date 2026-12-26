@@ -8,6 +8,7 @@ import { activeRun, setWait } from '../state/runs.ts';
 import { changeSandbox, findSandbox } from '../state/sandboxes.ts';
 import { hasUsage, recordUsage } from '../state/usage.ts';
 import { claudeArguments, claudeEnvironment, continued, isTalk, Lines, type MetLimit, Talk, usageIn } from './claude-talk.ts';
+import type { FlowHandlers, RunOptions, SandboxDriver } from './driver.ts';
 import { askPlanUse } from './plan-usage.ts';
 import { findPlace, type OpenSandbox, type Place, type SandboxOptions, useSandbox } from './ticket-sandbox.ts';
 import { BOX_HOME, CLAUDE } from './toolchain.ts';
@@ -68,7 +69,7 @@ export async function runAgentStep(options: StepOptions): Promise<number> {
 
   const ending = new AbortController();
   const stop = AbortSignal.any([options.stop, ending.signal]);
-  let running: { flow: Flow; talk: Talk | undefined } | undefined;
+  let running: { flow: InBox; talk: Talk | undefined } | undefined;
   let before: unknown;
   let code: number;
   let wait: string | undefined;
@@ -82,7 +83,9 @@ export async function runAgentStep(options: StepOptions): Promise<number> {
         if (wait !== undefined) return ENDED;
         before = await spentBefore(options, box, args);
         running = start(options, box, args, run !== undefined, () => ending.abort());
-        return await untilEnd(running, stop, options.lastWordsMs ?? 10_000);
+        const ended = await untilEnd(running, stop, options.lastWordsMs ?? 10_000);
+        if (stop.aborted) await running.flow.hangUp();
+        return ended;
       },
       { say: line => options.error(`${line}\n`) }
     );
@@ -102,6 +105,36 @@ export async function runAgentStep(options: StepOptions): Promise<number> {
   for (const line of running?.talk?.rest() ?? []) await options.output(`${line}\n`).catch(() => {});
   if (running?.talk?.idle !== undefined) await options.output(`${running.talk.idle}\n`).catch(() => {});
   return code;
+}
+
+/** The program of a step in its sandbox, which a call of sbx started. */
+export interface InBox extends Flow {
+  /**
+   * Ends a call that nothing came from yet. For a step that has to stop: its sandbox is stopped next, and a call that is
+   * still on its way would start it again afterwards, with the agent and without a check. One that something came from
+   * has done that already, and can still pass on what the program said last.
+   */
+  hangUp(): Promise<void>;
+}
+
+/** Starts the agent of a step. The only way to, so that each one can be hung up. */
+export function startIn(driver: SandboxDriver, name: string, command: readonly string[], options: RunOptions & FlowHandlers): InBox {
+  let heard = false;
+  const flow = driver.flow(name, command, {
+    ...options,
+    onOutput: chunk => {
+      heard = true;
+      return options.onOutput(chunk);
+    },
+  });
+  return {
+    ...flow,
+    hangUp: async () => {
+      if (heard) return;
+      flow.signal('SIGKILL');
+      await Promise.race([flow.ended.catch(() => {}), Bun.sleep(5_000)]);
+    },
+  };
 }
 
 /** Says nothing more to Archon, and waits until the engine ended the run. When nobody does, the step fails. */
@@ -145,7 +178,7 @@ function waitFor({ store }: StepOptions, { type, resetsAt }: MetLimit): string {
 }
 
 /** Starts Claude Code, and passes on what goes in and out. `end` is called when its work is done, it met a limit, or nobody reads the output any more. */
-function start({ driver, env, input, output, error }: StepOptions, box: OpenSandbox, args: string[], stopsAtLimit: boolean, end: () => void): { flow: Flow; talk: Talk | undefined } {
+function start({ driver, env, input, output, error }: StepOptions, box: OpenSandbox, args: string[], stopsAtLimit: boolean, end: () => void): { flow: InBox; talk: Talk | undefined } {
   const talk = isTalk(args) ? new Talk(stopsAtLimit) : undefined;
   const send = (data: string | Uint8Array) => output(data).catch(end);
   const lines = new Lines(async line => {
@@ -154,7 +187,7 @@ function start({ driver, env, input, output, error }: StepOptions, box: OpenSand
     else if (!line.trimStart().startsWith('{')) error(`${line}\n`);
     if (talk!.finished || talk!.limit !== undefined) end();
   });
-  const claude = driver.flow(box.name, [CLAUDE, ...args], {
+  const claude = startIn(driver, box.name, [CLAUDE, ...args], {
     env: { ...claudeEnvironment(env), ...box.env },
     folder: box.folder,
     onOutput: async chunk => {

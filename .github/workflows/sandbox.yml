@@ -1,0 +1,159 @@
+# The sandbox suite on Linux: docs/testing.md, "The sandbox suite in CI".
+# Everybody can read this log, and these are tests of ways out of a sandbox. So it shows numbers only, and what the tests
+# say is encrypted for the maintainer.
+name: sandbox
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+# A new commit of a pull request ends the run of the one before. Each commit of main has a run of its own.
+concurrency:
+  group: sandbox-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  # Lists the jobs of the suite, and fails when a test file is in none. No secrets, read only. Not for a fork: it gets no token.
+  jobs:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.jobs.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - id: jobs
+        run: |
+          matrix="$(bun --no-env-file scripts/sandbox-ci.ts jobs)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  # Builds what sandbox/release.test.ts installs. Runs the install scripts of Archon's dependencies, so it is a job without a token.
+  release:
+    needs: jobs
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.jobs.outputs.matrix).runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - run: bun install --frozen-lockfile
+      - name: Build the Archon package
+        run: bun run build:archon --work "$RUNNER_TEMP/archon" --out "$RUNNER_TEMP/archon-package.tar.gz"
+      - name: Build a release for this platform alone
+        run: bun run build:release --archon-package "$RUNNER_TEMP/archon-package.tar.gz" --out dist
+      # Only for the job below. Nobody should install it, so its name says so and it is gone the next day.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: only-for-tests-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # In the environment `sandbox` for main, which GitHub gives to no other branch or tag. For a pull request in
+  # `sandbox-approval`, where each run waits for the maintainer. Without a release the other jobs of the matrix still run.
+  suite:
+    needs: [jobs, release]
+    if: ${{ !cancelled() && needs.jobs.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.jobs.outputs.matrix) }}
+    name: ${{ matrix.job.name }} on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    environment: ${{ github.event_name == 'pull_request' && 'sandbox-approval' || 'sandbox' }}
+    permissions:
+      contents: read
+    env:
+      SBX_NO_TELEMETRY: '1'
+    defaults:
+      run:
+        # A new session for each step, so that it is in the group that the first one adds.
+        shell: sudo -E -u runner bash -eo pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - if: matrix.job.release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: only-for-tests-${{ matrix.runner }}
+          path: dist
+      - name: KVM for the user
+        shell: bash
+        run: |
+          sudo usermod -aG kvm runner
+          # sudo has a PATH of its own.
+          sudo ln -s "$(command -v bun)" /usr/local/bin/bun
+      - name: Install the tested sbx from Docker's package source
+        run: |
+          if ! (exec 3<>/dev/kvm) 2> /dev/null; then echo "This runner cannot start a sandbox: /dev/kvm does not open"; exit 1; fi
+          version="$(bun --print 'require("./pins.json").sbxTested.at(-1)')"
+          sudo install -m 0755 -d /etc/apt/keyrings
+          sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "docker-sbx=$version-1~ubuntu.24.04~noble" > /dev/null
+          sbx version
+      - name: Start its service, with every site blocked
+        run: |
+          sbx settings set telemetry.disabled true > /dev/null 2>&1
+          (setsid nohup sbx daemon start > /dev/null 2>&1 < /dev/null &)
+          for _ in $(seq 30); do if sbx daemon status > /dev/null 2>&1; then break; fi; sleep 1; done
+          sbx daemon status > /dev/null
+          sbx policy init deny-all
+      # The only step that gets the token. sbx keeps the sign-in until the sign-out below.
+      - name: Sign in to Docker
+        env:
+          DOCKER_USER: ${{ secrets.DOCKER_USER }}
+          DOCKER_PAT: ${{ secrets.DOCKER_PAT }}
+        run: |
+          if [ -z "$DOCKER_USER" ] || [ -z "$DOCKER_PAT" ]; then echo "The environment has no DOCKER_USER or no DOCKER_PAT: docs/testing.md"; exit 1; fi
+          if printf '%s' "$DOCKER_PAT" | sbx login --username "$DOCKER_USER" --password-stdin --no-input > /dev/null 2>&1; then echo "signed in"; else echo "The sign-in failed. Has the token ended? docs/testing.md"; exit 1; fi
+      # The factory starts no agent without a credential for Claude, and sbx stores none before the sign-in. This one is made up, and WOZKA_TEST_CLAUDE below says so.
+      - name: Store a made-up credential for Claude
+        run: sbx secret set anthropic --token made-up --no-input < /dev/null
+      - name: Run the tests
+        env:
+          FILES: ${{ matrix.job.files }}
+          WOZKA_TEST_CLAUDE: none
+          WOZKA_SANDBOX_RELEASE: ${{ github.workspace }}/dist
+        run: |
+          failed=0
+          for file in $FILES; do bun --no-env-file scripts/sandbox-ci.ts run "$file" --out "$RUNNER_TEMP/encrypted" || failed=1; done
+          exit "$failed"
+      - name: Sign out
+        if: always()
+        run: sbx logout --yes > /dev/null 2>&1
+      - name: Keep what the tests said, encrypted
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encrypted-${{ matrix.job.name }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/encrypted/*.cms
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { exec } from '../src/exec.ts';
 import { carelessGit, Git, initRepo, type Lfs } from '../src/git.ts';
@@ -13,7 +13,7 @@ import { CommitGone } from '../src/worktree/clone.ts';
 import { cloneFolder, newBranch } from '../src/worktree/names.ts';
 import { ensureWorktree, removeWorktree, updateWorktree, type Wanted, type WorktreeOptions } from '../src/worktree/worktrees.ts';
 import { AUTHOR, commit, commitRaw, newUpstream, type Upstream } from './git-repos.ts';
-import { tempDir, writeProgram } from './helpers.ts';
+import { keepsCaseApart, tempDir, writeProgram } from './helpers.ts';
 import { standInGitHub, TOKEN } from './stand-in-github.ts';
 import { describeLfs, type LfsServer, lfsServer } from './lfs-server.ts';
 
@@ -940,6 +940,60 @@ describe('removal', () => {
     await at.remove();
     expect(existsSync(at.folder())).toBe(false);
   });
+
+  test('works with a folder that gives no right at all, and one in it', async () => {
+    const at = await factory();
+    await at.ensure();
+    mkdirSync(join(at.folder(), 'cache/module/deep'), { recursive: true });
+    writeFileSync(join(at.folder(), 'cache/module/deep/file'), '');
+    for (const path of ['cache/module/deep', 'cache/module', 'cache', '.']) chmodSync(join(at.folder(), path), 0o000);
+    await at.remove();
+    expect(existsSync(at.folder())).toBe(false);
+  });
+
+  test('escape: folders so deep that no path reaches them, with a closed one at the bottom; control: the path is refused by the system', async () => {
+    const at = await factory();
+    await at.ensure();
+    // Step by step, as an agent can. Longer than a path may be on Linux too, which is 4,096 bytes.
+    const made = Bun.spawnSync(['/bin/sh', '-c', `for i in $(seq 25); do mkdir "$0" && cd -P "$0" || exit 1; done; mkdir -p closed/in && chmod 500 closed`, 'x'.repeat(200)], { cwd: at.folder(), stderr: 'pipe' });
+    expect([made.exitCode, made.stderr.toString()]).toEqual([0, '']);
+    expect(() => lstatSync(join(at.folder(), ...Array(25).fill('x'.repeat(200)), 'closed'))).toThrow('ENAMETOOLONG');
+    await at.remove();
+    expect(existsSync(at.folder())).toBe(false);
+  });
+
+  test('escape: a link in a folder that nobody may write to; control: a program that follows it changes the folder elsewhere', async () => {
+    const at = await factory();
+    await at.ensure();
+    const outside = tempDir();
+    mkdirSync(join(outside, 'inner'));
+    writeFileSync(join(outside, 'inner/file'), 'of-another');
+    // Rights that opening the folders would change.
+    chmodSync(join(outside, 'inner/file'), 0o400);
+    chmodSync(join(outside, 'inner'), 0o500);
+    chmodSync(outside, 0o500);
+    const rights = () => ['', 'inner', 'inner/file'].map(path => (statSync(join(outside, path)).mode & 0o777).toString(8));
+    const before = rights();
+    try {
+      const cache = join(at.folder(), 'cache');
+      mkdirSync(cache);
+      symlinkSync(outside, join(cache, 'to-folder'));
+      symlinkSync(join(outside, 'inner/file'), join(cache, 'to-file'));
+      chmodSync(cache, 0o500);
+      await at.remove();
+      expect(existsSync(at.folder())).toBe(false);
+      expect(rights()).toEqual(before);
+      expect(readFileSync(join(outside, 'inner/file'), 'utf8')).toBe('of-another');
+      // Control: with a program that follows links, the same link reaches it. The one of Ubuntu follows a link that is its
+      // argument, and has no -L.
+      const link = join(tempDir(), 'to-folder');
+      symlinkSync(outside, link);
+      expect(Bun.spawnSync(['/bin/chmod', '-R', ...(process.platform === 'darwin' ? ['-L'] : []), 'u+rwX', link]).exitCode).toBe(0);
+      expect(rights()).not.toEqual(before);
+    } finally {
+      for (const path of ['', 'inner']) chmodSync(join(outside, path), 0o700);
+    }
+  });
 });
 
 describe('when the factory is killed', () => {
@@ -1361,7 +1415,8 @@ describe('less usual situations', () => {
     });
   });
 
-  describe('names that differ only in upper and lower case', () => {
+  // A disk that sees the difference keeps both, and then there is nothing to refuse.
+  describe.skipIf(keepsCaseApart())('names that differ only in upper and lower case', () => {
     test('make a worktree impossible', async () => {
       const at = await factory();
       await commitRaw(at.upstream.dir, { 'docs/readme.md': 'one\n', 'docs/README.md': 'two\n' });

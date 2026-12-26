@@ -53,7 +53,7 @@ What a caller has to do:
 - **Commit before updating.** `updateWorktree` refuses when there are changes that are not committed. Git can also show a file as changed that nobody touched, for example one with the line endings of Windows. Such a file does not count, as long as it is exactly what was committed.
 - **Leave the worktree on its branch.** `updateWorktree` refuses when it is on another one, because it would move that one.
 - **Name the author** of the merge commit. There is no default.
-- **Start Archon only inside `duringRun`** ([sandboxes.md](sandboxes.md)), with `--cwd <folder> --no-worktree`. Archon reads the worktree's `.archon/`, which can start programs on your Mac, and `duringRun` checks that you approved it. These calls here do not. Archon's own git follows the `.git` file in the worktree. The sandbox therefore hides that file from agents, and the factory checks it after each step: [sandboxes.md](sandboxes.md). Let nothing else run an agent in a worktree.
+- **Start Archon only inside `duringRun`** ([sandboxes.md](sandboxes.md)), with `--cwd <folder> --no-worktree`. Archon reads the worktree's `.archon/`, which can start programs on your machine, and `duringRun` checks that you approved it. These calls here do not. Archon's own git follows the `.git` file in the worktree. The sandbox therefore hides that file from agents, and the factory checks it after each step: [sandboxes.md](sandboxes.md). Let nothing else run an agent in a worktree.
 
 A call waits up to 30 minutes for another ticket that uses the same clone, and then fails without having changed anything.
 
@@ -122,7 +122,7 @@ So the engine writes a `git` for each run, in `~/.wozka/runs/<run>/run-git/`, an
 | Anywhere else | Fails with exit code 128, and names the folder |
 
 - **A repo that the call names** (`--git-dir`, `GIT_DIR`) has to be on the list, written as it is there. A work tree has to be the one of that repo.
-- **No other repo.** `init`, `clone`, `worktree` with anything but `list`, `--recurse-submodules` and a fetch from a folder on this Mac are refused. The message leaves out the arguments, which can hold a token, except those of `init`.
+- **No other repo.** `init`, `clone`, `worktree` with anything but `list`, `--recurse-submodules` and a fetch from a folder on this machine are refused. The message leaves out the arguments, which can hold a token, except those of `init`.
 - **Git that starts git.** Git starts itself for the same repo, for example in `git stash`, `git commit` and `git gc`. That works as usual. It also does so for a repo in a folder of the worktree, for example after a host step ran `git add --all`. That second git is the factory's too, and it fails. The call then fails as well, and with it the step or the run.
 - **What it costs.** 5 to 6 ms for each call, and 15 ms for each run, measured on 23 December 2026 on one Mac with Apple silicon.
 - **What it does not cover.** A host step that calls `/usr/bin/git` by its path gets the system's git ([workflows.md](workflows.md#git-in-a-host-step-of-your-own)).

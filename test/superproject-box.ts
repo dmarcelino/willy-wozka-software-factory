@@ -24,7 +24,7 @@ export async function superprojectBox(files?: Parameters<typeof newSuperproject>
     open: (ticket: Ref = TICKET) => openTicket(options, ticket, WANTED),
     update: () => updateTicket(options, TICKET, AUTHOR),
     record: (ticket: Ref = TICKET) => findSandbox(at.store, ticket, 'work'),
-    /** What an agent does during one step. Programs run as they do on this Mac, so it reaches the host's files. */
+    /** What an agent does during one step. Programs run as they do on this machine, so it reaches the host's files. */
     step: async (work: (box: { name: string }) => unknown) => useSandbox(options, place(), async box => void (await work(box))),
     /** Runs a script in the sandbox, in the folder of one of the repos. */
     inside: (path: string, script: string) => driver.exec(findSandbox(at.store, TICKET, 'work')!.name, ['bash', '-c', script], { folder: at.folder(path) }),
