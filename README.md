@@ -5,7 +5,7 @@ A software factory for developer machines: a ticket goes in, a pull request come
 **It is not ready for real work yet.** This is what is true on 26 December 2026:
 
 - In its tests, the factory takes a ticket from its trigger to a pull request, answers a review, builds a story from an approved spec, and cleans up when the ticket ends (`e2e/bugfix.test.ts`, `e2e/review.test.ts`, `e2e/story.test.ts`). There Archon is the real one, and scripts take the place of GitHub, sbx and Claude: [docs/testing.md](docs/testing.md).
-- No ticket has gone the whole way with real parts yet. A trial with about ten real tickets is planned and did not take place yet. `bun run test:real` takes one small ticket through all the real parts, and it has not run yet either: [docs/testing.md](docs/testing.md#the-run-with-every-part-real).
+- Ten real tickets went the whole way with every part real, on 26 December 2026: four trivial changes, five bugfixes, one of them with a round of review, and one story. A person merged all ten pull requests. It was one small repo made for tests, on one Mac: [what the runs used](docs/usage.md#what-it-does). `bun run test:real` takes one more small ticket through all the real parts, and passed twice that day: [docs/testing.md](docs/testing.md#the-run-with-every-part-real).
 - No release was published: [docs/releasing.md](docs/releasing.md).
 
 These parts are optional, and none of them has done its work with the real service yet. Their pages say what was tried:

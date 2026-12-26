@@ -75,9 +75,9 @@ describe('the run with every part real', () => {
   });
 });
 
-test('the docs name the budget of the code, and the day on which it was still a guess', () => {
+test('the docs name the budget of the code, and the day on which it was measured', () => {
   const { fiveHour, weekly, runs } = DEFAULT_BUDGET;
-  const said = `**On 26 December 2026 the defaults were still a guess: ${fiveHour}%, ${weekly}% and ${runs} runs.**`;
+  const said = `**The defaults come from ten real tickets, measured on 26 December 2026: ${fiveHour}%, ${weekly}% and ${runs} runs.**`;
   const [usage, configuration] = [read('docs', 'usage.md'), read('docs', 'configuration.md')];
   for (const doc of [usage, configuration]) expect(doc).toContain(said);
   // Both tables.

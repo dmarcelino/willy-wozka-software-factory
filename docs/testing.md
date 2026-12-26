@@ -203,7 +203,7 @@ WOZKA_TEST_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./e2e/mcp-
 
 ## The run with every part real
 
-One small ticket goes from its trigger to its end, with an installed release, the real Archon, sbx, Claude and GitHub, and no stand-in. **It uses your Claude plan**: a triage, and a whole run of the workflow that it chooses. How much that is was not measured yet. It is run before a release is published: [releasing.md](releasing.md#make-a-release). No other command and no job of CI starts it. **Nobody has run it yet.**
+One small ticket goes from its trigger to its end, with an installed release, the real Archon, sbx, Claude and GitHub, and no stand-in. **It uses your Claude plan**: a triage, and a whole run of the workflow that it chooses. In two runs on 26 December 2026, each took under 5 minutes, installation included. Together, the triage and the workflow `trivial` of a run used about 1,400 tokens of output, 30,000 written to the cache and 290,000 read from it. It is run before a release is published: [releasing.md](releasing.md#make-a-release). No other command and no job of CI starts it. Both runs passed, on a Mac, with a release built there.
 
 ```bash
 WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_MODEL=1 WOZKA_SANDBOX_RELEASE="$HOME/Downloads/draft" bun run test:real

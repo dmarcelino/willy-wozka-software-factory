@@ -145,7 +145,7 @@ wozka config remove budget.weekly
 ```
 
 - **It holds new runs only.** Work that is already running can go past the share, up to the limit itself. The factory also knows the use only from when it last read it. For more room, choose a lower share.
-- **On 26 December 2026 the defaults were still a guess: 80%, 80% and 100 runs.** What a run uses of a plan was not measured until then: [usage.md](usage.md#what-it-does).
+- **The defaults come from ten real tickets, measured on 26 December 2026: 80%, 80% and 100 runs.** What their runs used, and why yours will differ: [usage.md](usage.md#what-it-does).
 - **There is no value that switches a share off.** At `100`, runs start until the limit is used up.
 
 The two shares are whole numbers from 1 to 100, so `80` and not `0.8`. `runs` is a whole number from 1. A key you leave out has its default, also when the file has no `budget` at all.

@@ -117,3 +117,78 @@ What was undecided in the proposal is taken as written when the unattended run s
 **D10. The token can be in a file of the run's own folder.** The run needs the token of the repo, and the new factory finds it in the same keychain or keyring as the developer's own. On Linux without a keyring, the token is in a file of the developer's factory, where the new one does not look. The run then writes it to a private file in its own folder, and removes it with that folder. When the test is killed, that file stays, and `docs/testing.md` says to delete the folder. It never writes to the keyring. Rejected: storing it as `wozka credential set` does, because that can put it in the developer's keyring and leave it there. The problem is **Rare**: only on Linux, when the token is in a file. To undo: "revert D10", after which the run fails there with a message about a missing token.
 
 **D11. The run ends the programs that a killed watcher leaves.** Archon runs in a process group of its own, so it goes on when `wozka watch` crashes. The design only says to stop the watcher and clean up what is left. The run now looks for programs that were started from its own factory folder, asks them to end, and ends them at once after 30 seconds. The error names each one that is still there. The name of that folder is new for each run, so no program of the developer's own factory is ended. Rejected: only naming them, because Archon could go on to use the plan until the person reads the error. The problem is **Rare**: it needs a crash of `wozka watch`, or one that does not end in 3 minutes. To undo: "revert D11", which leaves such a program running without a word.
+
+## What the maintainer gave
+
+Task 2.1, answered on 2026-12-26: the use of their Claude plan for the ten tickets and for two runs of `test:real`; a private repo made for tests, without secrets in its CI, with a token for it; sbx signed in; their reviews, merges and the approval of the spec. The issues are opened under their account, and the prepared answer to the question of triage is posted for them. For the test of `gate-ci-secrets`, that repo had a workflow and a made-up secret for some minutes before the trial. Both were removed before the first ticket.
+
+## The automated run
+
+Task 4.4, on 2026-12-26, with the release of task 2.2, twice in a row. Triage chose `trivial` in both.
+
+| Run | Result | Time, installation included | Triage | `trivial` | Tokens: output, written to the cache, read from it |
+|---|---|---|---|---|---|
+| 1 | passed | 262 seconds | 0.5 minutes | 1.1 minutes | 1,433, 30,460, 292,697 |
+| 2 | passed | 261 seconds | 0.5 minutes | 1.0 minutes | 1,324, 30,276, 292,471 |
+
+Afterwards only the closed issues and pull requests were left: no branch, label, sandbox, folder or program of the runs.
+
+## What the trial showed
+
+Ten tickets on 2026-12-26, with the release of task 2.2 on a Mac. 24 runs, and none failed. The runs used the model `claude-sonnet-5-5`. Triage chose the workflow of each ticket, and it was the kind that decision 1 expects. All ten pull requests with code were merged by the maintainer. The spec pull request of ticket 10 was closed by the factory, as it should be. Afterwards no branch, worktree or sandbox of a ticket was left.
+
+| Ticket | Kind | Workflow | Result | Minutes | Output tokens | Written to the cache | Read from the cache | What a person did |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Trivial: a typo | `triage` | succeeded | 0.5 | 384 | 31,128 | 61,449 |  |
+| 1 |  | `trivial` | succeeded | 1.1 | 1,096 | 16,815 | 244,649 | merged |
+| 2 | Trivial: a setting | `triage` | succeeded | 0.5 | 648 | 14,264 | 141,952 |  |
+| 2 |  | `trivial` | succeeded | 1.1 | 1,155 | 17,311 | 212,022 | merged |
+| 3 | Trivial: a dependency | `triage` | succeeded | 0.5 | 440 | 13,653 | 110,231 |  |
+| 3 |  | `trivial` | succeeded | 1.3 | 1,675 | 17,512 | 244,549 | merged |
+| 4 | Trivial: a text in two files | `triage` | succeeded | 0.6 | 420 | 13,662 | 110,229 |  |
+| 4 |  | `trivial` | succeeded | 1.1 | 1,048 | 17,060 | 211,144 | merged |
+| 5 | Bugfix | `triage` | succeeded | 0.5 | 594 | 14,199 | 110,336 |  |
+| 5 |  | `bugfix` | succeeded | 1.2 | 2,133 | 19,355 | 250,870 | merged |
+| 6 | Bugfix | `triage` | succeeded | 0.6 | 571 | 13,965 | 141,590 |  |
+| 6 |  | `bugfix` | succeeded | 1.2 | 1,555 | 18,191 | 214,681 | merged |
+| 7 | Bugfix | `triage` | succeeded | 0.6 | 691 | 14,429 | 173,968 |  |
+| 7 |  | `bugfix` | succeeded | 1.2 | 1,571 | 18,777 | 216,479 | merged |
+| 8 | Bugfix, with a text too short to start | `triage` | succeeded | 0.6 | 758 | 14,266 | 141,881 |  |
+| 8 |  | `triage` | succeeded | 0.5 | 445 | 1,326 | 92,487 |  |
+| 8 |  | `bugfix` | succeeded | 1.2 | 2,029 | 18,987 | 216,722 | answered a question, merged |
+| 9 | Bugfix, with a change asked for in the review | `triage` | succeeded | 0.5 | 530 | 13,987 | 110,430 |  |
+| 9 |  | `bugfix` | succeeded | 1.2 | 1,629 | 18,007 | 248,795 |  |
+| 9 |  | `review-fix` | succeeded | 0.7 | 1,186 | 17,373 | 120,960 | commented on a line, merged |
+| 10 | Story | `triage` | succeeded | 0.6 | 634 | 14,627 | 111,234 |  |
+| 10 |  | `story` | succeeded | 1.4 | 4,703 | 26,071 | 185,855 |  |
+| 10 |  | `spec-fix` | succeeded | 0.7 | 2,330 | 19,361 | 120,725 |  |
+| 10 |  | `story-build` | succeeded | 1.9 | 7,845 | 41,238 | 604,348 | answered the open questions of the spec, approved it, merged |
+
+What the runs used of the plan's limits was read too, and is not here: decision D12.
+
+- **Each bugfix has a test that fails without the fix.** This was checked by hand for all five, on the code before the fix.
+- **Two changes that were right alone were wrong together.** The new test of ticket 9 expected the price that ticket 2 changed. No conflict in git showed it. The fix run merged the base branch and repaired it after the maintainer's comment.
+- **The review of the story found a mistake that came from the merge.** Ticket 6 changed how a helper rounds, and the voucher would then have rounded the wrong way. The agent adapted the code and says so in the pull request.
+
+## The defaults
+
+Task 3.1, by the rule of decision 3.
+
+- `five_hour`: 100, less the largest run, less 10, is above 80 for every run measured, so it is the cap: **80**.
+- `weekly`: the same: **80**.
+- `runs`: one seventh of the weekly share is enough for more than 100 runs at the average of the trial, also when the whole points of the limits are rounded in the least favourable way. So it is the cap: **100**.
+- The time limit of a run stays. The longest run took 1.9 minutes.
+
+The numbers are those of before, so `machine-configuration` does not change. The use was read before agent steps only, so none was read after `story-build`. Of each kind of token it used 2 to 8 times as many as the other runs that change code. The result is the same when it used 8 times as much of the limits as the average run.
+
+The program of the trial has about 200 lines, tests included. A real repo is larger, and its runs use more.
+
+## Left for other changes
+
+- A `bugfix` run is told to see its new test fail before it repairs the code. In ticket 7 the agent did not, and said so. Nothing in the factory checks it.
+- A repo whose only sign of Python is `requirements-dev.txt` does not get the registries of Python, as `docs/sandboxes.md` says. So the agent of ticket 3 could not install the version it was asked for, and said so.
+- GitHub can list the jobs of a workflow run some seconds after it says that the run ended (seen in the test of `gate-ci-secrets`). `src/github/ci.ts` reads jobs in the place of check runs when the token has no right for those. In that moment a failed run has no job, and `ciStateOf` calls the CI green. Found by reading the code, and not seen in a ticket.
+
+## Decision after the trial
+
+**D12. The docs name tokens and time, and not the plan or the share of its limits.** The maintainer decided on 2026-12-26 that their kind of plan is no public matter. The share of a limit together with the tokens would show it, so both stay out of this repo, and are in the maintainer's own notes. This changes the spec of this change, "The defaults come from measured runs", decision 2, which has the points in the table, and the risk "The docs say which kind of plan". Rejected: the shares without the plan, for the reason above. To undo: "revert D12", which needs the maintainer.

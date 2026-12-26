@@ -13,7 +13,24 @@ The factory works on your own Claude plan. The budget keeps a part of that plan 
 
 You change them with `wozka config`: [configuration.md](configuration.md#the-budget). Tests: `test/usage-budget.test.ts`, "a share of the plan is left to the developer" and "a cap on runs per machine".
 
-**On 26 December 2026 the defaults were still a guess: 80%, 80% and 100 runs.** No real run of any workflow was measured until then, so this page gives no figure for one: not for `triage`, and not for a workflow that works on a ticket. Your plan and your repo decide what a run uses. Look at `wozka status` for some days, and then choose your own.
+**The defaults come from ten real tickets, measured on 26 December 2026: 80%, 80% and 100 runs.** Their 24 runs, on a repo of about 200 lines of Python, tests included:
+
+| Workflow | Runs | Minutes | Output tokens | Tokens written to the cache | Tokens read from the cache |
+|---|---|---|---|---|---|
+| `triage` | 11 | 0.5 to 0.6 | 400 to 800 | 1,000 to 31,000 | 61,000 to 174,000 |
+| `trivial` | 4 | 1.1 to 1.3 | 1,000 to 1,700 | 17,000 to 18,000 | 211,000 to 245,000 |
+| `bugfix` | 5 | 1.2 | 1,600 to 2,100 | 18,000 to 19,000 | 215,000 to 251,000 |
+| `review-fix` | 1 | 0.7 | 1,200 | 17,000 | 121,000 |
+| `story` | 1 | 1.4 | 4,700 | 26,000 | 186,000 |
+| `spec-fix` | 1 | 0.7 | 2,300 | 19,000 | 121,000 |
+| `story-build` | 1 | 1.9 | 7,800 | 41,000 | 604,000 |
+
+How the defaults follow from them:
+
+- **The shares** leave room for the largest of these runs and 10% for you, and are never above 80%. Every run whose use was read was small enough for that cap. After `story-build`, the largest, it was not read.
+- **The number of runs** is what one seventh of the weekly share allows at the average of these runs, and is never above 100. It would have been more.
+
+This page does not name the plan that was measured, nor the share of its limits that the runs used: that is a private matter of the account. **Your figures will differ.** A larger repo uses more in each run, and a smaller plan holds fewer of them. Look at `wozka status` for some days, and then choose your own. No other workflow was measured, such as those for a pull request that you hand to the factory, so there is no figure for them.
 
 When you raise a share, what it held starts at the next pass, also a run that had stopped at it (`test/dispatch-usage.test.ts`, "stopped at the share, which is then raised").
 
