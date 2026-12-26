@@ -612,7 +612,7 @@ describe('runs in wozka watch', () => {
         gitHubFor: (repo, signal) => new GitHub({ repo, signal, tokens: async () => TOKEN, address: at.gitHub.address }), appFor: async () => { throw new Error('This test has no app'); }, sweep: async () => ({ done: [], failed: [] }),
         dispatch: store => {
           made++;
-          return new Dispatcher({ ...at.options, engine, store, out: line => lines.out.push(line), err: line => lines.err.push(line), stopRuns, cleanUp });
+          return new Dispatcher({ ciAllows: () => true, ...at.options, engine, store, out: line => lines.out.push(line), err: line => lines.err.push(line), stopRuns, cleanUp });
         },
         sleep: async () => {
           await Bun.sleep(20);

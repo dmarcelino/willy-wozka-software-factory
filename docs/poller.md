@@ -16,7 +16,8 @@ At its start it:
 4. looks up [the GitHub App](github-app.md) of each owner that the configuration names one for: says once which app posts in which repos, or why it cannot and what to do. Those repos are read all the same, and no run starts there until the app can be used (`test/watch.test.ts`, "the apps are checked at the start"). An app that is added later, or that could not be looked up, is looked up before the next pass, so that the rule that [an app decides nothing](#the-rules) knows its account;
 5. looks up each login on the projects' lists. A login GitHub does not know stops the start, before anything is read;
 6. does the same for each Jira site and project: [The start with Jira](#the-start-with-jira);
-7. runs the sweeper of the sandboxes once, and prints what it removed and what it could not.
+7. looks at [what the CI of each repo does with secrets](#ci-that-gives-secrets-away);
+8. runs the sweeper of the sandboxes once, and prints what it removed and what it could not.
 
 Then it reads every repo, every 30 seconds unless the configuration names another interval, from 10 seconds to a day. After the repos it reads the Jira projects. The interval counts from the start of a pass. A list for which GitHub asks for a longer interval (`x-poll-interval`) is read no more often than that, and a repo for which GitHub says to wait (403 or 429 with a time) is skipped until then.
 
@@ -171,6 +172,22 @@ Lines for runs, without a text of the ticket or of an agent:
 | out | `github.com/acme/webshop #51: its pull request was merged, so the ticket ended: its sandbox, worktree and Archon's folders were removed, and its branch is left to GitHub` (or `was closed without a merge`; `nothing had started for it` while its CI was waited for) |
 
 Ctrl-C, SIGTERM or SIGHUP ends the runs too: the watcher starts no more, the engine stops the runs it holds, and the watcher ends with code 0 once each is recorded as cancelled (`test/watch.test.ts`, "Ctrl-C during a triage"). A line names the tickets it waits for. A second signal ends the watcher at once, with code 128 plus the signal's number (130 for Ctrl-C): its runs stay recorded as running, and the next start ends them as left behind and continues them (`test/watch.test.ts`, "a second Ctrl-C").
+
+## CI that gives secrets away
+
+Each push of the factory runs the repo's CI before anybody has read the code: [github.md](github.md#secrets-in-ci) says why that matters, and shows a gate. So `wozka watch` reads the workflows of GitHub Actions on the default branch of each repo it watches, at its start and again every 10 minutes. No run starts, and none is continued, in a repo with a job that uses secrets and has no gate. It says so once, and again when something about it changes:
+
+```text
+No run starts in github.com/acme/webshop: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the jobs e2e and deploy-preview. Add a gate to these jobs (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project github.com/acme/webshop
+```
+
+- **The repo is read as usual.** Its events are recorded and stay new, and merges and closes still end tickets. Once the gate is on the default branch, the waiting tickets start within 10 minutes and one pass, without a restart. Once you [accept the risk](configuration.md#secrets-in-ci), they start at the next pass.
+- **A run that is at work goes on**, and pushes.
+- **What cannot be told counts as no gate**: a condition that the factory cannot judge, a workflow that it cannot read, and a repo for which GitHub gives no answer. That last one is asked again in each pass, also when there was an answer before.
+- **A ticket in several repos** starts only when none of the repos it can push to is refused. A submodule that it only reads does not count. Which ones it can push to is checked again when a run starts: a submodule that got its token after `wozka watch` started was never looked at, so the run is refused until you start `wozka watch` again. A [Jira ticket](#jira) whose repo is not chosen yet is triaged unless every repo of its project is refused, because triage pushes nothing.
+- **Another CI system**, such as CircleCI, refuses nothing: the factory cannot see which secrets it gives to a branch. A line names its files, so that you can look.
+
+`wozka config` and `wozka requests confirm` say the same of a repo that a change adds, before they ask. Of a submodule that tickets only read, they say that nothing waits for it. The code is in `src/ci/`: `judge.ts` decides on texts alone, `read.ts` reads them, and `gates.ts` keeps the answers (`test/ci-gates.test.ts` and `test/ci-gates-watch.test.ts`).
 
 ## What is read
 

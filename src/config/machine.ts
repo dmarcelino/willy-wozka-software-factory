@@ -32,6 +32,8 @@ export interface Project {
   status: StatusNames;
   /** How triage chooses a workflow in this project: docs/triage.md. */
   triage: TriageSettings;
+  /** The developer accepts that CI gives secrets to code that nobody read: docs/configuration.md. Absent: no run starts in such a repo. */
+  ciSecrets?: 'accepted';
 }
 
 /** Who can start work on a project: by GitHub login, and in Jira by the address or the account id, when one is named. */
@@ -352,7 +354,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
   top.projects.forEach((entry: unknown, index: number) => {
     const project = objectAt(entry, `Project ${index + 1}`, wrong);
     const where = nameOf(project, index);
-    onlyKeys(project, ['repo', 'repos', 'submodules', 'tracker', 'people', 'inform', 'tickets', 'status', 'triage'], where, wrong);
+    onlyKeys(project, ['repo', 'repos', 'submodules', 'tracker', 'people', 'inform', 'tickets', 'status', 'triage', 'ci_secrets'], where, wrong);
     const tracker = trackerAt(project.tracker, where, jira, wrong);
     const repos = reposAt(project, where, tracker, wrong);
     for (const repo of repos) {
@@ -375,12 +377,19 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
       ...(project.tickets !== undefined && { tickets: ticketsAt(project.tickets, where, tracker, wrong) }),
       status: statusAt(project.status, where, wrong),
       triage: triageAt(project.triage, where, { repos, tracker }, wrong),
+      ...ciSecretsAt(project.ci_secrets, where, wrong),
     });
   });
   return { projects, jira, trigger: { label, mode }, labels: { approved }, interval, limits, parallel, budget, codex, author, apps };
 }
 
 type Wrong = (where: string, what: string) => ConfigError;
+
+function ciSecretsAt(value: unknown, where: string, wrong: Wrong): Pick<Project, 'ciSecrets'> {
+  if (value === undefined) return {};
+  if (value !== 'accepted') throw wrong(`${where}:`, '`ci_secrets` can only be `accepted`. Write that, or remove the key');
+  return { ciSecrets: value };
+}
 
 /** What a message calls a project: its repo, or the first of them. */
 function nameOf({ repo, repos, tracker }: Record<string, any>, index: number): string {

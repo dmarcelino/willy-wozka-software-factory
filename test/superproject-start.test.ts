@@ -92,6 +92,27 @@ describe('the tokens', () => {
     expect(readOnly(at)[1]).toEqual([API, true]);
   });
 
+  test('escape: one that got a token meanwhile, whose CI nobody looked at: no run; control: once it may, or when it is only read, it starts', async () => {
+    const asked: string[] = [];
+    const cleared = new Set<string>();
+    const at = await superprojectEngine({ open: [PLATFORM, API, APP], noToken: [API] }, {
+      ciAllowsRepo: repo => {
+        asked.push(repo);
+        return cleared.has(repo);
+      },
+    });
+    cleared.add(APP);
+    await started(at, OTHER);
+    expect(asked).toEqual([APP]);
+    at.without.clear();
+    await refused(at, 'submodules', `can push to ${API}`, 'what its CI does with secrets');
+    // The ticket from before only reads it, as was recorded.
+    await started(at, OTHER);
+    cleared.add(API);
+    await started(at);
+    expect(readOnly(at)).toEqual([[PLATFORM, false], [API, false], [APP, false]]);
+  });
+
   test('one of another GitHub account: no run, as wozka watch does not read that repo; control: with one of the same account it starts', async () => {
     const at = await superprojectEngine();
     const same = at.options.tokens!;

@@ -160,6 +160,19 @@ export class GraphQLRefused extends GitHubError {
   }
 }
 
+/** What a folder of a repo holds, by the name of each entry. */
+export interface FolderEntry {
+  name: string;
+  /** `file`, `dir` or `symlink`. GitHub shows a submodule as a file without a size. */
+  type: string;
+  size: number;
+  /** The hash of its content. */
+  sha: string;
+}
+
+/** A folder of the repo as it is on a branch. `none`: nothing has that name. `other`: it is no folder. */
+export type Folder = { modified: false } | { modified: true; entries: FolderEntry[] | 'none' | 'other'; etag?: string | undefined };
+
 export interface ListOptions {
   /** The tag of the last answer: an unchanged list is then answered with "not modified", which costs nothing. */
   etag?: string | undefined;
@@ -364,6 +377,65 @@ export class GitHub {
       throw unreadable(what);
     }
     return { data, errors: listed };
+  }
+
+  /** Whether anyone can read the repo. Without the check of the token that `checkToken` makes. */
+  async isPublic(): Promise<boolean> {
+    const what = `Reading who can see ${this.options.repo}`;
+    const { answer } = await this.call('GET', '', { what, right: 'Metadata: read' });
+    return objectOf(answer, what).visibility === 'public';
+  }
+
+  /** The branch that pull requests go to and that tickets start from. */
+  async defaultBranch(): Promise<string> {
+    const what = `Reading the default branch of ${this.options.repo}`;
+    const { answer } = await this.call('GET', '', { what, right: 'Metadata: read' });
+    const { default_branch: name } = objectOf(answer, what);
+    if (typeof name !== 'string' || name === '') throw unreadable(what);
+    return name;
+  }
+
+  /** What a folder holds on a branch, or the root for an empty path. GitHub names at most 1,000 entries. */
+  async folder(path: string, branch: string, etag?: string): Promise<Folder> {
+    const what = `Reading ${path === '' ? 'the root' : path} of ${this.options.repo}`;
+    const found = await this.call('GET', `/contents${path === '' ? '' : `/${path.split('/').map(encodeURIComponent).join('/')}`}?${new URLSearchParams({ ref: branch })}`, {
+      what, right: 'Contents: read', accept: [304, 404], ...(etag !== undefined && { headers: { 'if-none-match': etag } }),
+    });
+    if (found.status === 304) return { modified: false };
+    if (found.status === 404) {
+      // A repo that can be read has a root, except when nothing was ever pushed to it.
+      if (path === '' && !/empty/i.test(messageOf(found.answer) ?? '')) throw new GitHubError(`${what} failed: GitHub answered 404.${hint(404, this.options.repo, 'Contents: read')}`, 404, true, undefined, what);
+      return { modified: true, entries: 'none' };
+    }
+    if (!Array.isArray(found.answer)) return { modified: true, entries: 'other' };
+    const entries = found.answer.map(entry => {
+      const { name, type, size, sha } = objectOf(entry, what);
+      if (typeof name !== 'string' || typeof type !== 'string' || typeof size !== 'number' || typeof sha !== 'string') throw unreadable(what);
+      return { name, type, size, sha };
+    });
+    return { modified: true, entries, etag: found.headers.get('etag') ?? undefined };
+  }
+
+  /** The content of a file by its hash, or undefined when it is no text in UTF-8. */
+  async fileText(sha: string): Promise<string | undefined> {
+    const what = `Reading a file of ${this.options.repo}`;
+    if (!/^[0-9a-f]{40,64}$/.test(sha)) throw unreadable(what);
+    const { answer } = await this.call('GET', `/git/blobs/${sha}`, { what, right: 'Contents: read' });
+    const { content, encoding } = objectOf(answer, what);
+    if (typeof content !== 'string' || encoding !== 'base64') throw unreadable(what);
+    const bytes = Buffer.from(content, 'base64');
+    const text = bytes.toString('utf8');
+    return Buffer.from(text).equals(bytes) ? text : undefined;
+  }
+
+  /** Whether a job in this environment waits for a person. `hidden`: GitHub does not show it, or there is none of that name. */
+  async environmentWaits(name: string): Promise<'waits' | 'open' | 'hidden'> {
+    const what = `Reading the environment ${visible(name)} of ${this.options.repo}`;
+    const { status, answer } = await this.call('GET', `/environments/${encodeURIComponent(name)}`, { what, right: 'Actions: read', accept: [403, 404] });
+    if (status === 403 || status === 404) return 'hidden';
+    const { protection_rules: rules } = objectOf(answer, what);
+    if (!Array.isArray(rules)) return 'open';
+    return rules.some(rule => rule?.type === 'required_reviewers' && Array.isArray(rule.reviewers) && rule.reviewers.length > 0) ? 'waits' : 'open';
   }
 
   /** The owner of the token. */

@@ -65,9 +65,9 @@ async function superprojectFactory(commands: Record<string, string>, platform: R
   const bin = tempDir();
   writeProgram(join(bin, 'wozka'), `#!/bin/sh\nexport WOZKA_HOME='${layout.home}' WOZKA_TEST_GITHUB_AT='${at.place}'\nexec '${process.execPath}' --no-env-file '${join(import.meta.dir, '..', 'test', 'host-step-main.ts')}' "$@"\n`);
   const archon = { program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout), bin };
-  const engine = new ArchonEngine({ ...at.options, archon, sbx: at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
+  const engine = new ArchonEngine({ ciAllowsRepo: () => true, ...at.options, archon, sbx: at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
   const [out, err]: [string[], string[]] = [[], []];
-  const dispatcher = new Dispatcher({ ...at.options, engine, say: line => err.push(line), out: line => out.push(line), err: line => err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
+  const dispatcher = new Dispatcher({ ciAllows: () => true, ...at.options, engine, say: line => err.push(line), out: line => out.push(line), err: line => err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
   stops.push(() => dispatcher.stop());
 
   const clients = Object.fromEntries(REPOS.map(repo => [repo, new GitHub({ repo, tokens: async () => TOKEN, address: at.address })]));

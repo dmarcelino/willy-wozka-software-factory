@@ -45,7 +45,7 @@ export interface IssueActs {
 }
 
 /** A call of the factory's own git on a repo with one new commit on the default branch of the place. */
-async function cloned({ url, repo, tokens, protocol }: GitHubPlace) {
+export async function cloned({ url, repo, tokens, protocol }: GitHubPlace) {
   const dir = tempDir();
   const clone = `${dir}/clone.git`;
   await initRepo(clone, { bare: true });
@@ -302,6 +302,25 @@ export function describeGitHub(place: () => GitHubPlace): void {
       return (await clone.git.text(['rev-parse', `refs/wozka/commits/${two}^{commit}`])).trim();
     })).toBe(two);
   }));
+
+  // What `wozka watch` reads to see what CI does with secrets: src/ci/read.ts.
+  test('the default branch, its root with a tag, a folder that is not there, and a file by its hash', async () => {
+    const { git, main } = await cloned(place());
+    expect(await gitHub().defaultBranch()).toBe(main);
+    const root = await gitHub().folder('', main);
+    if (!root.modified || !Array.isArray(root.entries)) throw new Error('The root was not read');
+    const listed = (await git.text(['ls-tree', '-z', 'start'])).split('\0').filter(line => line !== '').map(line => /^(\d+) \S+ (\S+)\t(.*)$/s.exec(line)!.slice(1));
+    expect(root.entries.map(({ name, sha }) => `${name} ${sha}`).sort()).toEqual(listed.map(([, sha, name]) => `${name} ${sha}`).sort());
+    expect(await gitHub().folder('', main, root.etag)).toEqual({ modified: false });
+    expect(await gitHub().folder('no-such-folder/inside', main)).toMatchObject({ modified: true, entries: 'none' });
+    const file = root.entries.find(({ type, size }) => type === 'file' && size > 0 && size < 100_000)!;
+    expect(await gitHub().folder(file.name, main)).toMatchObject({ modified: true, entries: 'other' });
+    expect(await gitHub().fileText(file.sha)).toBe(await git.text(['cat-file', 'blob', file.sha]));
+  });
+
+  test('an environment that is not there, or that the token may not see: hidden', async () => {
+    expect(await gitHub().environmentWaits('wozka contract/none')).toBe('hidden');
+  });
 
   test('GET /user, /users and the rights: the owner of the token is found by login with the same id', async () => {
     const owner = await gitHub().tokenOwner();

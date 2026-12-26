@@ -38,6 +38,21 @@ test('review-fix: update, the agent, commit, push, a missing pull request and re
   expect(nodes.at(-1)!.bash).toContain('--text .wozka/out/replies.json');
 });
 
+// For a push, GitHub takes the workflow from the branch itself. A ticket from before the gate for secrets in CI gets the gate
+// when its branch merges the base branch: `update`. docs/github.md, "Secrets in CI", names the two that push without it.
+test('which workflows merge the base branch before they push', () => {
+  const pushing = Object.keys(BUILT_IN.workflows).map(file => file.replace('.yaml', '')).filter(name => steps(name).some(({ bash }) => bash?.includes('host-step push')));
+  const without = pushing.filter(name => {
+    const calls = steps(name).map(({ bash }) => bash ?? '');
+    const update = calls.findIndex(call => call.includes('host-step update'));
+    return update < 0 || update > calls.findIndex(call => call.includes('host-step push'));
+  });
+  expect(pushing.sort()).toEqual(['bugfix', 'pr-fix', 'review-fix', 'spec-fix', 'story', 'story-build', 'trivial']);
+  expect(without.sort()).toEqual(['spec-fix', 'story']);
+  const docs = readFileSync(join(import.meta.dir, '..', 'docs', 'github.md'), 'utf8');
+  expect(docs).toContain('but `story` and `spec-fix` push the spec branch without that');
+});
+
 describe('what each command asks', () => {
   test.each(['bugfix', 'trivial', 'review-change', 'review-fix', 'story-propose', 'spec-fix', 'story-apply', 'story-review'])('%s: which repos there are, and which may not change', name => {
     const text = command(name);

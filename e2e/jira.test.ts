@@ -65,10 +65,10 @@ async function jiraFactory() {
     remote: (repo: string) => ({ url: gitHubs[repo.toLowerCase()]!.url, lfsUrl: gitHubs[repo.toLowerCase()]!.lfsUrl, protocol: 'http' as const }),
   };
   const archon = { program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout), bin };
-  const engine = new ArchonEngine({ ...options, archon, sbx: made.at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
+  const engine = new ArchonEngine({ ciAllowsRepo: () => true, ...options, archon, sbx: made.at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
   const out: string[] = [];
   const err: string[] = [];
-  const dispatcher = new Dispatcher({ ...options, engine, say: line => err.push(line), out: line => out.push(line), err: line => err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
+  const dispatcher = new Dispatcher({ ciAllows: () => true, ...options, engine, say: line => err.push(line), out: line => out.push(line), err: line => err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
   stops.push(() => dispatcher.stop());
   const readers = readersOf({ jira, store, layout, gitHubs: new Map(Object.entries(gitHubs)), labels: { trigger: 'wozka', approved: 'approved', mode: 'label' } });
   await readers.pass();

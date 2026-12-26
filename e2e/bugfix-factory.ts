@@ -50,10 +50,10 @@ export async function bugfixFactory(stops: (() => Promise<void>)[], files: Recor
   if (key !== undefined) writeFileSync(keys, JSON.stringify({ [id!]: key }), { mode: 0o600 });
   writeProgram(join(bin, 'wozka'), `#!/bin/sh\nexport WOZKA_HOME='${layout.home}' WOZKA_TEST_GITHUB_AT='${made.place}'${key === undefined ? '' : ` WOZKA_TEST_APP_KEYS='${keys}'`}\nexec '${process.execPath}' --no-env-file '${join(import.meta.dir, '..', 'test', 'host-step-main.ts')}' "$@"\n`);
   const archon = { program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout), bin };
-  const engine = new ArchonEngine({ ...made.options, archon, sbx: at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
+  const engine = new ArchonEngine({ ciAllowsRepo: () => true, ...made.options, archon, sbx: at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
   const out: string[] = [];
   const err: string[] = [];
-  const dispatcher = new Dispatcher({ ...made.options, engine, say: line => err.push(line), out: line => out.push(line), err: line => err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
+  const dispatcher = new Dispatcher({ ciAllows: () => true, ...made.options, engine, say: line => err.push(line), out: line => out.push(line), err: line => err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
   stops.push(() => dispatcher.stop());
   const reader: RepoReader = {
     repo: REPO, gitHub: new GitHub({ repo: REPO, tokens: async () => TOKEN, address: gitHub.address }), store, layout,

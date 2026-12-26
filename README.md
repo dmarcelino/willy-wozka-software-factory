@@ -88,7 +88,7 @@ Actions:
   remove <key> [value]  Remove one value of a list: a person by login, a project by its repo, a rule by its position. Without a value, the whole setting, which then has its default
 
 Settings: interval, trigger.label, trigger.mode, labels.approved, limits.runs.hour, limits.runs.day, limits.comments.hour, limits.comments.day, parallel, budget.five_hour, budget.weekly, budget.runs, codex, author, author.name, author.email, jira.<site>, apps.<owner>, projects.
-Settings of a project, with --project when there is more than one: repo, repos, submodules, tracker, tracker.jira, tracker.project, people, inform, tickets, tickets.required, tickets.type, tickets.components, tickets.fields.<id>, status.started, status.review, triage.rules, triage.default.
+Settings of a project, with --project when there is more than one: repo, repos, submodules, tracker, tracker.jira, tracker.project, people, inform, tickets, tickets.required, tickets.type, tickets.components, tickets.fields.<id>, status.started, status.review, triage.rules, triage.default, ci_secrets.
 
 A list or a map is written in YAML, such as "{ repo: github.com/acme/webshop }". Every change is checked first and shown as the difference it makes to config.yaml. Every setting but interval and status protects the factory: a change of it needs a terminal and your answer, and no option skips the question. More: docs/configuration.md.
 
@@ -297,6 +297,10 @@ The factory never changes sbx's settings or your rules. Three things it cannot s
 - A fixed SSH agent in sbx's settings (`ssh.agentSocketPath`) while forwarding is on.
 
 After changing one of these two settings, run `sbx daemon restart`. sbx shows the new value at once, but its service can keep using the old one until then. The factory cannot see when that restart is missing.
+
+## What runs outside a sandbox: your CI
+
+**Each push of the factory runs the repo's CI with its secrets, before anybody has read the code that an agent wrote.** So `wozka watch` starts no run in a repo where a job of GitHub Actions uses secrets and nothing holds it back until a person agreed. [docs/github.md](docs/github.md#secrets-in-ci) has a gate to copy, and says what the check does not see. Give CI's own `GITHUB_TOKEN` read rights only.
 
 ## Uninstall
 

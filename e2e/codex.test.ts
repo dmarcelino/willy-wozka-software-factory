@@ -69,7 +69,7 @@ async function codexFactory(nodes: string) {
   writeFileSync(layout.config, `projects:\n  - repo: ${REPO}\ncodex: chatgpt\n`, { mode: 0o600 });
   writeFiles(layout.workflows, { 'own.yaml': `name: own\ndescription: For a test.\nnodes:\n${nodes}` });
   const place = { program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout) };
-  const engine = new ArchonEngine({ ...made.options, archon: place, sbx: sbx.program, pollMs: 200, graceMs: 30_000 });
+  const engine = new ArchonEngine({ ciAllowsRepo: () => true, ...made.options, archon: place, sbx: sbx.program, pollMs: 200, graceMs: 30_000 });
   let n = 0;
   return {
     at, folder, layout, store, engine, place,

@@ -27,7 +27,7 @@ export async function inSpecApproval({ fix = 'true', build = 'true', app, config
   at.workflow('story-build', worker('story-build'));
   const out: string[] = [];
   const err: string[] = [];
-  const dispatcher = new Dispatcher({ ...at.options, out: line => out.push(line), err: line => err.push(line), stopRuns: () => at.engine.stop(), cleanUp: () => at.engine.cleanUp() });
+  const dispatcher = new Dispatcher({ ciAllows: () => true, ...at.options, out: line => out.push(line), err: line => err.push(line), stopRuns: () => at.engine.stop(), cleanUp: () => at.engine.cleanUp() });
   /** A pass of the poller, then of the dispatcher, without waiting for its runs. */
   const start = async () => {
     await at.pass();

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { decidesCi, GITHUB_ACTIONS, OTHER_CI } from '../src/ci/files.ts';
 import { exec } from '../src/exec.ts';
 import { carelessGit, findGitLfs, Git, initRepo } from '../src/git.ts';
 import { layoutOf } from '../src/layout.ts';
@@ -376,6 +377,63 @@ describe('what is never committed', () => {
     const message = await refused(at);
     expect(message.toLowerCase()).toContain('\n  .github/workflows/');
     expect(message).not.toContain('src/cart.ts');
+  });
+
+  // One name of each CI system that the factory knows, and of each kind of name that it has.
+  const OF_CI = [GITHUB_ACTIONS, ...OTHER_CI].flatMap(({ files }) => files.map(file => (file.endsWith('/') ? `${file}setup/action.yml` : file)));
+  test('escape: an action of the repo, or a file of another CI system, new, changed, deleted and in another spelling', async () => {
+    const theirs = OF_CI.filter((_, index) => index % 2 === 0);
+    const at = await factory(Object.fromEntries(theirs.map(name => [name, 'one\n'])));
+    const mine = OF_CI.filter(name => !theirs.includes(name));
+    for (const name of OF_CI) {
+      at.write({ [name]: 'two\n', 'src/cart.ts': 'two\n' });
+      expect(await refused(at, name)).not.toContain('src/cart.ts');
+      if (theirs.includes(name)) {
+        at.write({ [name]: null });
+        await refused(at, name);
+        at.write({ [name]: 'one\n' });
+      } else at.write({ [name]: null });
+    }
+    expect(mine.length).toBeGreaterThan(5);
+    at.write({ '.CircleCI/Config.yml': 'x\n' });
+    expect((await refused(at)).toLowerCase()).toContain('\n  .circleci/config.yml');
+    at.write({ '.CircleCI/Config.yml': null });
+    // Controls: the same names in another folder, a script that CI runs, and a name that only begins alike.
+    at.write({ 'docs/gitlab-ci.yml': 'x\n', 'docs/.gitlab-ci.yml': 'x\n', 'scripts/setup.sh': 'x\n', '.github/CODEOWNERS': 'x\n', 'Jenkinsfile.md': 'x\n', '.circleci-notes.md': 'x\n' });
+    expect(await at.commit()).toMatchObject({ result: 'committed' });
+  });
+
+  test('escape: each name by which a system finds its file, and not only the usual one', () => {
+    // Woodpecker takes the first of these before `.woodpecker.yml`.
+    const names = ['.woodpecker.yaml', '.cirrus.star', '.drone.star', '.drone.jsonnet', 'cloudbuild.json', ...['yml', 'yaml', 'json'].flatMap(type => [`buildkite.${type}`, `buildkite/pipeline.${type}`]), 'buildkite'];
+    expect(names.filter(name => !decidesCi(name))).toEqual([]);
+    // Controls: what else a folder with that name holds, and names that only look alike.
+    expect(['buildkite/README.md', 'src/buildkite/pipeline.yml', 'buildkite.md', 'cirrus.star'].filter(decidesCi)).toEqual([]);
+  });
+
+  test('a link in the place of a folder of a CI system, or above it', async () => {
+    for (const name of ['.circleci', '.gitlab']) {
+      const at = await factory({ 'ci/ci/x.yml': 'x' });
+      symlinkSync('ci', join(at.folder, name));
+      await refused(at, name);
+    }
+  });
+
+  test('a file of another CI system that came with the base branch stops no later commit', async () => {
+    const at = await factory();
+    await commitRaw(at.upstream.dir, { '.gitlab-ci.yml': 'x\n', '.github/actions/setup/action.yml': 'x\n' });
+    await at.publish();
+    at.write({ 'one.txt': '1' });
+    await at.commit();
+    expect(await updateWorktree(at.options, TICKET, AUTHOR)).toEqual({ result: 'updated' });
+    at.write({ 'two.txt': '2' });
+    expect(await at.commit()).toMatchObject({ result: 'committed' });
+  });
+
+  test('docs/worktrees.md names each of them', () => {
+    const doc = readFileSync(join(import.meta.dir, '..', 'docs', 'worktrees.md'), 'utf8');
+    const rows = [GITHUB_ACTIONS, ...OTHER_CI].map(({ name, files }) => `| ${name} | ${files.map(file => `\`${file}\``).join(', ')} |`);
+    expect(doc).toContain(`| CI system | Files |\n|---|---|\n${rows.join('\n')}\n\n`);
   });
 
   test('a workflow that is deleted, or a link in the place of its folder', async () => {

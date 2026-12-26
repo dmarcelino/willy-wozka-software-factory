@@ -64,8 +64,8 @@ function nextWatch(at: Awaited<ReturnType<typeof bugfixFactory>>) {
   // As in bugfixFactory: the release's own `wozka` knows only the real GitHub.
   writeProgram(join(bin, 'wozka'), `#!/bin/sh\nexport WOZKA_HOME='${layout.home}' WOZKA_TEST_GITHUB_AT='${at.place}'\nexec '${process.execPath}' --no-env-file '${join(import.meta.dir, '..', 'test', 'host-step-main.ts')}' "$@"\n`);
   const archon = { program: join(layout.current, 'archon', 'archon'), home: layout.archonHome, launch: layout.launch, tmp: layout.tmp, claude: claudeProgram(layout), bin };
-  const engine = new ArchonEngine({ ...options, archon, sbx: at.at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
-  const dispatcher = new Dispatcher({ ...options, engine, say: line => at.err.push(line), out: line => at.out.push(line), err: line => at.err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
+  const engine = new ArchonEngine({ ciAllowsRepo: () => true, ...options, archon, sbx: at.at.sbx.program, pollMs: 200, graceMs: 30_000, raiseAgain: false });
+  const dispatcher = new Dispatcher({ ciAllows: () => true, ...options, engine, say: line => at.err.push(line), out: line => at.out.push(line), err: line => at.err.push(line), stopRuns: () => engine.stop(), cleanUp: () => engine.cleanUp() });
   stops.push(() => dispatcher.stop());
   return dispatcher;
 }

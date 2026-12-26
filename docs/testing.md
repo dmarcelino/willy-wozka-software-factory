@@ -272,6 +272,32 @@ WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_CI_RIGHTS=read
 
 Without `WOZKA_TEST_GITHUB_CI_LOG` that test is reported as skipped. A commit pushed to the default branch after the run moves its head away from the failed job: start the workflow again.
 
+For [the gate of CI](github.md#the-gate), put this workflow on the default branch of that repo yourself, because the token cannot, and give the repo a secret `WOZKA_GATE_TEST` with a made-up value. The token also needs "Read-only" for **Actions**. The test pushes to a branch `wozka/contract-...`, opens a pull request, adds the label `ci-ok`, pushes again, and reads each time whether the job was skipped:
+
+```yaml
+# .github/workflows/wozka-gate.yml
+name: Wozka gate
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+permissions: {}
+jobs:
+  e2e:
+    if: ${{ !startsWith(github.head_ref || github.ref_name, 'wozka/') || (github.event.action == 'labeled' && github.event.label.name == 'ci-ok') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: test -n "$KEY"
+        env:
+          KEY: ${{ secrets.WOZKA_GATE_TEST }}
+```
+
+```bash
+WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_CI_GATE=1 bun run test:github
+```
+
+Without `WOZKA_TEST_GITHUB_CI_GATE` that test is reported as skipped. It takes some minutes, which count for the repo's use of GitHub Actions.
+
 For [your app](github-app.md), make a GitHub App for these tests alone, install it on that repo only, and store its key with `wozka app-key`. The tests post a comment and a reply as the app, open a draft pull request with it and approve that as you, and have the app add a label. They take the App ID:
 
 ```bash

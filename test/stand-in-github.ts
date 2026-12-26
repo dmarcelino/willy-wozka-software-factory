@@ -304,6 +304,8 @@ export interface StandInGitHub {
   readonly repoId: number;
   /** Where the next pages of a list are named instead, such as `http://…/api/repos/acme/other`, until it is undefined again. */
   pageAt: string | undefined;
+  /** The environments of the repo, by name in lower case, with the logins of the people that have to approve a job there. */
+  environments: Map<string, string[]>;
   /** Every request, like `POST /api/repos/acme/webshop/pulls`. */
   requests: string[];
   /** The status of each answer of the API, like `304 GET /api/repos/acme/webshop/issues/events`. */
@@ -339,6 +341,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   const [issues, events, reviews, reviewComments]: [Issue[], IssueEvent[], Review[], ReviewComment[]] = [[], [], [], []];
   let deleteMerged = false;
   const protectedBranches = new Set<string>();
+  const environments = new Map<string, string[]>();
   const boards: Board[] = [];
   let boardId = 0;
   const board = (title: string, options: string[] = []): Board => {
@@ -659,6 +662,44 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       if (pull[2] === '/comments') return listed(request, path, query, reviewComments.filter(comment => comment.number === found.number).map(shownReviewComment));
       const shownReview = ({ id, user, state, commit_id, submitted_at, body }: Review) => ({ id, user: userOf(user), state, commit_id, body, ...(submitted_at !== undefined && { submitted_at }) });
       return listed(request, path, query, reviews.filter(review => review.number === found.number).map(shownReview));
+    }
+    // The files of the repo as git has them: for the check of what CI does with secrets.
+    const contents = /^\/contents(?:\/(.+))?$/.exec(sub);
+    if (contents !== null) {
+      const inside = (contents[1] ?? '').split('/').map(decodeURIComponent).join('/');
+      const ref = query.get('ref') ?? 'HEAD';
+      if ((await commitOf(ref)) === '') return refusal(404, (await git.text(['for-each-ref'])) === '' ? 'This repository is empty.' : `No commit found for the ref ${ref}`);
+      const kind = (await git.run(['cat-file', '-t', `${ref}:${inside}`], { accept: [0, 128] })).stdout.trim();
+      if (kind === '') return refusal(404, 'Not Found');
+      if (kind !== 'tree') return Response.json({ type: 'file', name: inside.split('/').at(-1), path: inside });
+      const entries = (await git.text(['ls-tree', '-l', '-z', `${ref}:${inside}`])).split('\0').filter(line => line !== '').map(line => {
+        const [, mode, , sha, size, name] = /^(\d+) (\S+) (\S+) +(\S+)\t(.*)$/s.exec(line)!;
+        return { name, path: inside === '' ? name : `${inside}/${name}`, sha, size: Number(size) || 0, type: mode === '040000' ? 'dir' : mode === '120000' ? 'symlink' : 'file' };
+      });
+      // GitHub names up to 1,000 entries, on one page.
+      const etag = `W/"${new Bun.CryptoHasher('sha1').update(`${path}?${ref}`).update(JSON.stringify(entries)).digest('hex')}"`;
+      if (request.headers.get('if-none-match') === etag) return new Response(null, { status: 304, headers: { etag } });
+      return Response.json(entries.slice(0, 1000), { headers: { etag } });
+    }
+    const blob = /^\/git\/blobs\/([0-9a-f]+)$/.exec(sub);
+    if (blob !== null) {
+      const chunks: Buffer[] = [];
+      try {
+        await git.feed(['cat-file', 'blob', blob[1]!], '', chunk => void chunks.push(Buffer.from(chunk)));
+      } catch {
+        return refusal(404, 'Not Found');
+      }
+      const content = Buffer.concat(chunks);
+      return Response.json({ sha: blob[1], size: content.length, encoding: 'base64', content: content.toString('base64').replace(/.{60}/g, '$&\n') });
+    }
+    const environment = /^\/environments\/([^/]+)$/.exec(sub);
+    if (environment !== null) {
+      const name = decodeURIComponent(environment[1]!);
+      const reviewers = environments.get(name.toLowerCase());
+      if (ci.refuse.actions !== undefined) return refusal(ci.refuse.actions, 'Resource not accessible by personal access token');
+      if (reviewers === undefined) return refusal(404, 'Not Found');
+      const rules = reviewers.length === 0 ? [] : [{ id: 1, type: 'required_reviewers', reviewers: reviewers.map(login => ({ type: 'User', reviewer: userOf(who(login)) })) }];
+      return Response.json({ id: 1, name, protection_rules: [{ id: 2, type: 'branch_policy' }, ...rules] });
     }
     const rights = /^\/collaborators\/([^/]+)\/permission$/.exec(sub);
     if (rights !== null) {
@@ -990,7 +1031,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   const origin = `http://127.0.0.1:${server.port}`;
   const made: StandInGitHub = {
     dir, git, url: `${origin}/${name}.git`, lfsUrl: `${origin}/${name}.git/info/lfs`, address: `${origin}/api`, pulls, issues, comments, events, reviews, reviewComments, people, person, act, boards, board, addToBoard,
-    protectedBranches,
+    protectedBranches, environments,
     get isPublic() {
       return isPublic;
     },

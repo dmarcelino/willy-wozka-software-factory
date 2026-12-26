@@ -126,7 +126,7 @@ export function toolsFor(options: ToolOptions): Tool[] {
         const source = mcpSource(client);
         if (plan.security) {
           const asked = await askConfig(at, change, source);
-          return asked === undefined ? { result: 'nothing to change: it is like that already' } : waits(asked);
+          return asked === undefined ? { result: 'nothing to change: it is like that already' } : { ...waits(asked), ...(plan.addedRepos.length > 0 && { ci: CI_LATER }) };
         }
         await applyPlan(plan, { layout: at, source });
         return { result: 'changed', key: plan.change.key, counts: countsLine(plan.setting.counts, watchRuns(at)) };
@@ -154,6 +154,9 @@ export function toolsFor(options: ToolOptions): Tool[] {
 }
 
 /** The answer of every tool that only asks. */
+/** Not what the check finds: the session may not be able to read that repo. */
+const CI_LATER = 'What the CI of an added repo does with secrets is checked when the developer confirms this, and shown to them.';
+
 const waits = ({ id, asks, again }: Asked) => ({
   result: 'nothing was changed: a request waits for the developer', request: id, asks: withoutAddresses(asks), askedBefore: again,
   confirm: confirmCommand(id), next: 'Tell the developer to run this in their own terminal. Only they can confirm it.',
@@ -162,7 +165,7 @@ const waits = ({ id, asks, again }: Asked) => ({
 /** The settings by name. What is not here is not given, so a new setting is left out until somebody adds it. */
 const GIVEN: ReadonlySet<string> = new Set([
   'interval', 'trigger.label', 'trigger.mode', 'labels.approved', 'limits.runs.hour', 'limits.runs.day', 'limits.comments.hour', 'limits.comments.day', 'parallel', 'budget.five_hour', 'budget.weekly', 'budget.runs', 'codex', 'author.name',
-  'repo', 'repos', 'submodules', 'tracker.jira', 'tracker.project', 'people', 'inform', 'tickets.required', 'tickets.type', 'tickets.components', 'status.started', 'status.review', 'triage.rules', 'triage.default',
+  'repo', 'repos', 'submodules', 'tracker.jira', 'tracker.project', 'people', 'inform', 'tickets.required', 'tickets.type', 'tickets.components', 'status.started', 'status.review', 'triage.rules', 'triage.default', 'ci_secrets',
 ]);
 
 function configurationOf(layout: Layout) {

@@ -69,6 +69,8 @@ A pull request can change the files that tell an agent what to do. During each a
 
 ## Dependabot, and CI with secrets
 
+**Each push of the factory runs the repo's CI with its secrets, before anybody has read the code.** That holds for every ticket and not only here: [github.md](github.md#secrets-in-ci) has a gate for it, and `wozka watch` starts nothing in a repo without one. That gate looks for branches that begin with `wozka/`, so it does not hold for the branch of a pull request you hand over. Look at what such a pull request would run in CI before you hand it over.
+
 A push by the factory to a Dependabot branch is a push by your account. GitHub then runs the repo's workflows for it with the repo's secrets, where Dependabot's own runs get none (red team finding 1). The factory refuses changes to `.github/workflows/` as for any ticket, but the gate that keeps secrets from such runs is the repo's to add: a required approval for workflows on Dependabot's branches, or workflows that do not use secrets on `pull_request`. The factory does not add it.
 
 Once someone else pushed to its branch, Dependabot stops rebasing it. `@dependabot recreate` from a person brings it back, and drops the factory's commits; the next run follows the branch as it is then.

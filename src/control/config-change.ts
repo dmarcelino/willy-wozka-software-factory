@@ -2,8 +2,10 @@ import { chmodSync, closeSync, existsSync, fsyncSync, fstatSync, lstatSync, open
 import { dirname } from 'node:path';
 import { type Content, copyOf, editText, isMap, lineDifference } from '../config/edit.ts';
 import { type Form, isSecurity, type Setting, settingNamed, SETTINGS } from '../config/keys.ts';
-import { assertOwnFile, checkConfig, ConfigError, DEFAULT_STATUS, type ListedPerson, type MachineConfig, parseConfig, type Project } from '../config/machine.ts';
-import { GitHub } from '../github/api.ts';
+import { assertOwnFile, checkConfig, ConfigError, DEFAULT_STATUS, type ListedPerson, type MachineConfig, parseConfig, type Project, reposIn } from '../config/machine.ts';
+import { look } from '../ci/read.ts';
+import { addedLines, onlyReadLine, projectNameOf } from '../ci/said.ts';
+import { GitHub, GitHubError } from '../github/api.ts';
 import { credentialStore } from '../credentials/store.ts';
 import { storedTokens } from '../github/token.ts';
 import { Jira } from '../jira/api.ts';
@@ -50,6 +52,8 @@ export interface Plan {
   /** What the file then means. */
   config: MachineConfig;
   added: AddedPerson[];
+  /** The repos, also as submodules, that no project had before. */
+  addedRepos: string[];
 }
 
 /** Longer values are refused: nothing in the file needs one. */
@@ -114,7 +118,7 @@ export function planChange(path: string, change: ConfigChange, settings: readonl
   if (made === undefined || !Bun.deepEquals(checked(parseConfig(made, path), path), after)) {
     throw new Told(`${path} is written in a way in which the factory cannot make this change alone, so nothing was changed. Edit it by hand.`);
   }
-  return { change: plain, setting, security: isSecurity(setting), before: text, after: made, config: after, added: addedPeople(before, after) };
+  return { change: plain, setting, security: isSecurity(setting), before: text, after: made, config: after, added: addedPeople(before, after), addedRepos: addedRepos(before, after) };
 }
 
 /** The checked content, or undefined when it has a mistake: a change can be what removes it. */
@@ -262,6 +266,11 @@ function removedAt(list: readonly unknown[], { key }: Setting, text: string): nu
 /** With the site for a person named there: at another site the same address is another account. */
 const personKey = ({ github, email, jira }: ListedPerson, { tracker }: Project): string => JSON.stringify([github.toLowerCase(), ...(email === undefined && jira === undefined ? [] : [email?.toLowerCase(), jira, tracker?.site])]);
 
+function addedRepos(before: MachineConfig | undefined, after: MachineConfig): string[] {
+  const known = new Set((before?.projects ?? []).flatMap(reposIn).map(repo => repo.toLowerCase()));
+  return after.projects.flatMap(reposIn).filter(repo => !known.has(repo.toLowerCase()));
+}
+
 /** The people who can start work in a project after a change and could not before, or are somebody else in Jira now. */
 function addedPeople(before: MachineConfig | undefined, after: MachineConfig): AddedPerson[] {
   return after.projects.flatMap(project => {
@@ -295,6 +304,34 @@ export async function lookUpPeople({ added, config }: Pick<Plan, 'added' | 'conf
     const inJira = tracker === undefined || !named ? undefined : await findPerson(new Jira({ site: tracker.site, email: config.jira[tracker.site]!.email, tokens: jiraTokens, signal, address: jiraAddress }), person);
     const jira = inJira === undefined ? '' : `. In Jira, on ${tracker!.site}: "${visibleName(inJira.name)}", id ${visibleName(inJira.id)}`;
     lines.push(`${visibleName(account.login)} is on GitHub with the id ${account.id}${account.bot ? ', and is a bot' : ''}${jira}`);
+  }
+  return lines;
+}
+
+/**
+ * What the CI of each repo that the change adds does with secrets, as `wozka watch` finds it. A repo that cannot be read is
+ * said to be not checked, and keeps nothing from being changed. Of a submodule that tickets only read, as `checkRepos` in
+ * src/work/submodules.ts decides it, no run waits for what is found.
+ */
+export async function lookAtCi({ addedRepos, config }: Pick<Plan, 'addedRepos' | 'config'>, options: LookUpOptions): Promise<string[]> {
+  const { tokens = storedTokens(credentialStore(options.layout)), address, signal } = options;
+  const gitHubOf = (repo: string) => new GitHub({ repo, tokens, address, signal });
+  const lines: string[] = [];
+  for (const repo of addedRepos) {
+    const superproject = projectNameOf(config, repo);
+    const isSubmodule = superproject !== repo;
+    if (isSubmodule && (await tokens(repo)) === undefined) {
+      lines.push(`${repo}: what its CI does with secrets was not checked. It has no token, so nothing is pushed there. Once it has one and tickets can change it, \`wozka watch\` checks it at its start.`);
+      continue;
+    }
+    try {
+      const found = await look(gitHubOf(repo), repo);
+      const isOnlyRead = isSubmodule && (await gitHubOf(repo).isPublic()) && !(await gitHubOf(superproject).isPublic());
+      lines.push(...(isOnlyRead ? [onlyReadLine(repo, superproject, found)] : addedLines(config, repo, found)));
+    } catch (error) {
+      if (!(error instanceof GitHubError)) throw error;
+      lines.push(`${repo}: what its CI does with secrets was not checked. \`wozka watch\` checks it at its start. ${error.message}`);
+    }
   }
   return lines;
 }
