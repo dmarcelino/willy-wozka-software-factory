@@ -13,7 +13,7 @@ The factory works on your own Claude plan. The budget keeps a part of that plan 
 
 You change them with `wozka config`: [configuration.md](configuration.md#the-budget). Tests: `test/usage-budget.test.ts`, "a share of the plan is left to the developer" and "a cap on runs per machine".
 
-**The defaults are a guess.** Nobody has measured yet how much of a plan the factory uses for a ticket. Look at `wozka status` for some days, and then choose your own.
+**On 26 December 2026 the defaults were still a guess: 80%, 80% and 100 runs.** No real run of any workflow was measured until then, so this page gives no figure for one: not for `triage`, and not for a workflow that works on a ticket. Your plan and your repo decide what a run uses. Look at `wozka status` for some days, and then choose your own.
 
 When you raise a share, what it held starts at the next pass, also a run that had stopped at it (`test/dispatch-usage.test.ts`, "stopped at the share, which is then raised").
 

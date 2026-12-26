@@ -171,7 +171,7 @@ export interface RunSettings {
 export const DEFAULTS = { label: 'wozka', mode: 'label+assignee' as TriggerMode, approved: 'approved', interval: 30 };
 export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({ runs: Object.freeze({ hour: 5, day: 20 }), comments: Object.freeze({ hour: 10, day: 40 }) });
 export const DEFAULT_PARALLEL = 5;
-/** A guess: no use of a plan was measured yet. */
+/** A guess: no use of a plan was measured until 26 December 2026. docs/usage.md and docs/configuration.md name these numbers. */
 export const DEFAULT_BUDGET: Readonly<Budget> = Object.freeze({ fiveHour: 80, weekly: 80, runs: 100 });
 const MIN_INTERVAL = 10;
 /** A day. A session can change the interval without the developer's answer, and a longer one would nearly stop the factory. */

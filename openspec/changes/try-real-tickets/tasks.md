@@ -4,8 +4,8 @@ Decisions are those in `proposal.md` and `design.md`. When the trial shows that 
 
 ## 1. Say what is true today
 
-- [ ] 1.1 Mark Jira, the GitHub App and Codex as experimental in `README.md`, `docs/jira.md`, `docs/github-app.md` and `docs/codex.md` (design decision 5). Done when a test compares the README with the three pages, and fails when one mark is removed
-- [ ] 1.2 Correct the status in `README.md`: what the factory does, that no release was published, and that no ticket has gone the whole way with real parts. Done when the sentence "It does not work on tickets" is gone and each statement in its place names the page or test it rests on
+- [x] 1.1 Mark Jira, the GitHub App and Codex as experimental in `README.md`, `docs/jira.md`, `docs/github-app.md` and `docs/codex.md` (design decision 5). Done when a test compares the README with the three pages, and fails when one mark is removed
+- [x] 1.2 Correct the status in `README.md`: what the factory does, that no release was published, and that no ticket has gone the whole way with real parts. Done when the sentence "It does not work on tickets" is gone and each statement in its place names the page or test it rests on
 
 ## 2. The trial
 
@@ -19,13 +19,13 @@ Decisions are those in `proposal.md` and `design.md`. When the trial shows that 
 
 - [ ] 3.1 Work out the defaults by the rule of design decision 3. Done when the calculation is in `design.md`, with the figures it uses
 - [ ] 3.2 Change `DEFAULT_BUDGET` and its comment. If a number differs from today's, add the changed requirement "What it holds so far" of `machine-configuration` to the specs of this change. Copy it from the main specs after `gate-ci-secrets` was archived, because that change has the same requirement. Done when `test/usage-budget.test.ts` and the tests of the configuration pass with the new numbers, and `openspec validate try-real-tickets --strict` passes
-- [ ] 3.3 Replace "The defaults are a guess" in `docs/usage.md` by the figures, and correct `docs/configuration.md`. Without the trial, say there on which day the defaults were still a guess. Done when the numbers in both docs are those of the code, in a test
+- [x] 3.3 Replace "The defaults are a guess" in `docs/usage.md` by the figures, and correct `docs/configuration.md`. Without the trial, say there on which day the defaults were still a guess. Done when the numbers in both docs are those of the code, in a test
 
 ## 4. The run with every part real
 
-- [ ] 4.1 Write the check of what is missing, and `test:real` (design decision 4, steps 1 and 2). Done when tests in `test/` with stand-ins cover each missing part, several at once, and a repo that the developer's configuration names, each time without a call that makes something
-- [ ] 4.2 Write `real/ticket.test.ts` (steps 3 to 7). Done when the same code, run in `test/` against the stand-ins, passes for a good ticket and fails for a failed run, a question of triage, a wrong line, another changed file and a branch that is left, and cleans up in each case
-- [ ] 4.3 Describe it in `docs/testing.md`: the command, what it needs, that it uses the plan, and what it leaves. Add it to `docs/releasing.md` as a step after the sandbox suite and before publishing, with what to do when it fails. Done when a test finds the command in both docs and the script in `package.json`, and no workflow in `.github/workflows/` starts it
+- [x] 4.1 Write the check of what is missing, and `test:real` (design decision 4, steps 1 and 2). Done when tests in `test/` with stand-ins cover each missing part, several at once, and a repo that the developer's configuration names, each time without a call that makes something
+- [x] 4.2 Write `real/ticket.test.ts` (steps 3 to 7). Done when the same code, run in `test/` against the stand-ins, passes for a good ticket and fails for a failed run, a question of triage, a wrong line, another changed file and a branch that is left, and cleans up in each case
+- [x] 4.3 Describe it in `docs/testing.md`: the command, what it needs, that it uses the plan, and what it leaves. Add it to `docs/releasing.md` as a step after the sandbox suite and before publishing, with what to do when it fails. Done when a test finds the command in both docs and the script in `package.json`, and no workflow in `.github/workflows/` starts it
 - [ ] 4.4 Run it on the release of 2.2, twice, with the maintainer's permission of 2.1. Done when it passed twice in a row, its time and tokens are in `design.md` and in `docs/testing.md`, and nothing was left on GitHub or in sbx. If a run failed, its reason is in `design.md` first
 
 ## 5. Together

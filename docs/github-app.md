@@ -4,6 +4,8 @@ Without an app, everything the factory writes on GitHub appears under your accou
 
 An app is optional, and you choose it per owner of repos: a user or an organization. Where no app is configured, nothing changes.
 
+**Experimental:** not tried yet with a real GitHub App.
+
 **Not tried with the real GitHub yet.** What this page says of GitHub comes from its documentation, read on 23 December 2026. The factory was tried with a stand-in for GitHub (`test/github-app.test.ts`, `test/host-steps-app.test.ts`). [testing.md](testing.md#the-tests-with-github) says how to try it with an app of yours.
 
 ## What the app does, and what stays yours

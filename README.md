@@ -2,7 +2,17 @@
 
 A software factory for developer machines: a ticket goes in, a pull request comes out, and a human decides whether to merge it. It is built on [Archon](https://github.com/coleam00/Archon) (workflow engine) and [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) (sbx).
 
-**It is not usable yet.** What exists so far is the `wozka` program that installs and updates itself together with its own Archon. It does not work on tickets.
+**It is not ready for real work yet.** This is what is true on 26 December 2026:
+
+- In its tests, the factory takes a ticket from its trigger to a pull request, answers a review, builds a story from an approved spec, and cleans up when the ticket ends (`e2e/bugfix.test.ts`, `e2e/review.test.ts`, `e2e/story.test.ts`). There Archon is the real one, and scripts take the place of GitHub, sbx and Claude: [docs/testing.md](docs/testing.md).
+- No ticket has gone the whole way with real parts yet. A trial with about ten real tickets is planned and did not take place yet. `bun run test:real` takes one small ticket through all the real parts, and it has not run yet either: [docs/testing.md](docs/testing.md#the-run-with-every-part-real).
+- No release was published: [docs/releasing.md](docs/releasing.md).
+
+These parts are optional, and none of them has done its work with the real service yet. Their pages say what was tried:
+
+- [Jira](docs/jira.md). **Experimental:** not tried yet with a real Jira site and a token.
+- [Your own GitHub App](docs/github-app.md). **Experimental:** not tried yet with a real GitHub App.
+- [Codex](docs/codex.md). **Experimental:** not tried yet with a real model of OpenAI.
 
 It is made for macOS on Apple silicon, and for Linux on x64 and arm64. On Linux it was tested on GitHub's runners only, and on arm64 without sandboxes: [what was tested there](#what-was-tested-on-linux).
 
