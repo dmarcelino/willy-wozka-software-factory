@@ -40,11 +40,33 @@ const PLAN = 'https://chatgpt.com/backend-api/codex/responses';
 /** Runs a script in the sandbox, as a program beside the agent would. */
 const inside = async (script: string, ...args: string[]) => await driver.exec(name, ['sh', '-c', script, 'sh', ...args], { folder, timeoutMs: 120_000 });
 const use = async (provider: Provider) => await driver.setSites(name, provider.sites, undefined, provider);
-/** Sends requests at once. The answer of each, with its status at the end: 000 is none. */
-async function send(requests: readonly { url: string; key?: string; more?: string[] }[]): Promise<string[]> {
-  const curl = ['curl', '-s', '--path-as-is', '--globoff', '-m', '20', '-w', ' %{http_code}'];
-  return await Promise.all(requests.map(async ({ url, key, more = [] }) => (await driver.exec(name, [...curl, ...(key === undefined ? [] : ['-H', `Authorization: Bearer ${key}`]), ...more, url], { folder, timeoutMs: 60_000 })).stdout.trim()));
+interface Asked {
+  url: string;
+  key?: string;
+  more?: string[];
 }
+/** sbx starts only so many programs in a sandbox at once. For more it says "guest transport capacity exceeded", and the program does not run. */
+const AT_ONCE = 8;
+/** Sends requests, some at once. What came of each: its answer has the status at the end, and 000 is none. The rest is for who reads why a test failed. */
+async function sendAll(requests: readonly Asked[]) {
+  const curl = ['curl', '-s', '--path-as-is', '--globoff', '-m', '20', '-w', ' %{http_code}'];
+  const one = async ({ url, key, more = [] }: Asked) => {
+    const started = performance.now();
+    const { stdout, stderr, code, timedOut } = await driver.exec(name, [...curl, ...(key === undefined ? [] : ['-H', `Authorization: Bearer ${key}`]), ...more, url], { folder, timeoutMs: 60_000 });
+    return { answer: stdout.trim(), stderr: stderr.trim(), code, timedOut, ms: Math.round(performance.now() - started) };
+  };
+  const sent: Awaited<ReturnType<typeof one>>[] = [];
+  const left = [...requests.entries()];
+  await Promise.all(
+    Array.from({ length: AT_ONCE }, async () => {
+      for (let next = left.shift(); next !== undefined; next = left.shift()) sent[next[0]] = await one(next[1]);
+    })
+  );
+  return sent;
+}
+const send = async (requests: readonly Asked[]) => (await sendAll(requests)).map(({ answer }) => answer);
+/** How many connections to a site sbx let through so far, by its own log. */
+const letThrough = async (site: string) => (await networkLog(sbx, name)).filter(({ allowed, host }) => allowed && host === site).reduce((sum, { count }) => sum + count, 0);
 /** Whether sbx itself refused it, in one of its three ways, or it got no way out at all. A site can answer 403 too. */
 const isBlocked = (answer: string) => answer === '000' || (answer.endsWith('403') && /^(?:Blocked by local rule|Approval required for|Denied due to an invalid authorization request)/.test(answer));
 
@@ -119,8 +141,11 @@ describe('the provider', () => {
   test('escape: with a plan, no other part of ChatGPT can be asked for, however it is written', async () => {
     const requests = others.map(path => ({ url: `https://chatgpt.com${path}`, more: ['-X', 'POST', '-d', '{}'] }));
     await use(chatgpt);
-    const answers = await send(requests);
-    expect(others.filter((_, i) => !isBlocked(answers[i]!))).toEqual([]);
+    const earlier = await letThrough('chatgpt.com:443');
+    const sent = await sendAll(requests);
+    // An answer that is not a block can be one of the site, or none at all. So a failure shows what came, and what sbx says it let through.
+    const open = sent.flatMap((one, i) => (isBlocked(one.answer) ? [] : [{ path: others[i], ...one, answer: `${one.answer.slice(0, 300)} ... ${one.answer.slice(-3)}` }]));
+    expect({ open, letThrough: (await letThrough('chatgpt.com:443')) - earlier }).toEqual({ open: [], letThrough: 0 });
     const [own, read] = await send([{ url: PLAN, more: ['-X', 'POST', '-d', '{}'] }, { url: PLAN }]);
     expect([isBlocked(own!), isBlocked(read!)]).toEqual([false, true]);
     // Control: without the factory's rules for paths, and with the site open, such requests leave the sandbox.
