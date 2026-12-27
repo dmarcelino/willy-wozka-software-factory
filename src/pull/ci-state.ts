@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { IN, writeInputFile } from '../work/input.ts';
 
 // What the factory makes of a commit's CI, and what of it reaches an agent: docs/pull-requests.md, design decision 5 of
-// existing-pull-requests. Decisions come from states and conclusions alone, never from a name, a summary or a log.
+// existing-pull-requests, and design decisions 2 and 3 of read-failed-runs-without-jobs. Decisions come from states and conclusions alone, never from a name, a summary or a log.
 
-export type CiState = { state: 'red' | 'green' } | { state: 'waiting'; forPerson: boolean };
+export type CiState = { state: 'red' | 'green' | 'failed-run' } | { state: 'waiting'; forPerson: boolean };
 
 export const CI_FILE = 'ci.json';
 
@@ -15,15 +15,20 @@ export const SUMMARY_CHARS = 4_000;
 export const LOG_CHARS = 20_000;
 export const ALL_LOGS_CHARS = 100_000;
 
+/** For so long after a workflow run failed, GitHub may not list its failed job yet. */
+export const LATE_JOBS_MS = 2 * 60_000;
+
 /** Statuses of a commit status that make CI red. */
 const RED_STATUSES: readonly string[] = ['failure', 'error'];
 
 /**
  * Red when a check run concluded `failure`, `timed_out` or `startup_failure`, or a commit status is `failure` or `error`.
  * Waiting while anything has not completed, or waits for a person (`action_required`, or a workflow run that waits for
- * an approval). Otherwise green, also with no CI at all. Waiting wins over red: the decision is made on the whole picture.
+ * an approval), and while the failed job of a workflow run that just failed may not be listed yet. `failed-run` when nothing
+ * is red but a workflow run failed without a failed job. Otherwise green, also with no CI at all. Waiting wins over red:
+ * the decision is made on the whole picture.
  */
-export function ciStateOf(ci: CiRead): CiState {
+export function ciStateOf(ci: CiRead, now = Date.now()): CiState {
   let waits = false;
   let forPerson = false;
   for (const run of ci.checkRuns) {
@@ -37,7 +42,10 @@ export function ciStateOf(ci: CiRead): CiState {
     if (run.status !== 'completed' || run.conclusion === 'action_required') waits = true;
   }
   if (waits || forPerson) return { state: 'waiting', forPerson };
-  return isRed(ci) ? { state: 'red' } : { state: 'green' };
+  // A time that is missing or cannot be read is no number, and does not wait: it would wait for good.
+  if (ci.failedRuns.some(({ endedAt }) => now - Date.parse(endedAt ?? '') < LATE_JOBS_MS)) return { state: 'waiting', forPerson: false };
+  if (isRed(ci)) return { state: 'red' };
+  return { state: ci.failedRuns.length > 0 ? 'failed-run' : 'green' };
 }
 
 function isRed(ci: CiRead): boolean {
@@ -53,7 +61,8 @@ interface Marked {
 
 interface InputCheck {
   name: string;
-  kind: 'check' | 'status';
+  /** `workflow`: a workflow run that failed, and of which no failed job was found. */
+  kind: 'check' | 'status' | 'workflow';
   status: string;
   conclusion: string | null;
   summary?: Marked;
@@ -68,8 +77,9 @@ export interface CiInput {
 }
 
 /**
- * What an agent reads of the CI: each check and status with its name, status and conclusion, and for those that are red
- * their summary and the end of their job's log, each marked `ci`, with the caps of the proposal. `notes` says what was
+ * What an agent reads of the CI: each check and status, and each workflow that failed without a failed job, with its name,
+ * status and conclusion, and for the checks and statuses that are red their summary and the end of their job's log, each
+ * marked `ci`, with the caps of the proposal. `notes` says what was
  * cut, left out or could not be read.
  */
 export function ciInput(ci: CiRead): CiInput {
@@ -100,6 +110,7 @@ export function ciInput(ci: CiRead): CiInput {
     if (RED_STATUSES.includes(status.state) && status.description !== undefined && status.description !== '') check.summary = summary(status.description);
     checks.push(check);
   }
+  for (const run of ci.failedRuns) checks.push({ name: run.name, kind: 'workflow', status: 'completed', conclusion: run.conclusion });
   if (summariesCut > 0) notes.push(`${summariesCut} ${summariesCut === 1 ? 'summary was' : 'summaries were'} cut at ${SUMMARY_CHARS.toLocaleString('en')} characters, marked "cut".`);
 
   // The newest jobs first: when all logs together are too long, those of the oldest jobs are left out.

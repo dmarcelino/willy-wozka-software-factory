@@ -316,15 +316,23 @@ export async function lookUpPeople({ added, config }: Pick<Plan, 'added' | 'conf
 export async function lookAtCi({ addedRepos, config }: Pick<Plan, 'addedRepos' | 'config'>, options: LookUpOptions): Promise<string[]> {
   const { tokens = storedTokens(credentialStore(options.layout)), address, signal } = options;
   const gitHubOf = (repo: string) => new GitHub({ repo, tokens, address, signal });
+  /** A token that cannot be used is an error of the same kind as in a call of GitHub. */
+  const hasToken = async (repo: string): Promise<boolean> => {
+    try {
+      return (await tokens(repo)) !== undefined;
+    } catch (error) {
+      throw new GitHubError((error as Error).message, undefined, false);
+    }
+  };
   const lines: string[] = [];
   for (const repo of addedRepos) {
     const superproject = projectNameOf(config, repo);
     const isSubmodule = superproject !== repo;
-    if (isSubmodule && (await tokens(repo)) === undefined) {
-      lines.push(`${repo}: what its CI does with secrets was not checked. It has no token, so nothing is pushed there. Once it has one and tickets can change it, \`wozka watch\` checks it at its start.`);
-      continue;
-    }
     try {
+      if (isSubmodule && !(await hasToken(repo))) {
+        lines.push(`${repo}: what its CI does with secrets was not checked. It has no token, so nothing is pushed there. Once it has one and tickets can change it, \`wozka watch\` checks it at its start.`);
+        continue;
+      }
       const found = await look(gitHubOf(repo), repo);
       const isOnlyRead = isSubmodule && (await gitHubOf(repo).isPublic()) && !(await gitHubOf(superproject).isPublic());
       lines.push(...(isOnlyRead ? [onlyReadLine(repo, superproject, found)] : addedLines(config, repo, found)));

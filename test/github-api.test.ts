@@ -612,7 +612,7 @@ describe('CI of a commit', () => {
     expect(ci.checkRuns).toHaveLength(1);
     expect(ci.logs.size).toBe(0);
     expect(ci.notes).toEqual([
-      `The workflow runs of GitHub Actions could not be read (GitHub answered ${status}): the token may lack the right "Actions: Read". A run that waits for an approval is not seen.`,
+      `The workflow runs of GitHub Actions could not be read (GitHub answered ${status}): the token may lack the right "Actions: Read". A run that waits for an approval, or that failed without a job, is not seen.`,
       `The log of job ${ci.checkRuns[0]!.id} could not be read (GitHub answered ${status}): the token may lack the right "Actions: Read", or the log is gone.`,
     ]);
   });

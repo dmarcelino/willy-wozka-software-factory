@@ -55,8 +55,11 @@ export interface DispatchOptions extends TriageOptions {
    * open counts only from them. Unknown for a repo: no such review counts. `pass` can give it anew.
    */
   who?: ReadonlyMap<string, Who> | undefined;
-  /** Whether a run may start for the ticket, by what the CI of its repos does with secrets: src/ci/gates.ts, which says why not. */
-  ciAllows: (ticket: Ref) => boolean;
+  /**
+   * Whether a run may start for the ticket, by what the CI of its repos does with secrets: src/ci/gates.ts, which says why
+   * not. `alone`: the run works without the submodules, as for a pull request that was handed over.
+   */
+  ciAllows: (ticket: Ref, alone?: boolean) => boolean;
 }
 
 /** What the table says to do for one ticket. */
@@ -177,7 +180,8 @@ export class Dispatcher {
         // free, or while the budget or the CI of its repo holds runs, it waits unread: a decision that a run would use is not read, nor the logs of
         // its CI, only to be dropped.
         const wants = this.wantsDecision(ticket, events);
-        if (wants && (runs() + others >= parallel || held() || !this.options.ciAllows(ticket))) continue;
+        // Its own repo only: whether it is a developer's spec, whose build can push to the submodules too, is known after it.
+        if (wants && (runs() + others >= parallel || held() || !this.options.ciAllows(ticket, true))) continue;
         const decided = wants ? await decidePull(this.options, ticket, this.specs, { build: buildCommitOf(events) }) : undefined;
         // A person's commits on the factory's spec branch, taken or told first: design decision 9 of developer-spec. No run,
         // so also while runs are held: an approval that came before them is told as stale now, and not after the reset.
@@ -192,7 +196,8 @@ export class Dispatcher {
       }
       if (step === undefined) continue;
       const run = step.kind === 'triage' || step.kind === 'continue' || step.kind === 'again' || step.kind === 'fix' || step.kind === 'build' || step.kind === 'pull' || step.kind === 'developer-spec';
-      if (run && (runs() + others >= parallel || held() || waitsForLimit(store, ticket) || !this.options.ciAllows(ticket))) continue;
+      const alone = step.kind !== 'developer-spec' && isPullTicket(this.options, ticket);
+      if (run && (runs() + others >= parallel || held() || waitsForLimit(store, ticket) || !this.options.ciAllows(ticket, alone))) continue;
       // GitHub or Jira gave the event and then no answer for the record: the run would not see what it is started for, and
       // its event would count as answered. A run that is continued has its event from before.
       if (run && step.kind !== 'continue' && events.length > 0 && waitsForRecord(this.options, ticket)) {
@@ -372,7 +377,7 @@ export class Dispatcher {
             `${keyOf(ticket)} waiting ${decided.commit}`,
             decided.forPerson
               ? `${at}: its CI waits for an approval on GitHub. Nothing starts until it has run and finished.`
-              : `${at}: its CI has not finished. Nothing starts until it has, and the factory looks again at each pass.`
+              : `${at}: its CI has not finished, or ended a moment ago and GitHub may not list all its jobs yet. Nothing starts until that is over, and the factory looks again at each pass.`
           );
           return undefined;
         case 'run':

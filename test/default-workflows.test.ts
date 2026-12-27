@@ -418,6 +418,15 @@ describe('a pull request', () => {
     for (const file of ['.wozka/in/ticket.json', '.wozka/in/ci.json', '.wozka/in/change.diff']) expect(text).toContain(file);
   });
 
+  test.each(PR)('%s: what a workflow that failed without a failed job is, and that a change of its file is not committed', name => {
+    const text = command(name).replace(/\s+/g, ' ');
+    expect(text).toContain('its `state` (`red`, `green` or `failed-run`)');
+    expect(text).toContain('An entry of the `kind` `workflow` is a workflow of GitHub Actions that failed, and of which no failed job was found, often because its file is not valid');
+    expect(text).toContain('The factory does not commit changes in `.github/workflows/`: say what is wrong there and how to repair it, and do not change it');
+    // Only the check is told to look for the cause: a fix has red checks to work on.
+    expect(text.includes('When it lists an entry of the `kind` `workflow`, look for the cause in the same way')).toBe(name === 'pr-check');
+  });
+
   test('pr-fix: the cause fixed without weakening a test, the tests run, update.json to ask for the base branch, and commit.md', () => {
     const text = command('pr-fix').replace(/\s+/g, ' ');
     expect(text).toContain('Fix the cause in the change. Never make a check pass by weakening a test, skipping one, or turning a check off');

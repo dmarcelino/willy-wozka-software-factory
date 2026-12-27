@@ -49,7 +49,7 @@ export interface WatchOptions {
    * Without it, the watcher only records events. `ciAllows` says for a ticket whether the CI of its repos lets a run start,
    * and `ciAllowsRepo` for a repo that a run turns out to push to.
    */
-  dispatch?: ((store: Store, ciAllows: (ticket: Ref) => boolean, ciAllowsRepo: (repo: string) => boolean) => Dispatch) | undefined;
+  dispatch?: ((store: Store, ciAllows: (ticket: Ref, alone?: boolean) => boolean, ciAllowsRepo: (repo: string) => boolean) => Dispatch) | undefined;
   /** Only tests take another clock and another wait. */
   now?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -344,7 +344,7 @@ async function swept({ sweep, signal }: WatchOptions, store: Store): Promise<str
 }
 
 async function passes(options: WatchOptions, store: Store, config: MachineConfig, watched: Sources): Promise<number> {
-  const dispatcher = options.once ? undefined : options.dispatch?.(store, ticket => watched.gates.allows(ticket), repo => watched.gates.allowsRepo(repo));
+  const dispatcher = options.once ? undefined : options.dispatch?.(store, (ticket, alone) => watched.gates.allows(ticket, alone), repo => watched.gates.allowsRepo(repo));
   try {
     return await passesWith(options, store, config, watched, dispatcher);
   } finally {

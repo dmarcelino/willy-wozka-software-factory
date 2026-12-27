@@ -55,8 +55,8 @@ const lower = (repo: string): string => repo.toLowerCase();
 
 export class CiGates {
   private readonly known = new Map<string, Known & { repo: string }>();
-  /** Per submodule that was only read at the start: whether it still is, and when that is asked again. */
-  private readonly onlyRead = new Map<string, OnlyRead & { still: boolean; next: number }>();
+  /** Per submodule that was only read at the start: whether it still is, why that is not known, and when it is asked again. */
+  private readonly onlyRead = new Map<string, OnlyRead & { still: boolean; problem?: string | undefined; next: number }>();
   /** The repos of which it was said that they are not watched. */
   private readonly unwatched = new Set<string>();
   private config: MachineConfig;
@@ -95,32 +95,52 @@ export class CiGates {
     for (const its of this.onlyRead.values()) {
       if (signal.aborted) return;
       if (its.next > this.now()) continue;
-      const still = await this.isStillOnlyRead(its);
-      its.still = still === true;
-      its.next = still === undefined ? 0 : this.now() + LOOK_EVERY_MS;
+      const before = its.problem;
+      try {
+        its.still = await this.isStillOnlyRead(its);
+        its.problem = undefined;
+        its.next = this.now() + LOOK_EVERY_MS;
+      } catch (error) {
+        if (signal.aborted) return;
+        its.still = false;
+        its.problem = (error as Error).message;
+        its.next = (error instanceof GitHubError ? error.waitUntil : undefined) ?? 0;
+      }
+      if (its.problem !== before) this.sayOnlyRead(its);
     }
+  }
+
+  /** What is new about whether tickets only read a submodule. Nothing when no ticket waits for that. */
+  private sayOnlyRead({ repo, superproject, still, problem }: OnlyRead & { still: boolean; problem?: string | undefined }): void {
+    if (this.isAccepted(repo) || this.known.has(lower(repo))) return;
+    if (problem !== undefined) this.options.err(`No new ticket of ${superproject} starts until it is known whether it can push to ${repo}. ${problem}`);
+    else if (still) this.options.out(`${repo}: tickets of ${superproject} still only read it, so it keeps no run from starting.`);
   }
 
   /**
    * As `checkRepos` in src/work/submodules.ts decides it when a ticket starts: without a token, or when it is public and the
-   * superproject is not. Given a token since, tickets push there, and nobody looked at its CI. Undefined without an answer.
+   * superproject is not. Given a token since, tickets push there, and nobody looked at its CI. Throws without an answer.
    */
-  private async isStillOnlyRead({ repo, superproject, gitHub }: OnlyRead): Promise<boolean | undefined> {
+  private async isStillOnlyRead({ repo, superproject, gitHub }: OnlyRead): Promise<boolean> {
     try {
       if ((await gitHub.checkToken()).visibility !== 'public') return false;
       return (await this.known.get(lower(superproject))?.gitHub.checkToken())?.visibility !== 'public';
     } catch (error) {
-      return saysNoToken(repo, (error as Error).message) ? true : undefined;
+      if (saysNoToken(repo, (error as Error).message)) return true;
+      throw error;
     }
   }
 
-  /** Whether a run may start for this ticket: in each repo that it can push to. */
-  allows(ticket: Ref): boolean {
-    const repos = this.reposOf(ticket);
+  /**
+   * Whether a run may start for this ticket: in each repo that it can push to. `alone`: it is a pull request that was handed
+   * over, which is worked on without the submodules.
+   */
+  allows(ticket: Ref, alone = false): boolean {
+    const repos = this.reposOf(ticket, alone);
     // Before the repo of a Jira ticket is chosen, triage runs, which pushes nothing. When every repo is refused, it could
     // only choose one where nothing starts.
     if (repos === undefined) return (projectAt(this.config, placeOf(ticket))?.repos ?? []).some(repo => this.isOpen(repo));
-    return repos.every(repo => this.isOpen(repo));
+    return repos.every(repo => (this.isUnanswered(repo) ? this.isAccepted(repo) : this.isOpen(repo)));
   }
 
   /** Whether a run may start that can push to this repo: asked when it starts, as what it can push to is known only then. */
@@ -128,12 +148,18 @@ export class CiGates {
     return this.isOpen(repo);
   }
 
+  /** Whether nobody knows if tickets push to this submodule. `sayOnlyRead` said so, and a new start would not help. */
+  private isUnanswered(repo: string): boolean {
+    return this.onlyRead.get(lower(repo))?.problem !== undefined && !this.known.has(lower(repo));
+  }
+
   /** The repos that a ticket can push to. Undefined while the repo of a Jira ticket is not chosen. */
-  private reposOf(ticket: Ref): string[] | undefined {
+  private reposOf(ticket: Ref, alone: boolean): string[] | undefined {
     const parts = worktreesOf(this.options.store, ticket);
     if (parts.length > 0) return parts.filter(({ readOnly }) => !readOnly).map(({ repo }) => repo);
     const repo = repoIfChosen(this.options.store, ticket);
     if (repo === undefined) return undefined;
+    if (alone) return [repo];
     const project = projectAt(this.config, repo);
     // Only a ticket of the superproject works on the submodules.
     const isOwn = project?.repos.some(own => lower(own) === lower(repo)) === true;

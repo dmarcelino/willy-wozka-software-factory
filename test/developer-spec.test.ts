@@ -258,6 +258,21 @@ describe('A failed check is said and checked again on a comment', () => {
   });
 });
 
+describe('What the CI of its repos does with secrets', () => {
+  test('escape: its build can push to the submodules, so it does not count as worked on alone; control: once they allow it, it starts', async () => {
+    const at = await specPullAt();
+    const asked: unknown[] = [];
+    let allowed = false;
+    const dispatcher = at.dispatcherOf({ ciAllows: (_, alone) => (asked.push(alone === true), alone === true || allowed) });
+    at.trigger(at.spec.number);
+    await at.pass(dispatcher);
+    expect([at.workflows(at.spec.ref), at.events(at.spec.ref, 'triggered'), asked]).toEqual([[], ['new'], [true, false]]);
+    allowed = true;
+    await at.pass(dispatcher);
+    expect(at.workflows(at.spec.ref)).toEqual([{ workflow: 'story-build', state: 'succeeded' }]);
+  });
+});
+
 describe('The spec built is the vouched commit', () => {
   test('escape: a push after the trigger is not taken; control: with no later push, the head is built', async () => {
     const at = await specPullAt();

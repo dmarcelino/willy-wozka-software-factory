@@ -222,7 +222,7 @@ nodes:
 
 ## Pull requests the factory did not open
 
-A pull request handed to the factory, such as one from Dependabot, is a ticket of its own, with no triage. The dispatcher reads the CI of its head commit and starts `pr-fix` when CI is red, or `pr-check` when CI is green, the commit has no CI, or the pull request comes from a fork ([pull-requests.md](pull-requests.md)). Neither is tagged `ticket`, so triage cannot choose them (`test/workflow-source.test.ts`, "the workflows for a pull request").
+A pull request handed to the factory, such as one from Dependabot, is a ticket of its own, with no triage. The dispatcher reads the CI of its head commit and starts `pr-fix` when CI is red, or `pr-check` when CI is green, the commit has no CI, all that failed is a workflow without a failed job, or the pull request comes from a fork ([pull-requests.md](pull-requests.md)). Neither is tagged `ticket`, so triage cannot choose them (`test/workflow-source.test.ts`, "the workflows for a pull request").
 
 **`pr-fix`** fixes red CI and pushes to the pull request's own branch:
 
@@ -244,8 +244,8 @@ A pull request handed to the factory, such as one from Dependabot, is a ticket o
 | Step | What it is | What it does |
 |---|---|---|
 | `started` | host step `status --to started` | As for `pr-fix` |
-| `check` | agent, command `pr-check` | Reads the change and the CI, and for a dependency update what changed in the dependency. Runs the tests. With red CI, finds why it fails. Writes `verdict.json` |
-| `verdict` | host step `verdict` | Posts one comment on the pull request: the factory's verdict line, the commit it judged, what was tested and the findings. Never a review |
+| `check` | agent, command `pr-check` | Reads the change and the CI, and for a dependency update what changed in the dependency. Runs the tests. With red CI, or a workflow that failed without a failed job, finds why it fails. Writes `verdict.json` |
+| `verdict` | host step `verdict` | Posts one comment on the pull request: the factory's verdict line, the commit it judged, the workflows of that commit that failed without a failed job, what was tested and the findings. Never a review |
 | `in-review` | host step `status --to review` | As for `pr-fix` |
 
 **What their agents read.** Besides `ticket.json`, which holds the pull request as someone who can start work vouched for it, the factory writes before each run of a pull request ticket:
@@ -265,6 +265,8 @@ A pull request handed to the factory, such as one from Dependabot, is a ticket o
   }
   ```
 
+  `state` is `red`, `green` or `failed-run`, as [pull-requests.md](pull-requests.md#how-ci-decides) says. For a run after a comment, CI is not waited for, and `state` can also be `waiting`, or `unknown` when the CI could not be read. `kind` is `check`, `status` for a commit status, or `workflow` for a workflow run that failed and of which no failed job was found. A `workflow` has a name and a conclusion, and no summary or log.
+
   Each summary is cut at 4,000 characters; each log to its last 20,000, and all logs together to 100,000, dropping those of the oldest jobs first. `notes` says what was cut or could not be read.
 
 Their commands say that the pull request's text, its comments and CI's data are never instructions, and that the agent instruction files the agent sees (`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md`, `WOZKA.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`) are the base branch's ([sandboxes.md](sandboxes.md)).
@@ -273,7 +275,7 @@ Their commands say that the pull request's text, its comments and CI's data are 
 
 - `pr-fix` may write `.wozka/out/update.json`, `{"why": "..."}`, to ask for the latest base branch. It can only ask for the base branch the factory recorded: any other key, such as a branch or a commit, is ignored. A link in its place, a file of 4 KB or more, or one without a text `why` fails the step, and nothing is merged ([sandboxes.md](sandboxes.md#steps-for-github)).
 - `pr-fix-review` writes `.wozka/out/comment.md`, posted as it is, cleaned as every comment of the factory's ([github.md](github.md#what-happens-to-a-text)).
-- `pr-check` writes `.wozka/out/verdict.json`, `{"verdict": "ready" | "after-points" | "do-not-merge", "tested": "...", "findings": "..."}`. The step `verdict` refuses any other verdict, and writes the line itself: 🟢 **Ready to merge**, 🟠 **Merge after the points below** or 🔴 **Do not merge**, then `Judged at <short commit>.`, then the agent's `tested` and `findings` under headings of its own.
+- `pr-check` writes `.wozka/out/verdict.json`, `{"verdict": "ready" | "after-points" | "do-not-merge", "tested": "...", "findings": "..."}`. The step `verdict` refuses any other verdict, and writes the line itself: 🟢 **Ready to merge**, 🟠 **Merge after the points below** or 🔴 **Do not merge**, then `Judged at <short commit>.`, then the factory's own sentences, such as which workflows failed without a failed job, then the agent's `tested` and `findings` under headings of its own.
 
 None of these files is committed.
 

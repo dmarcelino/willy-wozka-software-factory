@@ -56,9 +56,9 @@ async function gatesOf(projects: Record<string, unknown>[], { onlyRead = [], unw
       clock.now += LOOK_EVERY_MS;
       await gates.look(config);
     },
-    allows: (repo = SHOP, key = '12') => {
+    allows: (repo = SHOP, key = '12', alone = false) => {
       recordTicket(store, { tracker: repo, key });
-      return gates.allows({ tracker: repo, key });
+      return gates.allows({ tracker: repo, key }, alone);
     },
   };
 }
@@ -231,6 +231,54 @@ describe('a ticket in several repos', () => {
     await at.look();
     expect([at.allows(SHOP), at.allows(API)]).toEqual([false, true]);
     expect(at.err).toEqual([REFUSED(APP, SHOP)]);
+  });
+
+  test('a ticket that is worked on alone: only its own repo counts; escape: that one does', async () => {
+    const at = await gatesOf(superproject);
+    await put(at.gitHub(APP), { [FILE]: workflow() });
+    await at.look();
+    expect([at.allows(SHOP, '12', true), at.allows(SHOP, '12')]).toEqual([true, false]);
+    await put(at.gitHub(SHOP), { [FILE]: workflow() });
+    await at.later();
+    expect(at.allows(SHOP, '12', true)).toBe(false);
+  });
+
+  test('no answer whether tickets only read a submodule: they wait, one line says why, and it is asked at the next pass', async () => {
+    const at = await gatesOf(superproject, { onlyRead: [APP] });
+    at.gitHub(APP).isPublic = true;
+    await at.look();
+    expect(at.allows()).toBe(true);
+    at.gitHub(APP).intercept = () => new Response('{"message":"Oops"}', { status: 502 });
+    await at.later();
+    await at.look();
+    expect([at.allows(), at.allows(SHOP, '12', true)]).toEqual([false, true]);
+    expect(at.err).toEqual([expect.stringMatching(/^No new ticket of github\.com\/acme\/webshop starts until it is known whether it can push to github\.com\/acme\/app\. .*502/)]);
+    at.gitHub(APP).intercept = undefined;
+    await at.look();
+    expect(at.allows()).toBe(true);
+    expect([at.out, at.err.length]).toEqual([[`${APP}: tickets of ${SHOP} still only read it, so it keeps no run from starting.`], 1]);
+    // With the risk accepted nothing waits, so nothing is said.
+    at.set([{ ...superproject[0]!, ci_secrets: 'accepted' }]);
+    at.gitHub(APP).intercept = () => new Response('', { status: 502 });
+    await at.later();
+    expect([at.allows(), at.err.length]).toEqual([true, 1]);
+  });
+
+  test('GitHub asks to wait before it says whether tickets only read a submodule: it is not asked before', async () => {
+    const at = await gatesOf(superproject, { onlyRead: [APP] });
+    at.gitHub(APP).isPublic = true;
+    at.clock.now = Date.now();
+    await at.look();
+    const until = Date.now() + 2 * LOOK_EVERY_MS;
+    at.gitHub(APP).intercept = () => new Response('{"message":"API rate limit exceeded"}', { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.ceil(until / 1000)) } });
+    await at.later();
+    at.gitHub(APP).intercept = undefined;
+    at.gitHub(APP).requests.length = 0;
+    await at.look();
+    expect([at.allows(), at.gitHub(APP).requests]).toEqual([false, []]);
+    at.clock.now = until + 5_000;
+    await at.look();
+    expect(at.allows()).toBe(true);
   });
 
   test('control: a submodule that tickets only read; escape: once it has a token, they do not', async () => {

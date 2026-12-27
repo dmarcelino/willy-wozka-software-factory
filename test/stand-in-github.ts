@@ -183,7 +183,7 @@ export interface StandInCheck {
   app: string;
   summary?: string | undefined;
   completed_at?: string | undefined;
-  /** The workflow run whose job it is. */
+  /** The workflow run whose job it is. Its check suite is then that of the run. */
   run?: number | undefined;
 }
 
@@ -203,6 +203,14 @@ export interface StandInRun {
   name: string;
   status: string;
   conclusion: string | null;
+  /** The same for each run of a workflow: by its name by default. Undefined ones are left out of GitHub's answer. */
+  workflow_id: number | undefined;
+  event: string;
+  /** The workflow's file. */
+  path: string;
+  check_suite_id: number | undefined;
+  /** For a run that completed, when it ended. */
+  updated_at: string | undefined;
 }
 
 /** The CI of commits: check runs, commit statuses, workflow runs and the logs of jobs, which another host keeps. */
@@ -215,7 +223,7 @@ export interface StandInCi {
   /** Adds a check run, with the log of its job when `log` is given. Completed with `success` unless the fields say otherwise. */
   check(sha: string, fields: { name: string; status?: string; conclusion?: string | null; app?: string; summary?: string; log?: string | Uint8Array; run?: number }): StandInCheck;
   status(sha: string, fields: { context: string; state: StandInStatus['state']; description?: string }): StandInStatus;
-  run(sha: string, fields?: { name?: string; status?: string; conclusion?: string | null }): StandInRun;
+  run(sha: string, fields?: Partial<Omit<StandInRun, 'id' | 'sha'>>): StandInRun;
   /** Refuses the reads that need this right, with 403 or 404, as GitHub does for a token without it. */
   refuse: { checks?: 403 | 404 | undefined; statuses?: 403 | 404 | undefined; actions?: 403 | 404 | undefined };
 }
@@ -737,6 +745,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
 
   // CI of commits, for `src/github/ci.ts`. Its ids are those of check runs, which a job of GitHub Actions shares.
   let ciId = 60_000;
+  const workflowIds = new Map<string, number>();
   const ci: StandInCi = {
     checks: [], statuses: [], runs: [], logs: new Map(), refuse: {},
     check(sha, { name, status = 'completed', conclusion, app = 'github-actions', summary, log, run }) {
@@ -752,8 +761,13 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       tick();
       return made;
     },
-    run(sha, { name = 'CI', status = 'completed', conclusion } = {}) {
-      const made: StandInRun = { id: ++ciId, sha, name, status, conclusion: conclusion === undefined ? (status === 'completed' ? 'success' : null) : conclusion };
+    run(sha, { name = 'CI', status = 'completed', conclusion, ...fields } = {}) {
+      if (!workflowIds.has(name)) workflowIds.set(name, 70_000 + workflowIds.size);
+      const made: StandInRun = {
+        id: ++ciId, sha, name, status, conclusion: conclusion === undefined ? (status === 'completed' ? 'success' : null) : conclusion,
+        workflow_id: workflowIds.get(name), event: 'pull_request', path: `.github/workflows/${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.yml`,
+        check_suite_id: 80_000 + ciId, updated_at: new Date(clock).toISOString().replace('.000Z', 'Z'), ...fields,
+      };
       ci.runs.push(made);
       return made;
     },
@@ -771,11 +785,13 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     return Response.json({ total_count: items.length, ...more, [key]: items.slice((page - 1) * size, page * size) }, { headers });
   };
   const notAllowed = (status: 403 | 404) => (status === 403 ? refusal(403, 'Resource not accessible by personal access token') : refusal(404, 'Not Found'));
-  /** The latest of each check by its name and app, unless all are asked for, as GitHub's `filter` does. */
+  const suiteOf = (check: StandInCheck) => ci.runs.find(({ id: run }) => run === check.run)?.check_suite_id;
+  /** The latest of each check by its name, app and suite, unless all are asked for. */
   const latestChecks = (checks: StandInCheck[], query: URLSearchParams) =>
-    query.get('filter') === 'all' ? checks : checks.filter(check => !checks.some(other => other.name === check.name && other.app === check.app && other.id > check.id));
+    query.get('filter') === 'all' ? checks : checks.filter(check => !checks.some(other => other.name === check.name && other.app === check.app && suiteOf(other) === suiteOf(check) && other.id > check.id));
   const shownCheck = (check: StandInCheck) => ({
     id: check.id, name: check.name, head_sha: check.sha, status: check.status, conclusion: check.conclusion, app: { slug: check.app },
+    check_suite: suiteOf(check) === undefined ? null : { id: suiteOf(check) },
     output: { title: null, summary: check.summary ?? null }, completed_at: check.completed_at ?? null,
     details_url: check.app === 'github-actions' && check.run !== undefined ? `https://github.com/${name}/actions/runs/${check.run}/job/${check.id}` : null,
   });
@@ -796,7 +812,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
     if (call === 'GET /actions/runs') {
       if (ci.refuse.actions !== undefined) return notAllowed(ci.refuse.actions);
       const runs = ci.runs.filter(run => run.sha === query.get('head_sha'));
-      return listedIn(request, path, query, 'workflow_runs', runs.map(({ id, sha, name: workflow, status: was, conclusion }) => ({ id, name: workflow, head_sha: sha, status: was, conclusion })));
+      return listedIn(request, path, query, 'workflow_runs', runs.map(({ sha, ...run }) => ({ ...run, head_sha: sha })));
     }
     const jobs = /^GET \/actions\/runs\/(\d+)\/jobs$/.exec(call);
     if (jobs !== null) {
