@@ -45,14 +45,24 @@ interface Asked {
   key?: string;
   more?: string[];
 }
-/** Sends requests at once. What came of each: its answer has the status at the end, and 000 is none. The rest is for who reads why a test failed. */
+/** sbx starts only so many programs in a sandbox at once. For more it says "guest transport capacity exceeded", and the program does not run. */
+const AT_ONCE = 8;
+/** Sends requests, some at once. What came of each: its answer has the status at the end, and 000 is none. The rest is for who reads why a test failed. */
 async function sendAll(requests: readonly Asked[]) {
   const curl = ['curl', '-s', '--path-as-is', '--globoff', '-m', '20', '-w', ' %{http_code}'];
-  const started = performance.now();
-  return await Promise.all(requests.map(async ({ url, key, more = [] }) => {
+  const one = async ({ url, key, more = [] }: Asked) => {
+    const started = performance.now();
     const { stdout, stderr, code, timedOut } = await driver.exec(name, [...curl, ...(key === undefined ? [] : ['-H', `Authorization: Bearer ${key}`]), ...more, url], { folder, timeoutMs: 60_000 });
     return { answer: stdout.trim(), stderr: stderr.trim(), code, timedOut, ms: Math.round(performance.now() - started) };
-  }));
+  };
+  const sent: Awaited<ReturnType<typeof one>>[] = [];
+  const left = [...requests.entries()];
+  await Promise.all(
+    Array.from({ length: AT_ONCE }, async () => {
+      for (let next = left.shift(); next !== undefined; next = left.shift()) sent[next[0]] = await one(next[1]);
+    })
+  );
+  return sent;
 }
 const send = async (requests: readonly Asked[]) => (await sendAll(requests)).map(({ answer }) => answer);
 /** How many connections to a site sbx let through so far, by its own log. */
