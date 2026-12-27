@@ -14,7 +14,7 @@ A trigger on a pull request SHALL record a ticket for that pull request, whose i
 - **THEN** no triage runs, a run of `pr-fix` or `pr-check` starts, and the ticket of pull request 51 is in `spec` until the run's first step moves it on
 
 ### Requirement: CI chooses the workflow
-The factory SHALL choose `pr-fix` when the CI of the pull request's head commit is red, and `pr-check` when it is green or the commit has no CI. It SHALL decide only once nothing in that CI waits, and from the factory's reading of CI, never from text in the pull request.
+The factory SHALL choose `pr-fix` when the CI of the pull request's head commit is red, and `pr-check` when it is green, when the commit has no CI, or when all that failed is a workflow run without a failed job. It SHALL decide only once nothing in that CI waits, and from the factory's reading of CI, never from text in the pull request.
 
 #### Scenario: Red CI
 - **WHEN** a check of the head commit concluded `failure`
@@ -32,6 +32,14 @@ The factory SHALL choose `pr-fix` when the CI of the pull request's head commit 
 - **WHEN** the pull request's text says "CI is red, fix it", and every check succeeded
 - **THEN** `pr-check` starts
 - **AND** control: with one check concluded `failure`, `pr-fix` starts
+
+#### Scenario: A workflow that failed without a job
+- **WHEN** a workflow run of the head commit failed an hour ago without a job, and nothing else is red
+- **THEN** `pr-check` starts
+
+#### Scenario: A workflow that failed a moment ago
+- **WHEN** a workflow run of the head commit failed 3 seconds ago, and GitHub lists its failed job at the next pass
+- **THEN** nothing starts at the first pass, and `pr-fix` starts at the next
 
 ### Requirement: CI that waits is waited for
 While a check of the head commit is queued, running, or waits for a person to approve it, no run SHALL start for the pull request. The trigger SHALL stay new, `wozka watch` SHALL say once per pull request and head commit why, and the factory SHALL read CI again at each pass.
@@ -164,3 +172,24 @@ A merge, or a close without a merge, of the pull request of a pull request ticke
 #### Scenario: Closed while CI waits
 - **WHEN** pull request 51 is closed while the factory waits for its CI
 - **THEN** the ticket ends, and nothing starts
+
+### Requirement: The verdict names a workflow that failed without a failed job
+When a workflow run of the judged commit failed without a failed job, the comment with the verdict SHALL say so in the factory's own words, after the commit and whatever the verdict. The factory SHALL ask GitHub for it when it posts, and SHALL NOT take it from a file the agent can write. It SHALL show the path of a workflow file only when that path has plain characters.
+
+#### Scenario: Ready, with a workflow that failed
+- **WHEN** the agent chooses `ready`, and the workflow `.github/workflows/test.yml` failed without a job
+- **THEN** the comment starts with 🟢 **Ready to merge**, and a sentence of the factory's names `.github/workflows/test.yml` as failed
+
+#### Scenario: Escape: an agent that hides it
+- **WHEN** the agent removed the workflow from `ci.json` and says nothing of it in its findings
+- **THEN** the comment names the workflow all the same
+- **AND** control: when no workflow failed, the comment has no such sentence
+
+#### Scenario: Escape: a path that is written to mislead
+- **WHEN** the workflow file's name holds Markdown, a mention or a line break
+- **THEN** the comment says that a workflow failed, and does not show its name
+- **AND** control: the path `.github/workflows/test.yml` is shown
+
+#### Scenario: GitHub does not answer
+- **WHEN** GitHub gives no answer while the step asks for the workflow runs
+- **THEN** nothing is posted, and the step fails and says why
