@@ -35,7 +35,7 @@ export type PullDecision =
   | { result: 'spec'; read: PullRead; commit: string; ref: string; change?: string | undefined; problems: string[] }
   /** GitHub refused to show its CI, for a missing right. */
   | { result: 'unreadable'; reason: string }
-  /** CI of its head commit has not finished. */
+  /** CI of its head commit has not finished, or GitHub may not list all of it yet. */
   | { result: 'waiting'; commit: string; forPerson: boolean }
   /** The workflow to run, with what was read for it. */
   | { result: 'run'; workflow: string; read: PullRead; ci: CiRead };
@@ -78,7 +78,8 @@ export async function readPull(gitHub: GitHub, ticket: Ref): Promise<PullRead> {
 /**
  * Decides what a triggered pull request ticket gets, in this order: closed; the factory's own; a developer's spec, with
  * its light check on `build`, the commit vouched for, or else the head; CI that cannot be read; CI that waits; otherwise
- * `pr-fix` for red CI of a pull request of the repo's own branch, and `pr-check` for green CI, no CI, or a fork. Reads
+ * `pr-fix` for red CI of a pull request of the repo's own branch, and `pr-check` for green CI, no CI, a workflow run that
+ * failed without a failed job, or a fork. Reads
  * GitHub and fetches the pull request's head into the factory's clone.
  */
 export async function decidePull(options: DecideOptions, ticket: Ref, memory?: SpecMemory, { build }: { build?: string | undefined } = {}): Promise<PullDecision> {

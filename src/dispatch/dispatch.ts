@@ -377,7 +377,7 @@ export class Dispatcher {
             `${keyOf(ticket)} waiting ${decided.commit}`,
             decided.forPerson
               ? `${at}: its CI waits for an approval on GitHub. Nothing starts until it has run and finished.`
-              : `${at}: its CI has not finished. Nothing starts until it has, and the factory looks again at each pass.`
+              : `${at}: its CI has not finished, or ended a moment ago and GitHub may not list all its jobs yet. Nothing starts until that is over, and the factory looks again at each pass.`
           );
           return undefined;
         case 'run':

@@ -80,7 +80,7 @@ A pull request that the factory did not open is a ticket of its own, with no tri
 | `triage` | the same, and the check passes | `story-build`, for the trigger at the commit recorded with it, or for a comment at the head read then. The admission records the spec and moves the ticket to `spec`; from there it has the rows below ([stories.md](stories.md#a-spec-you-wrote-yourself)) |
 | `triage` | the same, and GitHub refuses to show its CI for a missing right | nothing: the pull request gets one comment that names the rights, and the events are done |
 | `triage` | the same, and its CI waits | nothing: said once per head commit; the factory looks again at each pass |
-| `triage` | the same, otherwise | `pr-fix` for red CI of a branch of the repo, `pr-check` for green CI, no CI or a fork, for the trigger; it answers the comments too. The ticket moves to `spec` when the run is admitted |
+| `triage` | the same, otherwise | `pr-fix` for red CI of a branch of the repo, `pr-check` for green CI, no CI, a workflow that failed without a failed job, or a fork, for the trigger; it answers the comments too. The ticket moves to `spec` when the run is admitted |
 | `spec` or `build` | as for any ticket | as for any ticket: a run that waits is continued, and a comment after a failed run starts its workflow again |
 | `build` or `review` | its pull request marked ready | nothing; it is done, and the ticket stays |
 | `review` | reviews of people who cannot start work | nothing; they are done |
@@ -164,7 +164,7 @@ Lines for runs, without a text of the ticket or of an agent:
 | err | `github.com/acme/webshop #12: closed on GitHub, so its run is cancelled` |
 | err | `Ticket 12 of github.com/acme/webshop: the notice that the changes for the review did not finish could not be posted. <why>` (or `the changes to the spec`) |
 | err | `Ticket 12 of github.com/acme/webshop: the spec branch wozka/12-export-orders-spec was deleted on GitHub.` (or as for the branch) |
-| err | `github.com/acme/webshop #51: its CI has not finished. Nothing starts until it has, and the factory looks again at each pass.` (or `its CI waits for an approval on GitHub. …`) |
+| err | `github.com/acme/webshop #51: its CI has not finished, or ended a moment ago and GitHub may not list all its jobs yet. Nothing starts until that is over, and the factory looks again at each pass.` (or `its CI waits for an approval on GitHub. …`) |
 | err | `github.com/acme/webshop #51: its CI cannot be read, so nothing started. <GitHub's refusal> The pull request was told which rights the token needs.` |
 | err | `github.com/acme/webshop #41: a pull request of the factory's, for ticket 12 of github.com/acme/webshop. A trigger on it starts nothing, and its events wait.` |
 | err | `github.com/acme/webshop #57: a developer's spec that cannot be built yet, at 3f2a…, so nothing started. The pull request was told what is missing; a comment checks it again.` |

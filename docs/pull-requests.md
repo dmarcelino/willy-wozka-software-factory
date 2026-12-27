@@ -13,21 +13,24 @@ A triggered pull request is a ticket of its own: the pull request is its issue. 
 3. **A developer's spec:** every file it changes is under `openspec/changes/`, or under `openspec/` when the base branch has no `openspec/` yet, as the factory's own git finds it. It is no pull request ticket: its CI is not read, and nothing of it is recorded here. The factory checks the spec, and when the check passes it builds it with `story-build`, with no triage and no approval ([stories.md](stories.md#a-spec-you-wrote-yourself)). A change to `openspec/config.yaml` or `openspec/specs/` of a repo that has OpenSpec makes a pull request ticket, not a spec (`test/developer-spec.test.ts`, "escape: the settings of a repo with OpenSpec make no spec"; `test/pull-request-tickets.test.ts`, "a developer's spec: its CI is not read, no pull request ticket is recorded, and it is checked as a developer's spec").
 4. **CI that cannot be read:** the pull request gets one comment that names the rights the token needs ([below](#the-rights)), and nothing starts. A comment from someone who can start work, after the rights are given, decides again.
 5. **CI that waits:** nothing starts. `wozka watch` says once per head commit why, and each pass looks again. A new commit is decided on its own CI.
-6. **Otherwise** a run starts, for the trigger: `pr-fix` when CI is red, `pr-check` when CI is green or there is none. A fork's pull request always gets `pr-check`. The ticket moves to `spec` when the run is admitted, as a triaged ticket does, and the run's first step moves it to `build`.
+6. **Otherwise** a run starts, for the trigger: `pr-fix` when CI is red, `pr-check` when CI is green, when there is none, or when all that failed is a workflow without a failed job. A fork's pull request always gets `pr-check`. The ticket moves to `spec` when the run is admitted, as a triaged ticket does, and the run's first step moves it to `build`.
 
 The pull request is recorded at that decision: its number, its branch and the repo the branch is in, whether that is a fork, and its base branch (`src/pull/records.ts`). A later run reads it again and keeps the record up to date.
 
 ## How CI decides
 
-The factory reads the check runs of the head commit, the latest of each check, and its commit statuses (`test/ci-results.test.ts`). It decides from their states alone, never from the pull request's text: a body that says "CI is red, fix it" changes nothing (`test/pull-request-tickets.test.ts`, "escape: a title and body that claim red CI").
+The factory reads the check runs of the head commit, the latest of each check, its commit statuses and its workflow runs (`test/ci-results.test.ts`). Of the workflow runs that failed, only one that is the latest of its workflow and event counts. It decides from their states alone, never from the pull request's text: a body that says "CI is red, fix it" changes nothing (`test/pull-request-tickets.test.ts`, "escape: a title and body that claim red CI").
 
 | CI is | When |
 |---|---|
-| waiting | a check is `queued`, `in_progress`, `waiting`, `requested` or `pending`, or concluded `action_required`; a commit status is `pending`; or a workflow run of the commit waits for a person to approve it, as for a first contribution from a fork |
+| waiting | a check is `queued`, `in_progress`, `waiting`, `requested` or `pending`, or concluded `action_required`; a commit status is `pending`; or a workflow run of the commit has not completed or waits for a person to approve it, as for a first contribution from a fork. Also for two minutes after a workflow run failed, while GitHub shows no failed job of it |
 | red | a check concluded `failure`, `timed_out` or `startup_failure`, or a commit status is `failure` or `error` |
+| `failed-run` | nothing is red, but a workflow run concluded `failure`, `timed_out` or `startup_failure`, and GitHub shows no failed job or check run of it |
 | green | anything else, also no CI at all. `cancelled`, `stale`, `neutral`, `skipped` and `success` are not red: a cancelled run is usually one that a newer run replaced |
 
 Waiting wins: a pull request with one red check and one that still runs waits. The decision is made once nothing waits, on the whole picture.
+
+**A workflow that failed without a failed job.** There are two cases. GitHub can list the job of a run some seconds after the run ended, so the factory waits for two minutes, counted from the end of the run as GitHub gives it to the clock of your machine. When GitHub does not say when the run ended, it does not wait. And a workflow that cannot start, such as one with an invalid file, never has a job. The factory never commits changes to workflow files, so it does not try to repair that with `pr-fix`: `pr-check` starts, and the comment with the verdict names the workflow. A job that comes later than two minutes is treated in that way too. What was seen of both on GitHub is in [github.md](github.md#reading-ci).
 
 A triggered pull request is read only when a run could start: while `parallel` runs already run, it waits unread, so its CI and the logs of failed jobs are not read and then dropped. Whether its head commit is a developer's spec, and what the check of that spec found, is found once for each head commit and base branch: a spec checked again, or CI that waits, does not fetch the same commit into the factory's clone at every pass (`test/pull-request-tickets.test.ts`, "a pull request waits for a free run slot before it is read" and "a developer's spec is fetched once for its head commit").
 
@@ -41,13 +44,19 @@ For red CI of a pull request whose branch is in the repo itself. Its agent reads
 
 ## The verdict: `pr-check`
 
-For green CI, no CI, or any fork. Its agent reads the change against the base branch (`.wozka/in/change.diff`, from the factory's git) and `ci.json`, runs the tests in the sandbox, and writes `.wozka/out/verdict.json` with one of three verdicts, what it tested and its findings. The step `verdict` posts them as one plain comment on the pull request, never as a review, and names the commit it judged: the branch can move afterwards. The verdict line is the factory's, not the agent's:
+For green CI, no CI, a workflow that failed without a failed job, or any fork. Its agent reads the change against the base branch (`.wozka/in/change.diff`, from the factory's git) and `ci.json`, runs the tests in the sandbox, and writes `.wozka/out/verdict.json` with one of three verdicts, what it tested and its findings. The step `verdict` posts them as one plain comment on the pull request, never as a review, and names the commit it judged: the branch can move afterwards. The verdict line is the factory's, not the agent's:
 
 | Verdict | Line |
 |---|---|
 | `ready` | 🟢 **Ready to merge** |
 | `after-points` | 🟠 **Merge after the points below** |
 | `do-not-merge` | 🔴 **Do not merge** |
+
+When a workflow run of that commit failed without a failed job, the comment says so after the commit, whatever the verdict:
+
+> The workflow `.github/workflows/test.yml` failed, and GitHub shows no failed job of it. That often means that the workflow could not start. Look at it on GitHub before you merge.
+
+The sentence is the factory's, not the agent's. The step asks GitHub for it when it posts, and does not take it from `ci.json`, which the agent can change (`test/pull-request-tickets.test.ts`, "a workflow that failed without a job: named after the commit whatever the verdict"). A verdict judges the change, so 🟢 can stand above this sentence. At most five workflows are named, and the rest are counted. The pull request chooses the name of the file, so a path is shown only when it is `.github/workflows/` and a name of letters, digits, `.`, `_` and `-` that ends in `.yml` or `.yaml`, with at most 200 characters in all. Otherwise the comment says "A workflow", or beside others only counts it (the same file, "escape: a path of a workflow that is written to mislead is not shown"; `test/ci-results.test.ts`). When GitHub gives no answer, the step fails and nothing is posted. When it refuses the workflow runs, for a missing right, the comment has no such sentence.
 
 A verdict that is not on the list fails the step, and nothing is posted. Bot commands in the agent's text, such as `@dependabot merge`, are made harmless, as in every comment of the factory's ([github.md](github.md#what-happens-to-a-text)). Nothing is committed or pushed. The ticket moves to `review`.
 

@@ -2,6 +2,7 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { type Moment, placeOf, readApp, readApprovedLabel, readLimits, readProject, readStatusNames } from '../config/machine.ts';
 import { commentFingerprint, developerPoster, GitHub, GitHubError, type Poster, type PullRequest, secondOf } from '../github/api.ts';
+import { readFailedRuns } from '../github/ci.ts';
 import { appClient, type AppOptions, type InstalledApp, findApp } from '../github/app.ts';
 import { type AppKeys, storedAppKeys } from '../github/app-key.ts';
 import { storedTokens } from '../github/token.ts';
@@ -39,7 +40,7 @@ import { addsNothing, assertNotSpecBranch, hasOwnChange, type PushResult, pushWo
 import { changesIn } from '../worktree/worktrees.ts';
 import { findWorktree, type PartRecord, worktreesOf } from '../state/worktrees.ts';
 import { findPull } from '../pull/records.ts';
-import { FORK_COMMENT, isVerdict, SUBMODULES_COMMENT, VERDICTS, type Verdict } from '../pull/notices.ts';
+import { failedWorkflowsText, FORK_COMMENT, isVerdict, SUBMODULES_COMMENT, VERDICTS, type Verdict } from '../pull/notices.ts';
 import type { CloneOptions } from '../worktree/clone.ts';
 import { visible, visibleName } from '../visible.ts';
 import { decide, type ProjectResult, type StatusResult } from './status.ts';
@@ -645,7 +646,9 @@ export interface VerdictFile {
 
 /**
  * Posts the verdict on a pull request handed to the factory, as one plain comment on it, never a review: the factory's
- * line for the verdict, the commit it judged, then the agent's text under fixed headings, by the rules for every comment.
+ * line for the verdict, the commit it judged, the workflows of that commit that failed without a failed job, then the
+ * agent's text under fixed headings, by the rules for every comment. Those workflows come from GitHub at that moment, never
+ * from `ci.json`, which the agent can change. When GitHub gives no answer, nothing is posted.
  * A verdict off the list posts nothing. A repeated step finds the comment that an earlier try posted.
  */
 export async function postVerdict(options: HostStepOptions, ticket: Ref, { text: name }: { text: string }): Promise<{ id: string; verdict: Verdict; commit: string }> {
@@ -657,19 +660,21 @@ export async function postVerdict(options: HostStepOptions, ticket: Ref, { text:
     const submodules = (readProject(options.layout.config, repo)?.submodules ?? []).length > 0;
     // The commit the agent saw: the worktree's, from the factory's own git.
     const commit = await Clone.use(options.layout, repo, options, clone => clone.commitOf(`refs/heads/${branch}`));
-    const id = await postText(options, ticket, { gitHub: gitHubFor(options, repo), poster: await posterFor(options, repo), place: repo, number: pull.number, text: verdictText(wanted, commit, pull.fork, submodules), what: name, secrets });
+    const gitHub = gitHubFor(options, repo);
+    const failed = failedWorkflowsText(await readFailedRuns(gitHub, commit));
+    const id = await postText(options, ticket, { gitHub, poster: await posterFor(options, repo), place: repo, number: pull.number, text: verdictText(wanted, commit, { failed, fork: pull.fork, submodules }), what: name, secrets });
     file.remove();
     return { id, verdict: wanted.verdict, commit };
   });
 }
 
-/** The comment of a verdict. The factory's line comes first, so no agent's text can stand in its place. */
 /**
- * For a pull request from a fork, the factory's sentence that it cannot push there follows the commit, whatever the verdict.
- * For one of a superproject, the one that its submodules' code was not there.
+ * The comment of a verdict. The factory's line comes first, so no agent's text can stand in its place. The factory's other
+ * sentences follow the commit, whatever the verdict: `failed` about workflows that failed without a failed job; for a
+ * superproject, that its submodules' code was not there; for a fork, that the factory cannot push there.
  */
-export const verdictText = ({ verdict, tested, findings }: VerdictFile, commit: string, fork = false, submodules = false): string =>
-  `${VERDICTS[verdict]}\n\nJudged at ${commit.slice(0, 12)}.\n\n${submodules ? `${SUBMODULES_COMMENT}\n\n` : ''}${fork ? `${FORK_COMMENT}\n\n` : ''}### What was tested\n\n${tested.trim() === '' ? 'Nothing was said.' : tested.trim()}\n\n### Findings\n\n${findings.trim() === '' ? 'None.' : findings.trim()}\n`;
+export const verdictText = ({ verdict, tested, findings }: VerdictFile, commit: string, { failed, fork = false, submodules = false }: { failed?: string | undefined; fork?: boolean; submodules?: boolean } = {}): string =>
+  `${VERDICTS[verdict]}\n\nJudged at ${commit.slice(0, 12)}.\n\n${failed !== undefined ? `${failed}\n\n` : ''}${submodules ? `${SUBMODULES_COMMENT}\n\n` : ''}${fork ? `${FORK_COMMENT}\n\n` : ''}### What was tested\n\n${tested.trim() === '' ? 'Nothing was said.' : tested.trim()}\n\n### Findings\n\n${findings.trim() === '' ? 'None.' : findings.trim()}\n`;
 
 /** `verdict.json`, checked: data, with a verdict from the list and nothing else. Says nothing of its content when refused. */
 function verdictOf(raw: string, name: string): VerdictFile {

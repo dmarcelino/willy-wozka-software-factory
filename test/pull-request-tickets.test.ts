@@ -2,7 +2,8 @@
 // ticket-work): which ones start a run, how CI chooses it, what its agents read, and what the dispatcher does with them
 // from `spec` on. With the poller, the engine and the stand-in for GitHub. Escape tests are marked: each has its control.
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { latestRun } from '../src/state/runs.ts';
 import { moveTicket } from '../src/state/tickets.ts';
 import { eventsOf, recordEvent } from '../src/state/events.ts';
@@ -19,6 +20,9 @@ import { writeFiles } from './ticket-factory.ts';
 import { REPO, TICKET } from './ticket-factory.ts';
 
 setDefaultTimeout(120_000);
+
+/** GitHub's time of that many seconds before now. */
+const ago = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
 
 describe('a pull request is a ticket without triage', () => {
   test("Dependabot's pull request with finished CI: no triage, pr-check for the trigger, its record, and the ticket in spec", async () => {
@@ -95,6 +99,43 @@ describe('CI chooses the workflow', () => {
     expect(at.record(ref)).toMatchObject({ fork: true, headRepo: 'github.com/someone/webshop', headBranch: 'patch-1' });
     expect(findWorktree(at.store, ref)?.branch).toBe(`wozka/pr-${number}`);
     expect(JSON.parse(at.copied('pr-check', 'ci.json'))).toMatchObject({ state: 'red' });
+  });
+
+  test('a workflow that failed an hour ago without a job: pr-check, and ci.json lists it; also for a fork', async () => {
+    const at = await pullAt();
+    for (const from of [{ head: 'deps/lodash' }, { head: 'patch-1', fork: 'someone/webshop', by: 'bob' }]) {
+      const { number, ref, sha } = await at.pull(from);
+      at.gitHub.ci.check(sha, { name: 'test' });
+      at.gitHub.ci.run(sha, { name: 'Deploy', conclusion: 'failure', updated_at: ago(3600) });
+      at.trigger(number);
+      await at.pass();
+      expect(at.workflows(ref).map(({ workflow }) => workflow)).toEqual(['pr-check']);
+    }
+    for (const n of [0, 1]) {
+      const ci = JSON.parse(at.copied('pr-check', 'ci.json', n));
+      expect(ci.state).toBe('failed-run');
+      expect(ci.checks).toContainEqual({ name: 'Deploy', kind: 'workflow', status: 'completed', conclusion: 'failure' });
+    }
+  });
+
+  test('a workflow that failed 3 seconds ago: nothing starts, said once; pr-fix once GitHub lists its failed job, pr-check once two minutes are over', async () => {
+    const at = await pullAt();
+    const late = await at.pull();
+    const never = await at.pull({ head: 'never', files: { 'b.txt': 'b\n' } });
+    const run = at.gitHub.ci.run(late.sha, { conclusion: 'failure', updated_at: ago(3) });
+    const broken = at.gitHub.ci.run(never.sha, { conclusion: 'failure', updated_at: ago(3) });
+    for (const { number } of [late, never]) at.trigger(number);
+    await at.pass();
+    for (const { ref, number } of [late, never]) {
+      expect(at.workflows(ref)).toEqual([]);
+      expect(at.events(ref, 'triggered')).toEqual(['new']);
+      expect(at.err).toContain(`${REPO} #${number}: its CI has not finished, or ended a moment ago and GitHub may not list all its jobs yet. Nothing starts until that is over, and the factory looks again at each pass.`);
+    }
+    at.gitHub.ci.check(late.sha, { name: 'test', conclusion: 'failure', run: run.id });
+    broken.updated_at = ago(121);
+    await at.pass();
+    expect(at.workflows(late.ref).map(({ workflow }) => workflow)).toEqual(['pr-fix']);
+    expect(at.workflows(never.ref).map(({ workflow }) => workflow)).toEqual(['pr-check']);
   });
 });
 
@@ -401,11 +442,12 @@ describe('from spec on', () => {
 
 describe('what a fix and a check leave on the pull request', () => {
   /** A handed-over pull request whose run ran, with its worktree, and what its agent leaves in `.wozka/out/`. */
-  async function ran(red: boolean, fork?: string, configure: (at: Awaited<ReturnType<typeof pullAt>>) => void = () => {}) {
+  async function ran(red: boolean | ((at: Awaited<ReturnType<typeof pullAt>>, sha: string) => void), fork?: string, configure: (at: Awaited<ReturnType<typeof pullAt>>) => void = () => {}) {
     const at = await pullAt();
     configure(at);
     const made = await at.pull(fork === undefined ? {} : { head: 'patch-1', fork, by: 'bob' });
-    if (red) at.gitHub.ci.check(made.sha, { name: 'test', conclusion: 'failure' });
+    if (typeof red === 'function') red(at, made.sha);
+    else if (red) at.gitHub.ci.check(made.sha, { name: 'test', conclusion: 'failure' });
     at.trigger(made.number);
     await at.pass();
     await moveStatus(at.options, made.ref, 'started');
@@ -453,6 +495,64 @@ describe('what a fix and a check leave on the pull request', () => {
     expect(at.stage(at.ref)).toBe('review');
   });
 
+  test('a workflow that failed without a job: named after the commit whatever the verdict, also when the agent took it out of ci.json; control: without one, no such sentence', async () => {
+    const at = await ran((at, sha) => void at.gitHub.ci.run(sha, { name: 'Test', path: '.github/workflows/test.yml', conclusion: 'failure', updated_at: ago(3600) }));
+    const [run] = at.gitHub.ci.runs;
+    expect(readFileSync(join(at.folder(at.ref), '.wozka/in/ci.json'), 'utf8')).toContain('"kind": "workflow"');
+    const post = async (verdict: string) => {
+      at.out({ '.wozka/in/ci.json': '{"state": "green", "checks": [], "notes": []}', 'verdict.json': JSON.stringify({ verdict, tested: 'The tests of the cart.', findings: 'None.' }) });
+      await postVerdict(at.options, at.ref, { text: '.wozka/out/verdict.json' });
+      return at.commentsOn(at.number).at(-1)!;
+    };
+    const sentence = 'The workflow `.github/workflows/test.yml` failed, and GitHub shows no failed job of it.';
+    for (const verdict of ['ready', 'do-not-merge'] as const) {
+      const said = await post(verdict);
+      expect(said.startsWith(`${VERDICTS[verdict]}\n`)).toBe(true);
+      expect(said.indexOf(sentence)).toBeGreaterThan(said.indexOf(at.sha.slice(0, 12)));
+      expect(said.indexOf(sentence)).toBeLessThan(said.indexOf('### What was tested'));
+    }
+    // Control: it succeeded when it was run again. Only the workflow runs are asked for then.
+    run!.conclusion = 'success';
+    const before = at.gitHub.requests.length;
+    expect(await post('after-points')).not.toContain('GitHub shows no failed job');
+    expect(at.gitHub.requests.slice(before).filter(request => /check-runs|\/jobs|\/status/.test(request))).toEqual([]);
+  });
+
+  test('escape: a path of a workflow that is written to mislead is not shown, only that a workflow failed; control: a plain one is; and more than five are counted', async () => {
+    const at = await ran(false);
+    let n = 0;
+    const post = async () => {
+      at.out({ 'verdict.json': JSON.stringify({ verdict: 'ready', tested: `Round ${++n}.`, findings: '' }) });
+      await postVerdict(at.options, at.ref, { text: '.wozka/out/verdict.json' });
+      return at.commentsOn(at.number).at(-1)!;
+    };
+    const run = at.gitHub.ci.run(at.sha, { conclusion: 'failure' });
+    for (const name of ['[approve](https://evil.example)', '@octocat', 'a\n\n@octocat merge']) {
+      run.path = `.github/workflows/${name}.yml`;
+      const said = await post();
+      expect(said).toContain('A workflow failed, and GitHub shows no failed job of it.');
+      expect(said).not.toMatch(/evil|octocat/);
+    }
+    run.path = '.github/workflows/test.yml';
+    expect(await post()).toContain('The workflow `.github/workflows/test.yml` failed');
+    for (let more = 0; more < 7; more++) at.gitHub.ci.run(at.sha, { name: `More ${more}`, conclusion: 'startup_failure' });
+    expect(await post()).toContain('`.github/workflows/more-3.yml` and 3 more failed, and GitHub shows no failed job of them.');
+  });
+
+  test('GitHub gives no answer for the workflow runs: the step fails and says why, and nothing is posted; refused, the verdict is posted without the sentence', async () => {
+    const at = await ran(false);
+    at.gitHub.ci.run(at.sha, { conclusion: 'failure' });
+    at.out({ 'verdict.json': '{"verdict": "ready", "tested": "", "findings": ""}' });
+    at.gitHub.intercept = request => (new URL(request.url).pathname.endsWith('/actions/runs') ? new Response('oops', { status: 502 }) : undefined);
+    const failed = await postVerdict(at.options, at.ref, { text: '.wozka/out/verdict.json' }).then(() => undefined, (error: Error) => error);
+    expect(failed?.message).toContain('Reading the workflow runs of');
+    expect(at.commentsOn(at.number)).toEqual([]);
+    at.gitHub.intercept = undefined;
+    at.gitHub.ci.refuse = { actions: 403 };
+    await postVerdict(at.options, at.ref, { text: '.wozka/out/verdict.json' });
+    expect(at.commentsOn(at.number)).toEqual([expect.not.stringContaining('GitHub shows no failed job')]);
+  });
+
   test("in a superproject: the one worktree of its branch, and the comment says that the submodules' code was not there", async () => {
     const listed = 'github.com/acme/webshop-api';
     const at = await ran(false, undefined, ({ layout }) => writeFileSync(layout.config, `projects:\n  - repo: ${REPO}\n    submodules: [${listed}]\n`));
@@ -486,12 +586,14 @@ describe('what a fix and a check leave on the pull request', () => {
   });
 
   test("red CI on a fork: the verdict says the factory cannot push to a fork, and a push is refused before it connects", async () => {
-    const at = await ran(true, 'someone/webshop');
+    // Its workflow run failed because of that check, so the comment says nothing of a workflow without a failed job.
+    const at = await ran((at, sha) => void at.gitHub.ci.check(sha, { name: 'test', conclusion: 'failure', run: at.gitHub.ci.run(sha, { conclusion: 'failure' }).id }), 'someone/webshop');
     at.out({ 'verdict.json': '{"verdict": "do-not-merge", "tested": "The tests.", "findings": "1. The test of the cart fails: the total is one too low."}' });
     await postVerdict(at.options, at.ref, { text: '.wozka/out/verdict.json' });
     const [verdict] = at.commentsOn(at.number);
     expect(verdict).toContain(FORK_COMMENT);
     expect(verdict).toContain('the total is one too low');
+    expect(verdict).not.toContain('GitHub shows no failed job');
     const before = at.gitHub.requests.length;
     expect(await pushWork(at.options, at.ref).then(() => 'pushed', () => 'refused')).toBe('refused');
     expect(at.gitHub.requests.slice(before)).toEqual([]);

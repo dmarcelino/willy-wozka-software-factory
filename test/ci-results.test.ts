@@ -1,13 +1,13 @@
-// What the factory makes of a commit's CI, and what of it reaches an agent: the scenarios of `ci-results` in the change
-// existing-pull-requests. Reading CI with the stand-in for GitHub is also in `github-api.test.ts`.
+// What the factory makes of a commit's CI, and what of it reaches an agent: the scenarios of `ci-results` in the changes
+// existing-pull-requests and read-failed-runs-without-jobs. Reading CI with the stand-in for GitHub is also in `github-api.test.ts`.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BUILT_IN } from '../src/engine/built-in.ts';
 import { GitHub } from '../src/github/api.ts';
-import { type CheckRun, type CiRead, readCi } from '../src/github/ci.ts';
+import { type CheckRun, type CiRead, readCi, readFailedRuns } from '../src/github/ci.ts';
 import { ALL_LOGS_CHARS, CI_FILE, type CiInput, ciInput, ciStateOf, LOG_CHARS, SUMMARY_CHARS, writeCiInput } from '../src/pull/ci-state.ts';
-import { CI_RIGHTS } from '../src/pull/notices.ts';
+import { CI_RIGHTS, failedWorkflowsText } from '../src/pull/notices.ts';
 import { tempDir } from './helpers.ts';
 import { type StandInGitHub, standInGitHub, TOKEN } from './stand-in-github.ts';
 
@@ -16,7 +16,7 @@ const REPO = 'github.com/acme/webshop';
 
 let id = 0;
 const check = (fields: Partial<CheckRun> & { name: string }): CheckRun => ({ id: ++id, status: 'completed', conclusion: 'success', ...fields });
-const ciOf = (fields: Partial<CiRead> = {}): CiRead => ({ commit: SHA, checkRuns: [], statuses: [], workflowRuns: [], logs: new Map(), notes: [], ...fields });
+const ciOf = (fields: Partial<CiRead> = {}): CiRead => ({ commit: SHA, checkRuns: [], statuses: [], workflowRuns: [], failedRuns: [], logs: new Map(), notes: [], ...fields });
 
 describe('the state of a commit\'s CI', () => {
   test('failed and running: the CI waits', () => {
@@ -74,7 +74,130 @@ describe('the state of a commit\'s CI', () => {
     expect(ciStateOf(ciOf({ workflowRuns: [{ id: 1, name: 'CI', status: 'completed', conclusion: 'action_required' }] }))).toEqual({ state: 'waiting', forPerson: true });
     expect(ciStateOf(ciOf({ workflowRuns: [{ id: 1, name: 'CI', status: 'waiting', conclusion: null }] }))).toEqual({ state: 'waiting', forPerson: true });
     expect(ciStateOf(ciOf({ workflowRuns: [{ id: 1, name: 'CI', status: 'queued', conclusion: null }] }))).toEqual({ state: 'waiting', forPerson: false });
+    // What a run concluded says nothing by itself: its failed jobs do, or `failedRuns` when it has none.
     expect(ciStateOf(ciOf({ workflowRuns: [{ id: 1, name: 'CI', status: 'completed', conclusion: 'failure' }] }))).toEqual({ state: 'green' });
+  });
+});
+
+describe.each(['check runs', 'jobs in their place'])('a workflow run that failed without a failed job, with the %s', readFrom => {
+  const NOW = Date.parse('2026-01-05T12:00:00Z');
+  const ago = (seconds: number) => new Date(NOW - seconds * 1000).toISOString().replace('.000Z', 'Z');
+  const HOUR = 3600;
+  let gitHub: StandInGitHub;
+  beforeEach(async () => {
+    gitHub = await standInGitHub();
+    if (readFrom !== 'check runs') gitHub.ci.refuse = { checks: 403 };
+  });
+  afterEach(() => gitHub.stop());
+  /** The step `verdict` finds the same runs by itself, in each of these tests. */
+  const read = async (): Promise<CiRead> => {
+    const api = new GitHub({ repo: REPO, tokens: async () => TOKEN, address: gitHub.address });
+    const found = await readCi(api, SHA);
+    if (!found.readable) throw new Error(found.reason);
+    expect(await readFailedRuns(api, SHA)).toEqual(found.ci.failedRuns);
+    return found.ci;
+  };
+  /** A workflow run whose one job concluded as it did. */
+  const ranJob = (name: string, conclusion: string, fields: Parameters<StandInGitHub['ci']['run']>[1] = {}) => {
+    const run = gitHub.ci.run(SHA, { name, conclusion, updated_at: ago(HOUR), ...fields });
+    gitHub.ci.check(SHA, { name: 'test', conclusion, run: run.id });
+    return run;
+  };
+
+  test('an invalid workflow file: not green, and the run is named', async () => {
+    ranJob('Unit', 'success');
+    const broken = gitHub.ci.run(SHA, { name: '.github/workflows/broken.yml', path: '.github/workflows/broken.yml', conclusion: 'failure', updated_at: ago(HOUR) });
+    const ci = await read();
+    expect(ci.failedRuns).toEqual([{ id: broken.id, name: '.github/workflows/broken.yml', path: '.github/workflows/broken.yml', conclusion: 'failure', endedAt: ago(HOUR) }]);
+    expect(ciStateOf(ci, NOW)).toEqual({ state: 'failed-run' });
+  });
+
+  test('timed_out and startup_failure count as failure does', async () => {
+    for (const conclusion of ['timed_out', 'startup_failure']) gitHub.ci.run(SHA, { name: conclusion, conclusion, updated_at: ago(HOUR) });
+    const ci = await read();
+    expect(ci.failedRuns.map(run => run.conclusion).sort()).toEqual(['startup_failure', 'timed_out']);
+    expect(ciStateOf(ci, NOW)).toEqual({ state: 'failed-run' });
+  });
+
+  test('something else is red: a check of another workflow, or a commit status', async () => {
+    gitHub.ci.run(SHA, { name: 'Broken', conclusion: 'failure', updated_at: ago(HOUR) });
+    gitHub.ci.status(SHA, { context: 'ci/other', state: 'error' });
+    expect(ciStateOf(await read(), NOW)).toEqual({ state: 'red' });
+    gitHub.ci.statuses.length = 0;
+    expect(ciStateOf(await read(), NOW)).toEqual({ state: 'failed-run' });
+    ranJob('Unit', 'failure');
+    const ci = await read();
+    expect(ciStateOf(ci, NOW)).toEqual({ state: 'red' });
+    expect(ci.failedRuns.map(({ name }) => name)).toEqual(['Broken']);
+  });
+
+  test('a failed job is there: red, and the run is not named', async () => {
+    ranJob('Unit', 'failure', { updated_at: ago(3) });
+    const ci = await read();
+    expect(ci.failedRuns).toEqual([]);
+    expect(ciStateOf(ci, NOW)).toEqual({ state: 'red' });
+  });
+
+  test('a later run of the workflow for the same event that succeeded: green; for another event, the failed one still counts', async () => {
+    gitHub.ci.run(SHA, { name: 'Unit', conclusion: 'failure', updated_at: ago(HOUR) });
+    ranJob('Unit', 'success', { event: 'push' });
+    expect(ciStateOf(await read(), NOW)).toEqual({ state: 'failed-run' });
+    ranJob('Unit', 'success');
+    const ci = await read();
+    expect(ci.failedRuns).toEqual([]);
+    expect(ciStateOf(ci, NOW)).toEqual({ state: 'green' });
+  });
+
+  test('a run that was skipped or cancelled, or succeeded, without a job: green, also a moment after it ended', async () => {
+    for (const conclusion of ['skipped', 'cancelled', 'success']) gitHub.ci.run(SHA, { name: conclusion, conclusion, updated_at: ago(3) });
+    const ci = await read();
+    expect(ci.failedRuns).toEqual([]);
+    expect(ciStateOf(ci, NOW)).toEqual({ state: 'green' });
+  });
+
+  test('the job comes some seconds later: the CI waits, not for a person, also with another red check, and is red once the job is listed', async () => {
+    const run = gitHub.ci.run(SHA, { name: 'Unit', conclusion: 'failure', updated_at: ago(3) });
+    expect(ciStateOf(await read(), NOW)).toEqual({ state: 'waiting', forPerson: false });
+    ranJob('Lint', 'failure');
+    expect(ciStateOf(await read(), NOW)).toEqual({ state: 'waiting', forPerson: false });
+    gitHub.ci.check(SHA, { name: 'test', conclusion: 'failure', run: run.id });
+    expect(ciStateOf(await read(), NOW)).toEqual({ state: 'red' });
+  });
+
+  test('no job after two minutes: the CI no longer waits, and the run counts as failed without a failed job', async () => {
+    const run = gitHub.ci.run(SHA, { name: 'Unit', conclusion: 'failure', updated_at: ago(119) });
+    expect(ciStateOf(await read(), NOW)).toEqual({ state: 'waiting', forPerson: false });
+    run.updated_at = ago(120);
+    expect(ciStateOf(await read(), NOW)).toEqual({ state: 'failed-run' });
+  });
+
+  test('a time that is missing or cannot be read: it does not wait, and is not green', async () => {
+    const run = gitHub.ci.run(SHA, { name: 'Unit', conclusion: 'failure', updated_at: undefined });
+    for (const at of [undefined, 'a while ago']) {
+      run.updated_at = at;
+      expect(ciStateOf(await read(), NOW)).toEqual({ state: 'failed-run' });
+    }
+  });
+
+  test('a run without a check suite: matched to no check run, so it is named; its own jobs are still seen', async () => {
+    ranJob('Unit', 'failure', { check_suite_id: undefined });
+    const ci = await read();
+    expect(ci.failedRuns.map(({ name }) => name)).toEqual(readFrom === 'check runs' ? ['Unit'] : []);
+    expect(ciStateOf(ci, NOW)).toEqual({ state: 'red' });
+  });
+
+  test('a run without a workflow stands for itself', async () => {
+    for (const conclusion of ['failure', 'success']) gitHub.ci.run(SHA, { name: 'Unit', conclusion, workflow_id: undefined, updated_at: ago(HOUR) });
+    expect((await read()).failedRuns).toHaveLength(1);
+  });
+
+  test('a failed check that a run for another event replaced: its own run is not named', async () => {
+    ranJob('Unit', 'failure');
+    ranJob('Unit', 'success', { event: 'push' });
+    const ci = await read();
+    expect(ci.failedRuns).toEqual([]);
+    // The latest per check counts for the check runs, as before. The jobs are read for each run.
+    expect(ciStateOf(ci, NOW)).toEqual({ state: readFrom === 'check runs' ? 'green' : 'red' });
   });
 });
 
@@ -103,6 +226,26 @@ describe('what reaches the agent about CI', () => {
         { name: 'ci/other', kind: 'status', status: 'completed', conclusion: 'success' },
       ],
     });
+  });
+
+  test('a workflow that failed without a job: listed beside the checks, with a kind of its own, and the state is not green', async () => {
+    const run = gitHub.ci.run(SHA, { name: 'Unit' });
+    gitHub.ci.check(SHA, { name: 'test', run: run.id });
+    gitHub.ci.run(SHA, { name: 'Deploy', conclusion: 'startup_failure', updated_at: '2026-01-05T08:00:00Z' });
+    expect(ciInput(await read())).toEqual({
+      commit: SHA, state: 'failed-run', notes: [],
+      checks: [
+        { name: 'test', kind: 'check', status: 'completed', conclusion: 'success' },
+        { name: 'Deploy', kind: 'workflow', status: 'completed', conclusion: 'startup_failure' },
+      ],
+    });
+  });
+
+  test('without the right for Actions, the note says that a workflow that failed without a job is not seen', async () => {
+    gitHub.ci.check(SHA, { name: 'test' });
+    gitHub.ci.run(SHA, { name: 'Deploy', conclusion: 'startup_failure', updated_at: '2026-01-05T08:00:00Z' });
+    gitHub.ci.refuse = { actions: 403 };
+    expect(ciInput(await read())).toMatchObject({ state: 'green', notes: [expect.stringContaining('A run that waits for an approval, or that failed without a job, is not seen.')] });
   });
 
   test('a red status brings its description as its summary', () => {
@@ -192,6 +335,36 @@ describe('what reaches the agent about CI', () => {
     expect(found.readable).toBe(false);
     if (found.readable) return;
     for (const right of CI_RIGHTS) expect(found.reason).toContain(right);
+  });
+});
+
+describe('what the comment with the verdict says of workflows that failed without a failed job', () => {
+  const of = (...paths: string[]) => failedWorkflowsText(paths.map(path => ({ path })));
+  const file = (name: string) => `.github/workflows/${name}`;
+
+  test('one, two, and one that failed for two events', () => {
+    const one = 'The workflow `.github/workflows/test.yml` failed, and GitHub shows no failed job of it. That often means that the workflow could not start. Look at it on GitHub before you merge.';
+    expect(of()).toBeUndefined();
+    expect(of(file('test.yml'))).toBe(one);
+    expect(of(file('test.yml'), file('test.yml'))).toBe(one);
+    expect(of(file('test.yml'), file('b.yaml'))).toBe('The workflows `.github/workflows/test.yml` and `.github/workflows/b.yaml` failed, and GitHub shows no failed job of them. That often means that a workflow could not start. Look at them on GitHub before you merge.');
+  });
+
+  test('more than five: five are named, and the rest are counted', () => {
+    const text = of(...Array.from({ length: 8 }, (_, n) => file(`w${n}.yml`)))!;
+    expect(text).toStartWith('The workflows `.github/workflows/w0.yml`, `.github/workflows/w1.yml`, `.github/workflows/w2.yml`, `.github/workflows/w3.yml`, `.github/workflows/w4.yml` and 3 more failed,');
+    expect(text).not.toContain('w5');
+  });
+
+  test('escape: a path that is not plain is not shown, only counted; control: a plain one of 200 characters is', () => {
+    const bad = [file('@octocat.yml'), file('[a](https://evil.example).yml'), file('a`b.yml'), file('a\nb.yml'), file('test.yml\n'), file('sub/test.yml'), 'dynamic/x.yml', '', file(`${'x'.repeat(179)}.yml`)];
+    for (const path of bad) expect(of(path)).toStartWith('A workflow failed, and');
+    expect(of(...bad)).toStartWith(`${bad.length} workflows failed, and`);
+    expect(of(bad[0]!, file('test.yml'))).toStartWith('The workflows `.github/workflows/test.yml` and 1 more failed,');
+    // Control.
+    const plain = file(`${'x'.repeat(178)}.yml`);
+    expect(plain).toHaveLength(200);
+    expect(of(plain)).toContain(plain);
   });
 });
 
