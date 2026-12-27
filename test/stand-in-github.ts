@@ -12,7 +12,6 @@
 // It also keeps GitHub Apps, for `src/github/app.ts`: who signed a JWT and for how long, where an app is installed, and what a
 // token of it may do. What it answers there is what GitHub documents; `describeGitHubApp` tries it with GitHub when there is
 // an app for tests. The times of a JWT and of a token are this machine's, not those of the stand-in's clock.
-import { spawn } from 'node:child_process';
 import { createPrivateKey, createPublicKey, generateKeyPairSync, type KeyObject, verify } from 'node:crypto';
 import { join } from 'node:path';
 import { Git, initRepo } from '../src/git.ts';
@@ -1014,30 +1013,22 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
   }
 
   /** Git's own program for this, as a server starts it. */
-  function overHttp(request: Request, path: string, query: string, body: Uint8Array): Promise<Response> {
+  async function overHttp(request: Request, path: string, query: string, body: Uint8Array): Promise<Response> {
     const write = path === '/git-receive-pack' || query.includes('git-receive-pack');
-    if (!signedIn(request) && (write || !isPublic)) return Promise.resolve(new Response('', { status: 401, headers: { 'www-authenticate': 'Basic realm="GitHub"' } }));
-    return new Promise((resolve, reject) => {
-      const child = spawn('/usr/bin/git', ['http-backend'], {
-        env: {
-          PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_PROJECT_ROOT: root, GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: `/repo.git${path}`, QUERY_STRING: query, REMOTE_USER: 'ana',
-          REQUEST_METHOD: request.method, CONTENT_TYPE: request.headers.get('content-type') ?? '', CONTENT_LENGTH: String(body.length),
-          HTTP_CONTENT_ENCODING: request.headers.get('content-encoding') ?? '', GIT_PROTOCOL: request.headers.get('git-protocol') ?? '',
-        },
-      });
-      const out: Buffer[] = [];
-      child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
-      child.once('error', reject);
-      child.once('close', () => {
-        const all = Buffer.concat(out);
-        const end = all.indexOf('\r\n\r\n');
-        const headers = all.subarray(0, end).toString().split('\r\n').map(line => line.split(/: (.*)/) as [string, string]);
-        const status = Number(headers.find(([name]) => name === 'Status')?.[1].slice(0, 3) ?? 200);
-        resolve(new Response(new Uint8Array(all.subarray(end + 4)), { status, headers: headers.filter(([name]) => name !== 'Status').map(([name, value]): [string, string] => [name, value]) }));
-      });
-      child.stdin.on('error', () => {});
-      child.stdin.end(body);
+    if (!signedIn(request) && (write || !isPublic)) return new Response('', { status: 401, headers: { 'www-authenticate': 'Basic realm="GitHub"' } });
+    const child = Bun.spawn(['/usr/bin/git', 'http-backend'], {
+      env: {
+        PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_PROJECT_ROOT: root, GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: `/repo.git${path}`, QUERY_STRING: query, REMOTE_USER: 'ana',
+        REQUEST_METHOD: request.method, CONTENT_TYPE: request.headers.get('content-type') ?? '', CONTENT_LENGTH: String(body.length),
+        HTTP_CONTENT_ENCODING: request.headers.get('content-encoding') ?? '', GIT_PROTOCOL: request.headers.get('git-protocol') ?? '',
+      },
+      stdin: body, stdout: 'pipe', stderr: 'ignore',
     });
+    const [all] = await Promise.all([new Response(child.stdout).arrayBuffer().then(Buffer.from), child.exited]);
+    const end = all.indexOf('\r\n\r\n');
+    const headers = all.subarray(0, end).toString().split('\r\n').map(line => line.split(/: (.*)/) as [string, string]);
+    const status = Number(headers.find(([name]) => name === 'Status')?.[1].slice(0, 3) ?? 200);
+    return new Response(new Uint8Array(all.subarray(end + 4)), { status, headers: headers.filter(([name]) => name !== 'Status').map(([name, value]): [string, string] => [name, value]) });
   }
 
   // GitHub keeps the content of LFS files on another server. That one gets no token.

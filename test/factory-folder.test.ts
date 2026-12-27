@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Archon } from '../src/archon.ts';
@@ -208,10 +206,10 @@ describe('launcher', () => {
     writeFileSync(join(home, '.bashrc'), 'export FROM_BASHRC=yes\n');
     // As Archon starts it: with a pipe for its input, which is a socket. Bash then thinks of a remote sign-in.
     const said = async (env: Record<string, string>) => {
-      const child = spawn('/bin/bash', ['-c', 'echo "<$FROM_BASHRC>"'], { env: { ...env, HOME: home }, stdio: ['pipe', 'pipe', 'inherit'] });
+      const child = Bun.spawn(['/bin/bash', '-c', 'echo "<$FROM_BASHRC>"'], { env: { ...env, HOME: home }, stdio: ['pipe', 'pipe', 'inherit'] });
       // Not before it has answered: on macOS, bash does not take a socket for one when the other side is closed.
-      const said = (await once(child.stdout, 'data')).join('').trim();
-      child.stdin.end();
+      const said = Buffer.from((await child.stdout.getReader().read()).value ?? []).toString().trim();
+      void child.stdin.end();
       return said;
     };
     const env = new Archon(standIn()).environment();
