@@ -79,7 +79,7 @@ function dispatcherFor(
   store: Store,
   env: Readonly<Record<string, string | undefined>>,
   { out, err, ciAllows, ciAllowsRepo, tokens, appKeys, address, jiraTokens, jiraAddress }: {
-    out: (line: string) => void; err: (line: string) => void; ciAllows: (ticket: Ref) => boolean; ciAllowsRepo: (repo: string) => boolean; tokens: GitHubOptions['tokens'] | undefined; appKeys: AppKeys | undefined; address: string | undefined;
+    out: (line: string) => void; err: (line: string) => void; ciAllows: (ticket: Ref, alone?: boolean) => boolean; ciAllowsRepo: (repo: string) => boolean; tokens: GitHubOptions['tokens'] | undefined; appKeys: AppKeys | undefined; address: string | undefined;
     jiraTokens: JiraOptions['tokens'] | undefined; jiraAddress: string | undefined;
   }
 ): Dispatcher {

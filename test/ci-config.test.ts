@@ -7,6 +7,7 @@ import { type ConfigChange, lookAtCi } from '../src/control/config-change.ts';
 import { askConfig } from '../src/control/requests.ts';
 import { mcpSource } from '../src/control/source.ts';
 import { readMachineConfig, reposIn } from '../src/config/machine.ts';
+import { assertFineGrained } from '../src/github/token.ts';
 import { layoutOf } from '../src/layout.ts';
 import { GATE, put, workflow } from './ci-at.ts';
 import { tempDir } from './helpers.ts';
@@ -109,6 +110,21 @@ describe('a change that adds a repo', () => {
     expect(await said()).toContain(`${API}: what its CI does with secrets was not checked. \`wozka watch\` checks it at its start.`);
     tokens.delete(API);
     expect(await said()).toBe(`${API}: what its CI does with secrets was not checked. It has no token, so nothing is pushed there. Once it has one and tickets can change it, \`wozka watch\` checks it at its start.`);
+  });
+
+  test('a submodule whose token cannot be used: it says so, as for a repo of its own, and adds it', async () => {
+    const at = await factory(`projects: [{ repo: ${SHOP}, submodules: [${API}] }]\n`);
+    const config = readMachineConfig(at.layout.config);
+    const own = { ...config, projects: config.projects.map(project => ({ ...project, repos: [API], submodules: [] })) };
+    const tokens = async (repo: string): Promise<string | undefined> => {
+      assertFineGrained(repo, 'ghp_classic');
+      return undefined;
+    };
+    const said = async (of: typeof config) => await lookAtCi({ addedRepos: [API], config: of }, { layout: at.layout, address: at.gitHub.address, tokens });
+    const lines = await said(config);
+    expect(lines).toEqual([expect.stringContaining(`${API}: what its CI does with secrets was not checked. \`wozka watch\` checks it at its start. The GitHub token for ${API} is not a fine-grained one`)]);
+    expect(lines).toEqual(await said(own));
+    expect(at.gitHub.requests).toEqual([]);
   });
 
   test('control: a change that adds none asks GitHub nothing', async () => {

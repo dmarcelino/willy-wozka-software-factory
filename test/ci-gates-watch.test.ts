@@ -63,6 +63,19 @@ describe('the dispatcher', () => {
     await at.pass();
     expect(at.workflows(waiting.ref)).toEqual([{ workflow: 'pr-fix', state: 'succeeded' }]);
   });
+
+  test('a pull request that was handed over is worked on alone, so only its own repo counts; control: an issue is not', async () => {
+    const at = await pullAt();
+    const dispatcher = at.dispatcherOf({ ciAllows: (_, alone) => alone === true });
+    const { number, sha, ref } = await at.pull();
+    at.gitHub.ci.check(sha, { name: 'test', conclusion: 'failure' });
+    at.trigger(number);
+    const issue = at.issue();
+    at.gitHub.act.label(issue.number, 'wozka', 'ana');
+    await at.pass(dispatcher);
+    expect(at.workflows(ref)).toEqual([{ workflow: 'pr-fix', state: 'succeeded' }]);
+    expect([at.workflows(issue.ref), at.events(issue.ref)]).toEqual([[], ['new']]);
+  });
 });
 
 describe('wozka watch', () => {
