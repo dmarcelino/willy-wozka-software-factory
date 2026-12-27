@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { delimiter, isAbsolute } from 'node:path';
 
 /** The PATH of every program the factory starts for itself. */
@@ -34,62 +33,82 @@ export function findProgram(name: string, path = ''): string | undefined {
   return Bun.which(name, { PATH: absolute }) ?? undefined;
 }
 
+/** How long to wait for the end of a program that was killed. The system reports it within milliseconds, if it does. */
+const KILLED_MS = 2_000;
+
+/**
+ * Starts a program that leads its own process group. With `Bun.spawn`, and not with `node:child_process`: on macOS, Bun can
+ * emit the 'exit' and 'close' of that one before anybody can listen (https://github.com/oven-sh/bun/issues/45483), and
+ * whoever waits for them waits forever. `exited` is a promise, which also tells who asks later.
+ */
+function start<In extends 'ignore' | 'pipe'>(program: string, args: readonly string[], { cwd, env }: Pick<ExecOptions, 'cwd' | 'env'>, stdin: In) {
+  const child = Bun.spawn([program, ...args], { cwd, env, stdin, stdout: 'pipe', stderr: 'pipe', detached: true });
+  const signal = (name: NodeJS.Signals) => {
+    try {
+      process.kill(-child.pid, name);
+    } catch {
+      // It has ended already.
+    }
+  };
+  return { child, signal, exited: child.exited.then(() => codeOf(child)) };
+}
+
+/** Null when a signal ended it. `exited` itself gives a number then too. */
+const codeOf = ({ exitCode, signalCode }: Pick<Bun.Subprocess, 'exitCode' | 'signalCode'>) => (signalCode === null ? exitCode : null);
+
+/** Gives the output to `to` as it comes, and waits for that. `stop` lets go of a pipe that something else may still hold open. */
+function drain(from: ReadableStream<Uint8Array>, to: (chunk: Buffer) => void | Promise<void>) {
+  const reader = from.getReader();
+  const stop = () => void reader.cancel().catch(() => {});
+  const all = async () => {
+    try {
+      for (let next = await reader.read(); !next.done; next = await reader.read()) {
+        const { buffer, byteOffset, byteLength } = next.value;
+        await to(Buffer.from(buffer, byteOffset, byteLength));
+      }
+    } finally {
+      stop();
+    }
+  };
+  return { done: all(), stop };
+}
+
 /**
  * Runs a program with its arguments as a list, never through a shell. Past the time limit the
- * program and everything in its process group are ended. Throws only when the program cannot be started.
+ * program and everything in its process group are ended, and the result comes also when the system does not say that they
+ * have. Throws only when the program cannot be started.
  */
-export function exec(program: string, args: readonly string[], options: ExecOptions): Promise<ExecResult> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(program, [...args], {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
-    });
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
-    let timedOut = false;
-    child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => err.push(chunk));
-    const finish = (code: number | null) => {
-      stopWaiting();
-      resolve({ code, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString(), timedOut });
-    };
-    const signalGroup = (name: NodeJS.Signals) => {
-      try {
-        if (child.pid !== undefined) process.kill(-child.pid, name);
-      } catch {
-        // It ended between the time limit and the signal.
-      }
-    };
-    const kill = () => {
-      signalGroup('SIGKILL');
-      // Do not wait for pipes that something outside the group may still hold open.
-      child.stdout.destroy();
-      child.stderr.destroy();
-    };
-    let grace: ReturnType<typeof setTimeout> | undefined;
-    const end = () => {
-      if (timedOut) return;
-      timedOut = true;
-      if (options.graceMs === undefined) return kill();
-      signalGroup('SIGTERM');
-      grace = setTimeout(kill, options.graceMs);
-    };
-    const timer = setTimeout(end, options.timeoutMs);
-    options.signal?.addEventListener('abort', end, { once: true });
-    const stopWaiting = () => {
-      clearTimeout(timer);
-      clearTimeout(grace);
-      options.signal?.removeEventListener('abort', end);
-    };
-    if (options.signal?.aborted) end();
-    child.once('error', error => {
-      stopWaiting();
-      reject(error);
-    });
-    child.once('close', finish);
-  });
+export async function exec(program: string, args: readonly string[], options: ExecOptions): Promise<ExecResult> {
+  const { child, signal, exited } = start(program, args, options, 'ignore');
+  const [out, err]: [Buffer[], Buffer[]] = [[], []];
+  const outputs = [drain(child.stdout, chunk => void out.push(chunk)), drain(child.stderr, chunk => void err.push(chunk))];
+  const lost = Promise.withResolvers<null>();
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  let timedOut = false;
+  const kill = () => {
+    signal('SIGKILL');
+    // Do not wait for pipes that something outside the group may still hold open.
+    for (const { stop } of outputs) stop();
+    timers.push(setTimeout(() => lost.resolve(null), KILLED_MS));
+  };
+  const end = () => {
+    if (timedOut) return;
+    timedOut = true;
+    if (options.graceMs === undefined) return kill();
+    signal('SIGTERM');
+    timers.push(setTimeout(kill, options.graceMs));
+  };
+  timers.push(setTimeout(end, options.timeoutMs));
+  options.signal?.addEventListener('abort', end, { once: true });
+  if (options.signal?.aborted) end();
+  try {
+    const ended = Promise.all([exited, ...outputs.map(({ done }) => done)]).then(([code]) => code as number | null);
+    const code = await Promise.race([ended, lost.promise]);
+    return { code, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString(), timedOut };
+  } finally {
+    for (const timer of timers) clearTimeout(timer);
+    options.signal?.removeEventListener('abort', end);
+  }
 }
 
 export interface FlowOptions {
@@ -117,45 +136,32 @@ export interface Flow {
 
 /** Starts a program with its arguments as a list, and lets its input and output flow while it runs. There is no time limit. */
 export function flow(program: string, args: readonly string[], { cwd, env, onOutput, onError = () => {} }: FlowOptions): Flow {
-  const child = spawn(program, [...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
-  // The program may end before it has read everything.
-  child.stdin.on('error', () => {});
-  const drain = async (from: AsyncIterable<Buffer>, to: (chunk: Buffer) => void | Promise<void>) => {
-    for await (const chunk of from) await to(chunk);
-  };
-  const exited = new Promise<number | null>((resolve, reject) => {
-    child.once('error', reject);
-    child.once('exit', code => resolve(code));
-  });
-  const ended = Promise.all([exited, drain(child.stdout, onOutput), drain(child.stderr, onError)]).then(([code]) => code);
+  let started: ReturnType<typeof start<'pipe'>>;
+  try {
+    started = start(program, args, { cwd, env }, 'pipe');
+  } catch (error) {
+    return { write: async () => {}, end: () => {}, signal: () => {}, ended: Promise.reject(error), pid: undefined };
+  }
+  const { child, signal, exited } = started;
+  const ended = Promise.all([exited, drain(child.stdout, onOutput).done, drain(child.stderr, onError).done]).then(([code]) => code);
   return {
-    write: input =>
-      new Promise(resolve => {
-        if (child.stdin.destroyed || child.stdin.write(input)) return resolve();
-        const done = () => {
-          child.stdin.off('drain', done).off('close', done);
-          resolve();
-        };
-        child.stdin.on('drain', done).on('close', done);
-      }),
-    end: () => void child.stdin.end(),
-    signal: name => {
+    write: async input => {
+      // The program may end before it has read everything.
       try {
-        if (child.pid !== undefined) process.kill(-child.pid, name);
-      } catch {
-        // It has ended already.
-      }
+        child.stdin.write(input);
+        await Promise.race([child.stdin.flush(), exited]);
+      } catch {}
     },
+    end: () => void Promise.try(() => child.stdin.end()).catch(() => {}),
+    signal,
     ended,
     pid: child.pid,
   };
 }
 
 /** Runs a program in the user's terminal and returns its exit code. Null when a signal ended it. */
-export function inTerminal(program: string, args: readonly string[], { cwd, env }: Pick<FlowOptions, 'cwd' | 'env'>): Promise<number | null> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(program, [...args], { cwd, env, stdio: 'inherit' });
-    child.once('error', reject);
-    child.once('exit', code => resolve(code));
-  });
+export async function inTerminal(program: string, args: readonly string[], { cwd, env }: Pick<FlowOptions, 'cwd' | 'env'>): Promise<number | null> {
+  const child = Bun.spawn([program, ...args], { cwd, env, stdio: ['inherit', 'inherit', 'inherit'] });
+  await child.exited;
+  return codeOf(child);
 }

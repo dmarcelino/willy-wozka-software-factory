@@ -1,6 +1,6 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { join } from 'node:path';
-import { flow } from '../src/exec.ts';
+import { exec, flow } from '../src/exec.ts';
 import { tempDir } from './helpers.ts';
 import { inTerminal } from './terminal.ts';
 
@@ -84,6 +84,66 @@ describe('a program whose input and output flow', () => {
 
   test('one that cannot be started throws', async () => {
     await expect(flow('/no/such/program', [], { ...place, onOutput: () => {} }).ended).rejects.toThrow('/no/such/program');
+  });
+});
+
+// On macOS, Bun can report the end of a program before `spawn` gives it back, or never (oven-sh/bun, issue 45483). It does so
+// too rarely to wait for it, so these tests imitate it.
+describe('the end of a program that is reported early, or never', () => {
+  const real = Bun.spawn;
+  const spawned = (change: (child: Bun.Subprocess) => Bun.Subprocess) =>
+    spyOn(Bun, 'spawn').mockImplementation(((...args: Parameters<typeof real>) => change(real(...args))) as typeof real);
+  let spy: ReturnType<typeof spawned> | undefined;
+  afterEach(() => void spy?.mockRestore());
+  const early = () =>
+    (spy = spawned(child => {
+      Bun.sleepSync(200);
+      return child;
+    }));
+  const never = () => (spy = spawned(child => new Proxy(child, { get: (its, key) => (key === 'exited' ? new Promise(() => {}) : Reflect.get(its, key, its)) })));
+
+  test('early: the result and the output are there', async () => {
+    early();
+    expect(await exec('/bin/sh', ['-c', 'echo out; echo err >&2; exit 3'], { ...place, timeoutMs: 5_000 })).toEqual({ code: 3, stdout: 'out\n', stderr: 'err\n', timedOut: false });
+    let output = '';
+    const program = flow('/bin/sh', ['-c', 'echo out; exit 3'], { ...place, onOutput: chunk => void (output += chunk) });
+    expect(await program.ended).toBe(3);
+    expect(output).toBe('out\n');
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  test('never: the time limit ends the wait all the same, and the output so far is kept', async () => {
+    never();
+    const started = performance.now();
+    expect(await exec('/bin/sh', ['-c', 'echo out'], { ...place, timeoutMs: 300 })).toEqual({ code: null, stdout: 'out\n', stderr: '', timedOut: true });
+    expect(performance.now() - started).toBeLessThan(4_000);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  test('never: so does a signal, and the time that a program gets to end', async () => {
+    never();
+    const started = performance.now();
+    const stopped = exec('/bin/sleep', ['30'], { ...place, timeoutMs: 30_000, graceMs: 200, signal: AbortSignal.timeout(100) });
+    expect(await stopped).toMatchObject({ code: null, timedOut: true });
+    expect(performance.now() - started).toBeLessThan(4_000);
+  });
+});
+
+describe('a program with a time limit', () => {
+  test('one that a signal ended has no exit code', async () => {
+    expect(await exec('/bin/sh', ['-c', 'echo out; kill -TERM $$'], { ...place, timeoutMs: 5_000 })).toEqual({ code: null, stdout: 'out\n', stderr: '', timedOut: false });
+  });
+
+  test('past the limit, an output that something outside its group holds open is not waited for', async () => {
+    const started = performance.now();
+    // The one that stays leads a group of its own.
+    const script = `echo out; /usr/bin/python3 -c 'import os, time; os.setsid(); print("own group", flush=True); time.sleep(8)' & wait`;
+    expect(await exec('/bin/sh', ['-c', script], { ...place, timeoutMs: 2_000 })).toEqual({ code: null, stdout: 'out\nown group\n', stderr: '', timedOut: true });
+    expect(performance.now() - started).toBeLessThan(5_000);
+  });
+
+  test('one that cannot be started throws', async () => {
+    await expect(exec('/no/such/program', [], { ...place, timeoutMs: 5_000 })).rejects.toThrow('/no/such/program');
   });
 });
 
