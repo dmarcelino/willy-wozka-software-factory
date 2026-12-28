@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { CheckSandbox, checkSandboxName, sbxProblem } from '../src/check-sandbox.ts';
 import { exec } from '../src/exec.ts';
@@ -25,6 +25,29 @@ describe('the stand-in refuses what it does not imitate', () => {
     expect(stderr).toContain('does not know');
     expect(stderr).toContain(named);
   });
+});
+
+test('an entry of the network log is whole as soon as it is there: other programs read the log at the same time', async () => {
+  const { program, homeOf } = standInSbx();
+  expect((await runSbx(program, ['create', 'shell', tempDir(), '--name', 'x'])).code).toBe(0);
+  const log = join(homeOf('x'), '..', 'log');
+  let running = true;
+  const requests = runSbx(program, ['exec', 'x', 'sh', '-c', 'for i in $(seq 100); do curl -s -m 5 https://example.com/ & [ $((i % 10)) != 0 ] || wait; done; wait']).finally(() => (running = false));
+  const seen = new Set<string>();
+  const broken: string[] = [];
+  while (running) {
+    for (const entry of existsSync(log) ? readdirSync(log) : []) {
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+      const text = readFileSync(join(log, entry), 'utf8');
+      if (!text.endsWith('}')) broken.push(text);
+    }
+    await new Promise(setImmediate);
+  }
+  expect(await requests).toMatchObject({ timedOut: false });
+  expect(broken).toEqual([]);
+  // The requests were logged at all.
+  expect(readdirSync(log).length).toBeGreaterThanOrEqual(100);
 });
 
 describe('whether sbx is ready', () => {

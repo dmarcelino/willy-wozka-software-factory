@@ -175,10 +175,12 @@ function curl(box: Box, given: string[]): never {
   if (broken === 'curl') process.exit(127);
   const logged = `${hostname === 'host.docker.internal' ? 'localhost' : hostname}:${number}`;
   const log = (allowed: boolean, via: string, host = logged) => {
-    // A file for each: many attempts are made at once, and none may get lost.
+    // A file for each: many attempts are made at once, and none may get lost. It gets its place when it is whole, because the log can be read at any time.
     if (broken === 'log') return;
     mkdirSync(file(box.name, 'log'), { recursive: true });
-    writeFileSync(join(file(box.name, 'log'), randomUUID()), JSON.stringify({ allowed, via, host }));
+    const [entry, next] = [randomUUID(), file(box.name, `next-${randomUUID()}`)];
+    writeFileSync(next, JSON.stringify({ allowed, via, host }));
+    renameSync(next, join(file(box.name, 'log'), entry));
   };
   const answer = (code: string, page?: string): never => {
     const to = values['-o'];
