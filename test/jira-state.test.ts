@@ -270,6 +270,8 @@ test('no part of the factory takes the tracker of a ticket for its repo', () => 
     'outgoing/text.ts': 1,
     // `readPull` reads a pull request that is the ticket itself, so it is on GitHub. The others find the ticket's own row or compare it.
     'pull/decide.ts': 4,
+    // Finds the ticket's own row, as the next one does.
+    'pull/fix.ts': 1,
     'pull/records.ts': 1,
     // The events and the records name the ticket.
     'poller/jira/read.ts': 3,

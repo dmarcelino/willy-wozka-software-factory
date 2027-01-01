@@ -20,8 +20,8 @@ import { triageAt, until } from './triage-at.ts';
 setDefaultTimeout(120_000);
 
 const FILE = '.github/workflows/test.yml';
-const REFUSED = (repo: string) => refusedLine(repo, { findings: [{ file: 'test.yml', job: 'e2e', why: 'none' }], hidden: [] }, repo);
-const OPEN_AGAIN = (repo: string) => `${repo}: the check found no job in its CI that gives secrets to code that nobody read. Runs start there.`;
+const REFUSED = (repo: string) => refusedLine(repo, { findings: [{ file: 'test.yml', job: 'e2e', why: 'none', gets: [{ kind: 'secrets' }] }], hidden: [] }, repo);
+const OPEN_AGAIN = (repo: string) => `${repo}: the check found no job in its CI that gives secrets, a token that can write or a runner of the repo's own to code that nobody read. Runs start there.`;
 
 describe('the dispatcher', () => {
   test('a refused ticket: neither its triage nor its routed work starts, its events stay new, and it goes on where it was', async () => {
@@ -125,7 +125,7 @@ describe('wozka watch', () => {
       if (pass >= 3) stop();
     });
     expect([code, before, at.started()]).toEqual([0, 0, 1]);
-    expect(at.lines.err.filter(line => line.includes('secrets'))).toEqual([REFUSED(REPO), `${REPO}: you accepted that its CI gives secrets to code nobody read. In test.yml: the job e2e.`]);
+    expect(at.lines.err.filter(line => line.includes('secrets'))).toEqual([REFUSED(REPO), `${REPO}: you accepted that its CI gives secrets to code nobody read. In test.yml: the job e2e gets secrets.`]);
     expect(at.lines.out.find(line => line.includes('triggered'))).toContain(`#${number}: triggered by ana`);
     expect(findTicket(at.store, ref)?.stage).toBe('questions');
   });

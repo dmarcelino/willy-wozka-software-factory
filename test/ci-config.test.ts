@@ -45,8 +45,10 @@ async function factory(config: string) {
   };
   return { gitHub, layout, asked, content: () => readFileSync(layout.config, 'utf8'), repos: () => readMachineConfig(layout.config).projects.flatMap(reposIn) };
 }
+/** Without its spaces: the terminal breaks a long line inside a word. */
+const tight = (text: string) => text.replaceAll(' ', '');
 const found = (project = API) =>
-  `No run starts in ${API}: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the job e2e. Add a gate to these jobs (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project ${project}`;
+  `No run starts in ${API}: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the job e2e gets secrets. Add a gate to the job (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project ${project}`;
 
 describe('a change that adds a repo', () => {
   test.each<[string, string, string[], string]>([
@@ -57,7 +59,7 @@ describe('a change that adds a repo', () => {
   ])('%s: the job and the two ways out are named before the question, and on yes it is added', async (_, config, args, project) => {
     const at = await factory(config);
     const { shown, code } = await at.asked('config-main.ts', ['config', ...args]);
-    expect(shown).toContain(found(project));
+    expect(tight(shown)).toContain(tight(found(project)));
     expect(code).toBe(0);
     expect(at.repos()).toContain(API);
   });
@@ -67,17 +69,17 @@ describe('a change that adds a repo', () => {
     const change: ConfigChange = { action: 'add', key: 'projects', value: `{ repo: ${API} }` };
     const { id } = (await askConfig(at.layout, change, mcpSource('claude-code')))!;
     const { shown, code } = await at.asked('requests-main.ts', ['requests', 'confirm', id]);
-    expect([shown.includes(found()), code, at.repos().includes(API)]).toEqual([true, 0, true]);
+    expect([tight(shown).includes(tight(found())), code, at.repos().includes(API)]).toEqual([true, 0, true]);
   });
 
   test('with a gate, with the risk accepted in the same change, and with another CI system', async () => {
     const at = await factory(`projects: [{ repo: ${SHOP} }]\n`);
     const before = at.content();
     const accepted = await at.asked('config-main.ts', ['config', 'add', 'projects', `{ repo: ${API}, ci_secrets: accepted }`], 'no');
-    expect(accepted.shown).toContain(`${API}: you accepted that its CI gives secrets to code nobody read. In test.yml: the job e2e.`);
+    expect(accepted.shown).toContain(`${API}: you accepted that its CI gives secrets to code nobody read. In test.yml: the job e2e gets secrets.`);
     await put(at.gitHub, { '.github/workflows/test.yml': workflow({ more: GATE }), Jenkinsfile: 'x' });
     const gated = await at.asked('config-main.ts', ['config', 'add', 'projects', `{ repo: ${API} }`], 'no');
-    expect(gated.shown).toContain(`${API}: the check found no job in its CI that gives secrets to code that nobody read.`);
+    expect(gated.shown).toContain(`${API}: the check found no job in its CI that gives secrets, a token that can write or a runner of the repo's own to code that nobody read.`);
     expect(gated.shown).toContain('which secrets Jenkinsfile gives');
     expect(at.content()).toBe(before);
   });
@@ -86,7 +88,7 @@ describe('a change that adds a repo', () => {
     const at = await factory(`projects: [{ repo: ${SHOP} }]\n`);
     at.gitHub.intercept = () => new Response('{"message":"Bad credentials"}', { status: 401 });
     const { shown, code } = await at.asked('config-main.ts', ['config', 'add', 'projects', `{ repo: ${API} }`]);
-    expect(shown).toContain(`${API}: what its CI does with secrets was not checked. \`wozka watch\` checks it at its start.`);
+    expect(shown).toContain(`${API}: what its CI gives to code that nobody read was not checked. \`wozka watch\` checks it at its start.`);
     expect([code, at.repos()]).toEqual([0, [SHOP, API]]);
   });
 
@@ -102,14 +104,14 @@ describe('a change that adds a repo', () => {
     // Control: both private, so tickets push there.
     expect(await said()).toBe(found(SHOP));
     at.gitHub.isPublic = true;
-    expect(await said()).toBe(`${API}: its CI would give secrets to code that nobody read. In test.yml: the job e2e. That keeps no run from starting: tickets of ${SHOP} only read this repo, because it is public and ${SHOP} is not.`);
+    expect(await said()).toBe(`${API}: its CI would give secrets to code that nobody read. In test.yml: the job e2e gets secrets. That keeps no run from starting: tickets of ${SHOP} only read this repo, because it is public and ${SHOP} is not.`);
     superproject.visibility = 'public';
     expect(await said()).toBe(found(SHOP));
     // Without an answer for the superproject, which of the two it is cannot be told.
     superproject.status = 500;
-    expect(await said()).toContain(`${API}: what its CI does with secrets was not checked. \`wozka watch\` checks it at its start.`);
+    expect(await said()).toContain(`${API}: what its CI gives to code that nobody read was not checked. \`wozka watch\` checks it at its start.`);
     tokens.delete(API);
-    expect(await said()).toBe(`${API}: what its CI does with secrets was not checked. It has no token, so nothing is pushed there. Once it has one and tickets can change it, \`wozka watch\` checks it at its start.`);
+    expect(await said()).toBe(`${API}: what its CI gives to code that nobody read was not checked. It has no token, so nothing is pushed there. Once it has one and tickets can change it, \`wozka watch\` checks it at its start.`);
   });
 
   test('a submodule whose token cannot be used: it says so, as for a repo of its own, and adds it', async () => {
@@ -122,7 +124,7 @@ describe('a change that adds a repo', () => {
     };
     const said = async (of: typeof config) => await lookAtCi({ addedRepos: [API], config: of }, { layout: at.layout, address: at.gitHub.address, tokens });
     const lines = await said(config);
-    expect(lines).toEqual([expect.stringContaining(`${API}: what its CI does with secrets was not checked. \`wozka watch\` checks it at its start. The GitHub token for ${API} is not a fine-grained one`)]);
+    expect(lines).toEqual([expect.stringContaining(`${API}: what its CI gives to code that nobody read was not checked. \`wozka watch\` checks it at its start. The GitHub token for ${API} is not a fine-grained one`)]);
     expect(lines).toEqual(await said(own));
     expect(at.gitHub.requests).toEqual([]);
   });
@@ -130,6 +132,6 @@ describe('a change that adds a repo', () => {
   test('control: a change that adds none asks GitHub nothing', async () => {
     const at = await factory(`projects: [{ repo: ${API} }]\n`);
     const { shown } = await at.asked('config-main.ts', ['config', 'set', 'parallel', '3']);
-    expect([shown.includes('secrets'), at.gitHub.requests]).toEqual([false, []]);
+    expect([shown.includes('its CI'), at.gitHub.requests]).toEqual([false, []]);
   });
 });

@@ -5,7 +5,7 @@ import { describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { latestRun } from '../src/state/runs.ts';
-import { moveTicket } from '../src/state/tickets.ts';
+import { findTicket, moveTicket } from '../src/state/tickets.ts';
 import { eventsOf, recordEvent } from '../src/state/events.ts';
 import { findWorktree, worktreesOf } from '../src/state/worktrees.ts';
 import { CI_UNREADABLE_COMMENT, FORK_COMMENT } from '../src/pull/notices.ts';
@@ -15,6 +15,7 @@ import { pullAt } from './pull-at.ts';
 import { until } from './triage-at.ts';
 import { commitWork, moveStatus, postComment, postVerdict, pushWork } from '../src/host-steps/host-steps.ts';
 import { SUBMODULES_COMMENT, VERDICTS } from '../src/pull/notices.ts';
+import { fixWaiting } from './fix-waiting.ts';
 import { AUTHOR } from './git-repos.ts';
 import { writeFiles } from './ticket-factory.ts';
 import { REPO, TICKET } from './ticket-factory.ts';
@@ -463,10 +464,10 @@ describe('what a fix and a check leave on the pull request', () => {
     expect(await pushWork(at.options, at.ref)).toMatchObject({ result: 'pushed' });
     const head = await at.headOf('deps/lodash');
     expect((await at.gitHub.git.text(['rev-list', '--parents', '-n', '1', head])).trim().split(' ')).toEqual([head, at.sha]);
-    at.out({ 'comment.md': 'The test failed; the cart is fixed; the tests pass; CI runs again.' });
+    at.out({ 'comment.md': 'The test failed; the cart is fixed; the tests pass.' });
     await postComment(at.options, at.ref, { text: '.wozka/out/comment.md', on: 'pull request' });
     await moveStatus(at.options, at.ref, 'review');
-    expect(at.commentsOn(at.number)).toEqual(['The test failed; the cart is fixed; the tests pass; CI runs again.']);
+    expect(at.commentsOn(at.number)).toEqual(['The test failed; the cart is fixed; the tests pass.']);
     expect(at.stage(at.ref)).toBe('review');
   });
 
@@ -597,5 +598,37 @@ describe('what a fix and a check leave on the pull request', () => {
     const before = at.gitHub.requests.length;
     expect(await pushWork(at.options, at.ref).then(() => 'pushed', () => 'refused')).toBe('refused');
     expect(at.gitHub.requests.slice(before)).toEqual([]);
+  });
+});
+
+describe("the pull request with the factory's fix is left alone", () => {
+  test("escape: the trigger label, a comment, a review and a close of the fix's pull request start nothing and make no ticket; control: the label on a colleague's pull request starts its run", async () => {
+    const at = await fixWaiting();
+    const ref = { tracker: REPO, key: String(at.pullOfFix) };
+    const before = at.workflows(at.ref);
+    at.trigger(at.pullOfFix);
+    at.gitHub.act.comment(at.pullOfFix, 'change the test name', 'ana');
+    await at.gitHub.act.review(at.pullOfFix, 'ana', 'CHANGES_REQUESTED', { body: 'change the test name' });
+    await at.pass();
+    await at.pass();
+    expect(findTicket(at.store, ref)).toBeUndefined();
+    expect([...at.polled, ...at.err].filter(line => line.includes(`#${at.pullOfFix}`))).toEqual([`${REPO} #${at.pullOfFix}: a pull request of the factory's, with its fix for #${at.number}. A trigger on it starts nothing.`]);
+    at.gitHub.act.close(at.pullOfFix, 'ana');
+    await at.pass();
+    expect([at.workflows(at.ref), at.stage(at.ref)]).toEqual([before, 'review']);
+
+    const other = await at.pull({ head: 'rui/types', by: 'rui-acme' });
+    at.trigger(other.number);
+    await at.pass();
+    expect(at.workflows(other.ref).map(({ workflow }) => workflow)).toEqual(['pr-check']);
+  });
+
+  test("escape: the label before the number was recorded: the branch is known as the factory's, and nothing starts", async () => {
+    const at = await fixWaiting();
+    at.store.transaction(db => db.run('UPDATE pull_request_fix SET number = NULL'));
+    at.trigger(at.pullOfFix);
+    await at.pass();
+    expect(at.workflows({ tracker: REPO, key: String(at.pullOfFix) })).toEqual([]);
+    expect(at.err.filter(line => line.includes(`#${at.pullOfFix}: a pull request of the factory's, for ticket ${at.number} of ${REPO}`))).toHaveLength(1);
   });
 });

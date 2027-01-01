@@ -164,9 +164,12 @@ Lines for runs, without a text of the ticket or of an agent:
 | err | `github.com/acme/webshop #12: closed on GitHub, so its run is cancelled` |
 | err | `Ticket 12 of github.com/acme/webshop: the notice that the changes for the review did not finish could not be posted. <why>` (or `the changes to the spec`) |
 | err | `Ticket 12 of github.com/acme/webshop: the spec branch wozka/12-export-orders-spec was deleted on GitHub.` (or as for the branch) |
+| err | `Ticket 51 of github.com/acme/webshop: the fix branch wozka/pr-51-fix was deleted on GitHub.` (or `was gone from GitHub already`, `holds commits the factory did not push, so it stays on GitHub`, or `stays on GitHub` with why) |
 | err | `github.com/acme/webshop #51: its CI has not finished, or ended a moment ago and GitHub may not list all its jobs yet. Nothing starts until that is over, and the factory looks again at each pass.` (or `its CI waits for an approval on GitHub. …`) |
 | err | `github.com/acme/webshop #51: its CI cannot be read, so nothing started. <GitHub's refusal> The pull request was told which rights the token needs.` |
 | err | `github.com/acme/webshop #41: a pull request of the factory's, for ticket 12 of github.com/acme/webshop. A trigger on it starts nothing, and its events wait.` |
+| err | `github.com/acme/webshop #51: the run starts without the fix on wozka/pr-51-fix, because the pull request's branch has commits that it does not hold. The next fix that is pushed there takes its place.` |
+| err | `github.com/acme/webshop #52: a pull request of the factory's, with its fix for #51. A trigger on it starts nothing.` No ticket is made for it ([pull-requests.md](pull-requests.md#a-fix-beside-the-branch)) |
 | err | `github.com/acme/webshop #57: a developer's spec that cannot be built yet, at 3f2a…, so nothing started. The pull request was told what is missing; a comment checks it again.` |
 | out | `github.com/acme/webshop #57: events of its spec pull request started nothing: its code pull request is open` |
 | out | `github.com/acme/webshop #57: its pull request was merged, so the ticket ended: its sandbox, worktree and Archon's folders were removed, and the developer's spec branch was left as it is` (or `was closed without a merge, …. The spec stays in the closed pull requests`) |
@@ -212,14 +215,14 @@ As a second check, the input of a triage and that of a run for work refuse a rec
 
 ## CI that gives secrets away
 
-Each push of the factory runs the repo's CI before anybody has read the code: [github.md](github.md#secrets-in-ci) says why that matters, and shows a gate. So `wozka watch` reads the workflows of GitHub Actions on the default branch of each repo it watches, at its start and again every 10 minutes. No run starts, and none is continued, in a repo with a job that uses secrets and has no gate. It says so once, and again when something about it changes:
+Each push of the factory runs the repo's CI before anybody has read the code: [github.md](github.md#secrets-in-ci) says why that matters, and shows a gate. So `wozka watch` reads the workflows of GitHub Actions on the default branch of each repo it watches, at its start and again every 10 minutes. No run starts, and none is continued, in a repo with a job that uses secrets, has a token that can write or runs on a runner of the repo's own, and that has no gate. Each of the three has [a key that accepts it](configuration.md#secrets-in-ci). It says so once, and again when something about it changes:
 
 ```text
-No run starts in github.com/acme/webshop: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the jobs e2e and deploy-preview. Add a gate to these jobs (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project github.com/acme/webshop
+No run starts in github.com/acme/webshop: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the jobs e2e and deploy-preview get secrets. Add a gate to these jobs (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project github.com/acme/webshop
 ```
 
 - **The repo is read as usual.** Its events are recorded and stay new, and merges and closes still end tickets. Once the gate is on the default branch, the waiting tickets start within 10 minutes and one pass, without a restart. Once you [accept the risk](configuration.md#secrets-in-ci), they start at the next pass.
-- **A run that is at work goes on**, and pushes.
+- **A run that is at work goes on.** Before it pushes, [the workflows are judged once more](github.md#the-check-at-the-push).
 - **What cannot be told counts as no gate**: a condition that the factory cannot judge, a workflow that it cannot read, and a repo for which GitHub gives no answer. That last one is asked again in each pass, or once the time is over that GitHub asked to wait, also when there was an answer before.
 - **A ticket in several repos** starts only when none of the repos it can push to is refused. A submodule that it only reads does not count. When GitHub does not say whether tickets still only read it, new tickets wait, and a line says why. A pull request that you hand over is worked on [without the submodules](superprojects.md), so only its own repo counts; the build of a [spec you wrote](stories.md) can push to them, so there they count. Which ones it can push to is checked again when a run starts: a submodule that got its token after `wozka watch` started was never looked at, so the run is refused until you start `wozka watch` again. A [Jira ticket](#jira) whose repo is not chosen yet is triaged unless every repo of its project is refused, because triage pushes nothing.
 - **Another CI system**, such as CircleCI, refuses nothing: the factory cannot see which secrets it gives to a branch. A line names its files, so that you can look.

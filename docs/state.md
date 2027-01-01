@@ -16,7 +16,7 @@ What the factory remembers between runs and restarts is in one SQLite file, `sta
 | `breaker.ts` | The circuit breaker: when each run and each comment of a ticket was counted, whether the ticket is paused and why, the claim on the notice of a pause, and when the last pause ended |
 | `admission.ts` | The check before a run: `admitRun` |
 | `runs.ts` | The runs of the [engine](engine.md): ticket, event, workflow, Archon's id, when each began and ended, how, and whether a cancel was asked. Until when a run waits that met a limit (`waits_until`). The run each one continues, and for a triage the workflow it chose and how ([triage.md](triage.md)) |
-| `notices.ts` | What the factory told a ticket once: that text is held back, that its title or text waits for a confirmation (`text-changed`, the SHA-256 of the key of the action that the record was taken for) and that this comment was counted (`text-changed-counted`, the same), that the repo's files wait for an approval, that a run for work did not finish or was refused for files that wait for approval (the SHA-256 of the run's id), that a pull request was closed without a merge (`pull-request-closed`), that the closing comment was posted on a pull request (`closing-pull-request`), that Jira offers no transition for a moment (`no-transition`, the SHA-256 of the moment), and that a `reply` step was counted (`replies`, the SHA-256 of its file). A kind and a SHA-256, never text. And routing a ticket |
+| `notices.ts` | What the factory told a ticket once: that text is held back, that its title or text waits for a confirmation (`text-changed`, the SHA-256 of the key of the action that the record was taken for) and that this comment was counted (`text-changed-counted`, the same), that the repo's files wait for an approval, that a run for work did not finish or was refused for files that wait for approval (the SHA-256 of the run's id), that a pull request was closed without a merge (`pull-request-closed`), that the closing comment was posted on a pull request (`closing-pull-request`), that Jira offers no transition for a moment (`no-transition`, the SHA-256 of the moment), that a `reply` step was counted (`replies`, the SHA-256 of its file), and that a pull request handed to the factory was told of the pull request with its fix (`fix-pull-request`, the SHA-256 of its repo and number) and of a commit in it (`fix-commit`, the SHA-256 of the commit). A kind and a SHA-256, never text. And routing a ticket |
 | `jira.ts` | Each Jira ticket: its site, Jira's id of the issue and the repo chosen for it (`jira_ticket`), and the issue in Jira of work that started elsewhere (`linked_issue`), where a row without an id is the claim from before it is created. See [Tickets in Jira](#tickets-in-jira) |
 | `repo.ts` | `repoOf`: the repo that holds a ticket's code |
 | `store.ts` | Opening the file, its form, and transactions |
@@ -32,6 +32,16 @@ One more file is outside `src/state/`, beside the code that uses it: `src/spec/r
 | `thread` | The number of the spec pull request in `repo` |
 | `then_workflow` | The workflow a valid approval starts, as the workflow named it with `--then` |
 | `closed` | 1 once the factory closed the spec pull request, or the ticket started over |
+
+Two tables are beside the code for [pull requests handed to the factory](pull-requests.md). `src/pull/records.ts` holds `pull_request_ticket`: the number, the repo and name of its branch, whether that repo is a fork, and the base branch, as GitHub said them last. `src/pull/fix.ts` holds `pull_request_fix`, the branch where a fix goes that may not go to the pull request's own ([A fix beside the branch](pull-requests.md#a-fix-beside-the-branch)). One row per ticket:
+
+| Column | Holds |
+|---|---|
+| `branch` | `wozka/pr-<n>-fix` |
+| `made` | 1 when GitHub had no branch of that name before the factory's first push to it. Written once, right before that push, and never raised. Only with a 1 does the factory push to it, start a run from it or delete it |
+| `pushed_commit` | The last commit the factory pushed to it. Only at this commit, or at that of `sending_commit`, is the branch ever deleted. A commit that somebody else put on the branch is never recorded here, also when a run started from it |
+| `sending_commit` | The commit the factory began to send, until it knows that GitHub has it. So a push that was cut off is known as the factory's |
+| `number` | The number of the pull request opened from it last |
 
 It does not hold text of tickets or comments, content of repos, or credentials. Keep it that way: record an id or a SHA-256. `assertSha256` refuses anything else.
 

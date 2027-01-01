@@ -101,7 +101,7 @@ Actions:
   remove <key> [value]  Remove one value of a list: a person by login, a project by its repo, a rule by its position. Without a value, the whole setting, which then has its default
 
 Settings: interval, trigger.label, trigger.mode, labels.approved, limits.runs.hour, limits.runs.day, limits.comments.hour, limits.comments.day, parallel, budget.five_hour, budget.weekly, budget.runs, codex, author, author.name, author.email, jira.<site>, apps.<owner>, projects.
-Settings of a project, with --project when there is more than one: repo, repos, submodules, tracker, tracker.jira, tracker.project, people, inform, tickets, tickets.required, tickets.type, tickets.components, tickets.fields.<id>, status.started, status.review, triage.rules, triage.default, ci_secrets.
+Settings of a project, with --project when there is more than one: repo, repos, submodules, tracker, tracker.jira, tracker.project, people, inform, tickets, tickets.required, tickets.type, tickets.components, tickets.fields.<id>, status.started, status.review, triage.rules, triage.default, ci_secrets, ci_rights, ci_runners.
 
 A list or a map is written in YAML, such as "{ repo: github.com/acme/webshop }". Every change is checked first and shown as the difference it makes to config.yaml. Every setting but interval and status protects the factory: a change of it needs a terminal and your answer, and no option skips the question. More: docs/configuration.md.
 

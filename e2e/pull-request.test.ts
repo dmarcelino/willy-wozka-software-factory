@@ -10,6 +10,7 @@ import { VERDICTS } from '../src/pull/notices.ts';
 import { findSandbox } from '../src/state/sandboxes.ts';
 import { findTicket, type Ref } from '../src/state/tickets.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
+import { GATE, workflow } from '../test/ci-at.ts';
 import { commit } from '../test/git-repos.ts';
 import { tempDir } from '../test/helpers.ts';
 import { REPO } from '../test/ticket-factory.ts';
@@ -29,7 +30,7 @@ afterEach(async () => {
 const COMMANDS = {
   // Fixes the cart, and says what it did.
   'pr-fix.md': `Fix it.\n\nSH{mkdir -p seen .wozka/out; cp .wozka/in/ci.json seen/; printf 'total = sum\\n' > cart.ts; printf 'Fix the cart total for the new lodash' > .wozka/out/commit.md}SH\n`,
-  'pr-fix-review.md': `Review it.\n\nSH{mkdir -p .wozka/out; printf 'The test of the cart failed: the total was one too low. Changed cart.ts. The tests pass in the sandbox. CI runs again.' > .wozka/out/comment.md}SH\n`,
+  'pr-fix-review.md': `Review it.\n\nSH{mkdir -p .wozka/out; printf 'The test of the cart failed: the total was one too low. Changed cart.ts. The tests pass in the sandbox.' > .wozka/out/comment.md}SH\n`,
   // Changes nothing, and finds nothing against the change.
   'pr-check.md': `Check it.\n\nSH{mkdir -p seen .wozka/out; cp .wozka/in/ci.json .wozka/in/change.diff seen/; printf '{"verdict": "ready", "tested": "The tests of the cart, all passed.", "findings": "None."}' > .wozka/out/verdict.json}SH\n`,
   'review-fix.md': `Answer it.\n\nSH{mkdir -p seen .wozka/out; cp .wozka/in/review.json .wozka/in/ci.json seen/; printf 'total = sum\\nrounded = true\\n' > cart.ts; printf 'Round the total' > .wozka/out/commit.md; printf '{"replies": [], "answer": "Rounded the total."}' > .wozka/out/replies.json}SH\n`,
@@ -88,7 +89,7 @@ describe('a pull request the factory did not open, with the real Archon', () => 
     expect((await at.gitHub.git.text(['show', `${fixed}:cart.ts`]))).toBe('total = sum\n');
     // What the factory and the agents left in .wozka/ (ci.json, change.diff, comment.md) is in no commit.
     expect((await at.gitHub.git.text(['ls-tree', '-r', '--name-only', fixed])).split('\n').filter(name => name.startsWith('.wozka'))).toEqual([]);
-    expect(at.comments(number)).toEqual(['The test of the cart failed: the total was one too low. Changed cart.ts. The tests pass in the sandbox. CI runs again.']);
+    expect(at.comments(number)).toEqual(['The test of the cart failed: the total was one too low. Changed cart.ts. The tests pass in the sandbox.']);
     expect(at.gitHub.reviews.filter(review => review.number === number)).toEqual([]);
 
     // The developer asks for more.
@@ -110,6 +111,50 @@ describe('a pull request the factory did not open, with the real Archon', () => 
     expect(existsSync(folder)).toBe(false);
     expect(findSandbox(at.store, ref, 'work')).toBeUndefined();
     expect(at.archonProjects()).not.toContain(`_local/${number}`);
+  });
+
+  // The test above is the control: in a repo without such a job, the same fix goes to the pull request's own branch.
+  test("CI that holds its secrets back only from the factory's branches: the fix waits in a pull request beside the branch, the next one goes on top of it, and the end takes the fix branch away", async () => {
+    const at = await factory();
+    await at.pushed({ '.github/workflows/test.yml': workflow({ more: GATE }) }, 'main');
+    const { number, ref, sha, head } = await at.pull();
+    const branch = `wozka/pr-${number}-fix`;
+    at.gitHub.ci.check(sha, { name: 'test', conclusion: 'failure' });
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.pass();
+    expect(at.workflows(ref)).toEqual([{ workflow: 'pr-fix', state: 'succeeded' }]);
+    expect(findTicket(at.store, ref)?.stage).toBe('review');
+    // The branch of the pull request is as it was, and the fix is on top of it in a pull request of its own.
+    expect(await at.headOf(head)).toBe(sha);
+    const first = await at.headOf(branch);
+    expect((await at.gitHub.git.text(['rev-list', '--parents', '-n', '1', first])).trim().split(' ')).toEqual([first, sha]);
+    const fixes = () => at.gitHub.pulls.filter(pull => pull.head === branch);
+    expect(fixes()).toMatchObject([{ base: head, state: 'open', draft: false, title: `For #${number}: the factory's fix` }]);
+    const fix = fixes()[0]!.number;
+    const [ofFactory, ofAgent, ...more] = at.comments(number);
+    expect(more).toEqual([]);
+    expect(ofFactory).toContain(`/pull/${fix}`);
+    expect(ofFactory).toContain('`test.yml`: `e2e`');
+    expect(ofAgent).toBe('The test of the cart failed: the total was one too low. Changed cart.ts. The tests pass in the sandbox.');
+
+    // The developer asks for more on the handed-over pull request: the run starts with the first fix.
+    at.gitHub.act.comment(number, 'Round the total too', 'ana');
+    await at.pass();
+    expect(at.workflows(ref).map(({ workflow, state }) => `${workflow} ${state}`)).toEqual(['pr-fix succeeded', 'review-fix succeeded']);
+    const second = await at.headOf(branch);
+    expect((await at.gitHub.git.text(['rev-list', `${sha}..${second}`])).trim().split('\n')).toEqual([second, first]);
+    expect(await at.gitHub.git.text(['show', `${second}:cart.ts`])).toBe('total = sum\nrounded = true\n');
+    expect(await at.headOf(head)).toBe(sha);
+    expect(fixes()).toHaveLength(1);
+    expect(at.comments(number).filter(body => body.includes(`/pull/${fix}`))).toHaveLength(2);
+
+    // The end: the factory's fix branch goes, and the pull request's own stays.
+    at.gitHub.act.merge(number, 'ana');
+    await at.pass();
+    expect(findTicket(at.store, ref)?.stage).toBe('ended');
+    expect(await at.headOf(head)).toBe(sha);
+    expect((await at.gitHub.git.text(['for-each-ref', '--format=%(refname:short)', 'refs/heads/wozka/'])).trim()).toBe('');
+    expect(fixes()).toMatchObject([{ state: 'closed' }]);
   });
 
   test('green CI: a verdict of ready, as one comment that names the commit, and no commit', async () => {

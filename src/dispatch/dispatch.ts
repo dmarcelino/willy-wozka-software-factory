@@ -8,6 +8,7 @@ import { canStart, type Who } from '../poller/rules.ts';
 import { decidePull, type PullDecision, type SpecMemory } from '../pull/decide.ts';
 import type { Author } from '../git.ts';
 import { commitWork, writeChange } from '../host-steps/host-steps.ts';
+import { findFix } from '../pull/fix.ts';
 import { askedForFork, type ForRun, isPullTicket, preparePull, pullWish, readForRun, tellCiUnreadable, tellFork } from '../pull/tickets.ts';
 import type { CiRead } from '../github/ci.ts';
 import type { TicketWish } from '../sandbox/ticket-sandbox.ts';
@@ -56,7 +57,7 @@ export interface DispatchOptions extends TriageOptions {
    */
   who?: ReadonlyMap<string, Who> | undefined;
   /**
-   * Whether a run may start for the ticket, by what the CI of its repos does with secrets: src/ci/gates.ts, which says why
+   * Whether a run may start for the ticket, by what the CI of its repos gives to code that nobody read: src/ci/gates.ts, which says why
    * not. `alone`: the run works without the submodules, as for a pull request that was handed over.
    */
   ciAllows: (ticket: Ref, alone?: boolean) => boolean;
@@ -658,7 +659,7 @@ export class Dispatcher {
     const title = isTerminalTicket(ticket) ? '' : (record?.title ?? `Ticket ${ticket.key}`);
     // In a project that requires tickets, before anything of the run is admitted: without an issue the event stays new.
     if (!(await this.ensureTicket(ticket, workflow, step, forRun, at))) return;
-    const wish = forRun !== undefined ? pullWish(repoOf(store, ticket), title, forRun.pull, { continuing: step.kind === 'continue' }) : this.developerWish(ticket, title, step) ?? { repo: repoOf(store, ticket), title };
+    const wish = forRun !== undefined ? pullWish(repoOf(store, ticket), title, forRun.pull, { continuing: step.kind === 'continue', fix: findFix(store, ticket) }) : this.developerWish(ticket, title, step) ?? { repo: repoOf(store, ticket), title };
     // Cut off before, whatever ended it: not the first run after a triage, which is of the triage's event too.
     const cutOff = step.kind === 'continue' && step.run.workflow !== TRIAGE_WORKFLOW;
     // Read before the run is admitted: a mistake that comes into the file later does not fail it.
@@ -678,6 +679,7 @@ export class Dispatcher {
         // branch dropped were of an earlier run that never pushed them.
         if (forRun !== undefined) {
           if ((worktree.dropped ?? []).length > 0) err(`${at}: the run starts from the pull request's branch as GitHub has it, so ${droppedLine(worktree.dropped!)}`);
+          if (worktree.leftFix !== undefined) err(`${at}: the run starts without the fix on ${worktree.leftFix}, because the pull request's branch has commits that it does not hold. The next fix that is pushed there takes its place.`);
           await preparePull(this.options, ticket, worktree.folder, workflow, forRun);
         }
         // Which spec it works on, from the factory's record: docs/stories.md.

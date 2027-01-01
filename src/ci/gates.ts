@@ -6,10 +6,11 @@ import type { Store } from '../state/store.ts';
 import type { Ref } from '../state/tickets.ts';
 import { worktreesOf } from '../state/worktrees.ts';
 import { look, type Look } from './read.ts';
-import { acceptedLine, othersLine, projectNameOf, refusedLine } from './said.ts';
+import { acceptedIn, isAllAccepted, refusedIn } from './accepted.ts';
+import { findingLines, nothingFound, othersLine } from './said.ts';
 
-// Whether runs may start in a repo, by what its CI does with secrets: design decisions 5 and 6 of gate-ci-secrets, and
-// docs/poller.md. `wozka watch` makes one, looks before each pass, and the dispatcher asks it for each ticket. What is not
+// Whether runs may start in a repo, by what its CI gives to code that nobody read: design decisions 5 and 6 of
+// gate-ci-secrets, 6 of judge-each-push, and docs/poller.md. `wozka watch` makes one, looks before each pass, and the dispatcher asks it for each ticket. What is not
 // known counts as no: a repo whose workflows could not be read starts nothing.
 
 /** How long an answer counts before the repo is looked at again. */
@@ -46,8 +47,9 @@ interface Known {
   problem?: string | undefined;
   /** When it is asked again. */
   next: number;
-  /** What was said last, so that it is said once. */
-  said?: string | undefined;
+  /** What was said last, so that it is said once: why nothing starts, and what the developer accepted. */
+  refused?: string | undefined;
+  accepted?: string | undefined;
   others?: string | undefined;
 }
 
@@ -166,16 +168,17 @@ export class CiGates {
     return [repo, ...(isOwn ? (project.submodules ?? []) : []).filter(name => this.onlyRead.get(lower(name))?.still !== true)];
   }
 
+  /** Whether every kind is accepted, so that what is not known of the repo is too. */
   private isAccepted(repo: string): boolean {
-    return projectAt(this.config, repo)?.ciSecrets === 'accepted';
+    return isAllAccepted(acceptedIn(this.config, repo));
   }
 
   private isOpen(repo: string): boolean {
     if (projectAt(this.config, repo) === undefined) return this.isUnwatched(repo, 'it is not in the machine configuration any more');
     if (this.isAccepted(repo)) return true;
     const known = this.known.get(lower(repo));
-    if (known === undefined) return this.isUnwatched(repo, 'it is not watched, so nobody looked at what its CI does with secrets. Start wozka watch again');
-    return known.found?.findings.length === 0;
+    if (known === undefined) return this.isUnwatched(repo, 'it is not watched, so nobody looked at what its CI gives to code that nobody read. Start wozka watch again');
+    return known.found !== undefined && refusedIn(known.found.findings, acceptedIn(this.config, repo)).length === 0;
   }
 
   /** Never open. Said once, because no other line says why its tickets wait. */
@@ -189,18 +192,18 @@ export class CiGates {
   private say(known: Known & { repo: string }): void {
     const { repo, found, problem } = known;
     const { out, err } = this.options;
-    const accepted = this.isAccepted(repo);
-    let line: string | undefined;
-    if (found === undefined) {
-      line = accepted
-        ? `${repo}: you accepted what its CI does with secrets, and its workflows could not be read. ${problem}`
-        : `No run starts in ${repo} until its workflows are read. They show what its CI does with secrets. ${problem}`;
-    } else if (found.findings.length > 0) line = accepted ? acceptedLine(repo, found) : refusedLine(repo, found, projectNameOf(this.config, repo));
-    if (line !== known.said) {
-      if (line !== undefined) err(line);
-      else if (known.said !== undefined) out(`${repo}: the check found no job in its CI that gives secrets to code that nobody read. Runs start there.`);
-      known.said = line;
-    }
+    let lines: { refused?: string; accepted?: string };
+    if (found !== undefined) lines = findingLines(this.config, repo, found);
+    else if (this.isAccepted(repo)) lines = { accepted: `${repo}: you accepted what its CI gives to code that nobody read, and its workflows could not be read. ${problem}` };
+    else lines = { refused: `No run starts in ${repo} until its workflows are read. They show what its CI gives to code that nobody read. ${problem}` };
+    const { refused, accepted } = lines;
+    if (refused !== undefined && refused !== known.refused) err(refused);
+    if (accepted !== undefined && accepted !== known.accepted) err(accepted);
+    if (refused === undefined && accepted === undefined && (known.refused ?? known.accepted) !== undefined) out(`${nothingFound(repo)} Runs start there.`);
+    // The line on what is accepted was said before, so without this one nothing would say that the repo is open again.
+    if (refused === undefined && known.refused !== undefined && accepted !== undefined && accepted === known.accepted) out(`${repo}: you accepted what is left of what its CI gives to code that nobody read. Runs start there.`);
+    known.refused = refused;
+    known.accepted = accepted;
     const others = found === undefined || found.others.length === 0 ? known.others : othersLine(repo, found.others);
     if (others !== undefined && others !== known.others) err(others);
     known.others = others;

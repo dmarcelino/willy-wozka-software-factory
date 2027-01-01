@@ -26,7 +26,7 @@ import { SbxDriver } from '../sandbox/sbx-driver.ts';
 import { inTheWay, nameOf } from '../sandbox/shell.ts';
 import { endTicket, openTicket } from '../sandbox/ticket-sandbox.ts';
 import { findSbx } from '../sbx.ts';
-import { beginDeveloperSpecIn, CHANGES, checkSpec, terminalKey } from '../spec/developer.ts';
+import { beginDeveloperSpecIn, CHANGES, checkSpec, SPEC_FOLDER, terminalKey } from '../spec/developer.ts';
 import { assertNoPullRequest, openSpecNamed, specNamed, specNameOf } from '../spec/open.ts';
 import { findSpec } from '../spec/records.ts';
 import { recordEventIn } from '../state/events.ts';
@@ -367,7 +367,6 @@ async function committedNames(clone: Clone, base: string, commit: string): Promi
   return (await clone.git.text(['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', `${base}...${commit}`])).split('\0').filter(Boolean);
 }
 
-const SPEC_FOLDER = 'openspec/';
 
 /** At most 10 names, one on each line, as they can be shown. */
 function shownNames(names: readonly string[]): string {
@@ -386,8 +385,8 @@ function openDeveloperSpec(store: Store, ticket: Ref) {
  * folder that is a repo, a file with a second name, or behind a link in the place of a folder. Follows no link.
  */
 function assertOnlySpec(folder: string, names: readonly string[]): void {
-  const outside = names.filter(name => !name.startsWith('openspec/'));
-  const odd = names.filter(name => name.startsWith('openspec/') && !isPlainOrGone(folder, name));
+  const outside = names.filter(name => !name.startsWith(SPEC_FOLDER));
+  const odd = names.filter(name => name.startsWith(SPEC_FOLDER) && !isPlainOrGone(folder, name));
   const parts: string[] = [];
   const list = (found: readonly string[]) => found.map(name => `  ${visibleName(name)}`).join('\n');
   if (outside.length > 0) parts.push(`Only files under openspec/ are handed over, and these are outside it:\n${list(outside)}`);
@@ -449,7 +448,7 @@ async function record({ source }: Run, options: HostStepOptions, ticket: Ref, kn
     }
     // Commits made in the worktree by hand: a spec holds nothing else.
     const changed = await committedNames(clone, base, commit);
-    const outside = [...changed.filter(file => !file.startsWith('openspec/')), ...inSubmodules];
+    const outside = [...changed.filter(file => !file.startsWith(SPEC_FOLDER)), ...inSubmodules];
     if (outside.length > 0) check.problems.push(`The branch also changes files outside openspec/: ${outside.map(visibleName).join(', ')}. A spec changes only files under openspec/.`);
     return { commit, ...check };
   });

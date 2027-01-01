@@ -13,7 +13,7 @@ const NAME = 'host-step';
 
 /** The options that each step knows, and whether it needs a text. */
 const STEPS: Record<string, { text: boolean; options: readonly string[] }> = {
-  commit: { text: false, options: ['text', 'message'] },
+  commit: { text: false, options: ['text', 'message', 'spec'] },
   update: { text: false, options: ['if-asked'] },
   push: { text: false, options: ['spec'] },
   'pull-request': { text: true, options: ['text', 'draft', 'spec', 'then', 'missing'] },
@@ -35,7 +35,7 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
   options: {
     text: { type: 'string', value: 'file', help: `The text that an agent wrote, directly in ${OUT}/. The first line is the subject of the commit, or the title of the pull request. For reply, the replies as JSON; for verdict, the verdict as JSON` },
     message: { type: 'string', value: 'text', help: 'For commit: the message, given by the workflow, in the place of a text of an agent' },
-    spec: { type: 'boolean', help: "For push, pull-request and reply: the ticket's spec branch and its spec pull request, in the place of its branch and pull request" },
+    spec: { type: 'boolean', help: "For push, pull-request and reply: the ticket's spec branch and its spec pull request, in the place of its branch and pull request. For commit: refuse it when anything outside openspec/ changed" },
     then: { type: 'string', value: 'workflow', help: 'For pull-request --spec: the workflow that a valid approval of the spec starts' },
     draft: { type: 'boolean', help: 'Open the pull request as a draft' },
     missing: { type: 'boolean', help: 'For pull-request in a fix run: only in the repos of the ticket that have a pushed change and no open pull request. The text may be missing' },
@@ -79,6 +79,7 @@ export const hostStepCommand = (elsewhere: Pick<HostStepOptions, 'remote' | 'tok
       if (!('result' in result) || result.result !== 'moved') return 0;
       const repos = 'repos' in result ? (result.repos ?? []) : [];
       if (repos.some(({ result }) => result === 'pushed')) throw new Error(`Somebody pushed to the ticket's branch while the factory did, so not every repo got its commits. Not pushed: ${repos.filter(({ result }) => result === 'moved').map(({ repo }) => repo).join(', ')}.`);
+      if ('fix' in result && result.fix !== undefined) throw new Error(`The branch ${result.fix.branch} on GitHub has commits that are not in the ticket's worktree, so the fix cannot go there, and it may not go to the pull request's own branch. Nothing was pushed. Merge the pull request from it or delete the branch, and comment again.`);
       throw new Error(`The ticket's branch on GitHub has commits that are not in its worktree${repos.length === 0 ? '' : `, in ${repos.filter(({ result }) => result === 'moved').map(({ repo }) => repo).join(', ')}`}. Nothing was pushed.`);
     } finally {
       for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(name, stop);
@@ -91,7 +92,7 @@ export const hostStep = hostStepCommand();
 
 async function run(step: string, options: HostStepOptions, ticket: Ref, values: { text?: string; message?: string; draft?: boolean; missing?: boolean; spec?: boolean; then?: string; 'pull-request'?: boolean; 'if-asked'?: boolean; to?: string }, author: { name: string; email: string }) {
   const text = values.text ?? '';
-  if (step === 'commit') return await commitWork(options, ticket, { author, text: values.text, message: values.message });
+  if (step === 'commit') return await commitWork(options, ticket, { author, text: values.text, message: values.message, spec: values.spec });
   if (step === 'openspec-check') return await checkOpenSpec(options, ticket);
   if (step === 'push') return await pushWork(options, ticket, { spec: values.spec });
   if (step === 'close-spec') return await closeSpec(options, ticket);

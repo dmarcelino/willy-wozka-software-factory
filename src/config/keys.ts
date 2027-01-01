@@ -74,6 +74,9 @@ export const SETTINGS: readonly Setting[] = [
   ofProject('triage.default', 'text', 'use'),
   // It lets code that nobody read run in CI with the secrets of the repo.
   ofProject('ci_secrets', 'text', 'use'),
+  // The same with a token that can write to the repo, and on a runner of the repo's own.
+  ofProject('ci_rights', 'text', 'use'),
+  ofProject('ci_runners', 'text', 'use'),
 ];
 
 /** Whether a change of it waits for the developer. A new setting does, until somebody decides otherwise. */

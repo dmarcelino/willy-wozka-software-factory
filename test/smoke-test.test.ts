@@ -179,7 +179,7 @@ async function checkWith(name: string, changes: Record<string, [search: string, 
 const FOLLOW_THE_WORKTREE: [string, string] = ['return [`--git-dir=${this.dir}`, ...(worktree', "if (worktree !== undefined) return ['-C', worktree];\n    return [`--git-dir=${this.dir}`, ...(worktree"];
 const ADD = "['--literal-pathspecs', 'add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul']";
 const MARK: [string, string] = ["['update-index', '-z', '--skip-worktree', '--stdin']", "['update-index', '-z', '--no-skip-worktree', '--stdin']"];
-const REFUSE = 'await assertAllowed(worktree, folder, changes.map(({ name }) => name), part, others);';
+const REFUSE = 'await assertAllowed(worktree, folder, changes.map(({ name }) => name), part, others, only);';
 
 describe('the check of git', () => {
   test('passes, also in a folder with a space and a quote in its name', async () => {

@@ -20,7 +20,8 @@ export interface Look {
   texts: ReadonlyMap<string, string | undefined>;
 }
 
-const WORKFLOWS = '.github/workflows';
+/** Where GitHub takes workflows from. */
+export const WORKFLOWS = '.github/workflows';
 const MAX_SIZE = 1_000_000;
 /** GitHub names no more entries of one folder, and does not say that there are more. */
 const MAX_ENTRIES = 1_000;
@@ -36,7 +37,7 @@ export async function look(gitHub: GitHub, repo: string, last?: Look): Promise<L
   const texts = new Map(before?.texts);
   const workflows = await workflowsOf(gitHub, base, root.entries, texts, before?.workflows);
 
-  const known = { base, repo: repo.slice(repo.indexOf('/') + 1) };
+  const known = { base, defaultBranch: base, repo: repo.slice(repo.indexOf('/') + 1) };
   let findings = judge(workflows.files, { ...known, reviewed: new Set() });
   const hidden: string[] = [];
   // Asked for at each look: the rules of an environment are in no file.
@@ -58,27 +59,41 @@ const listOf = (entries: FolderEntry[] | 'none' | 'other'): FolderEntry[] => (Ar
 async function workflowsOf(gitHub: GitHub, base: string, root: readonly FolderEntry[], texts: Map<string, string | undefined>, before: Look['workflows'] | undefined): Promise<Look['workflows']> {
   const above = root.find(({ name }) => name === '.github');
   if (above === undefined && root.length < MAX_ENTRIES) return { files: [] };
-  if (above?.type === 'symlink') return { files: [{ name: above.name, problem: 'it is a link' }] };
+  if (above?.type === 'symlink') return { files: [LINKED] };
   const found = await gitHub.folder(WORKFLOWS, base, before?.etag);
   if (!found.modified) return before!;
-  if (found.entries === 'none') return { files: [] };
-  if (found.entries === 'other') return { files: [{ name: WORKFLOWS, problem: 'it is no folder' }] };
-  if (found.entries.length >= MAX_ENTRIES) return { files: [{ name: `${WORKFLOWS}/`, problem: 'it holds more files than GitHub names' }] };
-  const files: WorkflowFile[] = [];
+  if (Array.isArray(found.entries) && found.entries.length >= MAX_ENTRIES) return { files: [{ name: `${WORKFLOWS}/`, problem: 'it holds more files than GitHub names' }] };
   const kept = new Set<string>();
-  for (const { name, type, size, sha } of found.entries) {
+  const files = await filesIn(found.entries, async sha => {
+    if (!texts.has(sha)) texts.set(sha, await gitHub.fileText(sha));
+    kept.add(sha);
+    return texts.get(sha);
+  });
+  for (const sha of texts.keys()) if (!kept.has(sha)) texts.delete(sha);
+  return Array.isArray(found.entries) ? { etag: found.etag, files } : { files };
+}
+
+/** What stands for the workflows when `.github` is a link. */
+export const LINKED: WorkflowFile = { name: '.github', problem: 'it is a link' };
+
+/**
+ * The workflows of the folder for them, from GitHub or from a commit in the factory's clone: src/ci/at-push.ts. `textOf` gives
+ * the content by its hash, and undefined for one that is no text in UTF-8.
+ */
+export async function filesIn(entries: readonly FolderEntry[] | 'none' | 'other', textOf: (sha: string) => Promise<string | undefined>): Promise<WorkflowFile[]> {
+  if (entries === 'none') return [];
+  if (entries === 'other') return [{ name: WORKFLOWS, problem: 'it is no folder' }];
+  const files: WorkflowFile[] = [];
+  for (const { name, type, size, sha } of entries) {
     if (!/\.ya?ml$/i.test(name)) continue;
     if (type !== 'file') files.push({ name, problem: 'it is no file' });
     else if (size > MAX_SIZE) files.push({ name, problem: 'it is larger than 1 MB' });
     else {
-      if (!texts.has(sha)) texts.set(sha, await gitHub.fileText(sha));
-      kept.add(sha);
-      const text = texts.get(sha);
+      const text = await textOf(sha);
       files.push(text === undefined ? { name, problem: 'it is no text in UTF-8' } : { name, text });
     }
   }
-  for (const sha of texts.keys()) if (!kept.has(sha)) texts.delete(sha);
-  return { etag: found.etag, files };
+  return files;
 }
 
 /** The files of other CI systems that are there, with those in a folder of theirs by name. */

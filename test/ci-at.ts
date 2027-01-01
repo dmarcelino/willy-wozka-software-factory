@@ -1,15 +1,18 @@
-// The workflows of repos on the stand-in for GitHub, for the tests of what CI does with secrets.
+// The workflows of repos on the stand-in for GitHub, for the tests of what CI gives to code that nobody read.
 import type { StandInGitHub } from './stand-in-github.ts';
 import { AUTHOR } from './git-repos.ts';
 
-/** A workflow with a job `e2e` that uses a secret. `more` are lines of the job, such as its condition. */
-export const workflow = ({ on = '{ pull_request: { types: [opened, synchronize, reopened, labeled] } }', job = 'e2e', more = '', secret = 'DEPLOY_KEY' } = {}): string =>
-  `on: ${on}\njobs:\n  ${job}:\n    runs-on: ubuntu-latest\n${more === '' ? '' : `    ${more}\n`}    steps:\n      - run: bun test\n        env: { KEY: "\${{ secrets.${secret} }}" }\n`;
+/**
+ * A workflow with a job `e2e` that uses a secret, and gets nothing else. `more` are lines of the job, such as its condition.
+ * `rights` is the value of `permissions`, and empty for a workflow that states none.
+ */
+export const workflow = ({ on = '{ pull_request: { types: [opened, synchronize, reopened, labeled] } }', job = 'e2e', more = '', secret = 'DEPLOY_KEY', rights = '{ contents: read }', runner = 'ubuntu-latest' } = {}): string =>
+  `on: ${on}\n${rights === '' ? '' : `permissions: ${rights}\n`}jobs:\n  ${job}:\n    runs-on: ${runner}\n${more === '' ? '' : `    ${more}\n`}    steps:\n      - run: bun test\n        env: { KEY: "\${{ secrets.${secret} }}" }\n`;
 
 /** The condition that docs/github.md shows. */
 export const GATE = "if: ${{ !startsWith(github.head_ref || github.ref_name, 'wozka/') || (github.event.action == 'labeled' && github.event.label.name == 'ci-ok') }}";
 
-/** Commits files on the repo's default branch, or takes them away with `undefined`. A text that begins with `->` makes a link. */
+/** Commits files on the repo's default branch, or takes them away with `undefined`. A text that begins with `->` makes a link, and one with `@` a submodule at that commit. */
 export async function put(gitHub: Pick<StandInGitHub, 'git'>, files: Record<string, string | Uint8Array | undefined>, branch = 'main'): Promise<string> {
   const { git } = gitHub;
   const before = (await git.run(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { accept: [0, 1] })).stdout.trim();
@@ -18,6 +21,10 @@ export async function put(gitHub: Pick<StandInGitHub, 'git'>, files: Record<stri
   for (const [name, content] of Object.entries(files)) {
     if (content === undefined) {
       entries.delete(name);
+      continue;
+    }
+    if (typeof content === 'string' && /^@[0-9a-f]{40}$/.test(content)) {
+      entries.set(name, `160000 commit ${content.slice(1)}`);
       continue;
     }
     const isLink = typeof content === 'string' && content.startsWith('->');
@@ -35,7 +42,7 @@ export async function put(gitHub: Pick<StandInGitHub, 'git'>, files: Record<stri
     }
     for (const [folder, inside] of folders) lines.push(`040000 tree ${await treeOf(inside)}\t${folder}`);
     let tree = '';
-    await git.feed(['mktree'], lines.map(line => `${line}\n`).join(''), chunk => void (tree += chunk.toString()));
+    await git.feed(['mktree', '--missing'], lines.map(line => `${line}\n`).join(''), chunk => void (tree += chunk.toString()));
     return tree.trim();
   };
   const tree = await treeOf([...entries]);

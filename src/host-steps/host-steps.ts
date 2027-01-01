@@ -1,6 +1,9 @@
-import { lstatSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { type Moment, placeOf, readApp, readApprovedLabel, readLimits, readProject, readStatusNames } from '../config/machine.ts';
+import { acceptedIn } from '../ci/accepted.ts';
+import type { CiOfRepo } from '../ci/at-push.ts';
+import { type Found, inShort, projectNameOf } from '../ci/said.ts';
+import { type Moment, placeOf, readApp, readApprovedLabel, readLimits, readMachineConfig, readProject, readStatusNames } from '../config/machine.ts';
 import { commentFingerprint, developerPoster, GitHub, GitHubError, type Poster, type PullRequest, secondOf } from '../github/api.ts';
 import { readFailedRuns } from '../github/ci.ts';
 import { appClient, type AppOptions, type InstalledApp, findApp } from '../github/app.ts';
@@ -16,7 +19,7 @@ import { storedSecrets } from '../credentials/secrets.ts';
 import { credentialStore } from '../credentials/store.ts';
 import { type AgentFile, MissingFile, OUT, readAgentFile, removeAgentFile } from '../outgoing/agent-file.ts';
 import { assertNoSecret, type KnownSecrets, secretsIn } from '../outgoing/secrets.ts';
-import { Outgoing } from '../outgoing/text.ts';
+import { fixComment, laterFixComment, Outgoing } from '../outgoing/text.ts';
 import { type SandboxOptions, updateWithin, type Work, withWork } from '../sandbox/ticket-sandbox.ts';
 import { commentOf, reviewCommentOf } from '../poller/items.ts';
 import { isApprovalText, ownCommentId, ownReviewCommentId, ownReviewId, UNSURE_AFTER_MS, UNSURE_BEFORE_MS } from '../poller/rules.ts';
@@ -26,7 +29,7 @@ import { isJiraTicket, issueOf, type JiraIssueRef } from '../state/jira.ts';
 import { claimTicketNotice, isTicketNoticeSaid } from '../state/notices.ts';
 import { repoOf } from '../state/repo.ts';
 import { type Announcement, announceComment, confirmComment, countOnce, countRepliesStep, isOwnIn, type PendingAnnouncement, pendingAnnouncements, seenUnconfirmed, UNCOUNTED, withdrawComment } from '../state/comments.ts';
-import { isDeveloperSpec, isTerminalTicket } from '../spec/developer.ts';
+import { isDeveloperSpec, isTerminalTicket, SPEC_FOLDER } from '../spec/developer.ts';
 import { closeSpecIn, findSpec, recordSpecPullIn, recordSpecPushedAtIn } from '../spec/records.ts';
 import { coveredBy } from '../review/input.ts';
 import { isWorkflowName, latestRun } from '../state/runs.ts';
@@ -39,6 +42,7 @@ import { type CommitResult, commitWorktree, hasChanges, mergeIsWaiting } from '.
 import { addsNothing, assertNotSpecBranch, hasOwnChange, type PushResult, pushWorktree } from '../worktree/push.ts';
 import { changesIn } from '../worktree/worktrees.ts';
 import { findWorktree, type PartRecord, worktreesOf } from '../state/worktrees.ts';
+import { recordFixPullIn } from '../pull/fix.ts';
 import { findPull } from '../pull/records.ts';
 import { failedWorkflowsText, FORK_COMMENT, isVerdict, SUBMODULES_COMMENT, VERDICTS, type Verdict } from '../pull/notices.ts';
 import type { CloneOptions } from '../worktree/clone.ts';
@@ -62,15 +66,20 @@ export const jiraKeyOf = ({ store }: Pick<HostStepOptions, 'store'>, ticket: Ref
 
 /**
  * Commits what changed in the worktree. The text holds the message, or the workflow gives it as `message`, and then no
- * file of the agent is read.
+ * file of the agent is read. With `spec`, a change outside `openspec/` or in a submodule of the ticket refuses the commit.
  */
-export async function commitWork(options: HostStepOptions, ticket: Ref, { author, text: name, message: fixed }: { author: Author; text?: string | undefined; message?: string | undefined }): Promise<CommitResult> {
+export async function commitWork(
+  options: HostStepOptions,
+  ticket: Ref,
+  { author, text: name, message: fixed, spec = false }: { author: Author; text?: string | undefined; message?: string | undefined; spec?: boolean | undefined }
+): Promise<CommitResult> {
+  const only = spec ? SPEC_FOLDER : undefined;
   if ((name === undefined) === (fixed === undefined)) throw new Error('A commit takes its message from a file of the agent or from the workflow, not from both or neither. Nothing was committed.');
   if (fixed !== undefined) {
     return await step(options, ticket, async (_, secrets) => {
       const message = Outgoing.message(fixed, jiraKeyOf(options, ticket));
       assertNoSecret(secrets, message, 'The message of the workflow');
-      return await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message, secrets });
+      return await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message, secrets, only });
     });
   }
   const named = name!;
@@ -87,7 +96,7 @@ export async function commitWork(options: HostStepOptions, ticket: Ref, { author
     }
     const message = Outgoing.message(file?.text ?? `Merge branch '${base}' into ${branch}`, jiraKeyOf(options, ticket));
     assertNoSecret(secrets, message, named);
-    const result = await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message, secrets });
+    const result = await commitWorktree({ ...options, onStep: undefined }, ticket, { author, message, secrets, only });
     file?.remove();
     return result;
   });
@@ -220,7 +229,7 @@ async function mergesBase(options: HostStepOptions, ticket: Ref, { folder, repo,
  * Pushes the commits of the ticket to its branch, or with `spec` to its spec branch, and records the spec. With `moved`,
  * GitHub has commits there that are not here, and nothing was pushed.
  */
-export async function pushWork(options: HostStepOptions, ticket: Ref, { spec = false }: { spec?: boolean | undefined } = {}): Promise<PushResult> {
+export async function pushWork(options: HostStepOptions, ticket: Ref, { spec = false }: { spec?: boolean | undefined } = {}): Promise<Pushed> {
   return await step(options, ticket, async ({ repo }, secrets) => {
     // Before it connects: the token reaches only the repo, and a branch of the same name there is not the fork's.
     if (findPull(options.store, ticket)?.fork === true) throw new Error(`Ticket ${ticket.key} of ${ticket.tracker} is a pull request from a fork, and the factory cannot push to a fork. Nothing was pushed.`);
@@ -232,15 +241,73 @@ export async function pushWork(options: HostStepOptions, ticket: Ref, { spec = f
     const except: string[] = [];
     const parts = spec ? [] : worktreesOf(options.store, ticket).filter(({ readOnly }) => !readOnly);
     if (parts.length > 1) for (const part of parts) if ((await lastPullOf(options, ticket, part)) === 'merged') except.push(part.repo);
-    const pushed = await pushWorktree(options, ticket, secrets, { spec, except });
+    const pushed = await pushWorktree({ ...options, ciOf: name => ciOfRepo(options, name) }, ticket, secrets, { spec, except });
     // GitHub's time after the push, so that an approval from before it does not count for this commit: docs/stories.md.
     // Asked again when the step is repeated after a kill here; until then no approval counts.
     if (spec && pushed.result !== 'moved' && findSpec(options.store, ticket)?.pushedAt === undefined) {
       const at = await gitHub.time();
       options.store.transaction(db => recordSpecPushedAtIn(db, ticket, { commit: pushed.commit, at }));
     }
-    return pushed;
+    const { fix, ...result } = pushed;
+    if (fix === undefined) return result;
+    // Somebody else's commit is on the branch, and the run added none: there is nothing of the factory's to deliver.
+    return { ...result, fix: result.result === 'moved' || !fix.own ? { branch: fix.branch } : await deliverFix(options, ticket, { repo, commit: pushed.commit, secrets, ...fix }) };
   });
+}
+
+/** What the step `push` did. `fix`: the commits went to the fix branch of a pull request ticket, and this pull request holds them. */
+export interface Pushed extends Omit<PushResult, 'fix'> {
+  fix?: { branch: string; number?: number; url?: string } | undefined;
+}
+
+/**
+ * After a push to the fix branch: its pull request into the branch of the pull request that was handed over, unless one is
+ * open or this commit was delivered already, and one comment there for each commit. In the step `push`, so that every workflow that pushes does it: design
+ * decision 8 of judge-each-push. The pull request is no thread of the ticket: nothing that happens in it is followed.
+ */
+async function deliverFix(
+  options: HostStepOptions, ticket: Ref,
+  { repo, branch, into, found, commit, secrets }: { repo: string; branch: string; into: string; found: Found; commit: string; secrets: KnownSecrets }
+): Promise<{ branch: string; number?: number; url?: string }> {
+  const { store } = options;
+  const gitHub = gitHubFor(options, repo);
+  const handed = Number(ticket.key);
+  const fix = { number: handed, into, ...inShort(found) };
+  const sha256 = (text: string) => new Bun.CryptoHasher('sha256').update(text).digest('hex');
+  const ofCommit = sha256(commit);
+  const isSaid = isTicketNoticeSaid(store, ticket, 'fix-commit', ofCommit);
+  let pull = await gitHub.openPullRequest(branch, into);
+  if (pull === undefined) {
+    // This commit was delivered before, and a person closed its pull request: a run that added nothing opens no other one.
+    if (isSaid) return { branch };
+    const { title, text } = Outgoing.fixPullRequest(fix);
+    for (const part of [title, text]) assertNoSecret(secrets, part, 'the text of the pull request with the fix');
+    pull = await gitHub.createPullRequest({ branch, base: into, title, text, draft: false });
+  }
+  const { number, url } = pull;
+  store.transaction(db => recordFixPullIn(db, ticket, number));
+  const ofPull = sha256(`${repo} ${number}`);
+  if (!isSaid) {
+    const text = isTicketNoticeSaid(store, ticket, 'fix-pull-request', ofPull) ? laterFixComment(commit, url) : fixComment(fix, url);
+    await postText(options, ticket, {
+      gitHub, poster: await posterFor(options, repo), place: repo, number: handed, text, what: 'the comment on the fix', secrets,
+      // In the transaction that records the comment: a step that is repeated after it says nothing twice.
+      confirmed: () => {
+        claimTicketNotice(store, ticket, 'fix-pull-request', ofPull);
+        claimTicketNotice(store, ticket, 'fix-commit', ofCommit);
+      },
+    });
+  }
+  return { branch, number, url };
+}
+
+/** What the workflows of a repo are judged with at a push: what its project accepts now, and what GitHub says of an environment. */
+function ciOfRepo(options: HostStepOptions, repo: string): CiOfRepo {
+  const gitHub = gitHubFor(options, repo);
+  // Without a file nothing is accepted. One with a mistake throws, and nothing is pushed.
+  const { config } = options.layout;
+  const projects = existsSync(config) ? readMachineConfig(config).projects : [];
+  return { accepted: acceptedIn({ projects }, repo), project: projectNameOf({ projects }, repo), environmentWaits: name => gitHub.environmentWaits(name) };
 }
 
 /**
@@ -760,6 +827,8 @@ interface Posting {
   uncounted?: boolean | undefined;
   /** Posts it in the thread of this review comment of the pull request `number`, the first of its thread. */
   reply?: number | undefined;
+  /** Called in the transaction that records the id of the comment. */
+  confirmed?: (() => void) | undefined;
 }
 
 /** Where a comment goes: a thread on GitHub, or an issue in Jira. The rest of posting one is the same for both. */
@@ -839,14 +908,17 @@ export async function postText(options: HostStepOptions, ticket: Ref, { gitHub, 
 }
 
 /** The same for either place. */
-async function postAt(options: HostStepOptions, ticket: Ref, desk: Desk, { text: raw, what, secrets, uncounted = false }: Pick<Posting, 'text' | 'what' | 'secrets' | 'uncounted'>): Promise<string> {
+async function postAt(options: HostStepOptions, ticket: Ref, desk: Desk, { text: raw, what, secrets, uncounted = false, confirmed }: Pick<Posting, 'text' | 'what' | 'secrets' | 'uncounted' | 'confirmed'>): Promise<string> {
   const { fingerprint } = checkedText(raw, desk, what, secrets);
   const announced = { ticket, thread: desk.thread, fingerprint, account: desk.account };
 
   // A repeated step: the first one may have been posted without its id being recorded.
   const first = await desk.first(announced);
   if (first !== undefined) {
-    confirmComment(options.store, { ...announced, account: first.account }, first.id, first.review);
+    options.store.transaction(() => {
+      confirmComment(options.store, { ...announced, account: first.account }, first.id, first.review);
+      confirmed?.();
+    });
     return first.id;
   }
 
@@ -860,7 +932,7 @@ async function postAt(options: HostStepOptions, ticket: Ref, desk: Desk, { text:
     const failed = await noticePause(options, ticket, announced.thread);
     throw new Paused(error.ticket, error.reason, error.justNow, failed);
   }
-  return await posted(options, desk, announced, raw);
+  return await posted(options, desk, announced, raw, confirmed);
 }
 
 /** A text as every comment of the factory's is posted: cleaned, and refused when empty, with a secret, or only `approved`. */
@@ -877,7 +949,7 @@ function checkedText(raw: string, desk: Pick<Desk, 'write'>, what: string, secre
  * Posts a comment that was announced, and records its id; a reply with the id of the review GitHub made of it. Withdraws
  * it when GitHub or Jira clearly refused it.
  */
-async function posted(options: HostStepOptions, desk: Desk, announced: Announcement, raw: string): Promise<string> {
+async function posted(options: HostStepOptions, desk: Desk, announced: Announcement, raw: string, confirmed?: () => void): Promise<string> {
   let made: { id: string; review?: string | undefined };
   try {
     made = await desk.send(raw);
@@ -886,7 +958,10 @@ async function posted(options: HostStepOptions, desk: Desk, announced: Announcem
     if ((error instanceof GitHubError || error instanceof JiraError) && error.refused) withdrawComment(options.store, announced);
     throw error;
   }
-  confirmComment(options.store, announced, made.id, made.review);
+  options.store.transaction(() => {
+    confirmComment(options.store, announced, made.id, made.review);
+    confirmed?.();
+  });
   return made.id;
 }
 

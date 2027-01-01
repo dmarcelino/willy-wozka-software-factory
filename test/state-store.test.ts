@@ -20,6 +20,7 @@ import { claimTicketNotice, forgetTicketNotice, isTicketNoticeSaid, routeTicketI
 import { countViaIn, eventsOf, feedOf, finishEvent, finishEventIn, isKnownEvent, keepFeedIn, type NewEvent, newEvents, recordEvent, recordEventIn, setAsideIn } from '../src/state/events.ts';
 import { findThread, openPullRequestsIn, recordThread, setThreadOpen, threadsOf } from '../src/state/threads.ts';
 import { beginSpecIn, closeSpecIn, findSpec, recordDeveloperSpecIn, recordSpecPullIn, recordSpecPushedAtIn, recordSpecPushIn, recordSpecTakenIn } from '../src/spec/records.ts';
+import { beginFixIn, findFix, recordFixPullIn, recordFixPushIn, recordFixSendIn } from '../src/pull/fix.ts';
 import { findPull, recordPullIn } from '../src/pull/records.ts';
 import { tempDir } from './helpers.ts';
 
@@ -1720,5 +1721,72 @@ describe('what is known of the plan is kept', () => {
     // Ended: nothing changes its wait any more.
     setWait(store, id, inHours(9));
     expect(runOf(store, id)!.waitsUntil).toBe(until);
+  });
+});
+
+describe('the fix branch of a pull request ticket', () => {
+  const PULL = { tracker: 'github.com/acme/webshop', key: '51' };
+  const FIX = { branch: 'wozka/pr-51-fix', made: true };
+  const [ONE, TWO] = ['a'.repeat(40), 'b'.repeat(40)];
+  const began = (layout = place()) => {
+    const store = openStore(layout);
+    recordTicket(store, PULL);
+    store.transaction(db => beginFixIn(db, PULL, { exists: false }));
+    return { store, layout };
+  };
+
+  test('a store of the previous form has none and is as it was, and an older release refuses one that can hold them', () => {
+    const layout = place();
+    const steps = STEPS.slice(0, STEPS.findIndex(step => step.includes('CREATE TABLE pull_request_fix')));
+    const before = openStore(layout, { steps });
+    const pull = { number: 51, headRepo: PULL.tracker, headBranch: 'deps/update-lodash', fork: false, base: 'main' };
+    recordTicket(before, PULL);
+    before.transaction(db => recordPullIn(db, PULL, pull));
+    before.close();
+    const store = openStore(layout);
+    expect(findFix(store, PULL)).toBeUndefined();
+    expect(findPull(store, PULL)).toEqual(pull);
+    store.transaction(db => beginFixIn(db, PULL, { exists: false }));
+    expect(findFix(store, PULL)).toEqual(FIX);
+    store.close();
+    expect(() => openStore(layout, { steps })).toThrow('was changed by a newer version of the factory');
+  });
+
+  test('recorded before the first push, and known across a restart with its last commit and its pull request', () => {
+    const { store, layout } = began();
+    store.close();
+    const next = openStore(layout);
+    // Killed before the push: the repeated step finds that the branch is the factory's.
+    expect(next.transaction(db => beginFixIn(db, PULL, { exists: false }))).toEqual(FIX);
+    next.transaction(db => recordFixSendIn(db, PULL, ONE));
+    expect(findFix(next, PULL)).toEqual({ ...FIX, sendingCommit: ONE });
+    next.transaction(db => recordFixPushIn(db, PULL, ONE));
+    next.transaction(db => recordFixPullIn(db, PULL, 52));
+    next.transaction(db => recordFixPushIn(db, PULL, TWO));
+    next.close();
+    expect(findFix(openStore(layout), PULL)).toEqual({ ...FIX, pushedCommit: TWO, number: 52 });
+  });
+
+  test('a branch that GitHub had before is never raised to one the factory made, and a later begin changes nothing', () => {
+    const store = openStore(place());
+    recordTicket(store, PULL);
+    expect(store.transaction(db => beginFixIn(db, PULL, { exists: true }))).toEqual({ ...FIX, made: false });
+    expect(store.transaction(db => beginFixIn(db, PULL, { exists: false }))).toEqual({ ...FIX, made: false });
+    expect(() => store.transaction(db => recordFixPushIn(db, PULL, ONE))).toThrow("has no fix branch of the factory's recorded. Nothing was recorded.");
+    expect(() => store.transaction(db => recordFixPullIn(db, PULL, 52))).toThrow("has no fix branch of the factory's recorded");
+    expect(findFix(store, PULL)).toEqual({ ...FIX, made: false });
+    const own = began().store;
+    own.transaction(db => recordFixPushIn(db, PULL, ONE));
+    expect(own.transaction(db => beginFixIn(db, PULL, { exists: true }))).toEqual({ ...FIX, pushedCommit: ONE });
+  });
+
+  test('only a commit, a number and a ticket that is a pull request are recorded, and nothing else is repeated', () => {
+    const { store } = began();
+    for (const text of ['', 'main', 'A'.repeat(40), `${ONE}\n`]) expect(() => store.transaction(db => recordFixPushIn(db, PULL, text))).toThrow('This is not a commit, so it was not recorded');
+    for (const number of [0, -1, 1.5, 51]) expect(() => store.transaction(db => recordFixPullIn(db, PULL, number))).toThrow('This is not the number of another pull request, so it was not recorded');
+    const terminal = { tracker: PULL.tracker, key: 'spec-export-orders' };
+    recordTicket(store, terminal);
+    expect(() => store.transaction(db => beginFixIn(db, terminal, { exists: false }))).toThrow('This ticket is no pull request');
+    expect(findFix(store, PULL)).toEqual(FIX);
   });
 });

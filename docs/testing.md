@@ -321,6 +321,14 @@ WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_CI_GATE=1 bun 
 
 Without `WOZKA_TEST_GITHUB_CI_GATE` that test is reported as skipped. It takes some minutes, which count for the repo's use of GitHub Actions.
 
+For [a fix beside the branch of a pull request](pull-requests.md#a-fix-beside-the-branch), the test pushes two branches `wozka/contract-...`, one of them in the place of the branch that was handed over. It opens a pull request between them, deletes the fix branch at the commit it expects, and opens another pull request from the same name. It needs no workflow and no other right than the tests above, and takes about half a minute:
+
+```bash
+WOZKA_TEST_GITHUB=github.com/acme/factory-tests WOZKA_TEST_GITHUB_FIX=1 bun run test:github
+```
+
+Without `WOZKA_TEST_GITHUB_FIX` that test is reported as skipped. Two things were not tried on GitHub: what Dependabot itself does when the factory works beside its branch, and that a job with [the gate](github.md#the-gate) is skipped for a pull request from a fix branch into a branch that was handed over.
+
 For [your app](github-app.md), make a GitHub App for these tests alone, install it on that repo only, and store its key with `wozka app-key`. The tests post a comment and a reply as the app, open a draft pull request with it and approve that as you, and have the app add a label. They take the App ID:
 
 ```bash

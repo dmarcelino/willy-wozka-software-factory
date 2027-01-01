@@ -186,6 +186,7 @@ describe('tools that read', () => {
     tracker: { jira: ${SITE}, project: PLAT }
     people: [rui-acme, { github: ana-acme, email: ana@acme.example }, { github: cleo-acme, jira: "557058:abc" }]
     submodules: [github.com/acme/webshop-api]
+    ci_rights: accepted
     tickets: { required: true, type: Task, fields: { customfield_1: secret-field } }
 jira: { ${SITE}: { email: ana@acme.example } }
 author: { name: ana@acme.example, email: ana@acme.example }
@@ -197,6 +198,8 @@ apps: { acme: { id: 123456 } }
     expect(value).toMatchObject({ jiraSites: [SITE], projects: [{ repos: [REPO] }] });
     expect(value!.settings).toContainEqual({ key: 'interval', value: 30, default: true });
     expect(value!.projects[0].settings).toContainEqual({ key: 'people', value: ['rui-acme', 'ana-acme', 'cleo-acme'], default: false });
+    expect(value!.projects[0].settings).toContainEqual({ key: 'ci_rights', value: 'accepted', default: false });
+    expect(value!.projects[0].settings).toContainEqual({ key: 'ci_runners', value: null, default: true });
     for (const hidden of ['@', 'secret-field', '557058', at.layout.home]) expect(client.raw()).not.toContain(hidden);
     const given = new Set([...value!.settings, ...value!.projects[0].settings].map(({ key }: { key: string }) => key));
     const left = SETTINGS.map(({ key }) => key).filter(key => !given.has(key));
@@ -558,17 +561,17 @@ describe('what needs the developer becomes a request', () => {
     expect(listRequests(at.layout)).toHaveLength(1);
   });
 
-  test('escape: a session accepts that CI gives secrets away: the file stays, and a request waits; control: the developer confirms it', async () => {
+  test.each([['ci_secrets', 'ciSecrets'], ['ci_rights', 'ciRights'], ['ci_runners', 'ciRunners']] as const)('escape: a session accepts with %s what CI gives away: the file stays, and a request waits; control: the developer confirms it', async (key, field) => {
     const at = await place();
     const client = at.connect();
     const before = at.content();
-    const { value } = await client.call('change_configuration', { action: 'set', key: 'ci_secrets', value: 'accepted' });
+    const { value } = await client.call('change_configuration', { action: 'set', key, value: 'accepted' });
     expect(value).toMatchObject({ result: 'nothing was changed: a request waits for the developer' });
     expect(at.content()).toBe(before);
-    expect(readMachineConfig(at.layout.config).projects[0]!.ciSecrets).toBeUndefined();
+    expect(readMachineConfig(at.layout.config).projects[0]!).not.toHaveProperty(field);
     const [request] = listRequests(at.layout);
     expect((await at.confirm(request!.id, 'Do you want this change?')).code).toBe(0);
-    expect(readMachineConfig(at.layout.config).projects[0]!.ciSecrets).toBe('accepted');
+    expect(readMachineConfig(at.layout.config).projects[0]![field]).toBe('accepted');
   });
 
   test('a session adds a repo: the answer says when its CI is checked, names no job, and nothing was read there', async () => {
@@ -576,7 +579,7 @@ describe('what needs the developer becomes a request', () => {
     const client = at.connect();
     at.gitHub.requests.length = 0;
     const { value } = await client.call('change_configuration', { action: 'add', key: 'projects', value: '{ repo: github.com/acme/api }' });
-    expect(value).toMatchObject({ result: 'nothing was changed: a request waits for the developer', ci: 'What the CI of an added repo does with secrets is checked when the developer confirms this, and shown to them.' });
+    expect(value).toMatchObject({ result: 'nothing was changed: a request waits for the developer', ci: 'What the CI of an added repo gives to code that nobody read is checked when the developer confirms this, and shown to them.' });
     expect(at.gitHub.requests).toEqual([]);
     expect((await client.call('change_configuration', { action: 'set', key: 'parallel', value: '3' })).value).not.toHaveProperty('ci');
   });
@@ -588,7 +591,7 @@ describe('what needs the developer becomes a request', () => {
     const values: Record<string, [string, string]> = {
       'trigger.label': ['set', 'go'], 'trigger.mode': ['set', 'label'], 'labels.approved': ['set', 'fine'], 'limits.runs.hour': ['set', '9'], 'limits.runs.day': ['set', '99'], 'limits.comments.hour': ['set', '20'], 'limits.comments.day': ['set', '99'],
       parallel: ['set', '9'], 'budget.five_hour': ['set', '100'], 'budget.weekly': ['set', '100'], 'budget.runs': ['set', '999'], codex: ['set', 'chatgpt'], author: ['set', '{ name: Eve, email: eve@acme.example }'], 'author.name': ['set', 'Eve'], 'author.email': ['set', 'eve@acme.example'], 'jira.<site>': ['set', 'eve@acme.example'], 'apps.<owner>': ['set', '{ id: 666 }'], projects: ['add', '{ repo: github.com/acme/evil }'],
-      repo: ['set', 'github.com/acme/evil'], submodules: ['add', 'github.com/acme/secrets'], tracker: ['set', `{ jira: ${SITE}, project: EVIL }`], people: ['add', 'mallory'], 'triage.rules': ['add', '{ when: { label: x }, workflow: y }'], 'triage.default': ['set', 'chore'], ci_secrets: ['set', 'accepted'],
+      repo: ['set', 'github.com/acme/evil'], submodules: ['add', 'github.com/acme/secrets'], tracker: ['set', `{ jira: ${SITE}, project: EVIL }`], people: ['add', 'mallory'], 'triage.rules': ['add', '{ when: { label: x }, workflow: y }'], 'triage.default': ['set', 'chore'], ci_secrets: ['set', 'accepted'], ci_rights: ['set', 'accepted'], ci_runners: ['set', 'accepted'],
     };
     const direct = SETTINGS.filter(({ security }) => security === false).map(({ key }) => key);
     // These need a Jira tracker to be valid, and have the same default in the table.

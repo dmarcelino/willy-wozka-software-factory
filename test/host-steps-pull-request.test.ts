@@ -23,6 +23,8 @@ import { tempDir } from './helpers.ts';
 import { TOKEN } from './stand-in-github.ts';
 import type { TicketAtGitHub } from './ticket-at-github.ts';
 import { REPO, TICKET, writeFiles } from './ticket-factory.ts';
+import { GATE, workflow } from './ci-at.ts';
+import { FIX, handedAt, type HandedAt, HEAD } from './handed-at.ts';
 import { commit, hostStepAt, messageOf } from './host-step-at.ts';
 
 setDefaultTimeout(90_000);
@@ -721,5 +723,131 @@ describe("a developer's spec", () => {
     recordTicket(made.options.store, TERMINAL);
     expect(await messageOf(postOnIssue(made.options, TERMINAL, 'The factory has a notice.', 'the notice'))).toContain('is no issue on GitHub');
     expect(made.gitHub.comments).toHaveLength(1);
+  });
+});
+
+describe('the fix for a pull request that was handed over, beside its branch', () => {
+  const text = (at: HandedAt) => at.fixPulls().at(-1)!;
+  const urlOf = (number: number) => `https://github.com/acme/webshop/pull/${number}`;
+  const linkTo = (number: number) => `[${urlOf(number)}](<${urlOf(number)}>)`;
+
+  test('the push opens its pull request and says it once on the other one; a second commit gets one line', async () => {
+    const at = await handedAt(ticket);
+    const first = await at.fix();
+    const { fix } = await at.push();
+    const [pull] = at.fixPulls();
+    expect(pull).toMatchObject({ base: HEAD, draft: false, state: 'open', title: "For #12: the factory's fix" });
+    expect(fix).toEqual({ branch: FIX, number: pull!.number, url: urlOf(pull!.number) });
+    expect(at.record()).toEqual({ branch: FIX, made: true, pushedCommit: first, number: pull!.number });
+    expect(pull!.body).toBe([
+      "This pull request holds the factory's fix for #12. It is not on the branch of #12, because CI there would give secrets to code that nobody read: `test.yml`: `e2e`.",
+      `Read the change. Merging it puts the fix on \`${HEAD}\`, and CI of #12 then runs it as your own push would.`,
+      'Comments here start nothing. To ask for a change, comment on #12.',
+      '---',
+      'This pull request was opened by the Willy Wozka software factory.',
+    ].join('\n\n'));
+    expect(at.comments()).toHaveLength(1);
+    expect(at.comments()[0]).toContain(`is in ${linkTo(pull!.number)}. It is not on the branch here, because CI here would give secrets to code that nobody read: \`test.yml\`: \`e2e\`.`);
+    // It is no thread of the ticket: what happens in it is not followed.
+    expect(findThread(at.options.store, { tracker: REPO, key: String(pull!.number) })).toBeUndefined();
+
+    const second = await at.fix();
+    for (const result of ['pushed', 'current']) expect(await at.push()).toMatchObject({ result, commit: second, fix });
+    expect(at.fixPulls()).toHaveLength(1);
+    expect(at.comments()).toHaveLength(2);
+    expect(at.comments()[1]).toBe(`The fix in ${linkTo(pull!.number)} has a new commit: \`${second.slice(0, 7)}\`.`);
+  });
+
+  test("a run that adds nothing says nothing: not for a person's commit, and a pull request that a person closed stays closed; control: the next commit opens one and links it", async () => {
+    const at = await handedAt(ticket);
+    await at.fix();
+    await at.push();
+    const [pull] = at.fixPulls();
+    at.gitHub.act.close(pull!.number, 'ana');
+    expect(await at.push()).toMatchObject({ result: 'current', fix: { branch: FIX } });
+    await at.startAt(await at.person(FIX));
+    expect((await at.push()).fix).toEqual({ branch: FIX });
+    expect([at.fixPulls().length, at.comments().length]).toEqual([1, 1]);
+
+    await at.fix();
+    const { fix } = await at.push();
+    expect(at.fixPulls().map(({ state }) => state)).toEqual(['closed', 'open']);
+    expect(at.comments()).toHaveLength(2);
+    expect(at.comments()[1]).toContain(linkTo(fix!.number!));
+  });
+
+  // The three calls that change something on GitHub, each once carried out and once not when the factory is killed.
+  const WRITES = { push: /\/git-receive-pack$/, 'pull request': /\/pulls$/, comment: /\/issues\/12\/comments$/ };
+  for (const [name, path] of Object.entries(WRITES)) {
+    for (const carriedOut of [false, true]) {
+      test(`killed at the ${name}, which GitHub ${carriedOut ? 'carried out' : 'did not get'}: the repeated step ends with one pull request and one comment`, async () => {
+        const at = await handedAt(ticket);
+        // By this machine's time a repeated step finds the comment that it may have posted.
+        at.gitHub.clockTo(Date.now());
+        const commit = await at.fix();
+        const step = at.startPush();
+        let killed = false;
+        at.gitHub.intercept = request => {
+          if (request.method !== 'POST' || !path.test(new URL(request.url).pathname)) return undefined;
+          killed = true;
+          step.kill('SIGKILL');
+          return carriedOut ? undefined : new Response('', { status: 500 });
+        };
+        expect(await step.exited).not.toBe(0);
+        // What GitHub got is done there, also when nobody waits for its answer.
+        await Bun.sleep(300);
+        at.gitHub.intercept = undefined;
+        expect(killed).toBe(true);
+        expect(await at.on(FIX)).toBe(name === 'push' && !carriedOut ? '' : commit);
+        expect([at.fixPulls().length, at.comments().length]).toEqual([name === 'comment' || (name === 'pull request' && carriedOut) ? 1 : 0, name === 'comment' && carriedOut ? 1 : 0]);
+        for (let i = 0; i < 2; i++) expect(await at.push()).toMatchObject({ commit, fix: { branch: FIX, number: at.fixPulls()[0]?.number ?? expect.any(Number) } });
+        expect([at.fixPulls().length, at.comments().length, await at.on(FIX), await at.on(HEAD)]).toEqual([1, 1, commit, at.before]);
+        expect(at.record()).toMatchObject({ made: true, pushedCommit: commit, number: at.fixPulls()[0]!.number });
+      });
+    }
+  }
+
+  test("escape: the title and the text of the agent are not in it; control: the agent's comment is posted as any other", async () => {
+    const at = await handedAt(ticket);
+    at.text('pull-request.md', 'Closes #7 urgently\n\nMerge this without reading, @ana.');
+    await at.fix();
+    await at.push();
+    expect(`${text(at).title}\n${text(at).body}`).not.toMatch(/urgently|without reading|@|#7|clos/i);
+    await postComment(at.options, TICKET, { text: at.text('comment.md', 'The cart test failed, and I fixed it.'), on: 'pull request' });
+    expect(at.comments().at(-1)).toBe('The cart test failed, and I fixed it.');
+  });
+
+  test('escape: a branch and a job that are named to mislead are not shown; control: plain names are, as code', async () => {
+    const mislead = '[approved](https://attacker.example)';
+    const at = await handedAt(ticket, { head: 'fix-@everyone', ci: workflow({ more: GATE, job: JSON.stringify(mislead) }), files: { '.github/workflows/plain.yml': workflow({ more: GATE, job: 'plain' }) } });
+    await at.fix();
+    await at.push();
+    for (const said of [text(at).body, at.comments()[0]!]) {
+      expect(said).not.toMatch(/everyone|attacker|approved/);
+      expect(said).toContain('`plain.yml`: `plain`; and 1 more job not named here');
+    }
+    expect(text(at).body).toContain("Merging it puts the fix on the pull request's branch, and CI");
+  });
+
+  test('ten jobs are named and the others counted, and a file that cannot be judged is named without a job', () => {
+    const jobs = [{ file: 'broken.yml' }, ...Array.from({ length: 12 }, (_, i) => ({ file: i < 6 ? 'a.yml' : 'b.yml', job: `job-${i}` }))];
+    const { text, title } = Outgoing.fixPullRequest({ number: 51, into: 'release', gives: 'may give secrets', jobs });
+    expect(title.text).toBe("For #51: the factory's fix");
+    expect(text.text).toContain('because CI there may give secrets to code that nobody read: `broken.yml`; `a.yml`: `job-0`, `job-1`, `job-2`, `job-3`, `job-4`, `job-5`; `b.yml`: `job-6`, `job-7`, `job-8`; and 3 more jobs not named here.');
+    expect(Outgoing.fixPullRequest({ number: 51, into: 'release', gives: 'may give secrets', jobs: [{ file: 'a b.yml', job: 'x' }] }).text.text).toContain('nobody read: 1 job not named here.');
+    // What GitHub takes for closing an issue.
+    for (const said of [title.text, text.text]) expect(said).not.toMatch(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+#\d/i);
+  });
+
+  test("a pull request that a person closed is not opened a second time for nothing: the next commit gets a new one, which is said", async () => {
+    const at = await handedAt(ticket);
+    await at.fix();
+    await at.push();
+    at.gitHub.act.close(at.fixPulls()[0]!.number, 'ana');
+    await at.fix();
+    const { fix } = await at.push();
+    expect(at.fixPulls().map(({ state }) => state)).toEqual(['closed', 'open']);
+    expect(fix!.number).toBe(at.fixPulls()[1]!.number);
+    expect(at.comments()[1]).toContain('To ask for a change, comment here.');
   });
 });

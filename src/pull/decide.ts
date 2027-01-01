@@ -109,7 +109,7 @@ export async function decidePull(options: DecideOptions, ticket: Ref, memory?: S
 
 /**
  * The ticket another of the factory's tickets has for this pull request: it is that ticket's thread, or its branch is that
- * ticket's worktree branch or spec branch. Only for a branch of the repo itself: a fork's branch is never the factory's.
+ * ticket's worktree branch, spec branch or fix branch. Only for a branch of the repo itself: a fork's branch is never the factory's.
  */
 export function ownedBy({ store }: Pick<DecideOptions, 'store'>, ticket: Ref, pull: PullRecord): Ref | undefined {
   const thread = findThread(store, ticket);
@@ -120,7 +120,12 @@ export function ownedBy({ store }: Pick<DecideOptions, 'store'>, ticket: Ref, pu
       db
         .query<Ref, [string, string, string, string]>(`SELECT tracker, key FROM ${table} JOIN ticket ON ticket.id = ticket_id WHERE repo = ? AND branch = ? AND NOT (tracker = ? AND key = ?)`)
         .get(repoIn(db, ticket), pull.headBranch, ticket.tracker, ticket.key);
-    return query('worktree') ?? query('spec') ?? undefined;
+    // The fix branch of a pull request that was handed over, in the repo of that pull request.
+    const ofFix = () =>
+      db
+        .query<Ref, [string, string, string]>('SELECT tracker, key FROM pull_request_fix JOIN ticket ON ticket.id = ticket_id WHERE made = 1 AND tracker = ? AND branch = ? AND NOT key = ?')
+        .get(repoIn(db, ticket), pull.headBranch, ticket.key);
+    return query('worktree') ?? query('spec') ?? ofFix() ?? undefined;
   });
 }
 

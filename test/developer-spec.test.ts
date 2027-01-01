@@ -258,7 +258,7 @@ describe('A failed check is said and checked again on a comment', () => {
   });
 });
 
-describe('What the CI of its repos does with secrets', () => {
+describe('What the CI of its repos gives to code that nobody read', () => {
   test('escape: its build can push to the submodules, so it does not count as worked on alone; control: once they allow it, it starts', async () => {
     const at = await specPullAt();
     const asked: unknown[] = [];

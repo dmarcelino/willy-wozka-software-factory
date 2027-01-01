@@ -9,6 +9,7 @@ import { findThread } from '../src/state/threads.ts';
 import { findTicket, moveTicket } from '../src/state/tickets.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
 import { commitWorktree } from '../src/worktree/commit.ts';
+import { put, workflow } from './ci-at.ts';
 import { AUTHOR } from './git-repos.ts';
 import { API, APP, BRANCH, ensure, PATHS, PLACES, PLATFORM, REPOS, SECRETS, superprojectFactory, TICKET, work } from './superproject-at.ts';
 import { type AtGitHub, stopSuperproject, superprojectAtGitHub } from './superproject-at-github.ts';
@@ -68,6 +69,22 @@ describe('one commit per changed repo', () => {
       for (const path of PATHS) expect(await at.git(path).text(['status', '--porcelain'])).toBe('');
     });
   }
+});
+
+describe('a spec commit is for the superproject alone', () => {
+  const SPEC = { 'openspec/changes/export-orders/proposal.md': '## Why\n' };
+  const spec = (at: AtGitHub) => commitWork(at.options, TICKET, { author: AUTHOR, message: 'docs: propose the export', spec: true });
+
+  test('escape: a change in a submodule, also under its own openspec/; control: without it the spec is committed', async () => {
+    const at = await superprojectAtGitHub();
+    at.write({ ...SPEC, 'libs/api/openspec/notes.md': 'mine\n' });
+    await expect(spec(at)).rejects.toThrow('\n  libs/api/openspec/notes.md');
+    expect(await own(at)).toEqual([0, 0, 0]);
+    expect(await at.git('libs/api').text(['status', '--porcelain'])).toBe('?? openspec/\n');
+    rmSync(join(at.folder(), 'libs/api/openspec'), { recursive: true });
+    expect(await spec(at)).toMatchObject({ result: 'committed', commits: [{ repo: PLATFORM, path: '' }] });
+    expect(await own(at)).toEqual([1, 0, 0]);
+  });
 });
 
 describe("the submodules' pointers are left alone", () => {
@@ -156,6 +173,19 @@ describe('each changed repo is pushed', () => {
     at.write({ 'libs/api/orders.ts': 'mine\n', 'services/app/app.ts': 'const token = readToken();\n' });
     await commitIt(at);
     await pushIt(at);
+    expect(await onGitHub(at)).toEqual([false, true, true]);
+  });
+
+  test("escape: a finding in one repo's CI keeps the others from being pushed; control: once its project accepted it, both are", async () => {
+    const at = await superprojectAtGitHub();
+    await put(at.app, { '.github/workflows/test.yml': workflow({ on: 'pull_request' }) });
+    at.write({ 'libs/api/orders.ts': 'mine\n', 'services/app/app.ts': 'mine\n' });
+    await commitIt(at);
+    // The project of a submodule is that of the superproject, so that is the one to name.
+    await expect(pushIt(at)).rejects.toThrow(`Nothing was pushed to ${APP}: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the job e2e gets secrets. Add a gate to the job (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project ${PLATFORM}`);
+    expect(await onGitHub(at)).toEqual([false, false, false]);
+    at.config([API, APP], '    ci_secrets: accepted\n');
+    expect(await pushIt(at)).toMatchObject({ result: 'pushed' });
     expect(await onGitHub(at)).toEqual([false, true, true]);
   });
 

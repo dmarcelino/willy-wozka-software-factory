@@ -212,15 +212,39 @@ A Project's own workflows react to a change by the factory as to one of yours, f
 
 ## Secrets in CI
 
-**Each push of the factory runs your repo's CI, before anybody has read the code.** The factory pushes to a branch of the repo itself, under your account, so GitHub gives the jobs the secrets of the repo, as it does for your own pushes. The code was written by an agent. One line in a test or a script can send every secret of the job away, and the sandbox does not help: CI runs on GitHub's machines.
+**Each push of the factory runs your repo's CI, before anybody has read the code.** The factory pushes to a branch of the repo itself, under your account, so GitHub gives the jobs the secrets of the repo, as it does for your own pushes. The code was written by an agent. One line in a test or a script can send every secret of the job away, and the sandbox does not help: CI runs on GitHub's machines, or on yours.
 
-So `wozka watch` reads the workflows of GitHub Actions on the default branch of each repo it watches, and **starts no run in a repo with a job that uses secrets and that nothing holds back** ([poller.md](poller.md#ci-that-gives-secrets-away)). There are two ways out: a gate on each such job, or [accepting the risk](configuration.md#secrets-in-ci).
+So `wozka watch` reads the workflows of GitHub Actions on the default branch of each repo it watches, and **starts no run in a repo with a job that gets one of these three and that nothing holds back** ([poller.md](poller.md#ci-that-gives-secrets-away)). The factory looks again [at each push](#the-check-at-the-push). There are two ways out: a gate on each such job, or [accepting the risk](configuration.md#secrets-in-ci), which has a key for each kind.
 
-A job uses secrets when it names one in an expression, such as `${{ secrets.DEPLOY_KEY }}`, or the `env` of its workflow does; when it hands secrets to another workflow; or when it may sign in to a cloud (`id-token: write`, or `write-all`). A condition on a step does not change that, because the whole job gets the secrets. `GITHUB_TOKEN` does not count, since every job has it. Give it read rights only, in the settings of the repo or with `permissions: { contents: read }` in the workflow: with more, the code of a branch can use them.
+| What the job gets | When it counts | The key that accepts it |
+|---|---|---|
+| **Secrets** | The job names one in an expression, such as `${{ secrets.DEPLOY_KEY }}`, or the `env` of its workflow does; it hands secrets to another workflow; or it may sign in to a cloud (`id-token: write`, or `write-all`). A condition on a step does not change that, because the whole job gets the secrets. `GITHUB_TOKEN` is not one of them, since every job has it: its rights count instead | `ci_secrets` |
+| **A token that can write** | The rights of its `GITHUB_TOKEN` hold `write` for anything but `id-token`, or are `write-all`, or hold a value that the factory cannot read, or **nobody stated any** | `ci_rights` |
+| **A runner of the repo's own** | `runs-on` is anything but one of [GitHub's own labels](#runners) | `ci_runners` |
+
+### Rights
+
+With a token that can write, the code of a branch can push, publish a package or change a pull request. The rights of a job are the ones in its own `permissions`, or else in those of its workflow. When neither has the block, a setting of the repo or its organization decides, and the factory cannot read it. So such a job counts. Add this on top of the workflow, on the default branch:
+
+```yaml
+permissions: { contents: read }
+```
+
+A job that has to write, such as one that makes a release, keeps its own block. It does not count when it only runs on the default branch or for a tag. For a job that calls another workflow its own rights count, because GitHub gives the other workflow no more.
+
+### Runners
+
+GitHub's own runners are new for each job and gone after it. A runner of your own can reach your network, and can keep what a job left there. Only a single label of this list counts as GitHub's, taken from [GitHub's documentation](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) on 1 January 2027:
+
+- Linux: `ubuntu-latest`, `ubuntu-26.04`, `ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-26.04-arm`, `ubuntu-24.04-arm`, `ubuntu-22.04-arm`, `ubuntu-slim`
+- Windows: `windows-latest`, `windows-2025`, `windows-2025-vs2026`, `windows-2022`, `windows-11-arm`, `windows-11-vs2026-arm`
+- macOS: `macos-latest`, `macos-26`, `macos-15`, `macos-26-intel`, `macos-15-intel`, `xcode-27`, `macos-latest-large`, `macos-26-large`, `macos-15-large`, `macos-latest-xlarge`, `macos-26-xlarge`, `macos-15-xlarge`, `xcode-27-xlarge`
+
+Everything else counts: `self-hosted`, several labels, a group, any other label, and a value that is worked out during the run. `${{ matrix.os }}` is read from the matrix of the job when that writes all its values out, and a job that calls a workflow of the same repo gets the runners of that workflow's jobs. GitHub's larger runners for Linux and Windows have a label that your organization chose, so the factory cannot tell them from your own: the message says "may".
 
 ### The gate
 
-Add the `if` to each job that uses secrets, and `labeled` to the types of `pull_request`. A person has to do it, on the default branch: the factory never changes a workflow.
+Add the `if` to each job that counts, and `labeled` to the types of `pull_request`. A person has to do it, on the default branch: the factory never changes a workflow.
 
 ```yaml
 on:
@@ -248,17 +272,36 @@ A job that runs only once a pull request was merged, by `if: github.event.pull_r
 
 The gate by branch and label was tried on GitHub on 26 December 2026, with the job above in a private repo: it was skipped for a push to a branch of the factory and for its pull request, ran with its secret once `ci-ok` was added, and was skipped again after the next push (`github/ci-gate.test.ts`, [testing.md](testing.md#the-tests-with-github)). The rest of what this section says of GitHub Actions, environments with reviewers included, is from its documentation.
 
+### The check at the push
+
+The look before a run cannot see everything: the base branch of a ticket can have a workflow that the default branch lacks, a spec branch can be from before the gate, and somebody can change a workflow while a run is at work. So the step that pushes judges the workflows once more, right before it sends anything, by the same rules, gates and acceptances:
+
+- the files of the commit that it is about to push, for every event, and with the exact name of the branch;
+- the files of the base branch as GitHub has it then, for the events of a pull request;
+- the files of the default branch for `pull_request_target`, when that is another branch than the base.
+
+When a job counts there, **nothing is sent**: no commit, no file of Git LFS and no branch, and with several repos to none of them. The step fails, and the run with it:
+
+```text
+Nothing was pushed to github.com/acme/webshop: its CI would give secrets to code that an agent wrote, before anybody read it. In deploy.yml: the job deploy gets secrets. Add a gate to the job (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project github.com/acme/webshop
+```
+
+The commits stay in the ticket's worktree. Add the gate on the base branch, or accept the risk, and then comment on the ticket: the workflow starts again (`test/dispatch-work.test.ts`, "escape: CI would give secrets to the push"). The workflows of the factory merge the base branch before they push code, but `story` and `spec-fix` push the spec branch without that. So a spec branch from before the gate stays without one. Close the spec pull request to start over. For a pull request that you handed over they merge the base branch only on a conflict or when the agent asks, so one whose branch is from before the gate has to be brought up to date first, with "Update branch" on GitHub or `@dependabot rebase`. Then comment on it.
+
+**For a pull request that you handed over**, the commits then go to a branch of the factory's beside it, when CI gives nothing away there ([pull-requests.md](pull-requests.md#a-fix-beside-the-branch)). Only when it does there too, nothing is sent.
+
 ### What the check does not see
 
-- **Pull requests you hand to the factory.** Their branch is not the factory's, so the gate by branch does not hold them back ([pull-requests.md](pull-requests.md#dependabot-and-ci-with-secrets)).
-- **A branch from before the gate.** For a push, GitHub takes the workflow from the branch that was pushed. The workflows of the factory merge the default branch before they push code, but `story` and `spec-fix` push the spec branch without that. So a spec branch from before the gate stays without one. Close the spec pull request to start over.
-- **A change of the workflows during a run.** The factory looks every 10 minutes and before a run starts. A run that is at work goes on, and pushes.
+- **A workflow of another repo that a job calls.** Its file is not in your repo, so what it does and its runners are not looked at. Secrets that the job hands over count, and so do the job's own rights.
+- **A runner of your own with a label of GitHub's.** You can give yours the label `ubuntu-latest`, and nothing in the workflow shows it.
+- **A base branch that is moved during a run.** The check at the push uses the base branch that the ticket had when the run began. When somebody gives the pull request another one meanwhile, its workflows are not looked at.
+- **What only the merge of two versions holds.** For a pull request GitHub runs the workflow as it is after a merge of both branches. The factory judges the file of each branch, not the merge, so a trigger that came on one of them and a job that came on the other are not seen together.
 - **Workflows that something else starts**, such as `workflow_run`, `issue_comment` or a schedule. They run the code of the default branch, unless they fetch that of the pull request. Look at yours.
 - **A merge queue** (`merge_group`). It runs the code of the pull requests in the queue, with the secrets. Somebody put them there, which counts as their approval: read the change first.
 - **A package that a branch publishes** (`registry_package`). The workflow runs on the commit of the package, so look at yours when CI publishes one for each branch.
 - **Secrets of an environment in a workflow that a job calls** without handing any over.
 - **Other CI systems.** `wozka watch` names their files when it finds one. Which secrets they give to a branch, only their own settings say.
-- **What a job can reach without a secret**, such as a network behind a runner of your own.
+- **What a job can reach without any of these**, such as a service that asks for no sign-in.
 
 ## Reading CI
 

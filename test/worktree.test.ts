@@ -400,6 +400,64 @@ describe('a pull request', () => {
     return made;
   }
 
+  describe('with a fix that waits on a branch of the factory\'s', () => {
+    const FIX = 'wozka/pr-51-fix';
+    const WITH_FIX = { ...PULL, fix: FIX };
+    /** The pull request at `d1`, and the fix branch on GitHub at `f1`, a commit on top of it. */
+    async function withFix() {
+      const { at, first: d1 } = await withPull();
+      await upstreamGit(at).text(['branch', FIX, d1]);
+      const f1 = await commit(at.upstream.dir, { 'fix.ts': 'fixed' }, { branch: FIX });
+      await upstreamGit(at).text(['checkout', '--quiet', 'main']);
+      return { at, d1, f1 };
+    }
+    const moveTo = async (at: Factory, files: Record<string, string>, branch: string) => {
+      const made = await commit(at.upstream.dir, files, { branch });
+      await upstreamGit(at).text(['checkout', '--quiet', 'main']);
+      return made;
+    };
+
+    test('it holds the head: the worktree holds the fix, also a new one, and nothing is dropped', async () => {
+      const { at, d1, f1 } = await withFix();
+      await at.ensure(TICKET, PULL);
+      expect(await head(at)).toBe(d1);
+      expect(await at.ensure(TICKET, WITH_FIX)).not.toHaveProperty('dropped');
+      expect(await head(at)).toBe(f1);
+      await at.remove();
+      await at.ensure(TICKET, WITH_FIX);
+      expect(await head(at)).toBe(f1);
+      expect(await at.git().text(['symbolic-ref', 'HEAD'])).toBe(`refs/heads/${PULL.branch}\n`);
+    });
+
+    test('escape: it does not hold the head: the worktree holds the head, with nothing of the fix; control: once it holds it, the fix', async () => {
+      const { at, f1 } = await withFix();
+      await at.ensure(TICKET, WITH_FIX);
+      const d2 = await moveTo(at, { 'lodash.txt': '6' }, PULL.branch);
+      // The fix was pushed, so it is not said to be lost.
+      expect(await at.ensure(TICKET, WITH_FIX)).not.toHaveProperty('dropped');
+      expect(await head(at)).toBe(d2);
+      expect(existsSync(join(at.folder(), 'fix.ts'))).toBe(false);
+      await upstreamGit(at).text(['branch', '--force', FIX, d2]);
+      const f2 = await moveTo(at, { 'fix.ts': 'fixed again' }, FIX);
+      expect(f2).not.toBe(f1);
+      await at.ensure(TICKET, WITH_FIX);
+      expect(await head(at)).toBe(f2);
+    });
+
+    test('it is gone after its merge: the head; and a commit that was never pushed is dropped, and named', async () => {
+      const { at, f1 } = await withFix();
+      await at.ensure(TICKET, WITH_FIX);
+      writeFileSync(join(at.folder(), 'mine.ts'), 'mine');
+      await at.git().text(['add', 'mine.ts']);
+      await at.git().text(['-c', 'user.name=Ana', '-c', 'user.email=ana@acme.example', 'commit', '--quiet', '-m', 'Mine']);
+      const mine = await head(at);
+      await upstreamGit(at).text(['branch', '--force', PULL.branch, f1]);
+      await upstreamGit(at).text(['branch', '-D', FIX]);
+      expect(await at.ensure(TICKET, WITH_FIX)).toMatchObject({ dropped: [mine] });
+      expect(await head(at)).toBe(f1);
+    });
+  });
+
   test('a pull request from a fork: the head GitHub keeps for it, on wozka/pr-52, and the repo\'s branches are not touched', async () => {
     const at = await factory();
     const head52 = await forkPush(at, { 'patch.txt': 'from a fork' });

@@ -305,7 +305,7 @@ export function describeGitHub(place: () => GitHubPlace): void {
     })).toBe(two);
   }));
 
-  // What `wozka watch` reads to see what CI does with secrets: src/ci/read.ts.
+  // What `wozka watch` reads to see what CI gives to code that nobody read: src/ci/read.ts.
   test('the default branch, its root with a tag, a folder that is not there, and a file by its hash', async () => {
     const { git, main } = await cloned(place());
     expect(await gitHub().defaultBranch()).toBe(main);

@@ -124,7 +124,7 @@ describe('environments', () => {
   });
 
   test('that of a job that another needs, and a name with special characters', async () => {
-    await put(gitHub, { [FILE]: 'on: push\njobs:\n  ask:\n    environment: a/b c\n    steps: []\n  e2e:\n    needs: ask\n    steps:\n      - run: "${{ secrets.KEY }}"\n' });
+    await put(gitHub, { [FILE]: 'on: push\npermissions: {}\njobs:\n  ask:\n    environment: a/b c\n    runs-on: ubuntu-latest\n    steps: []\n  e2e:\n    needs: ask\n    runs-on: ubuntu-latest\n    steps:\n      - run: "${{ secrets.KEY }}"\n' });
     expect((await looked()).said).toEqual(['test.yml e2e: none']);
     gitHub.environments.set('a/b c', ['bob']);
     expect((await looked()).said).toEqual([]);

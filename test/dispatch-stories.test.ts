@@ -6,9 +6,10 @@ import { Dispatcher } from '../src/dispatch/dispatch.ts';
 import { ArchonEngine } from '../src/engine/archon-engine.ts';
 import { eventsOf, recordEvent } from '../src/state/events.ts';
 import { findTicket, moveTicket, moveTicketIn } from '../src/state/tickets.ts';
-import { closeSpecIn } from '../src/spec/records.ts';
+import { closeSpecIn, findSpec } from '../src/spec/records.ts';
 import { closeSpec, commitWork, moveStatus, openPullRequest, pushWork } from '../src/host-steps/host-steps.ts';
 import { SPEC_FIX_FAILED_COMMENT } from '../src/spec/approval.ts';
+import { builtInSteps } from './built-in-steps.ts';
 import { inSpecApproval } from './spec-at.ts';
 import { findWorktree } from '../src/state/worktrees.ts';
 import { WORK_FAILED_COMMENT } from '../src/work/notices.ts';
@@ -64,6 +65,56 @@ describe('a story', () => {
     at.gitHub.act.comment(number, 'Try again', 'ana');
     await at.pass();
     expect(at.workflows(ref).map(({ workflow, state }) => `${workflow} ${state}`)).toEqual(['triage succeeded', 'story failed', 'story succeeded']);
+  });
+
+  const PROPOSE = `mkdir -p openspec/changes/export-orders .wozka/out; echo '## Why' > openspec/changes/export-orders/proposal.md; echo 'Propose the export' > .wozka/out/commit.md; printf 'Export orders\\n\\nText.' > .wozka/out/spec-pull-request.md`;
+  const SETUP = `mkdir -p openspec; echo 'schema: spec-driven' > openspec/config.yaml`;
+
+  test('escape: the proposing agent writes code beside the spec: no push, no spec pull request, and the run fails; control: the change alone ends with the spec pull request', async () => {
+    const at = await dispatchAt();
+    at.answerWith('story');
+    const { number, ref } = at.issue('Export orders');
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.pass();
+    at.step('story', builtInSteps(at, 'story', { 'openspec-setup': SETUP, 'story-propose': `${PROPOSE}; mkdir -p test; echo planted > src/cart.ts; echo planted > test/planted.test.ts` }).replace('set -e', `exec 2>"${at.mark('said')}"; set -e`));
+    await at.pass();
+    expect(at.workflows(ref).at(-1)).toEqual({ workflow: 'story', state: 'failed' });
+    const said = readFileSync(at.mark('said'), 'utf8');
+    for (const name of ['src/cart.ts', 'test/planted.test.ts']) expect(said).toContain(`\n  ${name}`);
+    const branches = async () => (await at.gitHub.git.text(['for-each-ref', '--format=%(refname:short)', 'refs/heads'])).trim().split('\n');
+    expect(await branches()).toEqual(['main']);
+    expect(at.gitHub.pulls).toHaveLength(0);
+    expect(issueNotices(at, number)).toHaveLength(1);
+    // The setup had its commit before, as a spec commit too.
+    const folder = join(at.layout.worktrees, findWorktree(at.store, ref)!.folder);
+    expect(existsSync(join(folder, 'openspec/config.yaml'))).toBe(true);
+    // Control: an agent that takes the code back, and changes only the spec.
+    at.step('story', builtInSteps(at, 'story', { 'openspec-setup': 'exit 1', 'story-propose': `${PROPOSE}; echo one > src/cart.ts; rm -r test` }));
+    at.gitHub.act.comment(number, 'Only the spec', 'ana');
+    await at.pass();
+    expect(at.workflows(ref).at(-1)).toEqual({ workflow: 'story', state: 'succeeded' });
+    expect(at.gitHub.pulls).toMatchObject([{ draft: true, state: 'open' }]);
+    expect(findTicket(at.store, ref)?.stage).toBe('spec-approval');
+  });
+
+  test('escape: a revision that changes code: the spec branch stays, no reply is posted, and the run fails; control: a revision of the change alone is pushed and answered', async () => {
+    const at = await inSpecApproval();
+    const revise = (more: string) => builtInSteps(at, 'spec-fix', { 'spec-fix': `mkdir -p .wozka/out; echo "$RANDOM" > openspec/changes/add-order-export/proposal.md; echo 'Revise' > .wozka/out/commit.md; echo '{"replies":[],"answer":"Added."}' > .wozka/out/replies.json; ${more}` });
+    at.step('spec-fix', revise(`echo '{}' > package.json`).replace('set -e', `exec 2>"${at.mark('said')}"; set -e`));
+    const head = async () => (await at.gitHub.git.text(['rev-parse', `refs/heads/${findSpec(at.store, at.ref)!.branch}`])).trim();
+    const before = await head();
+    const answers = () => at.gitHub.comments.filter(({ number, body }) => number === at.pull && body.startsWith('Added.'));
+    at.gitHub.act.comment(at.pull, 'Add a date filter', 'ana');
+    await at.pass();
+    expect(at.runs('spec-fix')).toEqual(['failed']);
+    expect(readFileSync(at.mark('said'), 'utf8')).toContain('\n  package.json');
+    expect([await head(), answers().length]).toEqual([before, 0]);
+    at.step('spec-fix', revise('rm package.json'));
+    at.gitHub.act.comment(at.pull, 'Only the spec', 'ana');
+    await at.pass();
+    expect(at.runs('spec-fix')).toEqual(['failed', 'succeeded']);
+    expect(await head()).not.toBe(before);
+    expect(answers()).toHaveLength(1);
   });
 
   test('a spec run succeeds with its spec pull request open: wozka watch says it waits for an approval, not that it missed review', async () => {

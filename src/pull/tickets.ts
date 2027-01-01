@@ -14,6 +14,7 @@ import { IN, writeInputFile } from '../work/input.ts';
 import { CI_FILE, writeCiInput } from './ci-state.ts';
 import { readPull } from './decide.ts';
 import { CI_UNREADABLE_COMMENT, FORK_COMMENT, PR_CHECK_WORKFLOW } from './notices.ts';
+import type { FixRecord } from './fix.ts';
 import { findPull, headRefOf, type PullRecord, recordPullIn, worktreeBranchOf } from './records.ts';
 
 // What the dispatcher does for a pull request ticket besides its table: docs/pull-requests.md.
@@ -33,9 +34,15 @@ export function askedForFork({ store }: Pick<HostStepOptions, 'store'>, ticket: 
   return findPull(store, ticket)?.fork === true;
 }
 
-/** Where a run of a pull request ticket works: on the pull request's branch, or for a fork the factory's local one. */
-export function pullWish(repo: string, title: string, pull: PullRecord, { continuing = false }: { continuing?: boolean } = {}): TicketWish {
-  return { repo, title, base: pull.base, branch: worktreeBranchOf(pull), follow: headRefOf(pull), continuing };
+/**
+ * Where a run of a pull request ticket works: on the pull request's branch, or for a fork the factory's local one. With a
+ * `fix` branch of the factory's, from the fix that waits there.
+ */
+export function pullWish(repo: string, title: string, pull: PullRecord, { continuing = false, fix }: { continuing?: boolean; fix?: FixRecord | undefined } = {}): TicketWish {
+  return {
+    repo, title, base: pull.base, branch: worktreeBranchOf(pull), follow: headRefOf(pull), continuing,
+    ...(fix?.made === true && { fix: fix.branch }),
+  };
 }
 
 /** What a run of a pull request ticket is started with: its record, and its CI when GitHub showed it. */
