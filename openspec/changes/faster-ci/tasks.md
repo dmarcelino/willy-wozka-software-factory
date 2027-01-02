@@ -12,7 +12,7 @@ The decisions are those in `proposal.md` and `design.md`. Write each decision ta
 - [x] 2.1 Add `--timings=e2e/timings.json` to the script `test:e2e`, and write the file with a local run of `bun run test:e2e --parallel=3 --update-timings` with an Archon package (`docs/releasing.md`, "Build one locally"). Done when it names each file of `e2e/` that ran a test, and `bun run test:e2e --parallel=3 --shard=1/3`, `2/3` and `3/3` list each file exactly once.
 - [x] 2.2 Write `.github/workflows/ci.yml` (design decisions 1 to 3). Done when `test/ci-workflows.test.ts` shows: it starts for pull requests and pushes to `main`; no runner has macOS; the parts of `unit` are 1 to 6 and those of `e2e` 1 to 3, and the commands name the same numbers; each job ends after 15 minutes; a newer run ends the older one; the rights are `contents: read`; and it has no environment and no secret.
 - [x] 2.3 Change `docs/testing.md`: what runs for a pull request, for `main`, at night and for a tag, in one table; the parts; `e2e/timings.json` and when to write it again. Correct the sentence that most time goes to waiting: the tests start many programs, and that keeps the processor busy. Done when the table and the workflows name the same jobs and platforms.
-- [ ] 2.4 Look at the checks of this change's own pull request. Pushing it needs the maintainer's yes. Done when `design.md` has the time from the start of the first job to the end of the last, and that of the longest `unit` and `e2e` part. Above 10 minutes, change the number of parts or their runner, within the specs, and record it.
+- [x] 2.4 Look at the checks of this change's own pull request. Pushing it needs the maintainer's yes. Done when `design.md` has the time from the start of the first job to the end of the last, and that of the longest `unit` and `e2e` part. Above 10 minutes, change the number of parts or their runner, within the specs, and record it.
 
 ## 3. The night
 
@@ -23,7 +23,7 @@ The decisions are those in `proposal.md` and `design.md`. Write each decision ta
 
 - [x] 4.1 Change the trigger, the condition of the first job and the concurrency group in `sandbox.yml` (design decision 5). Done when `test/sandbox-ci.test.ts` shows the types of the trigger, that the first job needs the label and the repo itself, that a label with another name is not in the group of the pull request, and, unchanged, that a pull request goes to the environment `sandbox-approval`.
 - [x] 4.2 Change `docs/testing.md`, "The sandbox suite in CI" and "Before you approve a run": the label, that it replaces no approval, and which changes need it: `src/sandbox/`, the files in `src/` that call sbx, `sandbox/`, `scripts/sandbox-ci.ts`, the version of sbx in `pins.json`, and `sandbox.yml`. Done when both sections say so.
-- [ ] 4.3 Make the label `sandbox` on GitHub, after the maintainer's yes, and try it on this change's pull request: without the label no job waits; with it the run waits for the approval; another label leaves that run alone. Done when `design.md` says what was seen, with the date. Without a yes, or without the pull request, `design.md` says that it was not tried.
+- [x] 4.3 Make the label `sandbox` on GitHub, after the maintainer's yes, and try it on this change's pull request: without the label no job waits; with it the run waits for the approval; another label leaves that run alone. Done when `design.md` says what was seen, with the date. Without a yes, or without the pull request, `design.md` says that it was not tried.
 
 ## 5. What agents run
 
