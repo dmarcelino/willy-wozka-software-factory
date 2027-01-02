@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { approvals } from '../src/cli/approvals.ts';
 import { approve } from '../src/cli/approve.ts';
+import { helpOf } from '../src/cli/command.ts';
+import { hostStep } from '../src/cli/host-step.ts';
 import { revoke } from '../src/cli/revoke.ts';
 import { shell } from '../src/cli/shell.ts';
 import pins from '../pins.json';
@@ -49,6 +51,12 @@ test('the commands for approvals are in the README and the doc as their help has
   for (const name of Object.keys(approve.options ?? {})) expect(doc).toContain(`\`--${name}\``);
   // The examples in the help are the ones of the docs.
   for (const { arguments: [what] = [] } of [approve, approvals, revoke]) expect(what!.help).toContain(REPO);
+});
+
+test('the options of `wozka host-step` are in the table of the steps as its help has them', () => {
+  for (const name of Object.keys(hostStep.options ?? {})) expect(doc).toContain(`--${name}`);
+  expect(doc).toContain('| `commit --spec`, with either |');
+  expect(helpOf(hostStep)).toContain('--spec');
 });
 
 test('the registries, tools and version files of the code are in the doc', async () => {

@@ -1,7 +1,7 @@
 import type { AdfNode, JiraDocument } from '../jira/adf.ts';
 import { ISSUE_KEY } from '../jira/types.ts';
 import type { Ref } from '../state/tickets.ts';
-import { visible } from '../visible.ts';
+import { isPlainName, visible } from '../visible.ts';
 import { checkedRepo } from '../worktree/names.ts';
 import { firstOf, isInline, type Part, partsOf, textPart } from './parts.ts';
 
@@ -113,6 +113,21 @@ export class Outgoing<Kind extends 'text' | 'title' | 'message' | 'jira' = 'text
     return new Outgoing('text', written + own, [text, shown, written]);
   }
 
+  /**
+   * The title and the description of the pull request from a fix branch into the branch of the pull request `number`. Nothing
+   * in it is an agent's: fixed sentences, and the names from git and from workflows that are plain.
+   */
+  static fixPullRequest(fix: Fix): { title: Outgoing<'title'>; text: Outgoing<'text'> } {
+    const of = `#${numbered(fix.number)}`;
+    const text = [
+      `This pull request holds the factory's fix for ${of}. It is not on the branch of ${of}, because ${whyBeside(fix, 'there')}.`,
+      `Read the change. Merging it puts the fix on ${isPlainName(fix.into) ? `\`${fix.into}\`` : "the pull request's branch"}, and CI of ${of} then runs it as your own push would.`,
+      `Comments here start nothing. To ask for a change, comment on ${of}.`,
+      `---\n\n${MARK}`,
+    ].join('\n\n');
+    return { title: Outgoing.title(`For ${of}: the factory's fix`), text: new Outgoing('text', text, [text]) };
+  }
+
   static title(text: string): Outgoing<'title'> {
     const line = readable(text.slice(0, READ_LIMIT)).replace(/\s+/g, ' ').trim();
     const harmless = apart(line);
@@ -137,6 +152,46 @@ export class Outgoing<Kind extends 'text' | 'title' | 'message' | 'jira' = 'text
     return new Outgoing('message', written, [text, readable(text.slice(0, READ_LIMIT)), written]);
   }
 }
+
+/** A fix that waits beside the branch of a pull request that was handed over: docs/pull-requests.md. */
+export interface Fix {
+  /** The pull request that was handed over, and its branch. */
+  number: number;
+  into: string;
+  /** What CI would give there, such as `would give secrets`, and the jobs that would get it. */
+  gives: string;
+  jobs: readonly { file: string; job?: string | undefined }[];
+}
+
+const SHOWN_JOBS = 10;
+
+function numbered(number: number): number {
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error('This is not the number of a pull request. Nothing was sent.');
+  return number;
+}
+
+/** Why the fix is not on the branch, with at most ten jobs whose names are plain, and how many more there are. */
+function whyBeside({ gives, jobs }: Fix, where: 'there' | 'here'): string {
+  const plain = jobs.filter(({ file, job }) => isPlainName(file) && (job === undefined || isPlainName(job))).slice(0, SHOWN_JOBS);
+  const files = [...new Set(plain.map(({ file }) => file))].map(file => {
+    const names = plain.filter(one => one.file === file && one.job !== undefined).map(({ job }) => `\`${job}\``);
+    return `\`${file}\`${names.length === 0 ? '' : `: ${names.join(', ')}`}`;
+  });
+  const rest = jobs.length - plain.length;
+  const more = rest === 0 ? [] : [`${files.length === 0 ? '' : 'and '}${rest} ${files.length === 0 ? '' : 'more '}${rest === 1 ? 'job' : 'jobs'} not named here`];
+  return `CI ${where} ${gives} to code that nobody read: ${[...files, ...more].join('; ')}`;
+}
+
+/** The comment on the pull request that was handed over, for the first commit in the fix pull request at `url`. */
+export const fixComment = (fix: Fix, url: string): string =>
+  [
+    `The factory's fix for this pull request is in ${url}. It is not on the branch here, because ${whyBeside(fix, 'here')}.`,
+    'Read the change there. Merging it puts the fix on this branch, and CI here then runs it as your own push would.',
+    'Comments there start nothing. To ask for a change, comment here.',
+  ].join('\n\n');
+
+/** The one for each later commit. */
+export const laterFixComment = (commit: string, url: string): string => `The fix in ${url} has a new commit: \`${commit.slice(0, 7)}\`.`;
 
 /** Lines with which a commit names another author or somebody who agreed. */
 const NAMES_SOMEBODY = /^[\s>*-]*(?:[a-z]+(?:-[a-z]+)*-by|on-behalf-of)\s*:/i;

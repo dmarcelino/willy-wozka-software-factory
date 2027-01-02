@@ -2,8 +2,10 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { decidesCi, GITHUB_ACTIONS, OTHER_CI } from '../src/ci/files.ts';
+import type { Kind } from '../src/ci/judge.ts';
 import { exec } from '../src/exec.ts';
 import { carelessGit, findGitLfs, Git, initRepo } from '../src/git.ts';
+import { GitHubError } from '../src/github/api.ts';
 import { layoutOf } from '../src/layout.ts';
 import type { KnownSecrets } from '../src/outgoing/secrets.ts';
 import { Outgoing } from '../src/outgoing/text.ts';
@@ -14,9 +16,11 @@ import { findWorktree } from '../src/state/worktrees.ts';
 import { Clone } from '../src/worktree/clone.ts';
 import { commitWorktree, type CommitStep } from '../src/worktree/commit.ts';
 import { pushWorktree } from '../src/worktree/push.ts';
-import { findSpec, recordDeveloperSpecIn } from '../src/spec/records.ts';
+import { SPEC_FOLDER } from '../src/spec/developer.ts';
+import { findSpec, recordDeveloperSpecIn, recordSpecTakenIn } from '../src/spec/records.ts';
 import { recordPullIn } from '../src/pull/records.ts';
 import { ensureWorktree, updateWorktree, type Wanted } from '../src/worktree/worktrees.ts';
+import { GATE, put, workflow } from './ci-at.ts';
 import { AUTHOR, commitRaw, newUpstream } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 import { describeLfs } from './lfs-server.ts';
@@ -43,17 +47,25 @@ async function factory(files: Record<string, string> = {}, { raw = {}, gitLfs, w
   const own = new Git(join(upstream.dir, '.git'), { worktree: upstream.dir, protocol: 'file' });
   const publish = (branch = 'main', from = 'HEAD') => own.text(['push', '--quiet', gitHub.dir, `${from}:refs/heads/${branch}`]);
   await publish();
-  if (wanted.branch !== undefined) await publish(wanted.branch);
+  for (const name of [wanted.branch, wanted.base]) if (name !== undefined) await publish(name);
   const layout = layoutOf(tempDir());
   mkdirSync(layout.tmp);
   const store = openStore(layout);
   recordTicket(store, TICKET);
-  const options = { layout, store, gitLfs, tokens: async () => TOKEN, remote: () => ({ url: gitHub.url, lfsUrl: gitHub.lfsUrl, protocol: 'http' as const }) };
+  /** What the check of CI at a push asks for: what the project accepts, and the answer for each environment. */
+  const ci: { accepted: Set<Kind>; environments: Record<string, 'waits' | 'open' | Error> } = { accepted: new Set(), environments: {} };
+  const environmentWaits = async (name: string) => {
+    const answer = ci.environments[name] ?? 'hidden';
+    if (answer instanceof Error) throw answer;
+    return answer;
+  };
+  const ciOf = (repo: string) => ({ accepted: ci.accepted, project: repo, environmentWaits });
+  const options = { layout, store, ciOf, gitLfs, tokens: async () => TOKEN, remote: () => ({ url: gitHub.url, lfsUrl: gitHub.lfsUrl, protocol: 'http' as const }) };
   const { folder, branch } = await ensureWorktree(options, TICKET, { repo: REPO, title: 'Cart', ...wanted });
   const clone = <T>(work: (clone: Clone) => Promise<T>) => Clone.use(layout, REPO, options, work);
   const git = (...args: string[]) => clone(clone => clone.worktree(folder).text(args));
   return {
-    gitHub, upstream, own, publish, options, folder, branch, git, layout, clone,
+    gitHub, ci, upstream, own, publish, options, folder, branch, git, layout, clone,
     write(files: Record<string, string | null>) {
       for (const [name, content] of Object.entries(files)) {
         mkdirSync(dirname(join(folder, name)), { recursive: true });
@@ -62,6 +74,8 @@ async function factory(files: Record<string, string> = {}, { raw = {}, gitLfs, w
       }
     },
     commit: (message = 'Work', secrets: KnownSecrets = [], onStep?: (step: CommitStep) => void) => commitWorktree({ ...options, onStep }, TICKET, { author: AUTHOR, message: Outgoing.message(message), secrets }),
+    /** As the step `commit --spec` asks for it. */
+    commitSpec: (message = 'Propose') => commitWorktree(options, TICKET, { author: AUTHOR, message: Outgoing.message(message), secrets: [], only: SPEC_FOLDER }),
     push: (secrets: KnownSecrets = []) => pushWorktree(options, TICKET, secrets),
     head: async () => (await git('rev-parse', 'HEAD')).trim(),
     /** What the last commit changed, like `M src/cart.ts`. */
@@ -577,6 +591,188 @@ describe('secrets in a commit', () => {
   });
 });
 
+describe('a spec commit holds only the spec', () => {
+  const SPEC_FILES = { 'openspec/changes/export-orders/proposal.md': '## Why\n' };
+  /** Refused, with the head, the changes and the index as they were. Returns what it said. */
+  const refused = async (at: Awaited<ReturnType<typeof factory>>) => {
+    const index = async () => await at.git('ls-files', '--stage');
+    const before = [await at.head(), await at.status(), await index()];
+    const message = await messageOf(at.commitSpec());
+    expect(message).toContain('so nothing was committed');
+    expect([await at.head(), await at.status(), await index()]).toEqual(before);
+    return message;
+  };
+
+  test('escape: code beside the spec is refused and named, and the worktree is as before; control: the spec alone is committed', async () => {
+    const at = await factory();
+    const code = { 'package.json': '{"scripts":{"test":"x"}}\n', 'src/cart.ts': 'planted\n', 'test/planted.test.ts': 'x\n' };
+    at.write({ ...SPEC_FILES, ...code });
+    const message = await refused(at);
+    expect(message).toContain('Files outside openspec/, in a commit that holds only the spec:\n');
+    for (const name of Object.keys(code)) expect(message).toContain(`\n  ${name}`);
+    expect(message).not.toContain('proposal.md');
+    at.write({ 'package.json': null, 'src/cart.ts': 'one\n', test: null });
+    expect(await at.commitSpec()).toMatchObject({ result: 'committed' });
+    expect(await at.changed()).toEqual(['A openspec/changes/export-orders/proposal.md']);
+    expect(await at.commitSpec()).toEqual({ result: 'nothing' });
+  });
+
+  test('the setup of OpenSpec is under openspec/, its hidden files too', async () => {
+    const at = await factory();
+    at.write({ 'openspec/config.yaml': 'schema: spec-driven\n', 'openspec/specs/.gitkeep': '', 'openspec/changes/archive/.gitkeep': '' });
+    expect(await at.commitSpec('Set up OpenSpec')).toMatchObject({ result: 'committed' });
+    expect((await at.changed()).sort()).toEqual(['A openspec/changes/archive/.gitkeep', 'A openspec/config.yaml', 'A openspec/specs/.gitkeep']);
+  });
+
+  test('escape: a deleted file, and a folder whose name only looks like it', async () => {
+    const at = await factory();
+    at.write({ ...SPEC_FILES, 'README.md': null });
+    expect(await refused(at)).toContain('\n  README.md');
+    at.write({ 'README.md': 'example\n', 'openspec-tools/run.ts': 'x\n', 'docs/openspec/a.md': 'x\n' });
+    const message = await refused(at);
+    for (const name of ['openspec-tools/run.ts', 'docs/openspec/a.md']) expect(message).toContain(`\n  ${name}`);
+    const other = await factory();
+    other.write({ 'OpenSpec/x.md': 'x\n' });
+    expect(await refused(other)).toContain('\n  OpenSpec/x.md');
+  });
+
+  test('one refusal also names what no commit may hold', async () => {
+    const at = await factory();
+    at.write({ ...SPEC_FILES, 'a.txt': 'a', '.github/workflows/test.yml': 'on: push\n' });
+    const message = await refused(at);
+    expect(message).toContain('\n  a.txt');
+    expect(message).toContain('Files that decide what CI runs. A person has to change these:\n  .github/workflows/test.yml');
+  });
+
+  test('an ordinary commit is as before', async () => {
+    const at = await factory();
+    at.write({ ...SPEC_FILES, 'src/cart.ts': 'two\n' });
+    expect(await at.commit()).toMatchObject({ result: 'committed' });
+    expect((await at.changed()).sort()).toEqual(['A openspec/changes/export-orders/proposal.md', 'M src/cart.ts']);
+  });
+});
+
+describe('each push is judged at the push', () => {
+  const FILE = '.github/workflows/test.yml';
+  const DEPLOY = '.github/workflows/deploy.yml';
+  const SPEC = `${BRANCH}-spec`;
+  type At = Awaited<ReturnType<typeof factory>>;
+  /** A commit of the ticket that is ready to be pushed. */
+  const worked = async (...of: Parameters<typeof factory>) => {
+    const at = await factory(...of);
+    at.write({ 'src/cart.ts': 'two\n' });
+    await at.commit();
+    return at;
+  };
+  /** The push is refused, GitHub has nothing of it, and this is what the step says. */
+  const refused = async (at: At, push: Promise<unknown> = at.push()) => {
+    const before = await at.onGitHub();
+    at.gitHub.requests.length = 0;
+    const message = await messageOf(push);
+    expect(message).toStartWith(`Nothing was pushed to ${REPO}`);
+    expect(await at.onGitHub()).toEqual(before);
+    expect(at.gitHub.requests.filter(line => /receive-pack|objects\/batch/.test(line))).toEqual([]);
+    return message;
+  };
+  const passes = async (at: At) => expect(await at.push()).toMatchObject({ result: 'pushed', commit: await at.head() });
+
+  test('escape: a base branch with its own workflow, and the message is the one of docs/github.md; control: a ticket on the default branch', async () => {
+    const deploy = { [DEPLOY]: workflow({ job: 'deploy', on: '{ pull_request: { branches: [develop] } }' }) };
+    const at = await worked({}, { wanted: { base: 'develop' } });
+    await put(at.gitHub, deploy, 'develop');
+    const message = await refused(at);
+    expect(message).toContain('In deploy.yml: the job deploy gets secrets.');
+    expect(readFileSync(join(import.meta.dir, '..', 'docs', 'github.md'), 'utf8')).toContain(`\n${message}\n`);
+    const other = await worked();
+    await other.publish('develop');
+    await put(other.gitHub, deploy, 'develop');
+    await passes(other);
+  });
+
+  test('escape: `pull_request_target` of the default branch, for a pull request into another one', async () => {
+    const at = await worked({}, { wanted: { base: 'develop' } });
+    const job = (branch: string) => workflow({ on: `{ pull_request_target: { branches: [${branch}] } }` });
+    await put(at.gitHub, { [FILE]: job('develop') });
+    expect(await refused(at)).toContain('In test.yml: the job e2e gets secrets.');
+    // Controls: for the default branch alone, and an event for which GitHub does not take the files of that branch.
+    await put(at.gitHub, { [FILE]: job('main'), [DEPLOY]: workflow({ on: '{ pull_request: { branches: [develop] } }' }) });
+    await passes(at);
+  });
+
+  test('escape: a spec branch from before the gate; control: one whose commit holds the gate', async () => {
+    const spec = (at: At) => pushWorktree(at.options, TICKET, [], { spec: true });
+    for (const gated of [false, true]) {
+      const at = await factory({ [FILE]: workflow({ on: 'push', more: gated ? GATE : '' }) });
+      await put(at.gitHub, { [FILE]: workflow({ on: 'push', more: GATE }) });
+      at.write({ 'openspec/changes/export/proposal.md': '## Why\n' });
+      await at.commitSpec();
+      if (gated) expect(await spec(at)).toMatchObject({ result: 'pushed' });
+      else expect(await refused(at, spec(at))).toContain('In test.yml: the job e2e gets secrets.');
+      expect((await at.onGitHub()).map(line => line.split(' ')[0])).toEqual(gated ? [`refs/heads/${SPEC}`] : []);
+    }
+  });
+
+  test('escape: a workflow that was added while the run was at work; control: without that job', async () => {
+    const at = await worked();
+    await put(at.gitHub, { [FILE]: workflow({ on: 'pull_request' }) });
+    await refused(at);
+    await put(at.gitHub, { [FILE]: workflow({ on: 'pull_request', more: GATE }) });
+    await passes(at);
+  });
+
+  test('escape: a job that can write, and one on a runner of its own; controls: reads only, on GitHub\'s', async () => {
+    for (const [text, said] of [
+      [workflow({ on: 'push', secret: 'GITHUB_TOKEN', rights: '{ contents: write }' }), 'the job e2e gets a token that can write (contents)'],
+      [workflow({ on: 'push', secret: 'GITHUB_TOKEN', rights: '' }), 'the job e2e states no rights'],
+      [workflow({ on: 'push', secret: 'GITHUB_TOKEN', runner: 'self-hosted' }), "the job e2e runs on a runner of the repo's own"],
+    ] as const) expect(await refused(await worked({ [FILE]: text }))).toContain(`In test.yml: ${said}`);
+    await passes(await worked({ [FILE]: workflow({ on: 'push', secret: 'GITHUB_TOKEN' }) }));
+  });
+
+  test('a file that cannot be read, or that is no workflow', async () => {
+    expect(await refused(await worked({ [FILE]: 'on: [' }))).toContain('test.yml could not be judged: it is no YAML that can be read. Make test.yml a workflow that can be judged');
+    const at = await worked();
+    await put(at.gitHub, { '.github/workflows': '->../ci' });
+    expect(await refused(at)).toContain('.github/workflows could not be judged: it is no folder.');
+  });
+
+  test('with its exact name', async () => {
+    const on = (branch: string) => workflow({ on: 'pull_request', more: `if: github.head_ref != '${branch}'` });
+    await passes(await worked({ [FILE]: on(BRANCH) }));
+    await refused(await worked({ [FILE]: on(`${BRANCH}-2`) }));
+  });
+
+  test('an environment: with reviewers it goes through; without, and with no answer, nothing is sent', async () => {
+    const at = await worked({ [FILE]: workflow({ on: 'push', more: 'environment: ci' }) });
+    expect(await refused(at)).toContain('GitHub shows no environment ci');
+    at.ci.environments.ci = 'open';
+    expect(await refused(at)).toContain('The environment ci has no required reviewers.');
+    at.ci.environments.ci = new GitHubError('Reading the environment ci failed: GitHub answered 502', 502, false);
+    expect(await refused(at)).toBe(`Nothing was pushed to ${REPO}, because what its CI gives to code that nobody read could not be checked. Reading the environment ci failed: GitHub answered 502`);
+    at.ci.environments.ci = 'waits';
+    await passes(at);
+  });
+
+  test('a kind that is accepted goes through, and covers no other', async () => {
+    const at = await worked({ [FILE]: workflow({ on: 'push', rights: '' }) });
+    at.ci.accepted.add('rights');
+    const message = await refused(at);
+    expect(message).toContain('the job e2e gets secrets.');
+    expect(message).not.toContain('rights');
+    at.ci.accepted.add('secrets');
+    await passes(at);
+  });
+
+  test('a later push is judged as the first one', async () => {
+    const at = await worked({ [FILE]: workflow({ on: 'push', more: GATE }) });
+    await passes(at);
+    await put(at.gitHub, { [FILE]: workflow({ on: 'pull_request' }) });
+    at.write({ 'src/cart.ts': 'three\n' });
+    await at.commit();
+    await refused(at);
+  });
+});
+
 describe('the spec branch', () => {
   const SPEC = `${BRANCH}-spec`;
   const pushSpec = (at: Awaited<ReturnType<typeof factory>>) => pushWorktree(at.options, TICKET, [], { spec: true });
@@ -642,6 +838,79 @@ describe('the spec branch', () => {
     expect(await messageOf(pushSpec(at))).toContain('and adds add-order-export, add-order-import');
     expect(await at.onGitHub()).toEqual([]);
     expect(findSpec(at.options.store, TICKET)).toBeUndefined();
+  });
+
+  /** Ticket 12 with the spec in a commit of its own. */
+  const proposed = async () => {
+    const at = await factory();
+    at.write(CHANGE);
+    await at.commitSpec();
+    return at;
+  };
+  const nothingSent = async (at: Awaited<ReturnType<typeof factory>>, before: string[], ...names: string[]) => {
+    const message = await messageOf(pushSpec(at));
+    expect(message).toContain('so nothing was pushed');
+    for (const name of names) expect(message).toContain(`\n  ${name}`);
+    expect(await at.onGitHub()).toEqual(before);
+    return message;
+  };
+
+  test('escape: a file added beside the spec and taken away again; control: commits that change only the spec are pushed', async () => {
+    const at = await factory();
+    at.write({ ...CHANGE, 'test/planted.test.ts': 'x\n' });
+    await at.commit();
+    const planted = (await at.head()).slice(0, 7);
+    at.write({ test: null });
+    await at.commit();
+    await nothingSent(at, [], `test/planted.test.ts (in commit ${planted})`);
+    const control = await proposed();
+    control.write({ 'openspec/changes/add-order-export/tasks.md': '- [ ] 1\n' });
+    await control.commit();
+    expect(await pushSpec(control)).toMatchObject({ result: 'pushed' });
+    expect(await control.onGitHub()).toEqual([`refs/heads/${SPEC} ${await control.head()}`]);
+  });
+
+  test('escape: code in a first push, and in a later one', async () => {
+    const at = await factory();
+    at.write({ ...CHANGE, 'src/cart.ts': 'planted\n' });
+    await at.commit();
+    await nothingSent(at, [], 'src/cart.ts');
+    const later = await proposed();
+    await pushSpec(later);
+    const before = await later.onGitHub();
+    later.write({ 'package.json': '{}\n', 'README.md': null });
+    await later.commit();
+    await nothingSent(later, before, 'README.md', 'package.json');
+  });
+
+  test('escape: a merge among the new commits that brings code, in a first push and in a later one', async () => {
+    for (const first of [true, false]) {
+      const at = await proposed();
+      if (!first) await pushSpec(at);
+      const before = await at.onGitHub();
+      await commitRaw(at.upstream.dir, { 'src/cart.ts': 'theirs\n' });
+      await at.publish();
+      expect(await updateWorktree(at.options, TICKET, AUTHOR)).toEqual({ result: 'updated' });
+      await nothingSent(at, before, 'src/cart.ts');
+    }
+  });
+
+  test('commits a person pushed and the factory took are not judged again, and only the revision on top is', async () => {
+    const at = await proposed();
+    await pushSpec(at);
+    const from = await at.head();
+    // Of a person, with a file that the factory would not push. It is on GitHub already.
+    const tree = (await at.clone(clone => clone.git.text(['rev-parse', 'refs/remotes/origin/' + new Bun.CryptoHasher('sha256').update('main').digest('hex') + '^{tree}']))).trim();
+    const theirs = (await at.gitHub.git.text(['commit-tree', tree, '-p', from, '-m', 'theirs'], { author: AUTHOR })).trim();
+    const both = (await at.gitHub.git.text(['commit-tree', `${from}^{tree}`, '-p', theirs, '-m', 'back'], { author: AUTHOR })).trim();
+    await at.gitHub.git.text(['update-ref', `refs/heads/${SPEC}`, both]);
+    await at.clone(async clone => { await clone.fetch(SPEC); });
+    await at.git('reset', '--quiet', '--hard', both);
+    expect(at.options.store.transaction(db => recordSpecTakenIn(db, TICKET, { from, commit: both, at: '2026-01-05T09:00:00Z' }))).toBe(true);
+    at.write({ 'openspec/changes/add-order-export/proposal.md': 'revised\n' });
+    await at.commitSpec();
+    expect(await pushSpec(at)).toMatchObject({ result: 'pushed' });
+    expect(await at.onGitHub()).toEqual([`refs/heads/${SPEC} ${await at.head()}`]);
   });
 
   test('a change name with .. or a leading dot, a link and a file in the place of a change are refused', async () => {

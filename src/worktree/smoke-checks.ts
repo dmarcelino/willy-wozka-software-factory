@@ -217,7 +217,7 @@ export const gitLfs: SmokeCheck = {
 
         writeFileSync(join(folder, 'new.bin'), 'made here');
         await commitOf(options, ['new.bin']);
-        const { result } = await pushWorktree(options, TICKET, []);
+        const { result } = await pushWorktree({ ...options, ciOf: () => ({ accepted: new Set(), project: REPO, environmentWaits: async () => 'hidden' }) }, TICKET, []);
         if (result !== 'pushed') throw new Error(`A push ended as ${result}`);
         if (!server.has('made here')) throw new Error('The file of a commit was not uploaded before the push');
         // Once more with the .lfsconfig file in sight, which a push from the clone does not see.

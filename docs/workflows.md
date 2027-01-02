@@ -224,7 +224,7 @@ nodes:
 
 A pull request handed to the factory, such as one from Dependabot, is a ticket of its own, with no triage. The dispatcher reads the CI of its head commit and starts `pr-fix` when CI is red, or `pr-check` when CI is green, the commit has no CI, all that failed is a workflow without a failed job, or the pull request comes from a fork ([pull-requests.md](pull-requests.md)). Neither is tagged `ticket`, so triage cannot choose them (`test/workflow-source.test.ts`, "the workflows for a pull request").
 
-**`pr-fix`** fixes red CI and pushes to the pull request's own branch:
+**`pr-fix`** fixes red CI and pushes to the pull request's own branch, or [beside it](pull-requests.md#a-fix-beside-the-branch):
 
 | Step | What it is | What it does |
 |---|---|---|
@@ -235,8 +235,8 @@ A pull request handed to the factory, such as one from Dependabot, is a ticket o
 | `update-asked` | host step `update --if-asked` | Merges the latest base branch when `update.json` asks for it, or on a conflict; otherwise `current` |
 | `review` | agent, command `pr-fix-review` | Resolves a conflict of `update-asked` first. Reviews the whole change against what the pull request is for, runs the tests again. Writes `comment.md`, and `commit.md` when it changed anything |
 | `commit-review` | host step `commit` | Commits the review's fixes, or the merge |
-| `push` | host step `push` | Pushes to the pull request's branch, never by force. Refused for a fork |
-| `comment` | host step `comment --pull-request` | Posts `comment.md` on the pull request: what failed, what changed, what was tested, and that CI runs again |
+| `push` | host step `push` | Pushes to the pull request's branch, never by force. When CI would give something away there, to the fix branch `wozka/pr-<n>-fix`, with a pull request and a comment. Refused for a fork |
+| `comment` | host step `comment --pull-request` | Posts `comment.md` on the pull request: what failed, what changed and what was tested. Where the commits went is the factory's to say ([a fix beside the branch](pull-requests.md#a-fix-beside-the-branch)) |
 | `in-review` | host step `status --to review` | Moves the pull request's Status, and the ticket from `build` to `review` |
 
 **`pr-check`** tests the change and posts a verdict. It commits and pushes nothing:
@@ -332,6 +332,8 @@ nodes:
     depends_on: [push]
     bash: '"$WOZKA_BIN/wozka" host-step pull-request --text .wozka/out/pull-request.md'
 ```
+
+**A `story` or `spec-fix` of yours** should commit with `host-step commit --spec`, as the factory's do: it refuses the commit when anything outside `openspec/` changed. Without the flag the commit is an ordinary one, and `host-step push --spec` then refuses the push, because each commit it would add to GitHub may change only files under `openspec/` ([stories.md](stories.md#the-spec-branch)).
 
 **Which agent a step runs.** `provider: claude` is Claude Code and `provider: codex` is Codex. A `provider` at the top of the workflow counts for every agent step in that file that names none, and not for its child workflows. A step with neither runs Claude Code, also when the repo's approved `.archon/config.yaml` says `assistant: codex`: the engine sets `assistant: claude` for each run (`e2e/codex.test.ts`, "a step that names no provider"). Codex is off until you switch it on: [codex.md](codex.md) says how, and has a `story-build` with a review by Codex. Before every run the factory's check refuses, with the step named (`test/workflow-check.test.ts`, "only the two agents", "no option that Codex ignores", "no model beside a step for Codex that can stand for the other agent", "no step of Codex in a triage"):
 

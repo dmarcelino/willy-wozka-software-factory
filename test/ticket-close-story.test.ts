@@ -4,6 +4,7 @@ import { existsSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CLOSING_COMMENT, type CloseOptions, closeTicket, SPEC_ENDED_COMMENT, startOver } from '../src/close/close.ts';
 import { closeSpec, commitWork, openPullRequest, pushWork } from '../src/host-steps/host-steps.ts';
+import { beginFixIn } from '../src/pull/fix.ts';
 import { findSpec } from '../src/spec/records.ts';
 import { takeSpecCommits } from '../src/spec/take.ts';
 import { inSpecApproval } from './spec-at.ts';
@@ -16,6 +17,7 @@ import { findSandbox } from '../src/state/sandboxes.ts';
 import { engineAt } from './engine-at.ts';
 import { pullAt } from './pull-at.ts';
 import { until } from './triage-at.ts';
+import { GATE, put, workflow } from './ci-at.ts';
 import { AUTHOR } from './git-repos.ts';
 import { tempDir } from './helpers.ts';
 import { REPO, TICKET, writeFiles } from './ticket-factory.ts';
@@ -327,6 +329,94 @@ describe('a pull request ticket ends without a start over', () => {
     issue.gitHub.act.merge(issue.pull, 'ana');
     expect(await closeTicket(issue.close, TICKET, [issue.happens('merged')])).toMatchObject({ result: 'ended', branch: 'deleted' });
     expect(await issue.onGitHub(issue.branch)).toBe(false);
+  });
+
+  /** A handed-over pull request in `review`, with the factory's fix on a branch beside its own. */
+  async function withFix() {
+    const at = await pullAt();
+    await put(at.gitHub, { '.github/workflows/test.yml': workflow({ more: GATE }) });
+    const made = await at.pull();
+    at.trigger(made.number);
+    await at.pass();
+    writeFiles(at.folder(made.ref), { 'src/cart.ts': 'fixed\n' });
+    await commitWork(at.options, made.ref, { author: AUTHOR, message: 'Fix the cart' });
+    const { commit, fix } = await pushWork(at.options, made.ref);
+    const branch = `wozka/pr-${made.number}-fix`;
+    expect(fix).toMatchObject({ branch });
+    moveTicket(at.store, made.ref, 'spec', 'review');
+    const on = async (name: string) => (await at.gitHub.git.run(['rev-parse', '--verify', '--quiet', `refs/heads/${name}`], { accept: [0, 1] })).stdout.trim();
+    /** The ticket ended with one comment on its pull request, that of the fix, and this is what was said of the fix branch. */
+    const ended = async () => {
+      expect(at.stage(made.ref)).toBe('ended');
+      expect(at.commentsOn(made.number)).toHaveLength(1);
+      expect(await on('deps/lodash')).toBe(made.sha);
+      return [...at.out, ...at.err].filter(line => line.includes(branch)).map(line => line.replace(/^.*?: /, ''));
+    };
+    return { ...at, ...made, branch, commit, fixPull: fix!.number!, on, ended };
+  }
+
+  test("the fix branch at the commit the factory pushed: deleted at a merge and at a close, and its pull request closes with it", async () => {
+    for (const how of ['merge', 'close'] as const) {
+      const at = await withFix();
+      at.gitHub.act[how](at.number, 'ana');
+      await at.pass();
+      expect(await at.ended()).toEqual([`the fix branch ${at.branch} was deleted on GitHub.`]);
+      expect(await at.on(at.branch)).toBe('');
+      expect(at.gitHub.pulls.find(({ number }) => number === at.fixPull)?.state).toBe('closed');
+    }
+  });
+
+  test('escape: commits of others on the fix branch: it stays, and that is said; control: one without them is deleted', async () => {
+    const at = await withFix();
+    const theirs = await at.pushed({ 'types.ts': 'theirs\n' }, { branch: at.branch, onto: at.branch });
+    at.gitHub.act.close(at.number, 'ana');
+    await at.pass();
+    expect(await at.ended()).toEqual([`the fix branch ${at.branch} holds commits the factory did not push, so it stays on GitHub.`]);
+    expect(await at.on(at.branch)).toBe(theirs);
+  });
+
+  test('escape: a branch of that name that the factory did not make stays, and nothing is said of it', async () => {
+    const at = await pullInReview();
+    await at.pass();
+    moveTicket(at.store, at.ref, 'spec', 'review');
+    const branch = `wozka/pr-${at.number}-fix`;
+    const theirs = await at.pushed({ 'types.ts': 'theirs\n' }, { branch });
+    at.store.transaction(db => beginFixIn(db, at.ref, { exists: true }));
+    at.gitHub.act.merge(at.number, 'ana');
+    await at.pass();
+    expect(at.stage(at.ref)).toBe('ended');
+    expect(await at.headOf(branch)).toBe(theirs);
+  });
+
+  test('the fix branch is gone already, or GitHub keeps it: said, and the ticket ends', async () => {
+    const gone = await withFix();
+    await gone.gitHub.git.text(['update-ref', '-d', `refs/heads/${gone.branch}`]);
+    gone.gitHub.act.close(gone.number, 'ana');
+    await gone.pass();
+    expect(await gone.ended()).toEqual([`the fix branch ${gone.branch} was gone from GitHub already.`]);
+
+    const kept = await withFix();
+    kept.gitHub.protectedBranches.add(kept.branch);
+    kept.gitHub.act.close(kept.number, 'ana');
+    await kept.pass();
+    const [said, ...more] = await kept.ended();
+    expect(more).toEqual([]);
+    expect(said).toStartWith(`the fix branch ${kept.branch} stays on GitHub. GitHub answered 422, "Cannot delete this protected branch".`);
+    expect(await kept.on(kept.branch)).toBe(kept.commit);
+  });
+
+  test('killed during the end, after the fix branch was deleted: the next try says that it was gone, and ends the ticket', async () => {
+    const at = await withFix();
+    at.gitHub.act.merge(at.number, 'ana');
+    await at.poll();
+    const merged = eventsOf(at.store, at.ref).filter(({ kind }) => kind === 'merged');
+    const said: string[] = [];
+    const close: CloseOptions = { ...at.options, engine: at.engine, say: line => void said.push(line) };
+    await expect(closeTicket({ ...close, engine: { ...at.engine, forget: async () => { throw new Error('killed'); } } as unknown as CloseOptions['engine'] }, at.ref, merged, { pull: true })).rejects.toThrow('killed');
+    expect([await at.on(at.branch), at.stage(at.ref)]).toEqual(['', 'review']);
+    expect(await closeTicket(close, at.ref, merged, { pull: true })).toMatchObject({ result: 'ended' });
+    expect(said.map(line => line.replace(/^.*?: /, ''))).toEqual([`the fix branch ${at.branch} was deleted on GitHub.`, `the fix branch ${at.branch} was gone from GitHub already.`]);
+    await at.ended();
   });
 
   test('merged during a pr-fix run: the run is cancelled, and the ticket ends once it has ended', async () => {

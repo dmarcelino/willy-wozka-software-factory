@@ -62,7 +62,7 @@ export interface ArchonEngineOptions extends HostStepOptions {
   /** The developer's sbx, which the program in the place of Claude Code uses. */
   sbx?: string | undefined;
   /**
-   * Whether a run may start that can push to this repo, by what its CI does with secrets: src/ci/gates.ts, which says why not.
+   * Whether a run may start that can push to this repo, by what its CI gives to code that nobody read: src/ci/gates.ts, which says why not.
    * Asked for the submodules that the ticket can change, as only the start of a run finds out which those are.
    */
   ciAllowsRepo: (repo: string) => boolean;
@@ -132,7 +132,7 @@ export class ArchonEngine implements Engine {
       else for (const repo of repos) await new GitHub({ repo, tokens: this.options.tokens ?? storedTokens(credentialStore(layout)), signal: this.options.signal, address: this.options.address }).checkToken();
       for (const { repo, readOnly } of submodules) {
         if (readOnly || this.options.ciAllowsRepo(repo)) continue;
-        throw new SubmodulesRefused(`Tickets of ${repos[0]!} can push to ${repo}, and \`wozka watch\` starts no run there because of what its CI does with secrets. It says more about that in a line of its own. Nothing was started.`);
+        throw new SubmodulesRefused(`Tickets of ${repos[0]!} can push to ${repo}, and \`wozka watch\` starts no run there because of what its CI gives to code that nobody read. It says more about that in a line of its own. Nothing was started.`);
       }
       // What a run posts there needs the app of the owner, when there is one: docs/github-app.md.
       for (const repo of [...repos, ...submodules.filter(({ readOnly }) => !readOnly).map(({ repo }) => repo)]) await checkAppOf(this.options, repo);

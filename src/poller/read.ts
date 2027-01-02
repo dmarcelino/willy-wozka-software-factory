@@ -6,6 +6,7 @@ import type { Layout } from '../layout.ts';
 import { isOwnComment, isOwnIn, openAnnouncements } from '../state/comments.ts';
 import { eventsOf, feedIn, feedOf, isKnownEvent, keepFeedIn, type NewEvent, recordEventIn } from '../state/events.ts';
 import type { Store } from '../state/store.ts';
+import { ticketOfFix } from '../pull/fix.ts';
 import { findThread, findThreadIn, openPullRequestsIn, recordThreadIn, setThreadOpen, type Thread, type ThreadOutcome, threadsOf } from '../state/threads.ts';
 import { openTickets, type Ref, recordTicketIn } from '../state/tickets.ts';
 import { type CommentItem, commentOf, headOf, type IssueEventItem, issueEventOf, type IssueItem, issueOf, pullAsIssueOf, type ReviewItem, reviewOf } from './items.ts';
@@ -280,6 +281,12 @@ async function readEvents(pass: Pass): Promise<void> {
     const thread = findThread(store, ref);
     if (thread === undefined) {
       if (!wantsTriggerLook(event, who, labels)) continue;
+      // The pull request with a fix is of the factory's: no ticket is made for it. docs/pull-requests.md.
+      const fixed = event.isPull ? ticketOfFix(store, ref) : undefined;
+      if (fixed !== undefined) {
+        sayOnce(pass, `${repo} fix ${event.number}`, `${repo} #${event.number}: a pull request of the factory's, with its fix for #${fixed.key}. A trigger on it starts nothing.`);
+        continue;
+      }
       if (reader.superproject === undefined) looks.set(event.number, { issueId: event.issueId, isPull: event.isPull });
       // By the label alone: whoever can start work and sets it means the factory.
       else if (event.event === 'labeled' && canStart(who, event.actor)) {

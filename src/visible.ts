@@ -12,3 +12,8 @@ export function visible(text: string): string {
 export function visibleName(name: string): string {
   return name.replace(HIDDEN, character => (character === ' ' ? character : code(character)));
 }
+
+const PLAIN = /^[A-Za-z0-9_][\w.-]*(?:\/[A-Za-z0-9_][\w.-]*)*$/;
+
+/** Whether a name can be shown on GitHub as it is: nothing a reader could take for a mention, a link or markup. */
+export const isPlainName = (name: string): boolean => name.length <= 200 && PLAIN.test(name) && !name.includes('..');

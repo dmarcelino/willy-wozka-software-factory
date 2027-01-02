@@ -20,9 +20,11 @@ setDefaultTimeout(120_000);
 const [SHOP, API, APP] = ['github.com/acme/webshop', 'github.com/acme/api', 'github.com/acme/app'];
 const SITE = 'acme.atlassian.net';
 const FILE = '.github/workflows/test.yml';
-const WAYS_OUT = 'Add a gate to these jobs (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project';
-const REFUSED = (repo: string, project = repo) => `No run starts in ${repo}: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the job e2e. ${WAYS_OUT} ${project}`;
-const OPEN_AGAIN = (repo: string) => `${repo}: the check found no job in its CI that gives secrets to code that nobody read. Runs start there.`;
+const WAYS_OUT = 'Add a gate to the job (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_secrets accepted --project';
+const KEYS = ['ci_secrets', 'ci_rights', 'ci_runners'];
+const ALL = Object.fromEntries(KEYS.map(key => [key, 'accepted']));
+const REFUSED = (repo: string, project = repo) => `No run starts in ${repo}: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the job e2e gets secrets. ${WAYS_OUT} ${project}`;
+const OPEN_AGAIN = (repo: string) => `${repo}: the check found no job in its CI that gives secrets, a token that can write or a runner of the repo's own to code that nobody read. Runs start there.`;
 
 let open: StandInGitHub[] = [];
 afterEach(async () => {
@@ -77,10 +79,10 @@ describe('per repo', () => {
 
   test('the message is the one of docs/poller.md', async () => {
     const at = await gatesOf([{ repo: SHOP }]);
-    await put(at.gitHub(), { [FILE]: `${workflow()}  deploy-preview:\n    steps:\n      - run: "\${{ secrets.DEPLOY_KEY }}"\n` });
+    await put(at.gitHub(), { [FILE]: `${workflow()}  deploy-preview:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "\${{ secrets.DEPLOY_KEY }}"\n` });
     await at.look();
     const docs = readFileSync(join(import.meta.dir, '..', 'docs', 'poller.md'), 'utf8');
-    expect(at.err).toEqual([expect.stringContaining('the jobs e2e and deploy-preview.')]);
+    expect(at.err).toEqual([expect.stringContaining('the jobs e2e and deploy-preview get secrets.')]);
     expect(docs).toContain(`\n${at.err[0]}\n`);
   });
 
@@ -90,7 +92,7 @@ describe('per repo', () => {
     const next = async (text: string) => {
       await put(at.gitHub(), { [FILE]: text });
       await at.later();
-      lines.push(at.err.at(-1)!.replace(`No run starts in ${SHOP}: its CI `, '').replace(` ${WAYS_OUT} ${SHOP}`, '').replace(' give secrets to code that an agent wrote, before anybody read it.', ':'));
+      lines.push(at.err.at(-1)!.replace(`No run starts in ${SHOP}: its CI `, '').replace(` ${WAYS_OUT} ${SHOP}`, '').replace(' to code that an agent wrote, before anybody read it.', ':'));
     };
     await next(workflow({ more: "if: contains(github.event.pull_request.labels.*.name, 'ci-ok')" }));
     await next(workflow({ more: "if: vars.CI == 'on'" }));
@@ -99,11 +101,11 @@ describe('per repo', () => {
     await next(workflow({ more: 'environment: { name: ci }' }));
     await next('on: [');
     expect(lines).toEqual([
-      'would: In test.yml: the job e2e. The condition of e2e is still true after the next push.',
-      'may: In test.yml: the job e2e. Whether e2e runs could not be judged from its condition.',
-      'would: In test.yml: the job e2e. GitHub shows no environment ci: it is not there, or the token needs "Read-only" for Actions to see it.',
-      'would: In test.yml: the job e2e. The environment ci has no required reviewers.',
-      'may: test.yml could not be judged: it is no YAML that can be read.',
+      'would give secrets: In test.yml: the job e2e gets secrets. The condition of e2e is still true after the next push.',
+      'may give secrets: In test.yml: the job e2e gets secrets. Whether e2e runs could not be judged from its condition.',
+      'would give secrets: In test.yml: the job e2e gets secrets. GitHub shows no environment ci: it is not there, or the token needs "Read-only" for Actions to see it.',
+      'would give secrets: In test.yml: the job e2e gets secrets. The environment ci has no required reviewers.',
+      `may give secrets, a token that can write and a runner of the repo's own: test.yml could not be judged: it is no YAML that can be read. Make test.yml a workflow that can be judged, or accept the risk with: ${KEYS.map(key => `wozka config set ${key} accepted --project ${SHOP}`).join(' and ')}`,
     ]);
     expect(at.allows()).toBe(false);
   });
@@ -112,7 +114,7 @@ describe('per repo', () => {
     const at = await gatesOf([{ repo: SHOP }]);
     await put(at.gitHub(), { [FILE]: workflow({ job: '"e2e\\e[2J\\nRuns start"' }) });
     await at.look();
-    expect(at.err[0]).toContain('the job e2e\\u{1b}[2J\\u{a}Runs start.');
+    expect(at.err[0]).toContain('the job e2e\\u{1b}[2J\\u{a}Runs start gets secrets.');
   });
 
   test('added and taken away while it runs: after 10 minutes, and not before', async () => {
@@ -187,19 +189,22 @@ describe('accepted', () => {
     at.set([{ repo: SHOP, ci_secrets: 'accepted' }, { repo: API }]);
     await at.look();
     expect([at.allows(), at.allows(API)]).toEqual([true, false]);
-    expect(at.err.at(-1)).toBe(`${SHOP}: you accepted that its CI gives secrets to code nobody read. In test.yml: the job e2e.`);
+    expect(at.err.at(-1)).toBe(`${SHOP}: you accepted that its CI gives secrets to code nobody read. In test.yml: the job e2e gets secrets.`);
     at.set([{ repo: SHOP }, { repo: API }]);
     await at.look();
     expect(at.allows()).toBe(false);
     expect(at.err).toEqual([REFUSED(SHOP), REFUSED(API), expect.stringContaining('you accepted'), REFUSED(SHOP)]);
   });
 
-  test('also when GitHub gives no answer', async () => {
-    const at = await gatesOf([{ repo: SHOP, ci_secrets: 'accepted' }]);
+  test('all three: also when GitHub gives no answer; escape: one of them does not cover that', async () => {
+    const at = await gatesOf([{ repo: SHOP, ...ALL }]);
     at.gitHub().intercept = () => new Response('', { status: 500 });
     await at.look();
     expect(at.allows()).toBe(true);
     expect(at.err).toEqual([expect.stringContaining('its workflows could not be read')]);
+    at.set([{ repo: SHOP, ci_secrets: 'accepted' }]);
+    await at.look();
+    expect(at.allows()).toBe(false);
   });
 
   test('a mistake about it is refused, with the project and what to write', () => {
@@ -211,10 +216,75 @@ describe('accepted', () => {
         return (error as Error).message;
       }
     };
-    expect(mistake({ ci_secrets: true })).toBe(`The machine configuration: The project ${SHOP}: \`ci_secrets\` can only be \`accepted\`. Write that, or remove the key`);
-    for (const value of ['yes', 'Accepted', null, ['accepted'], '']) expect(mistake({ ci_secrets: value })).toContain('can only be `accepted`');
-    expect(mistake({}, { ci_secrets: 'accepted' })).toContain('`ci_secrets`');
-    expect(mistake({ ci_secrets: 'accepted' })).toBe('taken');
+    for (const key of KEYS) {
+      expect(mistake({ [key]: true })).toBe(`The machine configuration: The project ${SHOP}: \`${key}\` can only be \`accepted\`. Write that, or remove the key`);
+      for (const value of ['yes', 'Accepted', 'self-hosted', null, ['accepted'], '']) expect(mistake({ [key]: value })).toContain('can only be `accepted`');
+      expect(mistake({}, { [key]: 'accepted' })).toContain(`\`${key}\``);
+      expect(mistake({ [key]: 'accepted' })).toBe('taken');
+    }
+  });
+
+  const RIGHTS = `No run starts in ${SHOP}: its CI may give a token that can write to code that an agent wrote, before anybody read it. In test.yml: the job e2e states no rights, and neither does its workflow. Add \`permissions: { contents: read }\` to test.yml, or a gate to the job (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_rights accepted --project ${SHOP}`;
+  const plain = (more: Parameters<typeof workflow>[0] = {}) => workflow({ secret: 'GITHUB_TOKEN', ...more });
+
+  test('refused for rights alone, with the block to add; accepted while it runs, and named as accepted; fixed', async () => {
+    const at = await gatesOf([{ repo: SHOP }]);
+    await put(at.gitHub(), { [FILE]: plain({ rights: '' }) });
+    await at.look();
+    await at.look();
+    expect([at.allows(), at.err]).toEqual([false, [RIGHTS]]);
+    at.set([{ repo: SHOP, ci_rights: 'accepted' }]);
+    await at.look();
+    await at.look();
+    expect([at.allows(), at.err.slice(1)]).toEqual([true, [`${SHOP}: you accepted that its CI may give a token that can write to code nobody read. In test.yml: the job e2e states no rights, and neither does its workflow.`]]);
+    at.set([{ repo: SHOP }]);
+    await put(at.gitHub(), { [FILE]: plain() });
+    await at.later();
+    expect([at.allows(), at.err.length, at.out]).toEqual([true, 2, [OPEN_AGAIN(SHOP)]]);
+  });
+
+  test('escape: one kind accepted, another found; both are named, each once; control: with the other key too', async () => {
+    const at = await gatesOf([{ repo: SHOP, ci_runners: 'accepted' }]);
+    await put(at.gitHub(), { [FILE]: plain({ runner: 'self-hosted', rights: '{ contents: write }' }) });
+    await at.look();
+    await at.later();
+    expect(at.allows()).toBe(false);
+    expect(at.err).toEqual([
+      `No run starts in ${SHOP}: its CI would give a token that can write to code that an agent wrote, before anybody read it. In test.yml: the job e2e gets a token that can write (contents). Add \`permissions: { contents: read }\` in the place of its rights in test.yml, or a gate to the job (docs/github.md, "Secrets in CI"), or accept the risk with: wozka config set ci_rights accepted --project ${SHOP}`,
+      `${SHOP}: you accepted that its CI gives a runner of the repo's own to code nobody read. In test.yml: the job e2e runs on a runner of the repo's own (self-hosted).`,
+    ]);
+    at.set([{ repo: SHOP, ci_runners: 'accepted', ci_rights: 'accepted' }]);
+    await at.look();
+    expect(at.allows()).toBe(true);
+    expect(at.err).toHaveLength(3);
+    // The rights are fixed, and the runner is still there: the repo opens again with a line of its own.
+    at.set([{ repo: SHOP, ci_runners: 'accepted' }]);
+    await at.look();
+    await put(at.gitHub(), { [FILE]: plain({ runner: 'self-hosted' }) });
+    await at.later();
+    expect([at.allows(), at.out]).toEqual([true, [`${SHOP}: you accepted what is left of what its CI gives to code that nobody read. Runs start there.`]]);
+  });
+
+  test('escape: `ci_secrets` from before rights counted; control: with a block that only reads', async () => {
+    const at = await gatesOf([{ repo: SHOP, ci_secrets: 'accepted' }]);
+    await put(at.gitHub(), { [FILE]: workflow({ rights: '' }) });
+    await at.look();
+    expect([at.allows(), at.err]).toEqual([false, [RIGHTS, `${SHOP}: you accepted that its CI gives secrets to code nobody read. In test.yml: the job e2e gets secrets.`]]);
+    await put(at.gitHub(), { [FILE]: workflow() });
+    await at.later();
+    expect(at.allows()).toBe(true);
+  });
+
+  test('escape: a file that cannot be judged, with one key; control: with all three', async () => {
+    const at = await gatesOf([{ repo: SHOP, ci_secrets: 'accepted' }]);
+    await put(at.gitHub(), { [FILE]: 'on: [' });
+    await at.look();
+    expect(at.allows()).toBe(false);
+    expect(at.err).toEqual([expect.stringMatching(/^No run starts in .*test\.yml could not be judged: it is no YAML that can be read\./)]);
+    at.set([{ repo: SHOP, ...ALL }]);
+    await at.look();
+    expect(at.allows()).toBe(true);
+    expect(at.err.at(-1)).toStartWith(`${SHOP}: you accepted that its CI may give secrets, a token that can write and a runner of the repo's own to code nobody read. test.yml could not be judged`);
   });
 });
 
@@ -257,8 +327,8 @@ describe('a ticket in several repos', () => {
     await at.look();
     expect(at.allows()).toBe(true);
     expect([at.out, at.err.length]).toEqual([[`${APP}: tickets of ${SHOP} still only read it, so it keeps no run from starting.`], 1]);
-    // With the risk accepted nothing waits, so nothing is said.
-    at.set([{ ...superproject[0]!, ci_secrets: 'accepted' }]);
+    // With every risk accepted nothing waits, so nothing is said.
+    at.set([{ ...superproject[0]!, ...ALL }]);
     at.gitHub(APP).intercept = () => new Response('', { status: 502 });
     await at.later();
     expect([at.allows(), at.err.length]).toEqual([true, 1]);
@@ -291,7 +361,7 @@ describe('a ticket in several repos', () => {
     token = TOKEN;
     await at.later();
     expect(at.allows()).toBe(false);
-    expect(at.err).toEqual([`No run starts in ${APP}: it is not watched, so nobody looked at what its CI does with secrets. Start wozka watch again.`]);
+    expect(at.err).toEqual([`No run starts in ${APP}: it is not watched, so nobody looked at what its CI gives to code that nobody read. Start wozka watch again.`]);
     // Public, while the superproject is not: with a token too, tickets only read it.
     at.gitHub(APP).isPublic = true;
     await at.later();
@@ -306,8 +376,8 @@ describe('a ticket in several repos', () => {
     await put(at.gitHub(API), { [FILE]: workflow() });
     await at.look();
     expect([SHOP, API, APP].map(repo => at.gates.allowsRepo(repo))).toEqual([true, false, false]);
-    expect(at.err.at(-1)).toBe(`No run starts in ${APP}: it is not watched, so nobody looked at what its CI does with secrets. Start wozka watch again.`);
-    at.set([{ ...superproject[0]!, ci_secrets: 'accepted' }]);
+    expect(at.err.at(-1)).toBe(`No run starts in ${APP}: it is not watched, so nobody looked at what its CI gives to code that nobody read. Start wozka watch again.`);
+    at.set([{ ...superproject[0]!, ...ALL }]);
     await at.look();
     expect([API, APP].map(repo => at.gates.allowsRepo(repo))).toEqual([true, true]);
   });
@@ -334,7 +404,7 @@ describe('a ticket in several repos', () => {
     await at.look();
     expect(at.allows()).toBe(false);
     expect(at.err).toEqual([
-      `No run starts in ${API}: it is not watched, so nobody looked at what its CI does with secrets. Start wozka watch again.`,
+      `No run starts in ${API}: it is not watched, so nobody looked at what its CI gives to code that nobody read. Start wozka watch again.`,
       `No run starts in ${SHOP}: it is not in the machine configuration any more.`,
     ]);
   });

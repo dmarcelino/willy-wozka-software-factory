@@ -309,7 +309,7 @@ export async function lookUpPeople({ added, config }: Pick<Plan, 'added' | 'conf
 }
 
 /**
- * What the CI of each repo that the change adds does with secrets, as `wozka watch` finds it. A repo that cannot be read is
+ * What the CI of each repo that the change adds gives to code that nobody read, as `wozka watch` finds it. A repo that cannot be read is
  * said to be not checked, and keeps nothing from being changed. Of a submodule that tickets only read, as `checkRepos` in
  * src/work/submodules.ts decides it, no run waits for what is found.
  */
@@ -330,7 +330,7 @@ export async function lookAtCi({ addedRepos, config }: Pick<Plan, 'addedRepos' |
     const isSubmodule = superproject !== repo;
     try {
       if (isSubmodule && !(await hasToken(repo))) {
-        lines.push(`${repo}: what its CI does with secrets was not checked. It has no token, so nothing is pushed there. Once it has one and tickets can change it, \`wozka watch\` checks it at its start.`);
+        lines.push(`${repo}: what its CI gives to code that nobody read was not checked. It has no token, so nothing is pushed there. Once it has one and tickets can change it, \`wozka watch\` checks it at its start.`);
         continue;
       }
       const found = await look(gitHubOf(repo), repo);
@@ -338,7 +338,7 @@ export async function lookAtCi({ addedRepos, config }: Pick<Plan, 'addedRepos' |
       lines.push(...(isOnlyRead ? [onlyReadLine(repo, superproject, found)] : addedLines(config, repo, found)));
     } catch (error) {
       if (!(error instanceof GitHubError)) throw error;
-      lines.push(`${repo}: what its CI does with secrets was not checked. \`wozka watch\` checks it at its start. ${error.message}`);
+      lines.push(`${repo}: what its CI gives to code that nobody read was not checked. \`wozka watch\` checks it at its start. ${error.message}`);
     }
   }
   return lines;

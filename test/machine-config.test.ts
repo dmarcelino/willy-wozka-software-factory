@@ -3,6 +3,7 @@ import { chmodSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { checkConfig, ConfigError, appAt, DEFAULT_BUDGET, DEFAULT_LIMITS, DEFAULT_STATUS, EXAMPLE, readApp, parseConfig, readLimits, readMachineConfig, readRunSettings, placeOf, projectAt, readCodex, readProject, readStatusNames, readTriage } from '../src/config/machine.ts';
+import { shownConfig } from '../src/control/settings.ts';
 import { tempDir } from './helpers.ts';
 
 const write = (text: string, mode = 0o600) => {
@@ -846,6 +847,32 @@ describe('a Jira project', () => {
     expect(readTriage(path, { ...place, project: 'SHOP' })).toEqual(TRIAGE);
     expect(readProject(path, { ...place, project: 'SHOP' })).toBeUndefined();
     expect(readProject(join(tempDir(), 'config.yaml'), place)).toBeUndefined();
+  });
+});
+
+describe('what CI may give to code that nobody read', () => {
+  const PROJECT = 'projects:\n  - repo: github.com/acme/webshop\n';
+  const KEYS = [['ci_secrets', 'ciSecrets'], ['ci_rights', 'ciRights'], ['ci_runners', 'ciRunners']] as const;
+  const shown = (text: string) => Object.fromEntries(shownConfig(write(text)).projects[0]!.settings.filter(({ key }) => key.startsWith('ci_')).map(({ key, value, default: isDefault }) => [key, [value, isDefault]]));
+
+  test('each kind is accepted by its own key, and without one the file means what it meant', () => {
+    const [plain] = readMachineConfig(write(PROJECT)).projects;
+    for (const [, field] of KEYS) expect(plain).not.toHaveProperty(field);
+    for (const [key, field] of KEYS) {
+      const [project] = readMachineConfig(write(`${PROJECT}    ${key}: accepted\n`)).projects;
+      expect(project).toEqual({ ...plain!, [field]: 'accepted' });
+    }
+  });
+
+  test('all three are shown, also those that are not set', () => {
+    expect(shown(`${PROJECT}    ci_runners: accepted\n`)).toEqual({ ci_secrets: [null, true], ci_rights: [null, true], ci_runners: ['accepted', false] });
+  });
+
+  test('another value, and a key outside a project, are refused with the key', () => {
+    for (const [key] of KEYS) {
+      for (const value of ['self-hosted', 'true', 'Accepted', '[accepted]', '']) expect(refusal(`${PROJECT}    ${key}: ${value}\n`)).toContain(`The project github.com/acme/webshop: \`${key}\` can only be \`accepted\`. Write that, or remove the key`);
+      expect(refusal(`${PROJECT}${key}: accepted\n`)).toContain(`has the key \`${key}\``);
+    }
   });
 });
 

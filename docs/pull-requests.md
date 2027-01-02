@@ -1,15 +1,15 @@
 # Pull requests the factory did not open
 
-You can hand the factory a pull request it did not open, such as one from Dependabot, with the same trigger as an issue: the label, and in the mode `label+assignee` also the assignment to you ([configuration.md](configuration.md)). Handing it over allows the factory to push to its branch. If its CI is red, the factory fixes it. If its CI is green, the factory tests the change and comments with what it tested, its findings and a verdict. It never merges: you do.
+You can hand the factory a pull request it did not open, such as one from Dependabot, with the same trigger as an issue: the label, and in the mode `label+assignee` also the assignment to you ([configuration.md](configuration.md)). Handing it over allows the factory to push to its branch. If its CI is red, the factory fixes it. When CI would give secrets, a token that can write or a runner of your own to a push there, the fix [waits beside the branch](#a-fix-beside-the-branch), in a pull request that you read and merge. If its CI is green, the factory tests the change and comments with what it tested, its findings and a verdict. It never merges: you do.
 
-The code is in `src/pull/` and `src/dispatch/dispatch.ts`; reading CI is in `src/github/ci.ts`. The workflows and their commands are in `src/engine/built-in.ts` ([workflows.md](workflows.md#pull-requests-the-factory-did-not-open)). The tests are in `test/pull-request-tickets.test.ts`, `test/ci-results.test.ts`, `test/dispatch-events.test.ts` ("a pull request ticket"), `test/ticket-close-story.test.ts` and, with the real Archon, `e2e/pull-request.test.ts`.
+The code is in `src/pull/` and `src/dispatch/dispatch.ts`; reading CI is in `src/github/ci.ts`. The workflows and their commands are in `src/engine/built-in.ts` ([workflows.md](workflows.md#pull-requests-the-factory-did-not-open)). The tests are in `test/pull-request-tickets.test.ts`, `test/ci-results.test.ts`, `test/dispatch-events.test.ts` ("a pull request ticket"), `test/fix-beside.test.ts`, `test/host-steps-pull-request.test.ts`, `test/ticket-close-story.test.ts` and, with the real Archon, `e2e/pull-request.test.ts`.
 
 ## A pull request is a ticket
 
 A triggered pull request is a ticket of its own: the pull request is its issue. It is not triaged. At the next pass the dispatcher reads the pull request and the CI of its head commit, and decides in this order ([poller.md](poller.md#runs)):
 
 1. **Closed or merged:** nothing starts. Its close ends the ticket.
-2. **A pull request of the factory's,** opened for another ticket, or from the branch of another ticket: nothing starts. `wozka watch` says so once, and its events wait.
+2. **A pull request of the factory's,** opened for another ticket, or from the branch of another ticket: nothing starts. `wozka watch` says so once, and its events wait. For the pull request with [a fix beside the branch](#a-fix-beside-the-branch) no ticket is made at all.
 3. **A developer's spec:** every file it changes is under `openspec/changes/`, or under `openspec/` when the base branch has no `openspec/` yet, as the factory's own git finds it. It is no pull request ticket: its CI is not read, and nothing of it is recorded here. The factory checks the spec, and when the check passes it builds it with `story-build`, with no triage and no approval ([stories.md](stories.md#a-spec-you-wrote-yourself)). A change to `openspec/config.yaml` or `openspec/specs/` of a repo that has OpenSpec makes a pull request ticket, not a spec (`test/developer-spec.test.ts`, "escape: the settings of a repo with OpenSpec make no spec"; `test/pull-request-tickets.test.ts`, "a developer's spec: its CI is not read, no pull request ticket is recorded, and it is checked as a developer's spec").
 4. **CI that cannot be read:** the pull request gets one comment that names the rights the token needs ([below](#the-rights)), and nothing starts. A comment from someone who can start work, after the rights are given, decides again.
 5. **CI that waits:** nothing starts. `wozka watch` says once per head commit why, and each pass looks again. A new commit is decided on its own CI.
@@ -36,11 +36,38 @@ A triggered pull request is read only when a run could start: while `parallel` r
 
 ## The fix: `pr-fix`
 
-For red CI of a pull request whose branch is in the repo itself. Its agent reads `.wozka/in/ci.json`: each check, and for those that are red their summary and the end of their job's log, marked as data from CI and cut to a size ([workflows.md](workflows.md#pull-requests-the-factory-did-not-open)). It fixes the cause and runs the tests in the sandbox. The factory commits, pushes to the pull request's own branch, never by force, and posts one comment: what failed, what changed, what was tested, and that CI runs again. The ticket moves to `review`.
+For red CI of a pull request whose branch is in the repo itself. Its agent reads `.wozka/in/ci.json`: each check, and for those that are red their summary and the end of their job's log, marked as data from CI and cut to a size ([workflows.md](workflows.md#pull-requests-the-factory-did-not-open)). It fixes the cause and runs the tests in the sandbox. The factory commits, pushes to the pull request's own branch, or to [a branch beside it](#a-fix-beside-the-branch) when CI would give something away there, never by force, and posts one comment: what failed, what changed and what was tested. The ticket moves to `review`.
 
 - **The base branch is merged only when the work needs it.** The first `update` merges the latest base branch only when the factory's own trial merge (`git merge-tree`) finds a conflict. After the fix, `update --if-asked` merges it when the agent asked for it in `.wozka/out/update.json`, because a failure comes from an outdated base. That file names a reason and nothing else: only the recorded base branch is ever merged. Otherwise the branch keeps its history as its author left it.
 - **Nothing to change.** When the failure does not come from the change, such as a check that fails on the base branch too, nothing is pushed, and the comment says why.
 - **CI is not watched afterwards.** If CI is red again after the push, nothing starts by itself. A comment from someone who can start work starts the next fix, through the [review loop](review.md#a-pull-request-ticket).
+
+## A fix beside the branch
+
+A gate that looks for branches that begin with `wozka/` does not hold for the branch of a pull request you hand over. So right before each push for such a pull request, the factory judges what CI would give to this commit on that branch ([github.md](github.md#the-check-at-the-push)). When it finds a job of a kind that the project did not accept, it sends nothing to the branch, and judges the same commit for its own branch `wozka/pr-<n>-fix`, where the gate holds. This goes for `pr-fix`, for `review-fix` and for a workflow of your own, because the step `push` does all of it.
+
+| CI gives something away | Then |
+|---|---|
+| Not on the pull request's branch | The commits go there, as before |
+| There, and not on `wozka/pr-<n>-fix` | The commits go to the fix branch, with a pull request into the pull request's branch |
+| On both, as a job without any gate on `push` does, or one in a branch from before the gate | Nothing is sent, the step fails and says why for both, and so does the run. When the base branch has the gate by now, bring the pull request's branch up to date with it, and then comment |
+
+**From the push to the merge:**
+
+1. The factory pushes the commits to `wozka/pr-<n>-fix`. The branch you handed over stays as it was, so no push of the factory's starts its CI.
+2. It opens a pull request from the fix branch into the branch of the handed-over pull request, called "For #51: the factory's fix". Its text is fixed: what it is for, why it is not on the branch, with at most ten of the jobs, and what merging does. Nothing in it is an agent's, and a name is shown only when it is plain.
+3. It posts a comment on the handed-over pull request that links it, beside the one of `pr-fix` with what failed and what changed. For each later commit it posts one line.
+4. **You read the change and merge it.** That puts the fix on the branch, and its CI runs as for a push of your own, with what it gives to one. That you read it first is the gate here.
+
+**To ask for a change, comment on the handed-over pull request.** The next run starts from the fix branch, also with commits that you pushed to it, and adds its own on top. A run that adds nothing opens no other pull request, also when you closed the one with the fix. Comments and reviews on the pull request with the fix start nothing, and neither does the trigger label there, its merge or its close.
+
+**When the fix no longer fits**, because the branch got a newer commit, its author rebased it or you merged the fix as one squashed commit, the next run starts from the pull request's branch, without the fix. `wozka watch` says so. So merge a fix that you want to keep before you update the branch. At its push the factory deletes the old fix branch and makes it anew, and GitHub closes the old pull request. It does so only while the branch is at the commit that the factory pushed last. With a commit of somebody else on it, nothing is sent or deleted: the step says that the branch has commits that the worktree does not have. It never touches a branch of that name that it did not make: then the step fails until you rename or delete that one.
+
+**An acceptance also covers a pull request you hand over.** With `ci_secrets: accepted` the factory pushes its fix to the branch of a Dependabot pull request, and CI there runs unread code with your secrets ([configuration.md](configuration.md#secrets-in-ci)).
+
+The tests are in `test/fix-beside.test.ts` (where the commits go), `test/host-steps-pull-request.test.ts` ("the fix for a pull request that was handed over, beside its branch"), `test/fix-later-runs.test.ts` (what a later run starts from), `test/pull-request-tickets.test.ts` ("the pull request with the factory's fix is left alone"), `test/worktree.test.ts` ("with a fix that waits on a branch of the factory's") and, with the real Archon, `e2e/pull-request.test.ts`.
+
+**What was tried on GitHub**, on 1 January 2027 (`github/fix-beside.test.ts`, [testing.md](testing.md#the-tests-with-github)): a fix branch with its pull request into another branch, a delete that is refused after somebody else pushed and goes through at the expected commit, which closes the pull request, a new one from the same name, and that GitHub calls it merged once its commits are on the other branch. That a job with the gate is skipped for such a pull request was not tried there.
 
 ## The verdict: `pr-check`
 
@@ -68,7 +95,7 @@ The factory's token reaches only the repo, so it cannot push to a fork. A fork's
 
 ## The branch is followed, not owned
 
-Each run starts from the latest commit of the pull request's branch as GitHub has it then, also when its author rebased it. Commits of an earlier run that were never pushed, such as those of a run whose push failed, are dropped, and `wozka watch` names them. Files an earlier run left without committing them are removed. A run that is continued after a stop keeps its own commits. Where the branch moved during a run, the push changes nothing, and the run fails with its comment. The factory never deletes the branch, also not after a merge (`test/worktree.test.ts`, `test/ticket-close.test.ts`).
+Each run starts from the latest commit of the pull request's branch as GitHub has it then, also when its author rebased it, or from [the fix that waits beside it](#a-fix-beside-the-branch) while that holds this commit. Commits of an earlier run that were never pushed, such as those of a run whose push failed, are dropped, and `wozka watch` names them. Files an earlier run left without committing them are removed. A run that is continued after a stop keeps its own commits. Where the branch moved during a run, the push changes nothing, and the run fails with its comment. The factory never deletes the branch, also not after a merge (`test/worktree.test.ts`, `test/ticket-close.test.ts`).
 
 The base branch is not followed. The worktree keeps the base branch it was made from. When someone moves the pull request to another base branch on GitHub, the next run does not start: `wozka watch` says so once, the events wait, and the run starts once the base is moved back (`test/pull-request-tickets.test.ts`, "moved to another base branch after the verdict").
 
@@ -78,9 +105,12 @@ A pull request can change the files that tell an agent what to do. During each a
 
 ## Dependabot, and CI with secrets
 
-**Each push of the factory runs the repo's CI with its secrets, before anybody has read the code.** That holds for every ticket and not only here: [github.md](github.md#secrets-in-ci) has a gate for it, and `wozka watch` starts nothing in a repo without one. That gate looks for branches that begin with `wozka/`, so it does not hold for the branch of a pull request you hand over. Look at what such a pull request would run in CI before you hand it over.
+A push by the factory to a Dependabot branch is a push by your account. GitHub then runs the repo's workflows for it with the repo's secrets, where Dependabot's own runs get none (red team finding 1). The gate of [github.md](github.md#the-gate) does not hold there, because the branch does not begin with `wozka/`. So in a repo with a job that gets secrets, a token that can write or a runner of your own, the factory's fix [waits beside the branch](#a-fix-beside-the-branch) until you merged it. In a repo whose jobs get none of these, or that holds them back with an environment with required reviewers, it goes to Dependabot's branch.
 
-A push by the factory to a Dependabot branch is a push by your account. GitHub then runs the repo's workflows for it with the repo's secrets, where Dependabot's own runs get none (red team finding 1). The factory refuses changes to `.github/workflows/` as for any ticket, but the gate that keeps secrets from such runs is the repo's to add: a required approval for workflows on Dependabot's branches, or workflows that do not use secrets on `pull_request`. The factory does not add it.
+Two things stay yours:
+
+- **What you accepted.** An acceptance counts for these branches too, and then an agent's code, or a new version of a package, can read what you accepted.
+- **Merging the fix is a push by you.** CI then runs the whole branch, with Dependabot's change in it, and gives it what it gives to your own pushes. Read both.
 
 Once someone else pushed to its branch, Dependabot stops rebasing it. `@dependabot recreate` from a person brings it back, and drops the factory's commits; the next run follows the branch as it is then.
 
@@ -92,4 +122,4 @@ Reading CI uses the repo's own token, and only read rights. On a public repo it 
 
 ## The end
 
-A merge of the pull request, or a close without a merge, ends the ticket in any stage, also while the factory waits for its CI. There is no start over, no comment, and the branch stays ([review.md](review.md#a-pull-request-ticket)).
+A merge of the pull request, or a close without a merge, ends the ticket in any stage, also while the factory waits for its CI. There is no start over, no comment, and the branch stays. The factory deletes only its own [fix branch](#a-fix-beside-the-branch), and only while it is at the commit that the factory pushed last; GitHub then closes a pull request that is still open from it. When the branch is gone already, holds commits of others or GitHub keeps it, `wozka watch` says so, and the ticket ends all the same ([review.md](review.md#a-pull-request-ticket)).

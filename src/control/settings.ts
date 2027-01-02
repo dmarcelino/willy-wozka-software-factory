@@ -67,7 +67,7 @@ function topOf({ interval, trigger, labels, limits, parallel, budget, codex, aut
   ];
 }
 
-function projectOf({ repos, submodules, tracker, people, inform, tickets, status, triage, ciSecrets }: Project): [string, unknown][] {
+function projectOf({ repos, submodules, tracker, people, inform, tickets, status, triage, ciSecrets, ciRights, ciRunners }: Project): [string, unknown][] {
   return [
     [tracker === undefined || repos.length === 1 ? 'repo' : 'repos', repos.length === 1 ? repos[0] : repos],
     ...(submodules === undefined ? [] : ([['submodules', submodules]] as [string, unknown][])),
@@ -82,5 +82,7 @@ function projectOf({ repos, submodules, tracker, people, inform, tickets, status
     ['triage.rules', triage.rules.map(({ label, jiraType, component, workflow, repo }) => ({ when: { ...(label !== undefined && { label }), ...(jiraType !== undefined && { jira_type: jiraType }), ...(component !== undefined && { component }) }, ...(workflow !== undefined && { workflow }), ...(repo !== undefined && { repo }) }))],
     ['triage.default', triage.default],
     ['ci_secrets', ciSecrets ?? null],
+    ['ci_rights', ciRights ?? null],
+    ['ci_runners', ciRunners ?? null],
   ];
 }

@@ -7,6 +7,7 @@ import { gitHubFor, type HostStepOptions, postOnIssue, postOnThread } from '../h
 import { headOf } from '../poller/items.ts';
 import { endTicket, endTriage, resetTicketPart, triageCopyOf } from '../sandbox/ticket-sandbox.ts';
 import { JiraError } from '../jira/api.ts';
+import { findFix, isFixCommit } from '../pull/fix.ts';
 import { closeSpecIn, findSpec, isOfSpec, specBranchOf, type SpecRecord } from '../spec/records.ts';
 import { eventsOf, finishEventIn, type RecordedEvent } from '../state/events.ts';
 import { forgetRepoIn, isJiraTicket } from '../state/jira.ts';
@@ -113,13 +114,14 @@ export async function closeTicket(options: CloseOptions, ticket: Ref, events: re
   const ending = pull ? PULL_ENDING : ENDING;
   const first = known(options, ticket);
   if (first.stage === undefined || !ending.includes(first.stage)) return { result: 'nothing', branch: 'none', closedPullRequests: [] };
-  // A pull request ticket: its pull request was closed by a person, and its branch is the author's. Nothing is posted,
-  // closed or deleted on GitHub: docs/pull-requests.md.
+  // A pull request ticket: its pull request was closed by a person, and its branch is the author's. Nothing is posted or
+  // closed on GitHub, and only the factory's own fix branch is deleted: docs/pull-requests.md.
   const closedPullRequests = !pull && events.some(({ kind }) => kind === 'ticket-closed') ? await closePullRequests(options, ticket) : [];
   if (!pull) await closeOpenSpec(options, ticket, first.spec);
   // A story that ends before its build never pushed the ticket's branch: that it is gone is no news.
   const { branch } = pull ? { branch: first.worktree === undefined ? ('none' as const) : ('kept' as const) } : await deleteBranches(options, ticket, first, { events, quietGone: first.stage === 'spec-approval' });
-  if (!pull) await deleteSpecBranch(options, ticket, first.spec, first.worktree);
+  if (pull) await deleteFixBranch(options, ticket);
+  else await deleteSpecBranch(options, ticket, first.spec, first.worktree);
   // Before anything is removed: what tells a ticket with several repos is its worktrees. Repeated without them, it was done.
   const pulls = !pull && first.parts.length > 1 ? await finishIssue(options, ticket, first, events) : undefined;
   await removeAll(options, ticket, first);
@@ -383,16 +385,30 @@ async function deleteSpecBranch(options: CloseOptions, ticket: Ref, spec: SpecRe
     options.say(`${at}: the spec branch ${spec.branch} was not made by the factory, so it stays on GitHub.`);
     return 'kept';
   }
-  // Only while its head is the commit the factory pushed or took: a person's commits on it are theirs to keep.
-  const head = await Clone.use(options.layout, spec.repo, options, async clone => (await clone.remoteBranches(spec.branch)).commits.get(spec.branch));
-  if (head !== undefined && head !== spec.pushedCommit) {
-    options.say(`${at}: the spec branch ${spec.branch} holds commits the factory did not take, so it stays on GitHub.`);
+  return await deleteOwn(options, { at, repo: spec.repo, branch: spec.branch, isOurs: commit => commit === spec.pushedCommit, what: 'spec', did: 'take' });
+}
+
+/**
+ * Deletes on GitHub the fix branch of a pull request ticket, only when the factory's first push made it, and only while its
+ * head is the commit the factory pushed last. GitHub then closes a pull request that is still open from it.
+ */
+async function deleteFixBranch(options: CloseOptions, ticket: Ref): Promise<void> {
+  const fix = findFix(options.store, ticket);
+  if (fix?.made !== true) return;
+  await deleteOwn(options, { at: `Ticket ${ticket.key} of ${ticket.tracker}`, repo: repoOf(options.store, ticket), branch: fix.branch, isOurs: commit => isFixCommit(fix, commit), what: 'fix', did: 'push' });
+}
+
+/** Only while the branch is at a commit of the factory's: a person's commits on it are theirs to keep. */
+async function deleteOwn(options: CloseOptions, { at, repo, branch, isOurs, what, did }: { at: string; repo: string; branch: string; isOurs: (commit: string) => boolean; what: 'spec' | 'fix'; did: 'take' | 'push' }): Promise<Closed['branch']> {
+  const head = await Clone.use(options.layout, repo, options, async clone => (await clone.remoteBranches(branch)).commits.get(branch));
+  if (head !== undefined && !isOurs(head)) {
+    options.say(`${at}: the ${what} branch ${branch} holds commits the factory did not ${did}, so it stays on GitHub.`);
     return 'kept';
   }
-  const deleted = await gitHubFor(options, spec.repo).deleteBranch(spec.branch);
-  if (deleted.result === 'stays') options.say(`${at}: the spec branch ${spec.branch} stays on GitHub. ${deleted.reason}`);
-  else if (deleted.result === 'deleted') options.say(`${at}: the spec branch ${spec.branch} was deleted on GitHub.`);
-  else options.say(`${at}: the spec branch ${spec.branch} was gone from GitHub already.`);
+  const deleted = await gitHubFor(options, repo).deleteBranch(branch);
+  if (deleted.result === 'stays') options.say(`${at}: the ${what} branch ${branch} stays on GitHub. ${deleted.reason}`);
+  else if (deleted.result === 'deleted') options.say(`${at}: the ${what} branch ${branch} was deleted on GitHub.`);
+  else options.say(`${at}: the ${what} branch ${branch} was gone from GitHub already.`);
   return deleted.result;
 }
 

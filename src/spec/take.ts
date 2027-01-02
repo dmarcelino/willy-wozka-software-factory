@@ -2,7 +2,7 @@ import { gitHubFor, type HostStepOptions } from '../host-steps/host-steps.ts';
 import { whileIdle } from '../sandbox/ticket-sandbox.ts';
 import type { Ref } from '../state/tickets.ts';
 import { findWorktree } from '../state/worktrees.ts';
-import { visibleName } from '../visible.ts';
+import { isPlainName, visibleName } from '../visible.ts';
 import { Clone } from '../worktree/clone.ts';
 import { assertOnBranch, changesIn } from '../worktree/worktrees.ts';
 import { postOnSpecOnce } from './approval.ts';
@@ -119,13 +119,11 @@ async function refusalOf(clone: Clone, pushed: string, head: string, change: str
 }
 
 const short = (commit: string): string => commit.slice(0, 7);
-/** A name that is shown on GitHub as it is: nothing a reader could take for a mention, a link or markup. */
-const PLAIN = /^[A-Za-z0-9_][\w.-]*(?:\/[A-Za-z0-9_][\w.-]*)*$/;
 const SHOWN = 10;
 
 /** The plain names among `files`, at most ten, in code, and how many are not shown. */
 function namesOf(files: readonly string[]): string {
-  const plain = files.filter(name => name.length <= 200 && PLAIN.test(name) && !name.includes('..'));
+  const plain = files.filter(isPlainName);
   const shown = plain.slice(0, SHOWN).map(name => `\`${name}\``);
   const rest = files.length - shown.length;
   return [...shown, ...(rest > 0 ? [`${rest} ${rest === 1 ? 'file' : 'files'} whose ${rest === 1 ? 'name is' : 'names are'} not shown`] : [])].join(', ');

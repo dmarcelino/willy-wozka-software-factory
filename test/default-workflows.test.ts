@@ -202,7 +202,7 @@ describe('a run that goes on after one that was cut off', () => {
     const always = WORKERS.filter(name => flat(name).includes('Then always write `.wozka/out/commit.md`, also when you change nothing'));
     const committed = Object.keys(BUILT_IN.workflows).flatMap(file => {
       const nodes = steps(file.replace(/\.yaml$/, ''));
-      return nodes.filter((_, index) => nodes[index + 1]?.bash?.includes('host-step commit --text')).map(node => node.command!);
+      return nodes.filter((_, index) => /host-step commit (--spec )?--text/.test(nodes[index + 1]?.bash ?? '')).map(node => node.command!);
     });
     expect(always.sort()).toEqual([...new Set(committed)].sort());
   });
@@ -246,7 +246,7 @@ describe('a story', () => {
   test('story: the check, the setup with its own commit only when OpenSpec is missing, the proposal, commit, push and the spec pull request', () => {
     const nodes = steps('story') as { id: string; depends_on?: string[]; bash?: string; command?: string; when?: string; trigger_rule?: string }[];
     expect(nodes.map(short)).toEqual([
-      'openspec-check', 'openspec-setup', `commit --message "Set up OpenSpec for the factory's stories"`, 'story-propose', 'commit --text .wozka/out/commit.md', 'push --spec',
+      'openspec-check', 'openspec-setup', `commit --spec --message "Set up OpenSpec for the factory's stories"`, 'story-propose', 'commit --spec --text .wozka/out/commit.md', 'push --spec',
       'pull-request --spec --then story-build --text .wozka/out/spec-pull-request.md',
     ]);
     expect(nodes[1]).toMatchObject({ depends_on: ['check'], when: "$check.output == 'missing'" });
@@ -268,7 +268,7 @@ describe('a story', () => {
 
   test('spec-fix: the agent, commit, push and reply on the spec pull request, each after the one before', () => {
     const nodes = steps('spec-fix');
-    expect(nodes.map(short)).toEqual(['spec-fix', 'commit --text .wozka/out/commit.md', 'push --spec', 'reply --spec --text .wozka/out/replies.json']);
+    expect(nodes.map(short)).toEqual(['spec-fix', 'commit --spec --text .wozka/out/commit.md', 'push --spec', 'reply --spec --text .wozka/out/replies.json']);
     nodes.slice(1).forEach((node, index) => expect(node.depends_on).toEqual([nodes[index]!.id]));
   });
 
@@ -447,7 +447,7 @@ describe('a pull request', () => {
     expect(text).not.toContain('leave the conflict');
   });
 
-  test('pr-fix-review: the conflict first, the tests again, and the comment with what failed, what changed, what was tested and that CI runs again', () => {
+  test('pr-fix-review: the conflict first, the tests again, and the comment with what failed, what changed and what was tested; where the fix went is not the agent\'s to say', () => {
     const raw = command('pr-fix-review');
     const text = raw.replace(/\s+/g, ' ');
     expect(raw.indexOf('## A conflict first')).toBeLessThan(raw.indexOf('## The review'));
@@ -455,7 +455,8 @@ describe('a pull request', () => {
     expect(text).toContain('remove every conflict marker');
     expect(text).toContain('Run the relevant tests again, on these files, also when you changed nothing');
     expect(text).toContain('Always write `.wozka/out/comment.md`');
-    for (const part of ['**What failed**', '**What changed**', '**Tested**', 'That CI runs again on the pushed commit']) expect(text).toContain(part);
+    for (const part of ['**What failed**', '**What changed**', '**Tested**', 'Leave out where your commits go and what CI does next: the factory says that.']) expect(text).toContain(part);
+    expect(text).not.toMatch(/CI runs again|pushed commit/);
   });
 
   test('pr-check: no change, the dependency looked at, the tests, why red CI fails, and verdict.json with the three verdicts only', () => {

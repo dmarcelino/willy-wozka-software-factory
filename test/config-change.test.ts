@@ -70,7 +70,7 @@ const remove = (key: string, value?: string, project?: string): ConfigChange => 
 
 /** A file that has every map that `checkConfig` reads, for asking it which keys it knows. */
 const FULL = () => ({
-  projects: [{ repo: SHOP, submodules: ['github.com/acme/webshop-api'], tracker: { jira: 'acme.atlassian.net', project: 'PLAT' }, people: [{ github: 'rui-acme' }], inform: ['Developers'], tickets: { required: true, type: 'Task', components: ['Shop'], fields: { priority: 1 } }, status: { started: 'A', review: 'B' }, triage: { rules: [{ when: { label: 'bug' }, workflow: 'bugfix' }], default: 'story' }, ci_secrets: 'accepted' }],
+  projects: [{ repo: SHOP, submodules: ['github.com/acme/webshop-api'], tracker: { jira: 'acme.atlassian.net', project: 'PLAT' }, people: [{ github: 'rui-acme' }], inform: ['Developers'], tickets: { required: true, type: 'Task', components: ['Shop'], fields: { priority: 1 } }, status: { started: 'A', review: 'B' }, triage: { rules: [{ when: { label: 'bug' }, workflow: 'bugfix' }], default: 'story' }, ci_secrets: 'accepted', ci_rights: 'accepted', ci_runners: 'accepted' }],
   jira: { 'acme.atlassian.net': { email: 'ana@acme.example' } }, trigger: { label: 'wozka', mode: 'label' }, labels: { approved: 'ok' }, interval: 30, limits: { runs: { hour: 1, day: 2 }, comments: { hour: 1, day: 2 } }, parallel: 2, budget: { five_hour: 60, weekly: 50, runs: 30 }, codex: 'chatgpt', author: { name: 'Ana Lima', email: 'ana@acme.example' }, apps: { acme: { id: 123456, spec_pull_requests: true } },
 }) as Record<string, any>;
 

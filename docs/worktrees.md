@@ -93,12 +93,13 @@ It refuses, names the files and changes nothing when the worktree has
 - a pointer of Git LFS to a file that is not there, under a name that the repo keeps in LFS
 - one of the secrets that were passed into the ticket's sandbox
 - a change in a submodule that is only for reading ([superprojects.md](superprojects.md#which-submodules-can-change))
+- for a commit of the spec, `wozka host-step commit --spec`: any change outside `openspec/`, or in a submodule ([stories.md](stories.md#the-runs))
 
 With several repos, one refusal stops the commit in all of them.
 
 Git itself stays out of a submodule's folder too. The factory marks each submodule in the index of the worktree (`skip-worktree`), each time it writes that index and each time it opens the worktree. Git then takes the folder for unchanged and does not look into it. The mark holds for every git on the host, also for one that a host step calls by its path. Archon runs `git status --ignore-submodules=none` on the host between the steps of a run, and before it tries a step again also while a parallel step works. Without the mark, git would start the programs that a repo in such a folder names, and an agent can make one there without root. The index is in the factory's clone, where no agent can write (`test/worktree.test.ts`, "a repo an agent makes in the folder of a submodule runs nothing"). For you it means that `git status` in the worktree shows no change of a submodule.
 
-`pushWorktree` pushes the commits to the branch that is recorded for the ticket, and nothing else: no tag, no other branch, never by force. It refuses while a merge waits for its commit. The files in Git LFS are uploaded first. When one is missing, nothing is pushed. A file that only looks like a pointer to one, and that the repo does not keep in LFS, is an ordinary file.
+`pushWorktree` pushes the commits to the branch that is recorded for the ticket, to its spec branch or to its fix branch, and nothing else: no tag, no other branch, never by force. It refuses while a merge waits for its commit. The files in Git LFS are uploaded first. When one is missing, nothing is pushed. A file that only looks like a pointer to one, and that the repo does not keep in LFS, is an ordinary file.
 
 | `result` | Means | The caller then |
 |---|---|---|
@@ -106,7 +107,11 @@ Git itself stays out of a submodule's folder too. The factory marks each submodu
 | `current` | GitHub had them already | Goes on |
 | `moved` | The branch on GitHub has commits that the worktree does not have. Nothing was pushed | Has to decide. What happens then is still open |
 
-It refuses the base branch of the ticket, and the branch that is the default on GitHub at that moment.
+It refuses the base branch of the ticket, and the branch that is the default on GitHub at that moment. For the spec branch it refuses every commit that is not on GitHub yet and changes a file outside `openspec/`.
+
+Right before it sends anything, it [judges the workflows](github.md#the-check-at-the-push) of the commit, of the base branch and for one event of the default branch. It reads them from git in the factory's clone, after it fetched both branches anew. When CI would give secrets, a token that can write or a runner of the repo's own to this push, and the project did not accept that, nothing is sent: no commit, no file of Git LFS and no new branch. With several repos all are checked first, so a finding in one keeps the push from all of them. The caller has to say what a repo's project accepted and how to ask for an environment: the option has no default, so that no caller forgets it (`src/ci/at-push.ts`, `test/commit-push.test.ts`, "each push is judged at the push").
+
+For a pull request that was handed over, a finding for its branch sends the commits to the factory's own branch `wozka/pr-<n>-fix` instead ([pull-requests.md](pull-requests.md#a-fix-beside-the-branch)). The result then has `fix`, with that branch. This is the one branch that the push ever deletes: when the new commits do not hold what the factory pushed there last, by a push that git carries out only while the branch is at that commit (`--force-with-lease`).
 
 ### Files that decide what CI runs
 
@@ -173,7 +178,7 @@ A pull request the factory did not open is worked on in its own branch: [pull-re
 
 A fork's branch can have the name of a branch of the repo, such as `release`. The factory never uses that name, so the repo's own `release` is not touched. A `follow` that is not the branch's own ref, or no head of a pull request, is refused before anything is made. The worktree's record says that the branch is not the factory's, so the close stage never deletes it on GitHub.
 
-The branch on GitHub is what the factory works on, not the copy in the worktree. So at the start of each run, `ensureWorktree` brings the worktree to the latest commit GitHub has at `follow`:
+The branch on GitHub is what the factory works on, not the copy in the worktree. So at the start of each run, `ensureWorktree` brings the worktree to the latest commit GitHub has at `follow`. With `fix`, the name of a branch where a fix of the factory's waits ([pull-requests.md](pull-requests.md#a-fix-beside-the-branch)), it goes to the latest commit of that branch instead, while GitHub has it and it holds the commit at `follow`:
 
 - A merge that waits is undone, as for any ticket.
 - Files that are not committed are removed, also those the repo ignores, such as build output of an earlier check.

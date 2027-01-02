@@ -39,9 +39,9 @@ const TRIAGE = `Triage.\n\nSH{printf 'A new feature.' > ../answer/why.md; printf
 /** What `openspec init --tools none` writes. */
 const SETUP = "Set it up.\n\nSH{mkdir -p openspec/specs openspec/changes/archive; printf 'schema: spec-driven\\n' > openspec/config.yaml; touch openspec/specs/.gitkeep openspec/changes/archive/.gitkeep}SH\n";
 const PROPOSE = `Write the spec.\n\nSH{mkdir -p .wozka/out ${CHANGE}/specs/orders; printf '## Why\\n\\nOrders can be exported.\\n' > ${CHANGE}/proposal.md; printf '## ADDED Requirements\\n\\n### Requirement: Export\\n' > ${CHANGE}/specs/orders/spec.md; printf -- '- [ ] 1.1 Export the orders\\n' > ${CHANGE}/tasks.md; printf 'Propose the export of orders' > .wozka/out/commit.md; printf 'Export orders\\n\\n## Summary\\n\\nOrders can be exported.\\n\\n## What will change\\n\\nAn export.\\n\\n## Open questions\\n\\nNone\\n' > .wozka/out/spec-pull-request.md}SH\n`;
-/** The revision: keeps what it read, adds the date filter, and answers. `before` runs first. */
-const SPEC_FIX = (before = '') =>
-  `Revise the spec.\n\nSH{${before}mkdir -p seen .wozka/out; cp .wozka/in/spec.json seen/fix-spec.json; cp .wozka/in/review.json seen/fix-review.json; printf '## Why\\n\\nOrders can be exported, with a date filter.\\n' > ${CHANGE}/proposal.md; printf 'Add the date filter to the export' > .wozka/out/commit.md; printf '{"replies": [], "answer": "Added a date filter to the proposal."}' > .wozka/out/replies.json}SH\n`;
+/** The revision: keeps what it read among the `marks`, adds the date filter, and answers. `before` runs first. */
+const SPEC_FIX = (marks: string, before = '') =>
+  `Revise the spec.\n\nSH{${before}mkdir -p .wozka/out; cp .wozka/in/spec.json "${marks}/fix-spec.json"; cp .wozka/in/review.json "${marks}/fix-review.json"; printf '## Why\\n\\nOrders can be exported, with a date filter.\\n' > ${CHANGE}/proposal.md; printf 'Add the date filter to the export' > .wozka/out/commit.md; printf '{"replies": [], "answer": "Added a date filter to the proposal."}' > .wozka/out/replies.json}SH\n`;
 const APPLY = `Build it.\n\nSH{mkdir -p seen .wozka/out; cp .wozka/in/spec.json seen/build-spec.json; printf 'export orders\\n' > export.ts; printf -- '- [x] 1.1 Export the orders\\n' > ${CHANGE}/tasks.md; printf 'Export the orders' > .wozka/out/commit.md}SH\n`;
 /** The review: archives the change last, as `openspec archive -y` does, and writes the pull request. */
 const REVIEW = `Review it.\n\nSH{mkdir -p seen .wozka/out openspec/specs/orders; cp .wozka/in/change.diff seen/; cp ${CHANGE}/specs/orders/spec.md openspec/specs/orders/spec.md; mv ${CHANGE} openspec/changes/archive/2026-12-20-add-order-export; printf 'Archive the export of orders' > .wozka/out/commit.md; printf 'Export orders\\n\\n## Summary\\n\\nOrders can be exported.\\n\\n## Changed files\\n\\n| File | Change |\\n|---|---|\\n| export.ts | The export |\\n\\n## Tests\\n\\nNone.\\n\\n## Against the ticket\\n\\nDone.\\n\\n## Against the spec\\n\\nExport: export.ts.\\n' > .wozka/out/pull-request.md}SH\n`;
@@ -73,7 +73,7 @@ function nextWatch(at: Awaited<ReturnType<typeof bugfixFactory>>) {
 describe('a story with the real Archon', () => {
   test('setup and spec, a revision, an approval of the earlier version, the build of the current one, and the merge', async () => {
     const at = await bugfixFactory(stops);
-    at.commands({ 'triage.md': TRIAGE, 'openspec-setup.md': SETUP, 'story-propose.md': PROPOSE, 'spec-fix.md': SPEC_FIX(), 'story-apply.md': APPLY, 'story-review.md': REVIEW });
+    at.commands({ 'triage.md': TRIAGE, 'openspec-setup.md': SETUP, 'story-propose.md': PROPOSE, 'spec-fix.md': SPEC_FIX(at.marks), 'story-apply.md': APPLY, 'story-review.md': REVIEW });
     const issue = at.gitHub.act.issue({ title: 'Export orders', body: 'Let the shop export its orders.', by: 'ana' });
     const { number } = issue;
     const ref: Ref = { tracker: REPO, key: String(number) };
@@ -108,7 +108,7 @@ describe('a story with the real Archon', () => {
 
     // A comment starts the revision. While it runs, the developer approves the version it is revising.
     const marks = at.marks;
-    at.commands({ 'spec-fix.md': SPEC_FIX(`touch '${join(marks, 'fixing')}'; while [ ! -f '${join(marks, 'go')}' ]; do sleep 0.1; done; `) });
+    at.commands({ 'spec-fix.md': SPEC_FIX(marks, `touch '${join(marks, 'fixing')}'; while [ ! -f '${join(marks, 'go')}' ]; do sleep 0.1; done; `) });
     at.gitHub.act.comment(spec.number, 'The export needs a date filter', 'ana');
     await at.start();
     await until(() => existsSync(join(marks, 'fixing')), 240_000);
@@ -119,8 +119,8 @@ describe('a story with the real Archon', () => {
     await at.dispatcher.settled();
     expect(latestRun(at.store, ref)).toMatchObject({ workflow: 'spec-fix', state: 'succeeded' });
     const worktree = at.worktreeOf(ref);
-    expect(JSON.parse(readFileSync(join(worktree, 'seen', 'fix-spec.json'), 'utf8'))).toEqual({ pullRequest: spec.number, change: 'add-order-export', commit: first, folder: CHANGE } satisfies SpecInput);
-    expect(JSON.parse(readFileSync(join(worktree, 'seen', 'fix-review.json'), 'utf8'))).toMatchObject({ pullRequest: spec.number, started: [expect.stringMatching(/^comment-/)] });
+    expect(JSON.parse(readFileSync(join(marks, 'fix-spec.json'), 'utf8'))).toEqual({ pullRequest: spec.number, change: 'add-order-export', commit: first, folder: CHANGE } satisfies SpecInput);
+    expect(JSON.parse(readFileSync(join(marks, 'fix-review.json'), 'utf8'))).toMatchObject({ pullRequest: spec.number, started: [expect.stringMatching(/^comment-/)] });
     const revised = findSpec(at.store, ref)!.pushedCommit!;
     expect(revised).not.toBe(first);
     expect(await show(specBranch, `${CHANGE}/proposal.md`)).toContain('with a date filter');
@@ -234,7 +234,7 @@ describe('a story with the real Archon', () => {
     const { app } = at;
     const APP = 'acme-wozka[bot]';
     const seen = join(at.marks, 'environment');
-    at.commands({ 'triage.md': TRIAGE, 'openspec-setup.md': SETUP, 'story-propose.md': PROPOSE, 'spec-fix.md': SPEC_FIX(), 'story-apply.md': APPLY, 'story-review.md': REVIEW });
+    at.commands({ 'triage.md': TRIAGE, 'openspec-setup.md': SETUP, 'story-propose.md': PROPOSE, 'spec-fix.md': SPEC_FIX(at.marks), 'story-apply.md': APPLY, 'story-review.md': REVIEW });
     // The developer's own `spec-fix`: as the factory's, with a shell step that prints its environment after the app posted.
     const step = (name: string) => `bash: '"$WOZKA_BIN/wozka" host-step ${name}'`;
     writeFiles(at.layout.workflows, {

@@ -34,6 +34,10 @@ export interface Project {
   triage: TriageSettings;
   /** The developer accepts that CI gives secrets to code that nobody read: docs/configuration.md. Absent: no run starts in such a repo. */
   ciSecrets?: 'accepted';
+  /** The same for a token that can write, or whose rights nobody stated. */
+  ciRights?: 'accepted';
+  /** The same for a runner that is not GitHub's. */
+  ciRunners?: 'accepted';
 }
 
 /** Who can start work on a project: by GitHub login, and in Jira by the address or the account id, when one is named. */
@@ -354,7 +358,7 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
   top.projects.forEach((entry: unknown, index: number) => {
     const project = objectAt(entry, `Project ${index + 1}`, wrong);
     const where = nameOf(project, index);
-    onlyKeys(project, ['repo', 'repos', 'submodules', 'tracker', 'people', 'inform', 'tickets', 'status', 'triage', 'ci_secrets'], where, wrong);
+    onlyKeys(project, ['repo', 'repos', 'submodules', 'tracker', 'people', 'inform', 'tickets', 'status', 'triage', 'ci_secrets', 'ci_rights', 'ci_runners'], where, wrong);
     const tracker = trackerAt(project.tracker, where, jira, wrong);
     const repos = reposAt(project, where, tracker, wrong);
     for (const repo of repos) {
@@ -377,7 +381,9 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
       ...(project.tickets !== undefined && { tickets: ticketsAt(project.tickets, where, tracker, wrong) }),
       status: statusAt(project.status, where, wrong),
       triage: triageAt(project.triage, where, { repos, tracker }, wrong),
-      ...ciSecretsAt(project.ci_secrets, where, wrong),
+      ...(isAcceptedAt(project, 'ci_secrets', where, wrong) && { ciSecrets: 'accepted' }),
+      ...(isAcceptedAt(project, 'ci_rights', where, wrong) && { ciRights: 'accepted' }),
+      ...(isAcceptedAt(project, 'ci_runners', where, wrong) && { ciRunners: 'accepted' }),
     });
   });
   return { projects, jira, trigger: { label, mode }, labels: { approved }, interval, limits, parallel, budget, codex, author, apps };
@@ -385,10 +391,11 @@ export function checkConfig(content: unknown, path = 'The machine configuration'
 
 type Wrong = (where: string, what: string) => ConfigError;
 
-function ciSecretsAt(value: unknown, where: string, wrong: Wrong): Pick<Project, 'ciSecrets'> {
-  if (value === undefined) return {};
-  if (value !== 'accepted') throw wrong(`${where}:`, '`ci_secrets` can only be `accepted`. Write that, or remove the key');
-  return { ciSecrets: value };
+/** Whether the developer accepts one kind of what CI gives to code that nobody read. */
+function isAcceptedAt(project: Record<string, unknown>, key: 'ci_secrets' | 'ci_rights' | 'ci_runners', where: string, wrong: Wrong): boolean {
+  if (project[key] === undefined) return false;
+  if (project[key] !== 'accepted') throw wrong(`${where}:`, `\`${key}\` can only be \`accepted\`. Write that, or remove the key`);
+  return true;
 }
 
 /** What a message calls a project: its repo, or the first of them. */

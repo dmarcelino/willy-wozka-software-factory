@@ -8,6 +8,8 @@ import { closeSpec, commitWork, openPullRequest, pushWork } from '../src/host-st
 import { findWorktree } from '../src/state/worktrees.ts';
 import { NOT_APPROVED_COMMENT } from '../src/triage/notices.ts';
 import { WORK_FAILED_COMMENT } from '../src/work/notices.ts';
+import { builtInSteps } from './built-in-steps.ts';
+import { GATE, put, workflow } from './ci-at.ts';
 import { AUTHOR, commit } from './git-repos.ts';
 import { REPO, writeFiles } from './ticket-factory.ts';
 import { until } from './triage-at.ts';
@@ -56,6 +58,37 @@ describe('the work on a routed ticket', () => {
     await at.pass();
     expect(at.workflows(at.ref)).toHaveLength(2);
     expect(at.failedNotices()).toHaveLength(1);
+  });
+
+  test('escape: CI would give secrets to the push: no branch on GitHub, a failed run and one comment; control: after the workflow was fixed, a comment starts it again and it pushes', async () => {
+    const at = await dispatchAt();
+    at.answerWith('bugfix');
+    const { number, ref } = at.issue();
+    at.gitHub.act.label(number, 'wozka', 'ana');
+    await at.pass();
+    const branches = async () => (await at.gitHub.git.text(['for-each-ref', '--format=%(refname:short)', 'refs/heads'])).trim().split('\n');
+    const step = builtInSteps(at, 'bugfix', {
+      bugfix: `mkdir -p .wozka/out; echo two > src/cart.ts; echo 'Fix the cart' > .wozka/out/commit.md`,
+      // The workflow changes after the check that a run starts with, which is stood in for here.
+      'review-change': `printf 'Fix the cart\\n\\nThe total.' > .wozka/out/pull-request.md`,
+    });
+    at.step('bugfix', step.replace('set -e', `exec 2>"${at.mark('said')}"; set -e`));
+    await put(at.gitHub, { '.github/workflows/test.yml': workflow({ on: 'pull_request' }) });
+    await at.pass();
+    expect(at.workflows(ref).at(-1)).toEqual({ workflow: 'bugfix', state: 'failed' });
+    expect(readFileSync(at.mark('said'), 'utf8')).toContain(`Nothing was pushed to ${REPO}: its CI would give secrets to code that an agent wrote, before anybody read it. In test.yml: the job e2e gets secrets.`);
+    expect([await branches(), at.gitHub.pulls.length]).toEqual([['main'], 0]);
+    const notices = () => at.comments(number).filter(body => body.startsWith(WORK_FAILED_COMMENT));
+    expect(notices()).toHaveLength(1);
+    await at.pass();
+    expect([at.workflows(ref).length, notices().length]).toEqual([2, 1]);
+
+    await put(at.gitHub, { '.github/workflows/test.yml': workflow({ on: 'pull_request', more: GATE }) });
+    at.gitHub.act.comment(number, 'The workflow has a gate now', 'ana');
+    await at.pass();
+    expect(at.workflows(ref).at(-1)).toEqual({ workflow: 'bugfix', state: 'succeeded' });
+    expect(await branches()).toEqual(['main', findWorktree(at.store, ref)!.branch]);
+    expect(at.gitHub.pulls).toMatchObject([{ state: 'open', title: 'Fix the cart' }]);
   });
 
   test('a notice that GitHub refused is posted at a later pass, once', async () => {

@@ -63,7 +63,9 @@ The keys for tickets in Jira are [below](#keys-for-jira), and [jira.md](jira.md)
 | `projects[].status.review` | `In Review`, `Review`, `Code Review` | The same for when the factory has opened the code pull request |
 | `projects[].triage.rules` | none | A list of rules, each `when: { label: <label> }` and `workflow: <name>`. The first whose label the ticket carries, added by someone who can start work, chooses the workflow. With a Jira `tracker` there are [more kinds of rules](#rules-for-jira-tickets). See [triage](#triage) |
 | `projects[].triage.default` | `story` | The workflow a ticket gets when no label, rule or triage chose one |
-| `projects[].ci_secrets` | none: no run starts | `accepted`: runs start in the repos of this project also when their CI gives secrets to code that nobody read. No other value is allowed. See [secrets in CI](#secrets-in-ci) |
+| `projects[].ci_secrets` | none: no run starts | `accepted`: runs start, and pushes are sent, in the repos of this project also when their CI gives secrets to code that nobody read. No other value is allowed. See [secrets in CI](#secrets-in-ci) |
+| `projects[].ci_rights` | none: no run starts | `accepted`: the same for a job whose token can write, or whose rights nobody stated |
+| `projects[].ci_runners` | none: no run starts | `accepted`: the same for a job on a runner that is not GitHub's, or that may not be |
 | `jira` | none | The account at each Jira site. See [keys for Jira](#keys-for-jira) |
 | `trigger.label` | `wozka` | The trigger label. Without a space when a project has a Jira `tracker`, since a label in Jira cannot hold one |
 | `trigger.mode` | `label+assignee` | `label+assignee`: the ticket carries the label and is assigned to you, and both were set by someone who can start work. `label`: the label alone, set by such a person |
@@ -201,15 +203,23 @@ The factory reads `triage` again at each triage, so a change counts from the nex
 
 ## Secrets in CI
 
-Each push of the factory runs the CI of your repo, before anybody has read the code. `wozka watch` starts no run in a repo whose CI would give secrets to that code, and names the jobs: [github.md](github.md#secrets-in-ci) has the reason and a gate to add to them, which is the better way out.
+Each push of the factory runs the CI of your repo, before anybody has read the code. `wozka watch` starts no run in a repo whose CI would give secrets, a token that can write or a runner of your own to that code, and names the jobs: [github.md](github.md#secrets-in-ci) has the reason and a gate to add to them, which is the better way out. For the rights alone one line in the workflow is enough.
 
-To let runs start all the same, for all repos of one project:
+To let runs start all the same, for all repos of one project, accept the kind that the message names:
 
 ```bash
 wozka config set ci_secrets accepted --project github.com/acme/webshop
+wozka config set ci_rights accepted --project github.com/acme/webshop
+wozka config set ci_runners accepted --project github.com/acme/webshop
 ```
 
-**What you accept:** a line that an agent wrote, or that a text on the internet talked it into, can read each secret that these jobs get and send it away. That is a small risk for a token that can only read test data, and a large one for a key that deploys. `wozka watch` names the jobs again at each start. The setting counts from the next pass, also when it is removed again, and it covers jobs that somebody adds later.
+**What you accept** is that a line an agent wrote, or that a text on the internet talked it into, can use what these jobs get:
+
+- **`ci_secrets`**: read each secret of the jobs and send it away. That is a small risk for a token that can only read test data, and a large one for a key that deploys.
+- **`ci_rights`**: use the token of the job for what it can write, such as a push to another branch, a package or a release. A job that states no rights may have all of them or only the right to read; the factory cannot see which.
+- **`ci_runners`**: run on your machine, reach what it can reach, and leave something there for the next job. It also covers a label that the factory does not know, such as the one of a larger runner of GitHub's.
+
+One key does not cover another kind. A workflow that cannot be read or judged can hold a job of each kind, so only all three together pass it, and the same goes for a repo for which GitHub gives no answer. An acceptance also covers the pull requests that you hand to the factory, whoever wrote them. `wozka watch` names the jobs again at each start. A key counts from the next pass and the next push, also when it is removed again, and it covers jobs that somebody adds later.
 
 ## Changing it with `wozka config`
 
@@ -236,7 +246,7 @@ wozka config remove interval
 - **`remove`** takes one value of a list: a person by login, a rule by its position from 1, a project by its name. Without a value it removes the setting, and its default holds again.
 - **The first project** can be added when there is no file yet.
 
-Before anything is written, the command checks the whole file as `wozka watch` does, and shows the difference. It looks up each person that the change adds: on GitHub, and in Jira when the entry names an account there. A person who is not found is not added. Of each repo that the change adds, it says [what its CI does with secrets](#secrets-in-ci), which keeps nothing from being changed.
+Before anything is written, the command checks the whole file as `wozka watch` does, and shows the difference. It looks up each person that the change adds: on GitHub, and in Jira when the entry names an account there. A person who is not found is not added. Of each repo that the change adds, it says [what its CI gives to code that nobody read](#secrets-in-ci), which keeps nothing from being changed.
 
 **Only `interval` and `status` are changed at once.** Every other setting protects the factory, such as who can start work and how much it may do. For those the command asks, and only the answer `yes` in a terminal changes the file. A key that a later version adds needs the answer too, until somebody decides otherwise. The question is a hurdle for programs and no proof of a person: a program that runs with your rights can edit the file itself.
 
@@ -244,7 +254,7 @@ The rest of the file stays as you wrote it. Only the part that changes is writte
 
 The file is replaced as a whole, so it is never half written. When it changed between the difference and your answer, nothing is written. The content from before is in `config.yaml.previous`.
 
-The command says from when a change counts. `parallel`, `budget`, `codex`, `author`, `limits`, `status`, `triage`, `tickets` and `ci_secrets` count from their next use. For the others, start `wozka watch` again.
+The command says from when a change counts. `parallel`, `budget`, `codex`, `author`, `limits`, `status`, `triage`, `tickets`, `ci_secrets`, `ci_rights` and `ci_runners` count from their next use. For the others, start `wozka watch` again.
 
 **The log.** Each change is a line in `config-changes.jsonl` in the factory's folder: when, through which way, the change itself, and the fingerprints of the file before and after. A change made in an editor or by another program is noted at the next `wozka config` or start of `wozka watch`, as made outside the factory's commands. The log holds what you set, so also email addresses. It is a record and no protection: who can change the file can change the log.
 

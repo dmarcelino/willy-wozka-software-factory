@@ -27,6 +27,11 @@ export interface Commit {
   secrets: KnownSecrets;
   /** Only the names under this folder, such as `openspec/`, are committed; the others stay as they are. */
   under?: string | undefined;
+  /**
+   * For a commit of the spec: every changed name has to be under this folder of the ticket's first repo, and no other repo of
+   * the ticket may have a change. Otherwise the commit is refused and names them, where `under` would leave them aside.
+   */
+  only?: string | undefined;
 }
 
 /** For a ticket with several repos, `commits` holds one for each that had changes, in their order, and `commit` is the first. */
@@ -85,11 +90,11 @@ const nextIn = (dir: string): string => join(dir, 'wozka-index');
 const discard = ({ dir }: Pick<Prepared, 'dir'>): void => rmSync(nextIn(dir), { force: true });
 
 /** `others` are the folders of the ticket's submodules, which may be filled. */
-async function prepare(options: CommitOptions, clone: Clone, ticket: Ref, part: PartRecord, { author, message, secrets, under }: Commit, others: readonly string[]): Promise<Prepared> {
+async function prepare(options: CommitOptions, clone: Clone, ticket: Ref, part: PartRecord, { author, message, secrets, under, only }: Commit, others: readonly string[]): Promise<Prepared> {
   const { layout, onStep } = options;
   const { path } = part;
   const { folder, worktree, branch, changes: all, merge } = await toCommit(options, clone, ticket, path);
-  if (under !== undefined && merge !== undefined) throw new Error('A merge that waits is committed whole. Nothing was committed.');
+  if ((under !== undefined || only !== undefined) && merge !== undefined) throw new Error('A merge that waits is committed whole. Nothing was committed.');
   // What is asked for is in the ticket's first repo.
   const changes = under === undefined ? all : path === '' ? all.filter(({ name }) => name.startsWith(under)) : [];
   if (merge !== undefined) {
@@ -99,7 +104,7 @@ async function prepare(options: CommitOptions, clone: Clone, ticket: Ref, part: 
       throw new Error(`These files still hold conflict markers, so nothing was committed and the merge still waits:\n${marked.map(name => `  ${visibleName(within(path, name))}`).join('\n')}`);
     }
   }
-  await assertAllowed(worktree, folder, changes.map(({ name }) => name), part, others);
+  await assertAllowed(worktree, folder, changes.map(({ name }) => name), part, others, only);
   const before = await clone.commitOf(branch);
   const { dir } = worktree;
   const nothing: Prepared = { dir, branch, before, commit: undefined, staged: false, merge: merge !== undefined };
@@ -246,12 +251,14 @@ function lookAt(folder: string, name: string): Stats | undefined {
   return inFolders(folder, name) ? lstatSync(join(folder, name), { throwIfNoEntry: false }) : undefined;
 }
 
-async function assertAllowed(worktree: Git, folder: string, names: readonly string[], { path, repo, readOnly }: PartRecord, others: readonly string[]): Promise<void> {
+async function assertAllowed(worktree: Git, folder: string, names: readonly string[], { path, repo, readOnly }: PartRecord, others: readonly string[], only?: string): Promise<void> {
   const refused: string[] = [];
   const refuse = (found: readonly string[], why: string) => {
     if (found.length > 0) refused.push(`${why}:\n${found.map(name => `  ${visibleName(within(path, name))}`).join('\n')}`);
   };
   if (readOnly) refuse(names, `Files of ${repo}, which the factory only reads: it has no token for it, or it is public and the superproject is not`);
+  // In git's spelling: `OpenSpec/x` is another folder than `openspec/`, also where the disk sees no difference.
+  if (only !== undefined) refuse(names.filter(name => path !== '' || !name.startsWith(only)), `Files outside ${only}, in a commit that holds only the spec`);
   refuse(names.filter(decidesCi), 'Files that decide what CI runs. A person has to change these');
   refuse(names.filter(name => name.endsWith('/')), 'Git repos in a folder of the worktree');
   const submodules = (await worktree.text(['ls-files', '--stage', '-z'])).split('\0').filter(line => line.startsWith('160000 ')).map(line => line.slice(line.indexOf('\t') + 1));

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync 
 import { dirname, join, relative } from 'node:path';
 import { Git, GitError, initRepo, type Lfs, NETWORK_LIMIT_MS } from '../git.ts';
 import { credentialStore } from '../credentials/store.ts';
+import type { FolderEntry } from '../github/api.ts';
 import { notValid, storedTokens, type Tokens } from '../github/token.ts';
 import type { Layout } from '../layout.ts';
 import { waitForLock } from '../lock.ts';
@@ -142,6 +143,30 @@ export class Clone {
     });
   }
 
+  /** What is at a path of a commit, by the name of each entry, as GitHub's API tells it: `none` is there, or something `other` than a folder. */
+  async folder(commit: string, path: string): Promise<FolderEntry[] | 'none' | 'other'> {
+    const [own] = await this.listed(commit, path);
+    if (own === undefined) return 'none';
+    return own.type === 'dir' ? await this.listed(commit, `${path}/`) : 'other';
+  }
+
+  /** The entry of a path, or with a `/` at its end those of the folder. */
+  async listed(commit: string, path: string): Promise<FolderEntry[]> {
+    return (await this.git.text(['ls-tree', '-z', '-l', '--full-tree', commit, '--', path])).split('\0').flatMap(line => {
+      const [, mode, sha, size, name] = /^(\d+) \w+ ([0-9a-f]+) +(\d+|-)\t([\s\S]+)$/.exec(line) ?? [];
+      if (mode === undefined) return [];
+      const kind = kindOf(mode);
+      return [{ name: name!.slice(name!.lastIndexOf('/') + 1), type: mode === '040000' ? 'dir' : kind === 'link' ? 'symlink' : kind, size: size === '-' ? 0 : Number(size), sha: sha! }];
+    });
+  }
+
+  /** The content of a file by its hash, or undefined when it is no text in UTF-8. */
+  async textOf(sha: string): Promise<string | undefined> {
+    const size = Number(await this.git.text(['cat-file', '-s', sha]));
+    const text = await this.git.text(['cat-file', 'blob', sha]);
+    return text.includes('\uFFFD') || Buffer.byteLength(text) !== size ? undefined : text;
+  }
+
   /** Those of the names that the rules of a commit keep in LFS. */
   async inLfs(commit: string, names: readonly string[]): Promise<string[]> {
     if (names.length === 0) return [];
@@ -242,6 +267,11 @@ export class Clone {
     return this.commitOf(tracking(branch));
   }
 
+  /** The same for a branch that may never have been fetched or pushed. Also of one that is gone from the server since. */
+  async lastKnown(branch: string): Promise<string | undefined> {
+    return (await this.hasRef(tracking(branch))) ? await this.fetched(branch) : undefined;
+  }
+
   /**
    * Pushes a commit to a branch, and nothing else. Never by force: `moved` means that the branch has commits there that
    * this one does not have. Upload its LFS files first.
@@ -256,6 +286,22 @@ export class Clone {
     if (refusal !== undefined && /\t\[rejected\] \((?:fetch first|non-fast-forward)\)$/.test(refusal)) return 'moved';
     const right = /\b403\b/.test(stderr) ? ' The GitHub token may lack the right "Contents: write".' : '';
     throw GitError.of('push', `${[refusal?.split('\t').slice(2).join(' '), stderr.trim()].filter(Boolean).join('\n')}${right}`, code);
+  }
+
+  /**
+   * Deletes a branch on GitHub, and only while it is at `commit`: GitHub compares it itself. `moved` means that it is at
+   * another one. Only for a branch that the factory made.
+   */
+  async deleteBranchAt(branch: string, commit: string): Promise<'deleted' | 'moved'> {
+    const ref = `refs/heads/${branch}`;
+    const { code, stdout, stderr } = await this.git.run(['push', '--porcelain', `--force-with-lease=${ref}:${commit}`, this.remote.url, `:${ref}`], { network: true, accept: [0, 1, 128] });
+    if (code === 0) {
+      await this.deleteRef(tracking(branch));
+      return 'deleted';
+    }
+    const refusal = stdout.split('\n').find(line => line.startsWith('!'));
+    if (refusal !== undefined && /\t\[rejected\] \(stale info\)$/.test(refusal)) return 'moved';
+    throw GitError.of('push', [refusal?.split('\t').slice(2).join(' '), stderr.trim()].filter(Boolean).join('\n'), code);
   }
 
   /** Sends LFS files to GitHub, by their SHA-256. Each has to be in the clone. */

@@ -105,7 +105,7 @@ describe('the tokens', () => {
     await started(at, OTHER);
     expect(asked).toEqual([APP]);
     at.without.clear();
-    await refused(at, 'submodules', `can push to ${API}`, 'what its CI does with secrets');
+    await refused(at, 'submodules', `can push to ${API}`, 'what its CI gives to code that nobody read');
     // The ticket from before only reads it, as was recorded.
     await started(at, OTHER);
     cleared.add(API);

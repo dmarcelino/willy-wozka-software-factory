@@ -695,7 +695,7 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       const shownReview = ({ id, user, state, commit_id, submitted_at, body }: Review) => ({ id, user: userOf(user), state, commit_id, body, ...(submitted_at !== undefined && { submitted_at }) });
       return listed(request, path, query, reviews.filter(review => review.number === found.number).map(shownReview));
     }
-    // The files of the repo as git has them: for the check of what CI does with secrets.
+    // The files of the repo as git has them: for the check of what CI gives to code that nobody read.
     const contents = /^\/contents(?:\/(.+))?$/.exec(sub);
     if (contents !== null) {
       const inside = (contents[1] ?? '').split('/').map(decodeURIComponent).join('/');
@@ -928,9 +928,15 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
       if (protectedBranches.has(branch)) return refusal(422, 'Cannot delete this protected branch');
       if ((await commitOf(`refs/heads/${branch}`)) === '') return refusal(422, 'Reference does not exist');
       await git.text(['update-ref', '-d', `refs/heads/${branch}`]);
+      await closeWithoutHead();
       return new Response(null, { status: 204 });
     }
     throw new Error(`The stand-in for GitHub has no answer for ${call}`);
+  }
+
+  /** As GitHub closes an open pull request whose branch was deleted. */
+  async function closeWithoutHead(): Promise<void> {
+    for (const pull of pulls) if (pull.state === 'open' && pull.fork === undefined && (await commitOf(`refs/heads/${pull.head}`)) === '') act.close(pull.number, 'ana');
   }
 
   // GraphQL: only the factory's operations, by name, and what of them the factory reads.
@@ -1069,7 +1075,11 @@ export async function standInGitHub({ repo = 'github.com/acme/webshop', isPublic
         }
         const own = `/${name}.git`;
         if (pathname.startsWith(`${own}/info/lfs`)) return await lfs(request, pathname.slice(`${own}/info/lfs`.length), text);
-        if (pathname.startsWith(`${own}/`)) return await overHttp(request, pathname.slice(own.length), search.slice(1), body);
+        if (pathname.startsWith(`${own}/`)) {
+          const answer = await overHttp(request, pathname.slice(own.length), search.slice(1), body);
+          if (request.method === 'POST' && pathname.endsWith('/git-receive-pack')) await closeWithoutHead();
+          return answer;
+        }
         throw new Error(`The stand-in for GitHub has no answer for ${request.method} ${pathname}`);
       } catch (error) {
         return refusal(500, (error as Error).message);

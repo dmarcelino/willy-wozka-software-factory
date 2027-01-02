@@ -385,7 +385,7 @@ nodes:
     command: openspec-setup
   - id: commit-setup
     depends_on: [setup]
-    bash: '"$WOZKA_BIN/wozka" host-step commit --message "Set up OpenSpec for the factory''s stories"'
+    bash: '"$WOZKA_BIN/wozka" host-step commit --spec --message "Set up OpenSpec for the factory''s stories"'
   - id: propose
     depends_on: [check, commit-setup]
     trigger_rule: none_failed_min_one_success
@@ -393,7 +393,7 @@ nodes:
     command: story-propose
   - id: commit
     depends_on: [propose]
-    bash: '"$WOZKA_BIN/wozka" host-step commit --text .wozka/out/commit.md'
+    bash: '"$WOZKA_BIN/wozka" host-step commit --spec --text .wozka/out/commit.md'
   - id: push
     depends_on: [commit]
     bash: '"$WOZKA_BIN/wozka" host-step push --spec'
@@ -410,7 +410,7 @@ nodes:
     command: spec-fix
   - id: commit
     depends_on: [fix]
-    bash: '"$WOZKA_BIN/wozka" host-step commit --text .wozka/out/commit.md'
+    bash: '"$WOZKA_BIN/wozka" host-step commit --spec --text .wozka/out/commit.md'
   - id: push
     depends_on: [commit]
     bash: '"$WOZKA_BIN/wozka" host-step push --spec'
@@ -843,7 +843,8 @@ Always write \`.wozka/out/comment.md\`, in Markdown. It is posted on the pull re
 2. **What changed**: what the fix changed, and why. When nothing had to change, such as a check that fails on the base
    branch too, say so and why.
 3. **Tested**: the tests that ran in the sandbox, and their results.
-4. That CI runs again on the pushed commit.
+
+Leave out where your commits go and what CI does next: the factory says that.
 
 Write in plain words. No secret, token or password, and no comment that says only "approved".
 `;

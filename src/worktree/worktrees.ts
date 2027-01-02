@@ -43,6 +43,11 @@ export interface Wanted {
    */
   follow?: string | undefined;
   /**
+   * With `follow`: a branch of the factory's own where a fix for the pull request waits. While GitHub has it and it holds the
+   * latest commit of `follow`, the run starts from it.
+   */
+  fix?: string | undefined;
+  /**
    * For a developer's spec: the commit a new worktree starts from, on a new branch of the factory's own, and the ref of
    * GitHub it is fetched from. The commit itself is fetched when the ref no longer holds it. Not with `branch` or
    * `follow`, and nothing is followed later: the branch is the factory's. The ref's own branch is never checked out.
@@ -84,6 +89,8 @@ export interface Worktree {
    * does not have. Only when there were some.
    */
   dropped?: string[] | undefined;
+  /** The branch of a fix that waits and that the worktree does not hold, because the pull request's branch has newer commits. */
+  leftFix?: string | undefined;
   /** The worktrees of the submodules, in their folders within this one. Absent for a ticket with one repo. */
   submodules?: SubmoduleWorktree[] | undefined;
 }
@@ -149,13 +156,13 @@ export async function ensureWorktree(options: WorktreeOptions, ticket: Ref, want
     else if (known !== undefined) {
       const path = existingFolder(options, ticket, known);
       const updated = await finishInterrupted(options, clone, ticket, { ...known, path: '', readOnly: false });
-      const dropped = wanted.follow === undefined || wanted.continuing === true ? [] : await follow(options, clone, ticket, known, wanted.follow);
+      const { dropped, leftFix } = wanted.follow === undefined || wanted.continuing === true ? { dropped: [] } : await follow(options, clone, ticket, known, wanted.follow, wanted.fix);
       // Also for one that an earlier version made, or whose call was killed before it came to this.
       await passOverSubmodules(clone.worktree(path));
-      return { folder: path, branch: known.branch, base: known.base, baseCommit: await clone.fetched(known.base), updated, ...(dropped.length > 0 && { dropped }) };
+      return { folder: path, branch: known.branch, base: known.base, baseCommit: await clone.fetched(known.base), updated, ...(dropped.length > 0 && { dropped }), ...(leftFix !== undefined && { leftFix }) };
     }
     const plan = await planFirst(options, clone, ticket, folder, wanted);
-    return submodules.length === 0 ? await makeFirst(options, clone, ticket, [plan]) : plan;
+    return submodules.length === 0 ? { ...(await makeFirst(options, clone, ticket, [plan])), ...(plan.leftFix !== undefined && { leftFix: plan.leftFix }) } : plan;
   });
   if (!('places' in first)) return await withSubmodules(options, ticket, first);
 
@@ -397,6 +404,7 @@ interface Planned extends NewWorktree {
 
 interface First extends Planned {
   places: { repo: string; path: string }[];
+  leftFix?: string | undefined;
 }
 
 async function planFirst(options: WorktreeOptions, clone: Clone, ticket: Ref, folder: string, wanted: Wanted): Promise<First> {
@@ -422,9 +430,10 @@ async function planFirst(options: WorktreeOptions, clone: Clone, ticket: Ref, fo
 
   await clone.fetch(...new Set([base, ...(fork ? [] : [wanted.branch ?? base])]));
   if (fork) await clone.fetchRef(wanted.follow!);
+  const followed = wanted.follow === undefined ? undefined : await startOf(clone, wanted.follow, wanted.fix);
   // A developer's spec: the commit that was checked, whatever its ref holds now. Its branch stays a tracking ref of the clone.
   if (wanted.start !== undefined) await clone.fetchCommit(wanted.start.ref, wanted.start.commit);
-  const start = wanted.start?.commit ?? (fork ? await clone.fetchedRef(wanted.follow!) : await clone.fetched(wanted.branch ?? base));
+  const start = wanted.start?.commit ?? followed?.commit ?? (await clone.fetched(wanted.branch ?? base));
   const { submodules = [] } = wanted;
   // From the base branch, also when the worktree starts from the commit of a spec.
   const listed = submodules.map(({ repo }) => repo);
@@ -437,7 +446,7 @@ async function planFirst(options: WorktreeOptions, clone: Clone, ticket: Ref, fo
   await clone.assertNamesFit(start);
   await clone.fetchLfs(start);
   // A branch the ticket started from is someone else's: the close never deletes it on GitHub.
-  return { repo, branch, base, folder, ownBranch: wanted.branch === undefined, start, places };
+  return { repo, branch, base, folder, ownBranch: wanted.branch === undefined, start, places, leftFix: followed?.leftFix };
 }
 
 /** A submodule's worktree starts from the latest commit of its own base branch, on a branch with the name of the ticket's. */
@@ -596,19 +605,37 @@ export async function forgetMerge({ store, onStep }: Pick<WorktreeOptions, 'stor
 }
 
 /**
- * Brings the worktree of a pull request to the commit GitHub has at `ref` now: the branch is moved there, and files that
- * are not committed are removed, also those the repo ignores, such as build output. Returns the commits of the branch
+ * The commit a run of a pull request starts from, of what was fetched of `ref`: that one, or the commit of the branch where
+ * a fix waits, while that holds it. Once the pull request's branch got another commit, was rebased or took the fix as one
+ * commit, it does not, and `leftFix` names it. A fix that the pull request's branch holds is not left.
+ */
+async function startOf(clone: Clone, ref: string, fix: Wanted['fix']): Promise<{ commit: string; leftFix?: string }> {
+  const head = await clone.fetchedRef(ref);
+  if (fix === undefined || !(await clone.remoteBranches(fix)).commits.has(fix)) return { commit: head };
+  await clone.fetch(fix);
+  const waiting = await clone.fetched(fix);
+  const holds = async (commit: string, other: string) => (await clone.git.run(['merge-base', '--is-ancestor', other, commit], { accept: [0, 1] })).code === 0;
+  if (await holds(waiting, head)) return { commit: waiting };
+  return { commit: head, ...(!(await holds(head, waiting)) && { leftFix: fix }) };
+}
+
+/**
+ * Brings the worktree of a pull request to the commit GitHub has at `ref` now, or to the `fix` that waits for it: the
+ * branch is moved there, and files that are not committed are removed, also those the repo ignores, such as build output. Returns the commits of the branch
  * that GitHub does not have, newest first: those of an earlier run that were never pushed. A waiting merge was undone
  * before. Its branch on GitHub is what the factory works on, so only such commits are lost.
  */
-async function follow(options: WorktreeOptions, clone: Clone, ticket: Ref, known: WorktreeRecord, ref: string): Promise<string[]> {
+async function follow(options: WorktreeOptions, clone: Clone, ticket: Ref, known: WorktreeRecord, ref: string, fix?: Wanted['fix']): Promise<{ dropped: string[]; leftFix?: string | undefined }> {
   assertFollows(known.branch, ref, true);
   const folder = existingFolder(options, ticket, known);
   const worktree = clone.worktree(folder);
   await assertOnBranch(worktree, folder, known.branch);
   await clone.fetchRef(ref);
-  const [ours, theirs] = [await clone.commitOf(`refs/heads/${known.branch}`), await clone.fetchedRef(ref)];
-  const dropped = ours === theirs ? [] : (await clone.git.text(['rev-list', ours, '--not', theirs])).split('\n').filter(line => line !== '');
+  const { commit: theirs, leftFix } = await startOf(clone, ref, fix);
+  const ours = await clone.commitOf(`refs/heads/${known.branch}`);
+  // What was pushed to the fix branch was not lost, also when it is not started from and when GitHub has deleted the branch.
+  const pushed = fix === undefined ? undefined : await clone.lastKnown(fix);
+  const dropped = ours === theirs ? [] : (await clone.git.text(['rev-list', ours, '--not', theirs, ...(pushed === undefined ? [] : [pushed])])).split('\n').filter(line => line !== '');
   if (ours !== theirs) {
     await clone.assertNamesFit(theirs);
     await clone.fetchLfs(theirs);
@@ -618,7 +645,7 @@ async function follow(options: WorktreeOptions, clone: Clone, ticket: Ref, known
   await worktree.text(['reset', '--quiet', '--hard', theirs]);
   await passOverSubmodules(worktree);
   options.onStep?.('followed');
-  return dropped;
+  return { dropped, leftFix };
 }
 
 /** A pull request's own branch follows itself; a fork's, on `wozka/pr-<n>`, the head GitHub keeps for it. */

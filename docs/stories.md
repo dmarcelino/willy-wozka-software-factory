@@ -18,8 +18,8 @@ Its steps, each after the one before:
 
 | Workflow | Steps |
 |---|---|
-| `story` | `check` (host step `openspec-check`); `setup` (agent, `openspec-setup`), only when the check printed `missing`; `commit-setup` (host step `commit --message`, with the workflow's fixed message); `propose` (agent, `story-propose`), after a setup or a skipped one, never after one that failed; `commit`; `push --spec`; `pull-request --spec --then story-build` |
-| `spec-fix` | `fix` (agent, `spec-fix`); `commit`; `push --spec`; `reply --spec` |
+| `story` | `check` (host step `openspec-check`); `setup` (agent, `openspec-setup`), only when the check printed `missing`; `commit-setup` (host step `commit --spec --message`, with the workflow's fixed message); `propose` (agent, `story-propose`), after a setup or a skipped one, never after one that failed; `commit --spec`; `push --spec`; `pull-request --spec --then story-build` |
+| `spec-fix` | `fix` (agent, `spec-fix`); `commit --spec`; `push --spec`; `reply --spec` |
 | `story-build` | `started` (`status --to started`); `apply` (agent, `story-apply`); `commit`; `update`; `review` (agent, `story-review`); `commit-review`; `push`; `pull-request`; `close-spec`; `in-review` (`status --to review`) |
 
 The host steps are those of [sandboxes.md](sandboxes.md#steps-for-github). Tests: `test/default-workflows.test.ts`, "a story", and `test/workflow-source.test.ts`, "a story".
@@ -49,11 +49,14 @@ A run that was cut off is continued from its first step, and its agents find `.w
 
 No host step stops such a build. `e2e/story.test.ts`, "a build that was cut off after the archive", stops one twice, before and after the archive has its commit, and continues it up to its pull request. A script that does what the commands ask for takes the place of the model there. A real model did it in one trial by hand, on 23 December 2026, with the real Archon and the real sbx: a small build, stopped once, before the archive had its commit. It built nothing again and did not archive again, and its pull request was opened. A change in both places was not tried.
 
+**A spec commit holds only the spec.** A spec pull request says that it holds only the spec, and CI runs for its branch before anybody read it. So `commit --spec` refuses the commit when anything outside `openspec/` was added, changed or deleted, or when a submodule of the ticket has a change. It names the files, commits nothing, and leaves the worktree as it was; the run fails, and a comment on the ticket starts the workflow again. The names count in git's spelling: `OpenSpec/` is another folder (`test/commit-push.test.ts`, "a spec commit holds only the spec"; `test/dispatch-stories.test.ts`, "escape: the proposing agent writes code beside the spec").
+
 ## The spec branch
 
 The spec goes to its own branch, the ticket's branch with `-spec` after it, such as `wozka/12-export-orders-spec`. The ticket's own branch is not pushed until the build. Every `push --spec`:
 
 - computes the change from the factory's own git: the folders the ticket's commits add directly under `openspec/changes/`, against where they branched from the latest base branch, `archive` left out. It has to be exactly one, with a plain name, or nothing is pushed;
+- looks at each commit that the push would add to GitHub. One that changes a file outside `openspec/` refuses the push and is named with the file, also when a later commit takes the change back, and also when it is a merge that brings the file. So a workflow of your own that commits without `--spec` is held to the same rule. To go on, take the commit itself out of the ticket's branch. Commits that GitHub has already, such as a person's that the factory took, are not looked at again (`test/commit-push.test.ts`, "the spec branch");
 - pushes without force, with the checks and LFS uploads of every push. When GitHub has that branch with commits the worktree does not have, nothing is pushed, and the factory records that the branch is not its own;
 - records the commit GitHub accepted, and the change, in the spec record.
 

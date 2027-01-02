@@ -9,6 +9,8 @@ import { isChangeName, recordDeveloperSpecIn, type SpecRecord } from './records.
 // A spec the developer wrote: docs/stories.md, design decisions 2 to 4 of developer-spec. Everything is decided from the
 // factory's own git, never from a file of a worktree or the text of a pull request, and nothing of the branch is run.
 
+/** The one folder of a repo that a commit of a spec and a push to a spec branch may change. */
+export const SPEC_FOLDER = 'openspec/';
 /** Where OpenSpec keeps its changes. */
 export const CHANGES = 'openspec/changes';
 /** The most that the files of a developer's change may hold together. The agents read it whole. */
@@ -25,7 +27,7 @@ export interface SpecCheck {
  * when the base branch has no `openspec/` yet, as a repo needs its setup in the same branch.
  */
 export function isSpecChange(names: readonly string[], baseHasOpenSpec: boolean): boolean {
-  const inside = baseHasOpenSpec ? `${CHANGES}/` : 'openspec/';
+  const inside = baseHasOpenSpec ? `${CHANGES}/` : SPEC_FOLDER;
   return names.length > 0 && names.every(name => name.startsWith(inside));
 }
 
@@ -81,6 +83,21 @@ export async function changeOf(clone: Clone, commit: string, base: string): Prom
     throw new Error(`The spec has to add exactly one OpenSpec change under ${CHANGES}/, and adds ${found}. Nothing was pushed.`);
   }
   return added[0]![0];
+}
+
+/**
+ * Throws, naming the files, when one of the commits that a push to the spec branch would add to GitHub changes a file outside
+ * `openspec/`, also when a later one takes it back: a commit that is there can be read and run. `have` are the commits that
+ * GitHub has, whose own are not judged again. A merge is compared with each of its parents.
+ */
+export async function assertSpecCommits(clone: Clone, commit: string, have: readonly string[]): Promise<void> {
+  const added = (await clone.git.text(['rev-list', '--reverse', commit, '--not', ...have])).split('\n').filter(line => line !== '');
+  const outside: string[] = [];
+  for (const one of added) {
+    const names = (await clone.git.text(['diff-tree', '-r', '-m', '--no-renames', '--name-only', '--no-commit-id', '-z', '--root', one])).split('\0');
+    for (const name of new Set(names.filter(name => name !== '' && !name.startsWith(SPEC_FOLDER)))) outside.push(`  ${visibleName(name)} (in commit ${one.slice(0, 7)})`);
+  }
+  if (outside.length > 0) throw new Error(`A spec branch holds only the spec, but commits that are not on GitHub yet change files outside ${SPEC_FOLDER}, so nothing was pushed:\n${outside.join('\n')}\nA later commit that takes them back is not enough. The commits themselves have to go from the ticket's branch.`);
 }
 
 /**
