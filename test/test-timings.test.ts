@@ -74,6 +74,27 @@ describe('bun run test:timings', () => {
     expect(err).not.toMatch(/failing\.test\.ts: |split\.test\.ts/);
   });
 
+  test('of the end-to-end tests: the durations are written, one of a file that is gone is dropped, and no limit counts', async () => {
+    const dir = tempDir();
+    const tests = join(dir, 'tests');
+    mkdirSync(tests);
+    writeFileSync(join(tests, 'quick.test.ts'), "import { test } from 'bun:test';\ntest('quick', async () => { await Bun.sleep(50); });\n");
+    const timings = join(dir, 'timings.json');
+    writeFileSync(timings, JSON.stringify({ version: 1, files: { [join(tests, 'renamed.test.ts')]: 1_000 } }));
+    const run = async (folder: string) => {
+      const child = Bun.spawn([process.execPath, '--no-env-file', SCRIPT, '--e2e', '--tests', folder, '--timings', timings, '--limit-ms', '1'], { stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH ?? '' } });
+      const [code, out] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+      return { code, out };
+    };
+    const { code, out } = await run(tests);
+    expect(code).toBe(0);
+    expect(out).toContain('renamed.test.ts is gone');
+    expect(Object.keys(JSON.parse(readFileSync(timings, 'utf8')).files).map(file => file.split('/').at(-1))).toEqual(['quick.test.ts']);
+    // A failed test still counts.
+    writeFileSync(join(tests, 'failing.test.ts'), "import { expect, test } from 'bun:test';\ntest('failing', () => { expect(1).toBe(2); });\n");
+    expect((await run(tests)).code).not.toBe(0);
+  });
+
   test('all tests pass and every file is within the limit: it exits 0', async () => {
     const dir = tempDir();
     const tests = join(dir, 'tests');

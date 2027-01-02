@@ -1,6 +1,7 @@
 // The limit of 4 minutes per unit test file in a local run at 8 files at a time: docs/testing.md and design decision 2 of
 // the change faster-unit-tests. `bun run test:timings` runs this with --run: the unit tests at 8 files at a time, which
 // update test/timings.json, then the check of that file. Without --run, only the check.
+// `bun run test:e2e:timings` runs it with --e2e: the end-to-end tests at 3 files at a time, which update e2e/timings.json. They have no limit.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -8,6 +9,7 @@ import { ROOT } from './pins.ts';
 
 export const LIMIT_MS = 4 * 60_000;
 export const TIMINGS = 'test/timings.json';
+export const E2E_TIMINGS = 'e2e/timings.json';
 
 /** A duration as people read it: 250,000 ms is "4 min 10 s". A part of a second counts as a whole one. */
 export function shown(ms: number): string {
@@ -64,23 +66,28 @@ export function check(path: string, limitMs = LIMIT_MS): { passed: boolean; text
 
 if (import.meta.main) {
   const { values } = parseArgs({
-    options: { run: { type: 'boolean' }, timings: { type: 'string' }, tests: { type: 'string' }, 'limit-ms': { type: 'string' } },
+    options: { run: { type: 'boolean' }, e2e: { type: 'boolean' }, timings: { type: 'string' }, tests: { type: 'string' }, 'limit-ms': { type: 'string' } },
     strict: true,
   });
-  const timings = values.timings ?? join(ROOT, TIMINGS);
+  const timings = values.timings ?? join(ROOT, values.e2e ? E2E_TIMINGS : TIMINGS);
   const limitMs = values['limit-ms'] === undefined ? LIMIT_MS : Number(values['limit-ms']);
   if (!Number.isInteger(limitMs) || limitMs <= 0) throw new Error('--limit-ms is a whole number of milliseconds');
   let code = 0;
-  if (values.run) {
-    // As `bun run test`, but at 8 files at a time always, and writing the durations.
-    const tests = values.tests ?? './test';
-    const args = ['--no-env-file', 'test', '--parallel=8', '--preload', join(ROOT, 'test/cleanup.ts'), `--timings=${timings}`, '--update-timings', tests];
+  if (values.run || values.e2e) {
+    // As `bun run test`, but at 8 files at a time always, and writing the durations. The end-to-end tests at 3, as in CI.
+    const tests = values.tests ?? (values.e2e ? './e2e' : './test');
+    const args = ['--no-env-file', 'test', `--parallel=${values.e2e ? 3 : 8}`, '--preload', join(ROOT, 'test/cleanup.ts'), `--timings=${timings}`, '--update-timings', tests];
     code = await Bun.spawn([process.execPath, ...args], { cwd: ROOT, stdio: ['ignore', 'inherit', 'inherit'] }).exited;
     try {
       for (const file of forgetGone(timings)) console.log(`${file} is gone, so its duration was dropped.`);
-    } catch {
-      // Said by the check below.
+    } catch (error) {
+      // For the unit tests the check below says it.
+      if (values.e2e) {
+        console.error((error as Error).message);
+        code ||= 1;
+      }
     }
+    if (values.e2e) process.exit(code);
   }
   // Also after a test failed: a failing test hides no file over the limit.
   let result: { passed: boolean; text: string };

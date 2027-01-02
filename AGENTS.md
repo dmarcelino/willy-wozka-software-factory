@@ -36,6 +36,15 @@ Rules for reading them:
 - Write the description in the imperative, lowercase, with no trailing period. Examples: `feat(guard): refuse unapproved .archon content`, `docs(openspec): archive worktree-manager`.
 - Leave git's generated merge messages as they are.
 
+## Tests
+
+- While you work, run `bun run typecheck`, `test/engine-boundary.test.ts`, and the test files for what you changed and for behaviour that the change could break: `bun --no-env-file test --preload ./test/cleanup.ts ./test/<name>.test.ts`. Name the files. Do not use `bun test --changed`: it selects most of the suite for a file in `src/`, and nothing for a stand-in, a driver or a doc.
+- After a change of a stand-in, a driver or a helper in `test/`, search for the tests that use it. After a change of docs, run `test/*-docs.test.ts`.
+- Do not run all unit tests or all end-to-end tests locally: CI does, for each pull request and each push to `main`. The exception is code that behaves differently on macOS, which CI tries only at night: how programs are started, credentials, and install and update. Then run all unit tests once on a Mac, at the end.
+- Say which tests you ran and what is left to CI. The work is done when CI passes, not when the pull request is open. When CI fails, run only the test that failed.
+
+`docs/testing.md` describes all suites and what runs when.
+
 ## Public repo
 
 - This repo is public. Keep secrets, tokens, internal details (company settings, findings about specific machines), hostnames, internal URLs, IPs, account ids, personal paths, and real names, emails and domains out of code, fixtures, docs, commit messages and PR descriptions.

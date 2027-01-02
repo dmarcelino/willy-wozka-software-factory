@@ -107,3 +107,9 @@ Finished changes end with a task that runs `bun run test:timings` and `bun run t
 ## Migration Plan
 
 One pull request. Its own checks are the first try of `ci.yml`, and with the label of `sandbox.yml`. `nightly.yml` can be started only once it is on `main`: then start it by hand. To go back, revert the merge. Nothing on GitHub but the label has to be undone.
+
+## Decisions during implementation
+
+- **D1, the first `e2e/timings.json`.** It comes from a local run on 2 January 2027 of the three parts at the same time, so 9 test files ran at a time and not 3. Each part wrote a file of its own, and the three were put together. 131 tests passed, 4 were skipped. With it, Bun gives the three parts 5, 7 and 8 of the 20 files. Only how the files compare matters for that.
+- **D2, the conditions of `sandbox.yml` are tried, not only read.** `test/sandbox-ci.test.ts` evaluates the condition of the first job and the concurrency group as JavaScript, for a push, each kind of event of a pull request, another label and a fork. Only GitHub can show that it reads them the same way: task 4.3.
+- **D3, `bun run test:e2e:timings` writes `e2e/timings.json`.** Design decision 2 named `--update-timings` alone, but Bun keeps the durations of files that are gone. After a file was renamed, the unit test that compares the two would have stayed red. The script drops them, as `bun run test:timings` does, and checks no limit.

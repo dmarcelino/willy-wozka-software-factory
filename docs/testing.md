@@ -4,16 +4,26 @@ There are six suites. They differ in what they need.
 
 | Command | Folder | Needs | Runs in CI |
 |---|---|---|---|
-| `bun run test` | `test/` | Bun and the git of your system. `git-lfs` for some tests | As `bun run test:ci` |
-| `bun run test:e2e` | `e2e/` | The Archon package: [releasing.md](releasing.md), "Build one locally" | Yes |
+| `bun run test` | `test/` | Bun and the git of your system. `git-lfs` for some tests | As `bun run test:ci`: [below](#what-runs-in-ci) |
+| `bun run test:e2e` | `e2e/` | The Archon package: [releasing.md](releasing.md), "Build one locally" | Yes: [below](#what-runs-in-ci) |
 | `bun run test:sandbox` | `sandbox/` | sbx ready, and the files of a release | In a workflow of its own, on Linux: [below](#the-sandbox-suite-in-ci) |
 | `bun run test:github` | `github/` | A repo on GitHub made for tests, and a token for it. Skipped unless you name the repo | No |
 | `bun run test:jira` | `jira/` | A Jira project made for tests, and a token for its site. Skipped unless you name the project | No |
 | `bun run test:real` | `real/` | Everything real: the files of a release, sbx, your Claude plan, and a repo on GitHub made for tests. [Below](#the-run-with-every-part-real) | No |
 
-`bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`), because most of its time goes to waiting for programs to end. CI runs the same tests four files at a time with `bun run test:ci`, because its runner has few cores. There they are split over three jobs for each platform (`--shard`), which together run every file, and `bun run test:e2e` runs three files at a time. A test that sets no limit of its own may take 30 seconds there, and 5 on your machine, because the runner with macOS is slow. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
+`bun run test` runs eight test files at a time, each in a process of its own (`--parallel=8`). The tests start many programs, git above all and the stand-ins for sbx and Archon, and that keeps the processor busy. So CI, whose runner has few cores, runs the same tests four files at a time with `bun run test:ci`, and spreads them over several jobs (`--shard`), which together run every file. It runs `bun run test:e2e` three files at a time. A test that sets no limit of its own may take 30 seconds there, and 5 on your machine, because the runner with macOS is slow. A test must therefore not count on a file that ran before it, nor on anything outside its own temporary folders, nor on how many files run beside it: a test that fails only under load waits for a fixed time somewhere, and is fixed to wait for its condition instead.
 
-The slowest files start first. `test/timings.json` holds each file's duration from a local run, and both commands read it. A file it does not name still runs.
+The slowest files start first. `test/timings.json` holds each file's duration from a local run, and both commands read it. CI also spreads the files over its jobs by it, so that they take about the same time. A file it does not name still runs.
+
+`e2e/timings.json` does the same for `bun run test:e2e`. Write it again when a file there gets much longer, or is renamed, split or deleted, with the package and the variables of [releasing.md](releasing.md#build-one-locally), and commit it:
+
+```bash
+bun run test:e2e:timings
+```
+
+It runs all end-to-end tests, three files at a time, and drops the durations of test files that are gone. A unit test fails while the durations name a file that is gone. When only that is wrong, delete its line by hand.
+
+In a file with tests that run at the same time, the durations of its tests add up to more than the file takes. So look at this file, not at the sum.
 
 No test file may take longer than 4 minutes in a full local run at eight files at a time. To check it, and to write the durations again:
 
@@ -22,6 +32,34 @@ bun run test:timings
 ```
 
 It runs the unit tests as `bun run test` does, writes `test/timings.json`, drops the durations of test files that are gone, and fails when a file took longer than 4 minutes, naming each such file with its duration. It names them also when a test failed. Run it after you add many tests to a file, or when a run feels slow, and commit the new `test/timings.json`. Split a file over the limit in two by its `describe` blocks, with the set-up both halves use in a file `test/<area>-at.ts`, as `test/pull-at.ts` is, and change the docs that name its tests. CI does not check the limit: its runner is slower.
+
+## What runs in CI
+
+| When | What | Where | Workflow |
+|---|---|---|---|
+| A pull request, and each push to `main` | The type check | Linux arm64 | `ci.yml` |
+| | The unit tests, in 6 parts | Linux arm64 | |
+| | The end-to-end tests, in 3 parts | Linux x64 | |
+| | The tests with the real keyring | Linux x64 | |
+| Each push to `main`, and a pull request with the label `sandbox` | [The sandbox suite](#the-sandbox-suite-in-ci) | Linux x64 | `sandbox.yml` |
+| Every night, when `main` changed | The unit tests in 3 parts, the type check, the end-to-end tests and the build | macOS, Linux x64, Linux arm64 | `nightly.yml`, which calls `platforms.yml` |
+| | The tests with the real keyring | Linux x64, Linux arm64 | |
+| | The release, put together from the files of each platform | Linux x64 | |
+| A version tag | All that runs at night, then the release on a real sandbox, after an approval | As at night, and Linux x64 | `release.yml`, which calls `platforms.yml`: [releasing.md](releasing.md) |
+
+The checks of a pull request are to be done in under 10 minutes, so that one can wait for them. Each of their jobs is ended after 15. They do not run on macOS: its runners are slower, and often none is free. So **a fault that shows only on macOS can reach `main`**, and the night finds it. The same holds for the end-to-end tests on Linux arm64.
+
+**The night** starts at 02:23 UTC, or later when GitHub is busy. It runs nothing when the last successful night was for the commit that `main` is still at. After a night that failed, or for which GitHub had no runner, everything runs again, also without a new commit. Repair a failed night before you start new work: nothing else tries macOS before a release.
+
+To start it by hand, for example after a repair, which always runs everything:
+
+```bash
+gh workflow run nightly.yml
+```
+
+GitHub switches a schedule off when a public repo had no activity for 60 days. `gh workflow enable nightly.yml` switches it on again.
+
+## Tests that are skipped
 
 A suite that cannot run fails and says what is missing. Some tests can be skipped, and are then reported:
 
@@ -39,7 +77,7 @@ On Linux the factory keeps credentials in the keyring of your session. The unit 
 WOZKA_TEST_KEYRING=1 bun --no-env-file test --preload ./test/cleanup.ts ./test/keyring.test.ts
 ```
 
-They need `dbus-daemon`, `gnome-keyring-daemon`, `busctl` and `secret-tool` in `/usr/bin`. They start a bus and a keyring of their own in a temporary folder, with made-up values, and refuse any other bus, so your own keyring is not used. The job `keyring` of `.github/workflows/release.yml` runs them on GitHub's Linux runners. They passed there on 25 December 2026, on x64 and on arm64.
+They need `dbus-daemon`, `gnome-keyring-daemon`, `busctl` and `secret-tool` in `/usr/bin`. They start a bus and a keyring of their own in a temporary folder, with made-up values, and refuse any other bus, so your own keyring is not used. CI runs them on GitHub's Linux runners: [above](#what-runs-in-ci). They passed there on 25 December 2026, on x64 and on arm64.
 
 ## The sandbox suite
 
@@ -101,7 +139,15 @@ WOZKA_TEST_CODEX_MODEL=1 bun --no-env-file test --preload ./test/cleanup.ts ./sa
 
 ## The sandbox suite in CI
 
-`.github/workflows/sandbox.yml` runs the suite on GitHub's Linux runner, for each commit of `main` and for each pull request from a branch of this repo. A pull request from a fork does not start it.
+`.github/workflows/sandbox.yml` runs the suite on GitHub's Linux runner, for each commit of `main`, and for a pull request from a branch of this repo while that has the label `sandbox`. A pull request from a fork does not start it.
+
+Add the label when a pull request changes what a sandbox does or how it is tested:
+
+- `src/sandbox/`, and the other files in `src/` that call sbx: `sbx.ts`, `check-sandbox.ts`, `sandbox-defaults.ts` and `expect-blocked.ts`
+- `sandbox/`, `scripts/sandbox-ci.ts` and `.github/workflows/sandbox.yml`
+- `sbxTested` in `pins.json`
+
+Without it, the suite first runs when the change is on `main`. The label only starts the run. It replaces no approval, and everybody who can label a pull request can add it, the factory too.
 
 It needs what the maintainer makes [below](#what-the-maintainer-makes-once), and its jobs fail or wait until then.
 
@@ -123,7 +169,7 @@ ticket.test.ts: 16 passed, 0 failed, 2 skipped, 466 seconds
 
 ### Before you approve a run
 
-A pull request waits in the environment `sandbox-approval` until the maintainer approves its run, also when they opened it themselves: the factory opens its pull requests under their account. A new commit starts a new run, which waits again. After the approval, code of the pull request runs on a runner that is signed in to Docker, and it can read that sign-in.
+A pull request with the label `sandbox` waits in the environment `sandbox-approval` until the maintainer approves its run, also when they opened it or added the label themselves: the factory can do both under their account. While the label is there, a new commit starts a new run, which waits again. After the approval, code of the pull request runs on a runner that is signed in to Docker, and it can read that sign-in.
 
 Read the diff first, above all:
 

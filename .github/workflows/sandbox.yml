@@ -7,18 +7,26 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 permissions: {}
 
-# A new commit of a pull request ends the run of the one before. Each commit of main has a run of its own.
+# A new commit of a pull request ends the run of the one before. Each commit of main has a run of its own. So has a label
+# with another name: GitHub ends the earlier run of a group before it looks at the condition of a job.
 concurrency:
-  group: sandbox-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: sandbox-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'sandbox') && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
-  # Lists the jobs of the suite, and fails when a test file is in none. No secrets, read only. Not for a fork: it gets no token.
+  # Lists the jobs of the suite, and fails when a test file is in none. No secrets, read only. All other jobs need it. For a
+  # pull request only with the label "sandbox", and not for a fork: it gets no token. The label only starts the run. The
+  # factory's own token can add it, so what protects the token for Docker is the approval below.
   jobs:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'sandbox') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'sandbox'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
