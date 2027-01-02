@@ -222,12 +222,12 @@ describe('what cannot be judged', () => {
   });
 });
 
-test("this repo's own workflows: release.yml is held back, and sandbox.yml cannot be judged", () => {
+test("this repo's own workflows: only sandbox.yml cannot be judged", () => {
   const folder = join(ROOT, '.github', 'workflows');
   const judgedFile = (name: string) => said(judge([{ name, text: readFileSync(join(folder, name), 'utf8') }], { base: 'main', repo: 'acme/factory', reviewed: new Set(['sandbox-approval']) }));
-  expect(readdirSync(folder).sort()).toEqual(['release.yml', 'sandbox.yml']);
-  // Its job with secrets runs for a tag only.
-  expect(judgedFile('release.yml')).toEqual([]);
+  expect(readdirSync(folder).sort()).toEqual(['ci.yml', 'nightly.yml', 'platforms.yml', 'release.yml', 'sandbox.yml']);
+  // The checks of a pull request and the night use no secret. The job of release.yml that does runs for a tag only.
+  for (const name of ['ci.yml', 'nightly.yml', 'platforms.yml', 'release.yml']) expect([name, judgedFile(name)]).toEqual([name, []]);
   // Its environment is chosen by an expression: `sandbox-approval`, with a reviewer, for a pull request. Only a name that is
   // written out counts, so the factory would not work on this repo without `ci_secrets: accepted`, or a job for each environment.
   expect(judgedFile('sandbox.yml')).toEqual(['suite: unclear']);

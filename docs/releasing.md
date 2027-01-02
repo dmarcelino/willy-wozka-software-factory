@@ -14,7 +14,7 @@ No release has been made yet, so these steps have not been tried. Before the fir
    git push origin v0.2.0
    ```
 
-3. Wait for the `release` workflow. On macOS, on Linux on x64 and on Linux on arm64 it runs the unit tests, builds Archon at the pinned commit, installs and updates the factory with the real Archon, and builds the files of that platform. On both Linux it also runs the tests of the credential store with a real keyring.
+3. Wait for the `release` workflow. It first runs what CI also runs at night ([testing.md](testing.md#what-runs-in-ci)). On macOS, on Linux on x64 and on Linux on arm64 it runs the unit tests, builds Archon at the pinned commit, installs and updates the factory with the real Archon, and builds the files of that platform. On both Linux it also runs the tests of the credential store with a real keyring. GitHub sometimes has no runner with macOS free for 15 minutes and then ends the job: start the failed jobs again.
 4. Approve the job `sandbox`, which waits for that in the environment `sandbox-approval`. It installs the Linux files for x64 on a machine with a real sbx, and fails when a check of the installation fails or did not run. GitHub keeps the files for 7 days, so approve it within that time. Its log has numbers only: [testing.md](testing.md) says how to read the rest. After it, the workflow creates the draft. When anything fails on one platform there is no draft, for none of them.
 5. Open the draft on GitHub. It should have nine files:
 

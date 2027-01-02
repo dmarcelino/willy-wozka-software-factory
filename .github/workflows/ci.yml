@@ -1,0 +1,108 @@
+# The checks of a pull request and of each push to main: docs/testing.md, "What runs in CI". On Linux alone, and to be done
+# in under 10 minutes. The other platforms run at night and for a version tag: platforms.yml. No secrets, read only.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+# A new commit ends the checks of the one before, also on main: the newest is the one that counts.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typecheck:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+
+  # In parts that together are all unit tests. They keep the processor busy, so more parts help, and more files at a time do not.
+  unit:
+    strategy:
+      # A failure in one part says nothing about the others, so they go on.
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      # The tests of Git LFS need it. The images of GitHub have it.
+      - run: git-lfs version || if [ "$RUNNER_OS" = macOS ]; then brew install git-lfs; else sudo apt-get update -qq && sudo apt-get install -y -qq git-lfs; fi
+      - run: bun install --frozen-lockfile
+      - run: bun run test:ci --shard=${{ matrix.part }}/6
+
+  # On x64, so that both kinds of Linux are tried. Runs the install scripts of Archon's dependencies. Each part builds the
+  # package itself: the tests need its work folder too.
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - run: git-lfs version || if [ "$RUNNER_OS" = macOS ]; then brew install git-lfs; else sudo apt-get update -qq && sudo apt-get install -y -qq git-lfs; fi
+      - run: bun install --frozen-lockfile
+      - name: Build the Archon package
+        run: bun run build:archon --work "$RUNNER_TEMP/archon" --out "$RUNNER_TEMP/archon-package.tar.gz"
+      - name: Install, update and escape tests with the real Archon
+        run: bun run test:e2e --parallel=3 --shard=${{ matrix.part }}/3
+        env:
+          WOZKA_E2E_WORK: ${{ runner.temp }}/archon
+          WOZKA_E2E_PACKAGE: ${{ runner.temp }}/archon-package.tar.gz
+
+  # The credential store against the real gnome-keyring and secret-tool, with a keyring made for the test.
+  keyring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - name: Install the keyring
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dbus-daemon gnome-keyring libsecret-tools > /dev/null
+      - run: bun install --frozen-lockfile
+      - run: dbus-run-session -- bun --no-env-file test --preload ./test/cleanup.ts ./test/keyring.test.ts
+        env:
+          WOZKA_TEST_KEYRING: '1'

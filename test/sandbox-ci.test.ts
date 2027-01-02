@@ -156,6 +156,7 @@ interface Workflow {
   on: Record<string, unknown>;
   permissions: unknown;
   env?: unknown;
+  concurrency: { group: string; 'cancel-in-progress': boolean };
   jobs: Record<string, { if?: string; environment?: string; permissions: unknown; env?: unknown; steps: Step[] }>;
 }
 
@@ -166,13 +167,45 @@ describe('the workflow', () => {
   const at = (name: string) => steps.findIndex(step => step.name === name);
 
   test('it starts for main and for pull requests, not in the form that gives a fork the secrets, and may only read', () => {
-    expect(workflow.on).toEqual({ push: { branches: ['main'] }, pull_request: null });
+    expect(workflow.on).toEqual({ push: { branches: ['main'] }, pull_request: { types: ['opened', 'synchronize', 'reopened', 'labeled'] } });
     expect(workflow.permissions).toEqual({});
     for (const { permissions } of Object.values(workflow.jobs)) expect(permissions).toEqual({ contents: 'read' });
     // The others need this one, so nothing starts for a fork.
     expect(workflow.jobs.jobs!.if).toContain('github.event.pull_request.head.repo.full_name == github.repository');
     expect(workflow.jobs.release).toMatchObject({ needs: 'jobs' });
     expect(workflow.jobs.suite!.if).toContain("needs.jobs.result == 'success'");
+  });
+
+  // The conditions are GitHub's language. What they use of it means the same in JavaScript, but for a list's `*`.
+  const decides = (expression: string, github: unknown): unknown => {
+    const script = expression.replace(/^\$\{\{|\}\}$/g, '').replace('github.event.pull_request.labels.*.name', 'github.event.pull_request.labels.map(({ name }) => name)').replaceAll('==', '===').replaceAll('!===', '!==');
+    return new Function('github', 'contains', `return (${script})`)(github, (list: string[], one: string) => list.includes(one));
+  };
+  const pull = (action: string, labels: string[], { label, from = 'acme/factory' }: { label?: string; from?: string } = {}) => ({
+    event_name: 'pull_request', repository: 'acme/factory', ref: 'refs/pull/7/merge', run_id: 501,
+    event: { action, label: label === undefined ? undefined : { name: label }, pull_request: { head: { repo: { full_name: from } }, labels: labels.map(name => ({ name })) } },
+  });
+
+  test('a pull request needs the label, main does not, and a fork gets nothing with it', () => {
+    const starts = (github: unknown) => decides(workflow.jobs.jobs!.if!, github);
+    expect(starts({ event_name: 'push', repository: 'acme/factory', event: {} })).toBe(true);
+    for (const action of ['opened', 'synchronize', 'reopened']) {
+      expect([action, starts(pull(action, [])), starts(pull(action, ['bug'])), starts(pull(action, ['bug', 'sandbox']))]).toEqual([action, false, false, true]);
+    }
+    expect(starts(pull('labeled', ['sandbox'], { label: 'sandbox' }))).toBe(true);
+    expect(starts(pull('labeled', ['sandbox', 'bug'], { label: 'bug' }))).toBe(false);
+    expect(starts(pull('labeled', ['sandbox'], { label: 'sandbox', from: 'eve/factory' }))).toBe(false);
+  });
+
+  test('a new commit and the label end the earlier run of the pull request, and another label ends none', () => {
+    const { group, 'cancel-in-progress': ends } = workflow.concurrency;
+    expect([group.startsWith('sandbox-${{'), ends]).toEqual([true, true]);
+    const of = (github: unknown) => decides(group.slice('sandbox-'.length), github);
+    expect(of(pull('synchronize', ['sandbox']))).toBe('refs/pull/7/merge');
+    expect(of(pull('labeled', ['sandbox'], { label: 'sandbox' }))).toBe('refs/pull/7/merge');
+    expect(of(pull('labeled', ['sandbox', 'bug'], { label: 'bug' }))).toBe(501);
+    // Each commit of main has a run of its own.
+    expect(of({ event_name: 'push', ref: 'refs/heads/main', run_id: 502, event: {} })).toBe(502);
   });
 
   test('a pull request goes to the environment that waits for the maintainer, and no other job has one', () => {
@@ -192,7 +225,8 @@ describe('the workflow', () => {
 
   // sbx did not store it before the sign-in: the first run of the workflow ended there.
   test.each(['sandbox.yml', 'release.yml'])('%s stores the made-up credential for Claude after the sign-in, before a test runs', file => {
-    const jobs = Object.values((Bun.YAML.parse(readFileSync(join(ROOT, '.github', 'workflows', file), 'utf8')) as Workflow).jobs);
+    // A job that calls another workflow has no steps.
+    const jobs = Object.values((Bun.YAML.parse(readFileSync(join(ROOT, '.github', 'workflows', file), 'utf8')) as Workflow).jobs).filter(job => job.steps !== undefined);
     const signing = jobs.filter(job => job.steps.some(step => step.name === 'Sign in to Docker'));
     expect(signing).toHaveLength(1);
     const place = (part: string) => signing[0]!.steps.findIndex(({ run }) => run?.includes(part));
