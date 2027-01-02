@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "files": {
+    "e2e/codex.test.ts": 230632,
+    "e2e/story.test.ts": 165548,
+    "e2e/engine.test.ts": 159302,
+    "e2e/review.test.ts": 139549,
+    "e2e/repo-guard.test.ts": 138886,
+    "e2e/agent-step.test.ts": 121852,
+    "e2e/host-step.test.ts": 115720,
+    "e2e/real-archon.test.ts": 107222,
+    "e2e/superproject-archon.test.ts": 101774,
+    "e2e/bugfix.test.ts": 92180,
+    "e2e/superproject.test.ts": 80748,
+    "e2e/pull-request.test.ts": 66563,
+    "e2e/engine-git.test.ts": 59178,
+    "e2e/wozka-md.test.ts": 57278,
+    "e2e/mcp.test.ts": 50025,
+    "e2e/usage-limit.test.ts": 46631,
+    "e2e/developer-spec.test.ts": 42873,
+    "e2e/jira.test.ts": 39200,
+    "e2e/triage.test.ts": 37134,
+    "e2e/mcp-clients.test.ts": 14
+  }
+}

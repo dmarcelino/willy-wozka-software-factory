@@ -409,13 +409,13 @@ describe('a push to one branch', () => {
   });
 });
 
-test("this repo's own workflows: release.yml is held back, and sandbox.yml cannot be judged", () => {
+test("this repo's own workflows: only sandbox.yml cannot be judged", () => {
   const folder = join(ROOT, '.github', 'workflows');
   const judgedFile = (name: string) => all(judge([{ name, text: readFileSync(join(folder, name), 'utf8') }], { ...KNOWN, repo: 'acme/factory', reviewed: new Set(['sandbox-approval']) }));
-  expect(readdirSync(folder).sort()).toEqual(['release.yml', 'sandbox.yml']);
-  // Secrets: its job with some runs for a tag only. Rights: each job states its own, and the one that writes runs for a tag
-  // only. Runners: they are GitHub's, written out in the matrix or the job.
-  expect(judgedFile('release.yml')).toEqual([]);
+  expect(readdirSync(folder).sort()).toEqual(['ci.yml', 'nightly.yml', 'platforms.yml', 'release.yml', 'sandbox.yml']);
+  // Secrets: only a job of release.yml has some, and it runs for a tag only. Rights: each job states its own, and the one that
+  // writes is in release.yml too. Runners: they are GitHub's, written out in the matrix or the job.
+  for (const name of ['ci.yml', 'nightly.yml', 'platforms.yml', 'release.yml']) expect([name, judgedFile(name)]).toEqual([name, []]);
   // Secrets: the environment of `suite` is chosen by an expression: `sandbox-approval`, with a reviewer, for a pull request.
   // Only a name that is written out counts. Runners: the matrix of `release` and `suite` comes from a job before them, so
   // which ones they are cannot be read. Rights: each job states that it only reads. So the factory would not work on this

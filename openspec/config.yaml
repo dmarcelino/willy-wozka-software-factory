@@ -26,6 +26,7 @@ rules:
   tasks:
     - Do not add a task that asks the maintainer to confirm the proposal's choices. Ask during the proposal instead
     - Ask the maintainer during the run only for what only they can do or allow, such as access, credentials or cost on their own plan. When there is a fallback, name it in the task
+    - The last task runs the type check, the tests of the parts that the change touches, by name, and `openspec validate <change> --strict`, and says what is left to CI. Do not add a task that runs all unit tests or all end-to-end tests locally, unless the change is about code that behaves differently on macOS. Add `bun run test:timings` only when the change adds many tests to a file
     - When a trial can show that the design is wrong, say to fix it within the specs and record the deviation; ask only when a spec must change
 
 # Per-operation guidance (optional)
